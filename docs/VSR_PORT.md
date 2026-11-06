@@ -148,7 +148,7 @@ sampled every 0.5 s (`util_*.log` beside the outputs in brainiac-nvidia:~/nextcu
 reference ran; worst relative error 2.3e-3).
 
 **Result:** x2 0.432 -> **0.225 s a frame** (1.9x; a 5,665-frame film in about 21 min, against about 9.7 h with
-realesrgan-x4plus), both cards about 85% busy. x4 (which did not run before: it does not fit whole) **1.16 s a frame**
+realesrgan-x4plus), both cards about 85% busy. x4 (which did not run before: it does not fit whole) **1.12 s a frame**
 in tiles (the film in about 1 h 50 min).
 
 ### Where the time went (x2, before tuning; `NC_FLASHVSR_PROFILE=1`, each stage waited for)
@@ -194,7 +194,7 @@ runs in tiles: 1792 x 1024 tiles of the upscaled frame overlapping by 128 pixels
 stream, over segments of 192 frames. Each tile's stream starts 32 frames before its segment to refill its KV cache and
 the convolutions' memory (the outputs are discarded), and runs 8 frames past it (its lookahead). The noise is the
 clip's by latent frame, so the tiles agree; overlaps are blended linearly. `NC_FLASHVSR_TILE` forces or forbids it.
-Measured: **1.161 s a frame** over 384 frames (two full segments), both cards 76-78% busy; the dips are each tile stream's start and, before the last change, the segment's frames going to the encoder in a burst. The seams don't show (`docs/screenshots/vsr-x4-seams-120.jpg`, a crop across both overlap bands). The frame-to-frame
+Measured: **1.161 s a frame** over 384 frames (two full segments), both cards 76-78% busy; the dips are each tile stream's start and the segment's frames going to the encoder in a burst. With the overlaps blended row by row and a segment's frames handed out during the next: **1.121 s a frame**, 79% / 80% busy. The seams don't show (`docs/screenshots/vsr-x4-seams-120.jpg`, a crop across both overlap bands). The frame-to-frame
 change across a segment boundary (1.98) is inside the clip's normal range (median 2.42).
 
 ### Settings (x2, 240 frames)

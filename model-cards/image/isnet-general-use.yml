@@ -11,7 +11,7 @@ title: 'IS-Net general-use background removal (rembg''s default: what the platfo
 about: 'IS-Net (DIS) general-use as rembg runs it: Pillow''s Lanczos to 1024, the U-net of RSU blocks in float32 on the GPU, the mask scaled to its range and back to the picture''s size; post_process_mask is rembg''s opening, blur and threshold. The RGBA picture and the 8-bit mask at the picture''s size'
 summary: 'IS-Net general-use, the background remover rembg uses by default: the picture with a transparent background and its mask. Faster and lighter than BiRefNet, with rougher edges.'
 gpus: '0'
-vram_gib: 2.0
+vram_gib: 0.8                    # measured (nvidia-smi, the process): 0.51 GB; 0.11 s a picture on the 5070
 defaults: {}
 env: {}
 files:

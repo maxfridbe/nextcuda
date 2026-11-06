@@ -374,6 +374,23 @@ Real-ESRGAN's models turn them waxy. A picture (`image.upscale`) is a still clip
 
 <p align="center"><img src="screenshots/vsr-face-120.jpg" alt="bicubic, realesrgan-x4plus and FlashVSR at x2 on a platform film's frame" width="900"></p>
 
+## Background removal: BiRefNet and IS-Net
+
+`image.remove_background` (`image/rembg`, `kernels/image/rembg`): a picture's object kept, its background removed - the
+RGBA PNG at the picture's size (its own colours, the mask as straight alpha) and with `mask: true` the 8-bit mask;
+`post_process_mask: true` is rembg's (an opening, a 5 x 5 Gaussian, a threshold at 127: a hard mask). Request and answer:
+[guides/remove-background.md](../model-cards/guides/remove-background.md).
+
+- `birefnet`: the foundation's remover (`crates/remover`, the one the 3D engines cut pictures out with), float32. 0.30 s a
+  picture on the 5070, 1.2 GB. The better edges (hair, fur).
+- `isnet-general-use`: rembg's default, run as rembg runs it - Pillow's Lanczos to 1024, IS-Net's RSU U-net in float32
+  (its weights read from rembg's ONNX file by a small protobuf reader; no ONNX runtime), the mask scaled to its range and
+  Lanczos back. 0.11 s a picture on the 5070, 0.5 GB.
+- **Checked** (2026-11-05) against rembg 2.0.67 on onnxruntime's CPU (`reference/rembg/ref.py`), six pictures (the
+  platform's frames, model-maker concepts): the prediction 6.6e-7 relative, the mask 99.998-100% equal bytes (at most 1
+  apart), the post-processed mask 100% equal; through the front door the post-processed mask equals rembg's in every
+  pixel (`tooling/test_remove_background.sh`).
+
 ## Vectors: StarVector-1B
 
 `image.vectorize` (a job in the image queue; `nextcuda image vectorize FILE`): a picture written as SVG code by
