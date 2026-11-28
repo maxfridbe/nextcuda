@@ -41,4 +41,25 @@ files:
   embedding-storm-magic: h3-embedding-storm-magic
   embedding-truman-show: h3-embedding-truman-show
   controlnet: h3-controlnet-union-int8
+  # the stand-in text encoder (a request's te_key: ridge | lora; crates/h3/src/standin.rs): Qwen3.5-9B (MOSS-Image's
+  # file) through ComfyUI-H3-Text-Encoders' Plato's Keys, and the 32B's token-0 row
+  te-standin: qwen35-9b-q80
+  te-key-ridge:
+    key: h3-te-key-ridge-qwen35-9b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/073262db08bd54910667208ba8b51e8e2738849d/qwen3.5/minimax_h3_32b_pk_ridge_qwen3.5_9b.safetensors
+    size: 83923972
+    sha256: de45f4d045ea88eefa48f68f2332c0c356ea52f74eeca3b01eadb917aea37da3
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_ridge_qwen3.5_9b.safetensors
+  te-key-lora:
+    key: h3-te-key-lora-qwen35-9b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/073262db08bd54910667208ba8b51e8e2738849d/qwen3.5/minimax_h3_32b_pk_lora_qwen3.5_9b.safetensors
+    size: 368138860
+    sha256: 613965b585002ab461ec6552077902435800a93551318d7181c657bf7fc72bba
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_lora_qwen3.5_9b.safetensors
+  te-sink:
+    key: h3-te-token0-sink
+    url: https://raw.githubusercontent.com/alisson-anjos/ComfyUI-H3-Text-Encoders/f48530f5b198c353e4a6c4af1ac6b0f5487649da/keys/h3_qwen32b_token0_sink.safetensors
+    size: 20648
+    sha256: 164b7dff19ba643afe45664960770e197c39639c29a758d77d1e6df27736f285
+    path: minimax-h3/te-standin/h3_qwen32b_token0_sink.safetensors
 guide: guides/minimax-h3.md

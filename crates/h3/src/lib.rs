@@ -25,6 +25,7 @@ pub mod ops;
 pub mod reference;
 pub mod rng;
 pub mod safetensors;
+pub mod standin;
 pub mod sys;
 pub mod te;
 pub mod tokenizer;

@@ -39,6 +39,12 @@ non_diegetic_music: <a score the people in the scene cannot hear, or "None.">
   **Don't**: plot summaries, abstract adjectives, lines longer than the shot can hold.
 
 ## Keys that change what the prompt can say
+- `te_key: lora | ridge` (default `native`): a stand-in text encoder - Qwen3.5-9B (Q8_0) mapped into the 32B's
+  space by a Plato's Key (ComfyUI-H3-Text-Encoders' keys; `crates/h3/src/standin.rs`). `lora` (six layers and a LoRA
+  on the 9B) follows the 32B closest: per-token cosine 0.90-0.95 against it on four prompts, `ridge` 0.84-0.93. The
+  denoiser is the same and needs the same room; what changes is the encoder (9.5 GB, not 16.5 GB). It reads text
+  alone: a prompt that shows the encoder pictures (`first_frame`, references with `te_pictures`) or an
+  `embedding:NAME` takes the 32B.
 - `first_frame` / `last_frame` (a picture): pinned at the first / last frame and shown to the text encoder as
   `<Picture 1>` / `<Picture 2>`: describe what happens from / to it.
 - References (the Ref2VA model, `minimax-h3-ref2va`): `ref_images` (up to 9), `ref_videos` (3, their sound too),

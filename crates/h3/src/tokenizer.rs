@@ -38,6 +38,22 @@ pub struct Tokenizer {
     byte_char: [char; 256],
 }
 
+impl Tokenizer {
+    /// Each token's UTF-8 bytes (a special token's text; nothing for an unknown id) - one can end inside a character,
+    /// as a byte-level token can: what transformers' `decode([id])` reads before it makes text of it
+    pub fn tokens_bytes(&self, ids: &[u32]) -> Vec<Vec<u8>> {
+        let want: std::collections::HashSet<u32> = ids.iter().copied().collect();
+        let mut by: HashMap<u32, Vec<u8>> = HashMap::new();
+        for (t, i) in self.vocab.iter().filter(|(_, i)| want.contains(i)) {
+            by.insert(*i, t.chars().filter_map(|c| self.byte_char.iter().position(|b| *b == c).map(|b| b as u8)).collect());
+        }
+        for (s, i) in self.special.iter().filter(|(_, i)| want.contains(i)) {
+            by.insert(*i, s.as_bytes().to_vec());
+        }
+        ids.iter().map(|i| by.get(i).cloned().unwrap_or_default()).collect()
+    }
+}
+
 /// GPT-2's map from bytes to printable characters: the printable Latin-1 bytes stand for themselves, the rest are
 /// moved to U+0100 and up.
 fn bytes_to_unicode() -> [char; 256] {

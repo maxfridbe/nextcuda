@@ -40,4 +40,8 @@ files:
   embedding-spiral-ascent: h3-embedding-spiral-ascent
   embedding-storm-magic: h3-embedding-storm-magic
   embedding-truman-show: h3-embedding-truman-show
+  te-standin: qwen35-9b-q80
+  te-key-ridge: h3-te-key-ridge-qwen35-9b
+  te-key-lora: h3-te-key-lora-qwen35-9b
+  te-sink: h3-te-token0-sink
 guide: guides/minimax-h3.md

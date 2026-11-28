@@ -124,6 +124,54 @@ pub struct Q8 {
     std: DevBuf,
 }
 
+/// The projections a LoRA can add to (`set_lora`): a full-attention layer's q (with its output gate: [heads x 2 x
+/// head] rows, as the file stores it), k, v and o; every layer's MLP gate, up and down
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proj {
+    Q,
+    K,
+    V,
+    O,
+    Gate,
+    Up,
+    Down,
+}
+
+/// One projection's LoRA as the host has it: A [rank, inputs] and B [outputs, rank], row-major float32; `scale`
+/// (alpha / rank) multiplies B at upload
+pub struct HostLora {
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+    pub rank: usize,
+    pub scale: f32,
+}
+
+/// A LoRA on the card: y += B (A x), A [rank, in] and B [out, rank] float32 on the layer's GPU, the scale in B
+struct LoraPair {
+    a: Mat,
+    b: Mat,
+}
+
+/// One layer's LoRAs, by `Proj`
+#[derive(Default)]
+struct LayerLora {
+    by: Vec<(Proj, LoraPair)>,
+}
+
+impl LayerLora {
+    fn of(&self, p: Proj) -> Option<&LoraPair> {
+        self.by.iter().find(|(q, _)| *q == p).map(|(_, l)| l)
+    }
+}
+
+/// A token's rows into the first layer (the embedding table's, a picture's), as a tap names them: llama.cpp's
+/// `inp_embd`, transformers' `hidden_states[0]`
+pub const TAP_EMBD: &str = "inp_embd";
+
+/// `n_out` for a pass that ends with the output norm over every row (its `result_norm` tap) and no head: a text
+/// encoder's (`hidden_rows`)
+const HIDDEN_ONLY: usize = usize::MAX;
+
 /// A matrix [rows (outputs), cols (inputs)]: its stored blocks, or float32 (small or unquantized tensors)
 pub struct Mat {
     pub buf: DevBuf,
@@ -445,6 +493,8 @@ pub struct Qwen35<'g> {
     vision: Option<crate::vision::Vision>,
     /// NS_Q35_PROFILE=1: the kernels' times
     prof: Option<Mutex<Profile>>,
+    /// LoRAs added to the layers' projections (`set_lora`), a layer each; empty: none
+    lora: std::sync::RwLock<Vec<LayerLora>>,
     /// the GPU of the head and the draft block (an index into devs)
     head: usize,
     /// the prompt products from the stored blocks (q35_tiles.cu's; NS_Q35_MMQ=0: by the half expansion and cuBLAS)
@@ -990,7 +1040,7 @@ impl<'g> Qwen35<'g> {
                     work: Mutex::new(()), mtp, dspine, dsp_pipe, drafts, snaps: Mutex::new(Snaps { layers: snap_layers, of: None }), vh, next_id: 0.into(), load_s,
                     load_bytes: loaded, pictures: Mutex::new(HashMap::new()), vision,
                     mmq: !std::env::var("NS_Q35_MMQ").is_ok_and(|v| v == "0") && !exact_x(), exact: exact_x(), head, kv_ty, kv_rot, pipe,
-                    xq: Mutex::new(Vec::new()), verify_mmq, vq8, vq8_check, vq8_types,
+                    xq: Mutex::new(Vec::new()), verify_mmq, vq8, vq8_check, vq8_types, lora: std::sync::RwLock::new(Vec::new()),
                     prof: ["NS_Q35_PROFILE", "NS_PROFILE"].iter().any(|k| std::env::var(k).is_ok_and(|v| v == "1")).then(|| Mutex::new(Profile::default())) })
     }
 
@@ -1251,6 +1301,17 @@ impl<'g> Qwen35<'g> {
         self.op("add", String::new, 12 * n, n, || unsafe { (self.k.add)(self.raw(), y.fp(), x.fp(), n as i64) })
     }
 
+    /// y [t, out] += B (A x) for x [t, in]: a LoRA's two thin products (float32 matrices, as `matmul` takes them) and
+    /// the add, in the arena
+    fn lora_add(&self, p: Option<&LoraPair>, x: &DevBuf, t: usize, y: &DevBuf) -> Result<()> {
+        let Some(p) = p else { return Ok(()) };
+        let mid = self.arena().f32(t * p.a.rows)?;
+        self.matmul("lora a", &p.a, x, None, t, &mid)?;
+        let d = self.arena().f32(t * p.b.rows)?;
+        self.matmul("lora b", &p.b, &mid, None, t, &d)?;
+        self.add(y, &d, t * p.b.rows)
+    }
+
     /// `embed_from` with pictures' tokens: their rows the picture's (the vision tower's), the others the table's
     fn embed_with(&self, file: &Gguf, embd: &Tensor, vocab: usize, tokens: &[u32]) -> Result<DevBuf> {
         if !tokens.iter().any(|t| t & PICTURE != 0) {
@@ -1361,7 +1422,10 @@ impl<'g> Qwen35<'g> {
 
     /// A full-attention layer on h [t, n_embd]: its output [t, n_embd]
     #[allow(clippy::too_many_arguments)]
-    fn full(&self, a: &Full, kc: &DevBuf, vc: &DevBuf, cap: usize, h: &DevBuf, hq8: Option<&Q8>, t: usize, p0: usize, rope: &Rope) -> Result<DevBuf> {
+    /// `lo`: the layer's LoRAs (q, k, v, o), when it has any
+    #[allow(clippy::too_many_arguments)]
+    fn full(&self, a: &Full, kc: &DevBuf, vc: &DevBuf, cap: usize, h: &DevBuf, hq8: Option<&Q8>, t: usize, p0: usize, rope: &Rope,
+            lo: Option<&LayerLora>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let (hq, hk, d) = (g.heads, g.heads_kv, g.head);
         let qf = self.arena().f32(t * hq * 2 * d)?;
@@ -1370,6 +1434,10 @@ impl<'g> Qwen35<'g> {
         self.matmul("q", &a.q, h, hq8, t, &qf)?;
         self.matmul("k", &a.k, h, hq8, t, &kr)?;
         self.matmul("v", &a.v, h, hq8, t, &vr)?;
+        let lp = |p: Proj| lo.and_then(|x| x.of(p));
+        self.lora_add(lp(Proj::Q), h, t, &qf)?;
+        self.lora_add(lp(Proj::K), h, t, &kr)?;
+        self.lora_add(lp(Proj::V), h, t, &vr)?;
         let q = self.arena().f32(t * hq * d)?;
         let kn = self.arena().f32(t * hk * d)?;
         let att = self.arena().f32(t * hq * d)?;
@@ -1431,6 +1499,7 @@ impl<'g> Qwen35<'g> {
         }
         let out = self.arena().f32(t * g.n_embd)?;
         self.matmul("o", &a.o, &att, None, t, &out)?;
+        self.lora_add(lp(Proj::O), &att, t, &out)?;
         Ok(out)
     }
 
@@ -1530,6 +1599,7 @@ impl<'g> Qwen35<'g> {
             self.add(&x, &b, rows.len())?;
             self.release(slot)?;
         }
+        tap(TAP_EMBD, &x)?;
         let mut part = None;
         let x = self.run_layers(s, 0..self.g.layers, x, t, p0, &rope, snapping.then_some(&*snaps), &mut *tap, &mut part)?;
         if snapping {
@@ -1577,11 +1647,15 @@ impl<'g> Qwen35<'g> {
             *part = Some(DspPart { buf: self.arena().f32(t * g.n_embd)?, filled: false });
         }
         let dump = dsp.and_then(|_| std::env::var("NS_Q35_DSPINE_DUMP").ok());
+        // the LoRAs on the projections (`set_lora`; none: an empty list)
+        let lora = self.lora.read().unwrap();
         // the DeltaNet layers before the range (their snapshots' index)
         let mut li = (0..range.start).filter(|l| !g.full(*l)).count();
         // the arena past this point is the layer's own, made again each layer
         for l in range {
             let (ly, st) = (&self.layers[l], &s.layers[l]);
+            let lo = lora.get(l);
+            let lp = |p: Proj| lo.and_then(|x| x.of(p));
             // the next GPU's layers: the rows cross over, its own buffers for them
             if self.layer_dev[l] != self.cur.load(std::sync::atomic::Ordering::Relaxed) {
                 self.phase("GPU to GPU");
@@ -1601,7 +1675,7 @@ impl<'g> Qwen35<'g> {
             self.phase(if ly.full.is_some() { "attention" } else { "deltanet" });
             let hq8 = self.norm(&x, &ly.attn_norm, &h, t, g.n_embd)?;
             let out = match (st, &ly.full, &ly.linear) {
-                (LState::Full { k, v }, Some(a), _) => self.full(a, k, v, s.max_ctx, &h, hq8.as_ref(), t, p0, rope)?,
+                (LState::Full { k, v }, Some(a), _) => self.full(a, k, v, s.max_ctx, &h, hq8.as_ref(), t, p0, rope, lo)?,
                 (LState::Linear { s: rs, conv }, _, Some(a)) => {
                     let sn = snaps.map(|sn| (&sn.layers[li].0, &sn.layers[li].1));
                     li += 1;
@@ -1614,11 +1688,14 @@ impl<'g> Qwen35<'g> {
             let hq8 = self.norm(&x, &ly.post_norm, &h, t, g.n_embd)?;
             self.matmul("gate", &ly.gate, &h, hq8.as_ref(), t, &ffn_g)?;
             self.matmul("up", &ly.up, &h, hq8.as_ref(), t, &ffn_u)?;
+            self.lora_add(lp(Proj::Gate), &h, t, &ffn_g)?;
+            self.lora_add(lp(Proj::Up), &h, t, &ffn_u)?;
             let nf = t * g.n_ff;
             // SAFETY: n floats each.
             self.op("swiglu", String::new, 12 * nf, 6 * nf,
                     || unsafe { (self.k.swiglu)(self.raw(), ffn_g.fp(), ffn_u.fp(), ffn_g.fp(), nf as i64, f32::INFINITY) })?;
             self.matmul("down", &ly.down, &ffn_g, None, t, &ffn)?;
+            self.lora_add(lp(Proj::Down), &ffn_g, t, &ffn)?;
             self.add(&x, &ffn, t * g.n_embd)?;
             tap(&format!("l_out-{l}"), &x)?;
             // DSpine: this layer's share of the context, fc_j . x, into the partial sum
@@ -1676,6 +1753,13 @@ impl<'g> Qwen35<'g> {
             self.dspine_rows(ds, st, &feat, p0, r0, t)?;
         }
         self.phase("head");
+        if n_out == HIDDEN_ONLY {
+            // a text encoder's pass: every row normed for the tap, no head
+            let normed = self.arena().f32(t * ne)?;
+            self.norm(&x, &self.output_norm, &normed, t, ne)?;
+            tap("result_norm", &normed)?;
+            return Ok(Vec::new());
+        }
         let (normed, nq8) = if let Some(ms) = s.mtp.as_ref().filter(|_| self.mtp.is_some()) {
             let all = self.arena().f32(t * ne)?;
             let q = self.norm(&x, &self.output_norm, &all, t, ne)?;
@@ -1863,7 +1947,7 @@ impl<'g> Qwen35<'g> {
         self.add(&cur, &tmp, t * ne)?;
         let h = self.arena().f32(t * ne)?;
         let hq8 = self.norm(&cur, &m.attn_norm, &h, t, ne)?;
-        let att = self.full(&m.attn, &ms.k, &ms.v, cap, &h, hq8.as_ref(), t, p0, rope)?;
+        let att = self.full(&m.attn, &ms.k, &ms.v, cap, &h, hq8.as_ref(), t, p0, rope, None)?;
         self.add(&cur, &att, t * ne)?;
         let hq8 = self.norm(&cur, &m.post_norm, &h, t, ne)?;
         let fg = self.arena().f32(t * g.n_ff)?;
@@ -2378,6 +2462,47 @@ impl<'g> Qwen35<'g> {
 
     pub fn forward_rows(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         self.pass(s, tokens, n_out, tap)
+    }
+
+    /// A text encoder's pass (at most `prefill_chunk` rows): the rows through every layer and the output norm, no head
+    /// - what it gives is what `tap` reads: `TAP_EMBD`, `l_out-N` after layer N, `result_norm` (every row's)
+    pub fn hidden_rows(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> Result<()> {
+        self.pass(s, tokens, HIDDEN_ONLY, tap).map(|_| ())
+    }
+
+    /// LoRAs added to the layers' projections from now on, replacing any set before (empty: none): (layer,
+    /// projection, its A and B). Each goes onto its layer's GPU as float32; q, k, v and o only on a full-attention
+    /// layer. A text encoder's adapter (H3's stand-in encoder keys), a few hundred MB beside the model.
+    pub fn set_lora(&self, adds: Vec<(usize, Proj, HostLora)>) -> Result<u64> {
+        let _w = self.work.lock().unwrap();
+        let mut by: Vec<LayerLora> = (0..self.g.layers).map(|_| LayerLora::default()).collect();
+        let mut bytes = 0u64;
+        for (l, p, h) in adds {
+            let ly = self.layers.get(l).ok_or_else(|| e(format!("a LoRA for layer {l}; the model has {}", self.g.layers)))?;
+            let m = match (p, &ly.full) {
+                (Proj::Q, Some(f)) => &f.q,
+                (Proj::K, Some(f)) => &f.k,
+                (Proj::V, Some(f)) => &f.v,
+                (Proj::O, Some(f)) => &f.o,
+                (Proj::Gate, _) => &ly.gate,
+                (Proj::Up, _) => &ly.up,
+                (Proj::Down, _) => &ly.down,
+                (p, None) => return Err(e(format!("a {p:?} LoRA for layer {l}, a DeltaNet layer (attention LoRAs go on the full-attention layers)"))),
+            };
+            let (n, k, r) = (m.rows, m.cols, h.rank);
+            if r == 0 || h.a.len() != r * k || h.b.len() != n * r {
+                return Err(e(format!("layer {l} {p:?}: A of {} and B of {} values for rank {r} over a [{n}, {k}] matrix", h.a.len(), h.b.len())));
+            }
+            let gpu = &self.devs[self.layer_dev[l]].gpu;
+            let b: Vec<f32> = h.b.iter().map(|v| v * h.scale).collect();
+            let pair = LoraPair { a: Mat { buf: DevBuf::from_f32(gpu, &h.a)?, ty: GType::F32, rows: r, cols: k },
+                                  b: Mat { buf: DevBuf::from_f32(gpu, &b)?, ty: GType::F32, rows: n, cols: r } };
+            bytes += 4 * (h.a.len() + b.len()) as u64;
+            by[l].by.retain(|(q, _)| *q != p);
+            by[l].by.push((p, pair));
+        }
+        *self.lora.write().unwrap() = if by.iter().all(|x| x.by.is_empty()) { Vec::new() } else { by };
+        Ok(bytes)
     }
 
     /// `forward_rows` with float32 rows [tokens, n_embd] (host) added to the token embeddings: a model whose input is a

@@ -1061,6 +1061,8 @@ dependencies = [
  "nextcuda-core",
  "nextcuda-diffusion",
  "nextcuda-gguf",
+ "nextcuda-qwen35",
+ "nextcuda-tok",
  "serde_json",
  "unicode-normalization",
 ]

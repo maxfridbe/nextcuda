@@ -21,11 +21,14 @@ use serde_json::{json, Value};
 pub const ARCH: &str = "minimax-h3";
 
 /// The files it takes, by role (the denoiser at load; the others go into each job, where a job does not name its own)
-pub const ROLES: &[&str] = &["denoiser", "text-encoder", "tokenizer", "vae", "audio-vae", "vision", "controlnet"];
+pub const ROLES: &[&str] = &["denoiser", "text-encoder", "tokenizer", "vae", "audio-vae", "vision", "controlnet", "te-standin", "te-key-ridge", "te-key-lora",
+                             "te-sink"];
 
 /// A role and the job key it fills
 const ROLE_KEYS: &[(&str, &str)] = &[("text-encoder", "te"), ("tokenizer", "tokenizer"), ("vae", "vae"), ("audio-vae", "audio_vae"),
-                                     ("upscaler", "upscaler"), ("pixel-upscaler", "pixel_upscaler"), ("vision", "te_visual"), ("controlnet", "controlnet")];
+                                     ("upscaler", "upscaler"), ("pixel-upscaler", "pixel_upscaler"), ("vision", "te_visual"), ("controlnet", "controlnet"),
+                                     // the stand-in text encoder (a request's te_key: ridge | lora): its donor, keys and the 32B's sink row
+                                     ("te-standin", "te_standin"), ("te-key-ridge", "te_key_ridge"), ("te-key-lora", "te_key_lora"), ("te-sink", "te_sink")];
 
 /// The options it takes (`--opt-NAME`): at load the variables they set; per request the generate job's own keys
 pub const OPTIONS: &[EngineOption] = &[
@@ -53,6 +56,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "shift_video", env: "", value: "X", help: "the video schedule's shift (default 12)", at: At::Request },
     EngineOption { name: "shift_audio", env: "", value: "X", help: "the audio schedule's shift (default 3)", at: At::Request },
     EngineOption { name: "pixel_upscaler", env: "", value: "FILE", help: "an ESRGAN network to enlarge the frames (instead of the latents)", at: At::Request },
+    EngineOption { name: "te_key", env: "", value: "native|ridge|lora|FILE", help: "the text encoder: the 32B (native, the default) or a stand-in - Qwen3.5-9B through a Plato's Key (ridge: one layer; lora: six layers and a LoRA on the donor, the one for speech); a prompt that shows the encoder pictures (te_pictures) still takes the 32B", at: At::Request },
 ];
 
 /// This engine's registry entry

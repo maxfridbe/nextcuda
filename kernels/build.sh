@@ -77,8 +77,9 @@ for k in $KINDS; do
     objs="$objs $(ls "$OBJ"/llm_*.o 2>/dev/null | grep -v '_silo_' || true)"
     extra+=(-Xlinker --version-script=image.map)
   fi
-  if [ "$k" = audio ]; then
-    # Haru-4B's language model is Qwen3.5: the llm library's qwen35 and nemotronh kernels in the audio library too
+  if [ "$k" = audio ] || [ "$k" = video ]; then
+    # Haru-4B's language model is Qwen3.5, and so is H3's stand-in text encoder (crates/h3/src/standin.rs): the llm
+    # library's qwen35 and nemotronh kernels in the audio and video libraries too
     objs="$objs $(ls "$OBJ"/llm_*.o 2>/dev/null | grep -v '_silo_' || true)"
   fi
   echo "==> linking libnextcuda-$k.so"

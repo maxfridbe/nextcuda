@@ -137,4 +137,8 @@ files:
     size: 4531220608
     sha256: 890af58bb350f0c2f6c409b1c67ea8f4196654297d037769b72de1e6f504c612
     path: minimax-h3/model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors
+  te-standin: qwen35-9b-q80
+  te-key-ridge: h3-te-key-ridge-qwen35-9b
+  te-key-lora: h3-te-key-lora-qwen35-9b
+  te-sink: h3-te-token0-sink
 guide: guides/minimax-h3.md

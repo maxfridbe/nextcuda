@@ -764,6 +764,70 @@ pub struct TeFiles<'a> {
     pub visual: Option<&'a Path>,
     /// where `embedding:NAME` finds its rows (the effect embeddings)
     pub embeddings: Option<&'a Path>,
+    /// a smaller model in the 32B's place, through its key (`standin`); a prompt that shows the encoder pictures or
+    /// effect embeddings still takes the 32B
+    pub standin: Option<crate::standin::StandIn<'a>>,
+}
+
+/// A presentation the stand-in can read: no pictures or clips, no `embedding:NAME` (rows made for the 32B alone)
+fn text_only(pieces: &[Piece]) -> bool {
+    pieces.iter().all(|p| matches!(p, Piece::Text(t) if !t.contains("embedding:")))
+}
+
+/// The stand-in's files from a job's keys: `te_standin` (the donor's GGUF), `te_key` (a key file, or `ridge` / `lora`
+/// for the model's `te_key_ridge` / `te_key_lora`), `te_sink` (the 32B's token-0 row). None without both a donor and a
+/// key, or with `te_key: native`.
+pub fn standin_of(spec: &Value) -> Result<Option<crate::standin::StandIn<'_>>> {
+    let s = |k: &str| spec.get(k).and_then(|d| d.as_str()).filter(|v| !v.is_empty());
+    let key = match s("te_key") {
+        None | Some("native") | Some("32b") => return Ok(None),
+        Some("ridge") => s("te_key_ridge").ok_or("te_key ridge: the model names no te_key_ridge file")?,
+        Some("lora") => s("te_key_lora").ok_or("te_key lora: the model names no te_key_lora file")?,
+        Some(p) => p,
+    };
+    let donor = s("te_standin").ok_or("te_key needs te_standin: the stand-in encoder's GGUF (Qwen3.5)")?;
+    Ok(Some(crate::standin::StandIn { donor: Path::new(donor), key: Path::new(key), sink: s("te_sink").map(Path::new) }))
+}
+
+/// The stand-in's conditioning when the files name one and the presentation is text alone: (conditioning, what it
+/// stands for: the rows' ids, no vision; seconds). None: the 32B's turn (no stand-in, or pictures / embeddings it
+/// cannot read - said in the log).
+fn standin_pieces(dev: &Arc<Device>, pieces: &[Piece], files: &TeFiles, ctl: &mut Ctl)
+                  -> Result<Option<(Vec<f32>, crate::vision::Presented, usize, f64)>> {
+    let Some(si) = files.standin.as_ref() else { return Ok(None) };
+    if !text_only(pieces) {
+        ctl.say("te     : the stand-in reads text alone; this prompt shows pictures or effect embeddings - the 32B encodes it".to_string());
+        return Ok(None);
+    }
+    let text: String = pieces.iter().filter_map(|p| match p {
+        Piece::Text(t) => Some(t.as_str()),
+        _ => None,
+    }).collect();
+    // the prompt cache: the stand-in's files and the text
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (si.identity(), &text).hash(&mut h);
+    let dir = std::env::var("H3_PROMPT_CACHE").map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".cache/nextcuda/h3-prompts"));
+    let file = dir.join(format!("{:016x}.standin.f32", h.finish()));
+    let ids_file = file.with_extension("ids");
+    if let (Ok(b), Ok(ib)) = (std::fs::read(&file), std::fs::read(&ids_file)) {
+        let ids: Vec<u32> = ib.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        if !ids.is_empty() && b.len() == ids.len() * crate::standin::TARGET * 4 {
+            ctl.say(format!("encoded: {} x {} by the stand-in, from the prompt cache ({})", ids.len(), crate::standin::TARGET, file.display()));
+            let ctx = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let tags = vec![1; ids.len()];
+            return Ok(Some((ctx, crate::vision::Presented { ids, tags, seen: Vec::new(), embeds: Vec::new() }, crate::standin::TARGET, 0.0)));
+        }
+    }
+    let cancel = ctl.cancel;
+    let (ctx, ids, secs) = crate::standin::encode(dev, si, &text, files.tokenizer, &|| cancel.load(Ordering::Relaxed), &mut |l| ctl.say(l))?;
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(&file, ctx.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let _ = std::fs::write(&ids_file, ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+    }
+    let tags = vec![1; ids.len()];
+    Ok(Some((ctx, crate::vision::Presented { ids, tags, seen: Vec::new(), embeds: Vec::new() }, crate::standin::TARGET, secs)))
 }
 
 /// A prompt -> the denoiser's text conditioning: the tokenizer and the text encoder, streamed layer by layer.
@@ -837,6 +901,9 @@ pub fn encode_pieces(dev: &Arc<Device>, threads: usize, pieces: &[Piece], files:
     let (te, tokenizer) = (files.te, files.tokenizer);
     let tok = crate::tokenizer::Tokenizer::load(tokenizer)?;
     let presented = crate::vision::present(pieces, &tok, files.visual, files.embeddings, dev.index, &mut |l| ctl.say(l))?;
+    if let Some(r) = standin_pieces(dev, pieces, files, ctl)? {
+        return Ok(r);
+    }
     let ids = &presented.ids;
     ctl.say(format!("prompt : {} tokens{}", ids.len(), if presented.has_vision() {
         format!(" ({} in {} vision blocks)", presented.seen.iter().map(|s| s.grid.0 * s.grid.1 + 2).sum::<usize>(), presented.seen.len())
@@ -869,6 +936,23 @@ pub fn encode_pieces(dev: &Arc<Device>, threads: usize, pieces: &[Piece], files:
 /// of earlier encodes when it has it (the same tokens, pictures and embeddings, the same text encoder file), else the
 /// blocks released and the text encoder resident over the cards for this encode (nextcuda: nothing streamed).
 pub fn encode_pieces_on(e: &Engine, pieces: &[Piece], files: &TeFiles, ctl: &mut Ctl) -> Result<(Vec<f32>, crate::vision::Presented, usize, f64)> {
+    if let Some(si) = files.standin.as_ref().filter(|_| text_only(pieces)) {
+        // the stand-in on the card with the most room, the blocks released first when the donor would not fit beside
+        // them (they come back for the denoise, as after the 32B)
+        let need = std::fs::metadata(si.donor).map(|m| m.len()).unwrap_or(0) + e.reserve;
+        let roomiest = |devs: &[Arc<Device>]| devs.iter().max_by_key(|d| d.free_or_guess()).cloned().unwrap_or_else(|| e.dev.clone());
+        let mut dev = roomiest(&e.devs);
+        if dev.free_or_guess() < need {
+            e.release();
+            dev = roomiest(&e.devs);
+        }
+        if let Some(r) = standin_pieces(&dev, pieces, files, ctl)? {
+            return Ok(r);
+        }
+    } else if files.standin.is_some() {
+        ctl.say("te     : the stand-in reads text alone; this prompt shows pictures or effect embeddings - the 32B encodes it".to_string());
+    }
+    let files = &TeFiles { standin: None, ..*files };
     if e.devs.len() < 2 {
         return encode_pieces(&e.dev, e.threads, pieces, files, ctl);
     }
@@ -1722,6 +1806,7 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
                     tokenizer: Path::new(s("tokenizer").unwrap_or("/app/tokenizer")),
                     visual: s("te_visual").map(Path::new).filter(|p| p.exists()),
                     embeddings: s("embeddings").map(Path::new).filter(|p| p.is_dir()),
+                    standin: standin_of(spec)?,
                 },
                 vaes: Vaes {
                     video: Path::new(s("vae").unwrap_or("/models/Comfy-Org-MiniMax-H3/vae/minimax_h3_video_vae_fp16.safetensors")),
@@ -1815,7 +1900,10 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
             let te = s("te").ok_or("encode needs \"te\": the text encoder's GGUF file")?;
             let tokenizer = s("tokenizer").unwrap_or("/app/tokenizer");
             let pictures: Vec<&Path> = s("pictures").map(|r| r.split(',').filter(|x| !x.is_empty()).map(Path::new).collect()).unwrap_or_default();
-            let files = TeFiles { te: Path::new(te), tokenizer: Path::new(tokenizer), visual: s("te_visual").map(Path::new), embeddings: s("embeddings").map(Path::new) };
+            let files = TeFiles { te: Path::new(te), tokenizer: Path::new(tokenizer), visual: s("te_visual").map(Path::new), embeddings: s("embeddings").map(Path::new),
+                                  standin: standin_of(spec)? };
+            // an encode needs no blocks: the card is the encoder's (the 32B's two layers in flight, or a stand-in whole)
+            e.release();
             encode_with(&e.dev, e.threads, &pictures, &prompt, &files, s("out").map(Path::new), s("check").map(Path::new), ctl)
         }
         other => Err(Error(format!("unknown job kind {other:?} (known: bench-blocks, check-block, denoise, decode, encode, generate)"))),
