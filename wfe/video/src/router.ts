@@ -1,6 +1,7 @@
 /** Hash routing, so the back button works and a clip has a link you can paste.
  *
  *    #!/create                    the creation tab
+ *    #!/speech                    the speech tab (a prompt-only speech)
  *    #!/jobs                      the jobs tab, project chosen automatically
  *    #!/jobs/Patter%20dance       that project's timeline
  *    #!/jobs/Patter%20dance/12    with clip 12 selected, scrolled into view
@@ -28,6 +29,7 @@ export function parseHash(hash: string): Route {
     decoded = parts; // a hand-typed hash with a stray % should not blank the page
   }
   if (decoded[0] === "create") return { tab: "create", project: null, clip: null };
+  if (decoded[0] === "speech") return { tab: "speech", project: null, clip: null };
   if (decoded[0] !== "jobs") return { tab: state.tab, project: null, clip: null };
   const n = decoded[2] === undefined ? NaN : parseInt(decoded[2], 10);
   return {
@@ -39,6 +41,7 @@ export function parseHash(hash: string): Route {
 
 export function hashFor(r: Route): string {
   if (r.tab === "create") return "#!/create";
+  if (r.tab === "speech") return "#!/speech";
   const parts = ["#!", "jobs"];
   if (r.project) {
     parts.push(encodeURIComponent(r.project));

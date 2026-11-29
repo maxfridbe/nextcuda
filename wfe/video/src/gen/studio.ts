@@ -544,6 +544,103 @@ export interface Scope {
   batch?: string | null;
 }
 
+/** One clip of a speech */
+export interface SpeechClip {
+  /** its place in the project (1 and up) */
+  n: number;
+  label: string;
+  /** the words it says */
+  text: string;
+  words: number;
+  seconds: number;
+  /** the final prompt */
+  prompt: string;
+}
+
+/** The speeches kept, newest first */
+export interface SpeechList {
+  speeches: SpeechRecipe[];
+}
+
+/** A speech cut into clips */
+export interface SpeechPlan {
+  project: string;
+  clips: SpeechClip[];
+  /** the clips' length together */
+  seconds: number;
+  /** speech.make: the clips queued (0: the recipe kept only) */
+  queued?: number | null;
+}
+
+/** A speech as kept: what it was made from and its clips */
+export interface SpeechRecipe {
+  req: SpeechReq;
+  plan: SpeechPlan;
+  /** when it was made (unix seconds) */
+  made: number;
+}
+
+/** What a prompt-only speech is made from */
+export interface SpeechReq {
+  /**
+   * the project its clips are queued as (and its recipe's name)
+   * @maxLength 60
+   */
+  project: string;
+  /** the whole speech: it is cut at sentence ends ("..." inside a sentence is a pause, kept) */
+  words: string;
+  /** who speaks, as the picture shows them ("Patrick Stewart as Captain Jean-Luc Picard, a bald older man ... wearing a red and black Starfleet uniform") */
+  speaker: string;
+  /** where they are and how they sit or stand ("seated in the captain's chair on the bridge of the starship Enterprise, sitting back in the chair with his forearms resting on its armrests") */
+  setting?: string;
+  /** what is behind them, sentences of their own (optional) */
+  background?: string | null;
+  /** the voice H3 makes ("a deep, calm, resonant British baritone, in a measured, commanding cadence") */
+  voice: string;
+  /** he | she | they (default he) */
+  pronoun?: string | null;
+  /** the shot ("a medium shot, his head, shoulders, arms and the chair visible"; default: a medium shot, head and shoulders) */
+  framing?: string | null;
+  /** what keeps them in place ("He stays seated in the chair the whole time."; default: stays where they are, does not stand up or walk) */
+  stays?: string | null;
+  /** their face as they speak (default "a calm expression") */
+  expression?: string | null;
+  /** the sound around the voice (default: quiet room tone and a breath before speaking) */
+  soundscape?: string | null;
+  /** the language the words are in (default English) */
+  language?: string | null;
+  /** the picture every clip starts and ends on: a file beside the clips (/api/upload's name). None: clip 1 is made from the prompt alone and the rest start and end on its frame */
+  picture?: string | null;
+  /**
+   * the canvas (default 768 x 576, Borg's)
+   * @minimum 64
+   * @maximum 2048
+   */
+  width?: number | null;
+  /**
+   *
+   * @minimum 64
+   * @maximum 2048
+   */
+  height?: number | null;
+  /**
+   * default 8
+   * @minimum 1
+   * @maximum 100
+   */
+  steps?: number | null;
+  /** default 0: every clip the same seed */
+  seed?: number | null;
+  /** the denoiser (engines.list's quant; default the studio's) */
+  engine?: string | null;
+  /** teacher | student (default teacher) */
+  te?: string | null;
+  /** speech.make: queue it held (its project paused) */
+  paused?: boolean | null;
+  /** speech.make: false keeps the recipe only, nothing queued (a speech whose clips were made elsewhere) */
+  queue?: boolean | null;
+}
+
 /** The studio now: the clip being made (or the last one) and how far it is, the queue and its holds, the projects, the language model; `version` changes when any of it does */
 export interface Status {
   /** nothing running */
@@ -1110,10 +1207,18 @@ export interface Methods {
   "files.delete": { req: FileName; resp: Deleted };
   /** A clip turned into a ControlNet control video beside the clips (canny edges or its brightness), made while the call waits */
   control: { req: VideoControlReq; resp: Controlled };
+  /** A prompt-only speech cut into its clips, prompts final: nothing kept or queued (the Speech tab's preview) */
+  "speech.plan": { req: SpeechReq; resp: SpeechPlan };
+  /** A prompt-only speech kept and its clips queued as its project (H3 speaks each clip's words; every clip starts and ends on the same picture); queue false keeps the recipe only */
+  "speech.make": { req: SpeechReq; resp: SpeechPlan };
+  /** The speeches kept, newest first */
+  "speech.list": { req: Record<string, never>; resp: SpeechList };
+  /** A speech kept: what it was made from and its clips */
+  "speech.get": { req: ProjectRef; resp: SpeechRecipe };
 }
 
 /** The methods that take no parameters (their body may be left out). */
-export type NoParamMethods = "status" | "gpu" | "summary" | "engines.list" | "canvases.list" | "plan" | "templates.list" | "queue.list" | "films.list" | "projects.list";
+export type NoParamMethods = "status" | "gpu" | "summary" | "engines.list" | "canvases.list" | "plan" | "templates.list" | "queue.list" | "films.list" | "projects.list" | "speech.list";
 
 /** Every error's body, whatever the HTTP status: branch on `code`, never on the status (docs/RPC_RULES.md). */
 export interface RpcError {
@@ -1188,6 +1293,14 @@ export function client(post: Post, raw?: PostRaw) {
     "files.delete": (req: FileName): Promise<Deleted> => post("files.delete", req),
     /** A clip turned into a ControlNet control video beside the clips (canny edges or its brightness), made while the call waits */
     control: (req: VideoControlReq): Promise<Controlled> => post("control", req),
+    /** A prompt-only speech cut into its clips, prompts final: nothing kept or queued (the Speech tab's preview) */
+    "speech.plan": (req: SpeechReq): Promise<SpeechPlan> => post("speech.plan", req),
+    /** A prompt-only speech kept and its clips queued as its project (H3 speaks each clip's words; every clip starts and ends on the same picture); queue false keeps the recipe only */
+    "speech.make": (req: SpeechReq): Promise<SpeechPlan> => post("speech.make", req),
+    /** The speeches kept, newest first */
+    "speech.list": (req: Record<string, never> = {}): Promise<SpeechList> => post("speech.list", req),
+    /** A speech kept: what it was made from and its clips */
+    "speech.get": (req: ProjectRef): Promise<SpeechRecipe> => post("speech.get", req),
   };
 }
 

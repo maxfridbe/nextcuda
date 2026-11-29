@@ -1,4 +1,4 @@
-/** Page shell: header, metrics, the two tabs.
+/** Page shell: header, metrics, the tabs (Creation, Speech, Jobs).
  *
  *  Order on the jobs tab is the order you use it in: the cued video, the timeline (which
  *  carries the current clip's progress, the project's progress, the strip and the detail
@@ -9,6 +9,7 @@ import { state } from "../state.js";
 import { navigate } from "../router.js";
 import { Completed } from "./Completed.js";
 import { Creation } from "./Creation.js";
+import { Speech } from "./Speech.js";
 import { Player } from "./Detail.js";
 import { Films } from "./Films.js";
 import { ClipProgress } from "./Progress.js";
@@ -62,6 +63,7 @@ function GpuPill() {
 
 export function App() {
   const jobs = state.tab === "jobs";
+  const speech = state.tab === "speech";
   return (
     <div id="app">
       <div class="top">
@@ -72,10 +74,18 @@ export function App() {
       <div class="tabs">
         <button
           type="button"
-          class={{ tab: true, on: !jobs }}
+          class={{ tab: true, on: !jobs && !speech }}
           on={{ click: () => navigate({ tab: "create" }) }}
         >
           <span class="i" props={{ innerHTML: "&#xf040;" }} />Creation
+        </button>
+        <button
+          type="button"
+          class={{ tab: true, on: speech }}
+          attrs={{ title: "a prompt-only speech: H3 says the words, every clip starting and ending on one picture" }}
+          on={{ click: () => navigate({ tab: "speech" }) }}
+        >
+          <span class="i" props={{ innerHTML: "&#xf130;" }} />Speech
         </button>
         <button
           type="button"
@@ -95,7 +105,7 @@ export function App() {
             <Completed />
             <Films />
           </div>
-        : <Creation />}
+        : speech ? <Speech /> : <Creation />}
     </div>
   );
 }

@@ -4,7 +4,7 @@ import type {
   Film, Join, Gpu, Job, JobDetail, ListRow, Plan, Status, Summary, TimelineClip,
 } from "./types.js";
 
-export type Tab = "create" | "jobs";
+export type Tab = "create" | "jobs" | "speech";
 
 export interface AppState {
   tab: Tab;
@@ -151,5 +151,5 @@ export function restorePreferences(): void {
   state.panels = load<Record<string, boolean>>("h3panels", {});
   state.cameraNames = load<Record<string, string>>("h3cameras", {});
   const t = load<Tab | null>("h3tab", null);
-  if (t === "create" || t === "jobs") state.tab = t;
+  if (t === "create" || t === "jobs" || t === "speech") state.tab = t;
 }

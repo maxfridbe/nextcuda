@@ -16,6 +16,7 @@ pub mod queue;
 pub mod routes;
 pub mod runner;
 pub mod speech;
+pub mod spoken;
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};

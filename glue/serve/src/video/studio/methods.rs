@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use crate::home::methods::{VideoControlReq, VideoGenerateReq};
 use super::routes::{Canvases, Clip, ClipRecord, Engines, FileName, Film, Gpu, LlmStatus, Plan, Project, ProjectRef, Scene,
                     SceneImport, Status, Summary, Template, Timeline, Imported, Cleared, Num};
+use super::spoken::{SpeechList, SpeechPlan, SpeechRecipe, SpeechReq};
 use super::{RpcError, Studio};
 
 impl From<BadPayload> for RpcError {
@@ -423,9 +424,40 @@ fn control(s: &Studio, req: VideoControlReq) -> Answer<Controlled> {
     legacy(s, "control", req)
 }
 
+/// A typed answer as the JSON it is checked as
+fn typed<T: Serialize + serde::de::DeserializeOwned>(r: Result<T, RpcError>) -> Answer<T> {
+    r.and_then(|v| serde_json::to_value(v).map(Checked::new).map_err(|e| RpcError::param(&e.to_string())))
+}
+
+/// A prompt-only speech cut into its clips, prompts final: nothing kept or queued (the Speech tab's preview)
+#[rpc(name = "speech.plan")]
+fn speech_plan(_s: &Studio, req: SpeechReq) -> Answer<SpeechPlan> {
+    typed(super::spoken::plan(&req))
+}
+
+/// A prompt-only speech kept and its clips queued as its project (H3 speaks each clip's words; every clip starts and
+/// ends on the same picture); queue false keeps the recipe only
+#[rpc(name = "speech.make")]
+fn speech_make(s: &Studio, req: SpeechReq) -> Answer<SpeechPlan> {
+    typed(s.speech_make(req))
+}
+
+/// The speeches kept, newest first
+#[rpc(name = "speech.list")]
+fn speech_list(s: &Studio) -> Answer<SpeechList> {
+    typed(Ok(SpeechList { speeches: s.speech_list() }))
+}
+
+/// A speech kept: what it was made from and its clips
+#[rpc(name = "speech.get")]
+fn speech_get(s: &Studio, req: ProjectRef) -> Answer<SpeechRecipe> {
+    typed(s.speech_get(req.project.as_deref().unwrap_or("")))
+}
+
 rpcgen::rpc_methods![sync Studio, RpcError; status, wait, gpu, summary, engines_list, canvases_list, plan, templates_list, generate, queue_list,
                      queue_pause, queue_resume, queue_clear, cancel, queue_remove, queue_move, llm_mode, scene_export, scene_import, films_list,
-                     timeline, projects_list, jobs_list, jobs_get, files_stat, files_delete, control];
+                     timeline, projects_list, jobs_list, jobs_get, files_stat, files_delete, control, speech_plan, speech_make, speech_list,
+                     speech_get];
 
 /// The table, made once
 pub fn table() -> &'static [rpcgen::SyncMethod<Studio, RpcError>] {
