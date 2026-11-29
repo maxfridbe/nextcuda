@@ -1,0 +1,15 @@
+[package]
+name = "nextcuda-image-janus"
+description = "Janus-Pro-7B (DeepSeek) text to image: its language model (the llama engine, Q4_K_M) writes 24 x 24 picture tokens with classifier-free guidance through its generation head and aligner, LlamaGen's VQ-16 decoder makes the 384 x 384 picture; Rust and CUDA"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-image.workspace = true
+nextcuda-diffusion.workspace = true
+nextcuda-gguf.workspace = true
+nextcuda-llm.workspace = true
+nextcuda-llm-llama.workspace = true
+nextcuda-tok.workspace = true

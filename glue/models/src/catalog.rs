@@ -757,7 +757,7 @@ mod tests {
         // builder refuses beyond them, so they must be whole and agree with the card's own defaults. The values
         // themselves were read off each engine (the comment above each card's block says where).
         let cat = repo_cards();
-        let draws = ["qwen-image-2.1", "qwen-image-2512", "z-image", "p-h3-image", "ming-image", "moss-image", "jeveration"];
+        let draws = ["qwen-image-2.1", "qwen-image-2512", "z-image", "p-h3-image", "ming-image", "moss-image", "jeveration", "janus-pro"];
         let mut seen = 0;
         for m in cat.models.iter().filter(|m| s(m, "kind") == "image") {
             let id = s(m, "id");

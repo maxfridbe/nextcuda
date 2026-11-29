@@ -836,6 +836,7 @@ dependencies = [
  "nextcuda-image",
  "nextcuda-image-depthanything",
  "nextcuda-image-flashvsr",
+ "nextcuda-image-janus",
  "nextcuda-image-jeveration",
  "nextcuda-image-mingimage",
  "nextcuda-image-mossimage",
@@ -851,6 +852,7 @@ dependencies = [
  "nextcuda-image-zimage",
  "nextcuda-llm",
  "nextcuda-llm-inkling2",
+ "nextcuda-llm-llama",
  "nextcuda-llm-nemotronh",
  "nextcuda-llm-qwen35",
  "nextcuda-mesh",
@@ -1097,6 +1099,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextcuda-image-janus"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-image",
+ "nextcuda-llm",
+ "nextcuda-llm-llama",
+ "nextcuda-tok",
+]
+
+[[package]]
 name = "nextcuda-image-jeveration"
 version = "0.0.0"
 dependencies = [
@@ -1255,6 +1270,16 @@ dependencies = [
 
 [[package]]
 name = "nextcuda-llm-inkling2"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-gguf",
+ "nextcuda-llm",
+ "nextcuda-tok",
+]
+
+[[package]]
+name = "nextcuda-llm-llama"
 version = "0.0.0"
 dependencies = [
  "nextcuda-core",

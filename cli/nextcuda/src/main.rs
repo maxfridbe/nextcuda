@@ -166,7 +166,7 @@ fn gib(b: u64) -> f64 {
 
 /// The llm engines this program has, one a model architecture (llm/<arch>)
 pub(crate) fn engines() -> Vec<EngineKind> {
-    vec![nextcuda_llm_nemotronh::engine::kind(), nextcuda_llm_qwen35::kind(), nextcuda_llm_inkling2::kind()]
+    vec![nextcuda_llm_nemotronh::engine::kind(), nextcuda_llm_qwen35::kind(), nextcuda_llm_inkling2::kind(), nextcuda_llm_llama::kind()]
 }
 
 /// The engine for `f`'s architecture, loaded on `gpus`

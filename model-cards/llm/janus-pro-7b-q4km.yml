@@ -1,0 +1,28 @@
+# DeepSeek Janus-Pro-7B, its language model (mradermacher's Q4_K_M GGUF of the LM part), text chat on one card
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# The engine (llm/llama: llama.cpp's `llama` architecture - RMS norm, rotary attention over a half cache, SwiGLU) keeps
+# the weights resident on the RTX 5070. The GGUF holds the language model only: Janus's picture understanding (SigLIP
+# and its aligner) is not in it; its picture making is the card janus-pro-7b-image (the same GGUF + the release's shard).
+id: janus-pro-7b-q4km
+kind: llm
+arch: llama
+license: deepseek
+commercial: true
+license_note: 'DeepSeek Model License: commercial use allowed under its use restrictions (no military use, no harm to minors, no unlawful or discriminatory uses ...); the code is MIT.'
+title: Janus-Pro-7B language model Q4_K_M (text chat; one card)
+about: 'DeepSeek''s Janus-Pro-7B (a unified multimodal model on DeepSeek-LLM 7B: 30 layers of 4096, 32 heads, 102,400 tokens with its picture tokens), its language model as mradermacher''s Q4_K_M GGUF (3.9 GiB). Text in, text out on the RTX 5070; ~95 tokens/s'
+gpus: '0'
+vram_gib: 8.3                    # 3.9 GiB of weights, the 8K session's cache (480 KiB a token), the arena
+ctx: '8192'
+tools: false
+tasks: true
+env:
+  NS_PARALLEL: '1'               # one session: all of the cache to it
+files:
+  model:
+    key: janus-pro-7b-lm-q4km
+    url: https://huggingface.co/mradermacher/Janus-Pro-7B-LM-GGUF/resolve/b735a762bdb533dd276d81a51a62d9af332e2c5a/Janus-Pro-7B-LM.Q4_K_M.gguf
+    size: 4223359744
+    sha256: 7f6f14b2ec71cbd836c4ed850a9bad49e5d40dda3d0c588f48fc9a24786e637a
+    path: janus-pro-7b/Janus-Pro-7B-LM.Q4_K_M.gguf
+guide: guides/chat.md

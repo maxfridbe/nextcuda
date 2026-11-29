@@ -13,6 +13,7 @@ with its Download off (`system.models.pull` still fetches it, for bigger cards).
 | chat | `qwen3.8-27b-gsq-iq3s-dspine` | the same files with Tencent's DSpine-b16 draft (Apache-2.0, 4.1 GB) in MTP's place, 7 drafts a step, 48K: for code (75 tok/s against the MTP card's 57; slower on prose and long documents) ([ports/dspine.md](ports/dspine.md)) | (the above's) + 4.1 GB | served, opt-in |
 | chat | `inkling-2-mini-q4kxl` | Thinking Machines' Inkling-2-Mini (a looped MoE, 26.2B / 3.4B active), Unsloth's UD-Q4_K_XL: NVFP4 experts, the DSpark drafter; thinks before it answers (effort low .. max), tools; 32K context ([ports/inkling2.md](ports/inkling2.md)) | 17.6 GB + 0.4 GB | served, both cards whole |
 | chat | `nemotron-3.5-super-iq1m` | NVIDIA Nemotron 3.5 Super 120B-A12B, unsloth's UD-IQ1_M (text) | 43.0 GiB | served (one card, experts streamed; off by default) |
+| chat | `janus-pro-7b-q4km` | DeepSeek Janus-Pro-7B's language model, mradermacher's Q4_K_M (text only; the `llama` engine), 8K context, ~95 tok/s ([ports/janus-pro.md](ports/janus-pro.md)) | 3.9 GiB | served, one card |
 | image | `qwen-image-2.1-q8` | Qwen-Image 2.1 Q8_0 with Qwen3-VL 8B: text to image, RGBA, edits from up to 8 pictures | 13.6 GiB | served |
 | image | `qwen-image-2.1-rrq4` | Qwen-Image 2.1, [realrebelai's Q4](https://huggingface.co/realrebelai/Qwen-Image-2.1_GGUFs) | 5.5 GiB | served |
 | image | `qwen-image-2.1-turbo-q8` | Qwen-Image 2.1 with Viggle's 6-step turbo merged (cfg 1, its own sigmas; the Rust engine, the transformer on the card) | 7.2 GiB more | served |
@@ -21,6 +22,7 @@ with its Download off (`system.models.pull` still fetches it, for bigger cards).
 | image | `ming-image-0.1-design` | Ming-Image-0.1-Design: UI, posters, infographics - text spelled right; over both cards | 16.3 GiB | served |
 | image | `z-image-turbo` | Z-Image-Turbo (Tongyi-MAI): text to image in 8 steps, photoreal, legible text in the picture; the DiT on the 5070, Qwen3-4B on the 3060 | 10.9 GiB | served |
 | image | `jeveration` | Jeveration: text to a 512 x 512 picture in one forward pass (Qwen3.5-4B + LoRAs decide 128 TA-TiTok codes at once; TA-TiTok's text-aware decoder); one card | 10.0 GiB | served |
+| image | `janus-pro-7b-image` | Janus-Pro-7B text to image: its language model writes 576 picture tokens with guidance, LlamaGen's VQ-16 decodes them; 384 x 384 in ~8 s ([ports/janus-pro.md](ports/janus-pro.md)) | 3.9 GiB + 9.3 GiB (the release's first shard) | served, one card |
 | vectors | `starvector-1b-im2svg` | StarVector-1B im2svg: a picture written as SVG code - logos, icons, simple illustrations (`image.vectorize`) | 4.8 GiB | served |
 | upscale | `real-esrgan` | Real-ESRGAN: x4plus, x4plus-anime, animevideov3 2x / 3x / 4x (image.upscale, video.upscale) | 45 MB | served |
 | upscale | `waifu2x` | waifu2x: cunet, upconv_7 anime / photo, denoise -1 to 3, 1x to 32x | 34 MB | served |

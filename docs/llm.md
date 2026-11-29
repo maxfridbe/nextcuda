@@ -99,6 +99,18 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H "authorization: Bearer $TOK
      -d '{"model": "inkling-2-mini-q4kxl", "reasoning_effort": "low", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
+## Janus-Pro-7B (text)
+
+**Janus-Pro-7B's language model Q4_K_M** (`llm/llama`, arch `llama`: llama.cpp's plain LLaMA layout - RMS norm,
+rotary attention over a half cache, SwiGLU) on the 5070, 8K context, one session: ~95 tok/s decode, ~2,000 tok/s
+prompts. Janus's conversation format (`nextcuda_tok::janus_chat`); text only - its pictures are the image card
+`janus-pro-7b-image`. The port and its numbers: [ports/janus-pro.md](ports/janus-pro.md).
+
+```sh
+curl -s http://127.0.0.1:8000/v1/chat/completions -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+     -d '{"model": "janus-pro-7b-q4km", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
 ## Nemotron 3.5 Super
 
 **Nemotron 3.5 Super 120B-A12B UD-IQ1_M** (`llm/nemotronh`; Mamba-2 + latent MoE + attention) on one
