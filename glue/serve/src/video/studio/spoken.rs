@@ -92,6 +92,15 @@ pub struct SpeechReq {
     /// speech.make: queue it held (its project paused)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
+    /// every clip this long (seconds, at most 15.04: H3's longest take), the words grouped to fill it; none: each clip as
+    /// long as its words (Borg's pace)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 5, max = 15.04)]
+    pub clip_seconds: Option<f64>,
+    /// small hand gestures as the speaker talks, each going back to where the hands rested in the picture (a clip that
+    /// only speaks reads as a bad lip sync: Picard take 3, 2026-11-29)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gestures: Option<bool>,
     /// speech.make: false keeps the recipe only, nothing queued (a speech whose clips were made elsewhere)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<bool>,
@@ -171,8 +180,8 @@ pub fn sentences(text: &str) -> Vec<Vec<String>> {
 
 /// A sentence longer than a clip, cut at the comma nearest its middle (at its middle when it has none), again until
 /// each piece fits
-fn fit(s: Vec<String>, out: &mut Vec<Vec<String>>) {
-    if count(&s) <= MAX_WORDS {
+fn fit(s: Vec<String>, max: usize, out: &mut Vec<Vec<String>>) {
+    if count(&s) <= max {
         out.push(s);
         return;
     }
@@ -183,16 +192,27 @@ fn fit(s: Vec<String>, out: &mut Vec<Vec<String>>) {
         .map(|i| i + 1)
         .unwrap_or(s.len() / 2);
     let (a, b) = s.split_at(at);
-    fit(a.to_vec(), out);
-    fit(b.to_vec(), out);
+    fit(a.to_vec(), max, out);
+    fit(b.to_vec(), max, out);
 }
 
 /// The speech cut into clips' words: whole sentences (a long one cut at a comma), grouped so each clip is near
 /// AIM_WORDS and none past MAX_WORDS (the grouping that strays least from the aim, over the whole speech)
 pub fn split(text: &str) -> Vec<String> {
+    split_to(text, AIM_WORDS, MAX_WORDS)
+}
+
+/// The words a clip of a fixed length is given: (aim, most), about 1.75 and at most 2 words a second (take 3's
+/// 15 s clip said 29), leaving room for the breath, the gestures and the settle
+pub fn words_for(secs: f64) -> (usize, usize) {
+    ((secs * 1.75).round() as usize, (secs * 2.0).round() as usize)
+}
+
+/// split, aiming at `aim` words a clip and none past `max`
+pub fn split_to(text: &str, aim: usize, max: usize) -> Vec<String> {
     let mut pieces = Vec::new();
     for s in sentences(text) {
-        fit(s, &mut pieces);
+        fit(s, max, &mut pieces);
     }
     let n = pieces.len();
     // best[i]: the least cost of grouping pieces[..i]; from[i]: where its last group starts
@@ -203,10 +223,10 @@ pub fn split(text: &str) -> Vec<String> {
         let mut words = 0;
         for j in (0..i).rev() {
             words += count(&pieces[j]);
-            if words > MAX_WORDS && j + 1 < i {
+            if words > max && j + 1 < i {
                 break;
             }
-            let d = words as f64 - AIM_WORDS as f64;
+            let d = words as f64 - aim as f64;
             let c = best[j] + d * d;
             if c < best[i] {
                 best[i] = c;
@@ -227,9 +247,32 @@ pub fn split(text: &str) -> Vec<String> {
 
 /// A clip's length for its words, on H3's frame grid
 pub fn seconds_for(words: usize) -> f64 {
-    let f = ((words + 1) as f64 * SECS_PER_WORD * FPS).round() as i64;
-    let f = (f - 1) / 8 * 8 + 1;
+    grid((words + 1) as f64 * SECS_PER_WORD, 0)
+}
+
+/// Seconds as the nearest of H3's 8k + 1 frames (15 s: 361, its longest take), between MIN_FRAMES and MAX_FRAMES
+pub fn on_grid(secs: f64) -> f64 {
+    grid(secs, 4)
+}
+
+/// Seconds as 8k + 1 frames, `up` frames added before rounding down (0: down, 4: the nearest)
+fn grid(secs: f64, up: i64) -> f64 {
+    let f = (secs * FPS).round() as i64;
+    let f = (f - 1 + up) / 8 * 8 + 1;
     f.clamp(MIN_FRAMES, MAX_FRAMES) as f64 / FPS
+}
+
+/// The small gesture clip `n` makes, as "he lifts ..." follows: one of a few in turn, so the clips do not repeat one
+/// motion, each ending with the hands back where they rested in the picture
+fn gesture(n: usize, he: &str, his: &str, they: bool) -> String {
+    let v = |base: &str| if they { base.to_string() } else if base.ends_with('h') { format!("{base}es") } else { format!("{base}s") };
+    let g = [
+        format!("{} {his} right hand a few inches from where it rests in a small, open-palmed gesture on a key word, then {} it back to exactly where it rested", v("lift"), v("lower")),
+        format!("{} {his} left hand slightly, fingers loosely open, to underline a point, then {} it back down exactly where it rested", v("raise"), v("rest")),
+        format!("{} both hands up a little, palms turned slightly inward, as {he} {} {his} point, then {} them settle back exactly where they rested", v("bring"), v("make"), v("let")),
+        format!("{} {his} right hand a little and {} a small, measured motion with it on a key phrase, then {} it back to exactly where it rested", v("raise"), v("make"), v("return")),
+    ];
+    g[n % g.len()].clone()
 }
 
 fn or<'a>(v: &'a Option<String>, d: &'a str) -> &'a str {
@@ -238,6 +281,11 @@ fn or<'a>(v: &'a Option<String>, d: &'a str) -> &'a str {
 
 /// A clip's prompt: Goodnight Borg's, the speaker and the words this speech's
 pub fn prompt(r: &SpeechReq, words: &str) -> String {
+    prompt_n(r, 0, words)
+}
+
+/// The prompt of clip `n` (from 0): its gesture, when the speech has them, the n-th in turn
+pub fn prompt_n(r: &SpeechReq, n: usize, words: &str) -> String {
     let (he, his, man, they) = match r.pronoun.as_deref().map(str::trim).unwrap_or("he") {
         "she" => ("she", "her", "woman", false),
         "they" => ("they", "their", "person", true),
@@ -267,13 +315,19 @@ pub fn prompt(r: &SpeechReq, words: &str) -> String {
          The overall level and colour of the light filling the room stays exactly the same from the first frame to the last. \
          The framing is {framing}, and that exact shot size and camera position hold from the first frame to the last. \
          The camera is locked off on a tripod and does not move at all; it does not pan, zoom or push in. {stays} \
-         As {he} {speaks} {he} {turns} {his} head very slightly, no more than a few degrees, and {settles} it back. \
+         As {he} {speaks} {he} {turns} {his} head very slightly, no more than a few degrees, and {settles} it back.{moves} \
          {He} {looks} directly into the camera with {expression}, blinking naturally every few seconds the way a person does, \
          speaking aloud on camera with {his} lips clearly forming every word, and the {man} with {voice} (S1), {says}: \
-         <d>[{language}] {words}</d> {He} {finishes} the line and {settles} back to exactly the pose {he} began in, facing the \
+         <d>[{language}] {words}</d> {He} {finishes} the line{still} and {settles} back to exactly the pose {he} began in, facing the \
          camera squarely at the same distance, perfectly still, as the shot ends.\n\n\
          overall_soundscape: {soundscape}\n\nnon_diegetic_music: None.",
         speaker = r.speaker.trim().trim_end_matches('.'),
+        moves = if r.gestures == Some(true) {
+            format!(" While {he} {} {he} {}, small and natural, and the rest of {his} body stays still.", v("talk"), gesture(n, he, his, they))
+        } else {
+            String::new()
+        },
+        still = if r.gestures == Some(true) { format!(", {his} hands at rest") } else { String::new() },
         speaks = v("speak"),
         turns = v("turn"),
         settles = v("settle"),
@@ -293,7 +347,14 @@ pub fn plan(r: &SpeechReq) -> Result<SpeechPlan, RpcError> {
     if r.speaker.trim().is_empty() || r.voice.trim().is_empty() {
         return Err(RpcError::param("speaker and voice: who speaks, and the voice H3 makes for them"));
     }
-    let groups = split(&r.words);
+    let fixed = r.clip_seconds.filter(|s| *s > 0.0).map(on_grid);
+    let groups = match fixed {
+        Some(s) => {
+            let (aim, max) = words_for(s);
+            split_to(&r.words, aim, max)
+        }
+        None => split(&r.words),
+    };
     if groups.is_empty() {
         return Err(RpcError::param("words: the speech"));
     }
@@ -307,8 +368,8 @@ pub fn plan(r: &SpeechReq) -> Result<SpeechPlan, RpcError> {
             SpeechClip {
                 n: i as i64 + 1,
                 label: format!("{project} {:02}/{total}: {head}...", i + 1),
-                seconds: seconds_for(words),
-                prompt: prompt(r, &text),
+                seconds: fixed.unwrap_or_else(|| seconds_for(words)),
+                prompt: prompt_n(r, i, &text),
                 words: words as i64,
                 text,
             }
@@ -478,5 +539,26 @@ mod tests {
         assert_eq!(s["defaults"]["steps"], 8);
         assert_eq!(c.len(), p.clips.len());
         assert!(p.clips[0].label.starts_with("Picard 01/"));
+    }
+
+    #[test]
+    fn fifteen_second_takes_with_gestures_that_go_back_to_the_picture() {
+        let mut r = req();
+        r.clip_seconds = Some(15.0);
+        r.gestures = Some(true);
+        let p = plan(&r).unwrap();
+        assert!(p.clips.iter().all(|c| c.seconds == 361.0 / 24.0), "every clip H3's longest take");
+        assert!(p.clips.iter().all(|c| c.words <= 30), "{:?}", p.clips.iter().map(|c| c.words).collect::<Vec<_>>());
+        // its sentences are about 20 words, two too many for one take: still 12 clips, each with more room to breathe
+        assert_eq!(p.clips.len(), 12);
+        let all: Vec<&str> = p.clips.iter().flat_map(|c| c.text.split_whitespace()).collect();
+        assert_eq!(all, PICARD.split_whitespace().collect::<Vec<_>>());
+        assert!(p.clips[0].prompt.contains("While he talks he lifts his right hand") && p.clips[0].prompt.contains("back to exactly where it rested"), "{}", p.clips[0].prompt);
+        assert!(p.clips[1].prompt.contains("he raises his left hand"), "{}", p.clips[1].prompt);
+        assert!(p.clips[0].prompt.contains("He finishes the line, his hands at rest and settles back"));
+        r.pronoun = Some("they".into());
+        assert!(prompt_n(&r, 2, "Hi.").contains("While they talk they bring both hands up a little, palms turned slightly inward, as they make their point, then let them settle back"));
+        r.gestures = None;
+        assert!(!prompt_n(&r, 0, "Hi.").contains("hand"));
     }
 }

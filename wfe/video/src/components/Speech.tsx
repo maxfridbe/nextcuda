@@ -33,11 +33,15 @@ interface Form {
   canvas: number;
   steps: number;
   paused: boolean;
+  /** every clip H3's longest take, 15 s (false: each as long as its words) */
+  long: boolean;
+  /** small hand gestures, each going back to where the hands rested in the picture */
+  gestures: boolean;
 }
 
 const blank = (): Form => ({
   project: "", words: "", speaker: "", setting: "", background: "", stays: "", expression: "", voice: "", soundscape: "",
-  pronoun: "he", picture: "", canvas: 0, steps: 8, paused: false,
+  pronoun: "he", picture: "", canvas: 0, steps: 8, paused: false, long: true, gestures: true,
 });
 
 let form: Form = blank();
@@ -54,6 +58,7 @@ function request(): SpeechReq {
     project: form.project.trim() || "Speech", words: form.words, speaker: form.speaker, voice: form.voice, setting: form.setting,
     background: opt("background"), stays: opt("stays"), expression: opt("expression"), soundscape: opt("soundscape"),
     pronoun: form.pronoun, picture: opt("picture"), width, height, steps: form.steps,
+    clip_seconds: form.long ? 15 : undefined, gestures: form.gestures,
   };
 }
 
@@ -227,6 +232,16 @@ export function Speech() {
             on={{ change: (e: Event) => set({ steps: Math.max(1, Math.min(100, Math.round(Number((e.target as HTMLInputElement).value)) || 8)) }) }} />
         </label>
         <label>expression (optional){text("expression", "a calm, resolute expression")}</label>
+      </div>
+      <div class="row">
+        <label class="inline" attrs={{ title: "every clip 15 s, H3's longest take: more room to breathe between the words" }}>
+          <input attrs={{ type: "checkbox" }} props={{ checked: form.long }} on={{ change: (e: Event) => set({ long: (e.target as HTMLInputElement).checked }) }} />
+          15 s takes
+        </label>
+        <label class="inline" attrs={{ title: "small hand gestures as they talk, each going back to where the hands rested in the picture: a clip that only speaks reads as a bad lip sync" }}>
+          <input attrs={{ type: "checkbox" }} props={{ checked: form.gestures }} on={{ change: (e: Event) => set({ gestures: (e.target as HTMLInputElement).checked }) }} />
+          small hand gestures
+        </label>
       </div>
       <label>The sound around the voice (optional){text("soundscape", "Quiet room tone, with a short soft intake of breath before he speaks.")}</label>
       <PlanView />

@@ -637,6 +637,14 @@ export interface SpeechReq {
   te?: string | null;
   /** speech.make: queue it held (its project paused) */
   paused?: boolean | null;
+  /**
+   * every clip this long (seconds, at most 15.04: H3's longest take), the words grouped to fill it; none: each clip as long as its words (Borg's pace)
+   * @minimum 5
+   * @maximum 15.04
+   */
+  clip_seconds?: number | null;
+  /** small hand gestures as the speaker talks, each going back to where the hands rested in the picture (a clip that only speaks reads as a bad lip sync: Picard take 3, 2026-11-29) */
+  gestures?: boolean | null;
   /** speech.make: false keeps the recipe only, nothing queued (a speech whose clips were made elsewhere) */
   queue?: boolean | null;
 }
