@@ -44,7 +44,8 @@ pub fn engines() -> Vec<nextcuda_image::ImageKind> {
     vec![nextcuda_image_qwenimage21::kind(), nextcuda_image_qwenimage21::kind_2512(), nextcuda_image_unlimitedocr::kind(), nextcuda_image_paddleocrvl::kind(),
          nextcuda_image_olmocr2::kind(), nextcuda_image_mingimage::kind(), nextcuda_image_upscale::kind(), nextcuda_image_flashvsr::kind(), nextcuda_image_rembg::kind(),
          nextcuda_image_starvector::kind(), nextcuda_image_mossimage::kind(), nextcuda_image_ph3image::kind(),
-         nextcuda_image_zimage::kind(), nextcuda_image_svgrender::kind(), nextcuda_image_depthanything::kind()]
+         nextcuda_image_zimage::kind(), nextcuda_image_svgrender::kind(), nextcuda_image_depthanything::kind(),
+         nextcuda_image_jeveration::kind()]
 }
 
 /// The native describer of an image architecture: its text encoder reads pictures and writes (image.describe with

@@ -20,6 +20,7 @@ with its Download off (`system.models.pull` still fetches it, for bigger cards).
 | image | `qwen-image-2.1-q6k` | Qwen-Image 2.1 with a Q6_K transformer | 12.0 GiB | download |
 | image | `ming-image-0.1-design` | Ming-Image-0.1-Design: UI, posters, infographics - text spelled right; over both cards | 16.3 GiB | served |
 | image | `z-image-turbo` | Z-Image-Turbo (Tongyi-MAI): text to image in 8 steps, photoreal, legible text in the picture; the DiT on the 5070, Qwen3-4B on the 3060 | 10.9 GiB | served |
+| image | `jeveration` | Jeveration: text to a 512 x 512 picture in one forward pass (Qwen3.5-4B + LoRAs decide 128 TA-TiTok codes at once; TA-TiTok's text-aware decoder); one card | 10.0 GiB | served |
 | vectors | `starvector-1b-im2svg` | StarVector-1B im2svg: a picture written as SVG code - logos, icons, simple illustrations (`image.vectorize`) | 4.8 GiB | served |
 | upscale | `real-esrgan` | Real-ESRGAN: x4plus, x4plus-anime, animevideov3 2x / 3x / 4x (image.upscale, video.upscale) | 45 MB | served |
 | upscale | `waifu2x` | waifu2x: cunet, upconv_7 anime / photo, denoise -1 to 3, 1x to 32x | 34 MB | served |
@@ -115,6 +116,7 @@ controls:
 | `qwen-image-2.1-turbo-q8-fast` | 6 fixed | none | no | 256-4096 (16) | 4,194,304 | as above | yes | yes | int8 |
 | `qwen-image-2512-q4km` | 1-100, 4 (under 20 Lightning) | 1-30, 1 | yes | 256-4096 (16) | 4,194,304 | none | no | yes | |
 | `z-image-turbo` | 1-50, 8 | none | no | 256-2048 (16) | 2,359,296 | none | no | no | euler; shift 0.1-20, 3; presets |
+| `jeveration` | 1 fixed | none | no | 512 only | 262,144 | none | no | no | one forward pass |
 | `p-h3-image` | 8 fixed | none | no | 256-4096 (32), default 2912x2912 | 8,912,896 | 8 pictures, strength with or without reference (reference false: 1) | no | no | euler / lcm; eta, s_noise, deblock, deblock_strength |
 | `p-h3-image-pdmd2` | 1-8, 2 | none | no | 256-4096 (32) | 8,912,896 | as above | no | no | lcm default, eta 1 |
 | `ming-image-0.1-design` | 1-50, 12 | 1-10, 1 | no | 512-4096 (32) | 4,194,304 | none | yes | no | made at its nearest trained size, resized |

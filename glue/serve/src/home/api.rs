@@ -1474,6 +1474,7 @@ impl Home {
         let rule = match model["arch"].as_str() {
             Some("moss-image") => "any width and height that are multiples of 16, 64 to 4096, up to about 4 megapixels (2048 x 2048, 2512 x 1680, 4096 x 1024); 1024 x 1024 is the default, the larger ones several times the time".to_string(),
             Some("ming-image") => "any width and height from 64 to 4096; the model draws at the 1024 or 2048 bucket nearest the size and its ratio".to_string(),
+            Some("jeveration") => "512 x 512 only: the picture is one forward pass's 128 codes, decoded at 512".to_string(),
             _ => "any width and height that are multiples of 16; the model was trained up to about 1.8 megapixels (1328 x 1328) - larger works, slower and less sure".to_string(),
         };
         Ok(json!({"model": id, "rule": rule, "canvases": list}))

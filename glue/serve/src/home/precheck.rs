@@ -48,9 +48,13 @@ pub fn size_range(_m: &Value) -> (u32, u32) {
 }
 
 /// The most pixels an image model draws in one picture, when its card's room sets a limit: MOSS-Image's (its
-/// engine's MAX_PIXELS: the largest of OpenMOSS's 4 M presets, 2512 x 1680)
+/// engine's MAX_PIXELS: the largest of OpenMOSS's 4 M presets, 2512 x 1680); Jeveration's one size, 512 x 512
 pub fn max_pixels(m: &Value) -> Option<u32> {
-    (m["arch"] == "moss-image").then_some(4_220_160)
+    match m["arch"].as_str() {
+        Some("moss-image") => Some(4_220_160),
+        Some("jeveration") => Some(512 * 512),
+        _ => None,
+    }
 }
 
 /// An image request's guidance scale: 0 to 30. Above 1 never needs a negative prompt - every engine here guides

@@ -125,13 +125,19 @@ pub struct Q8 {
 }
 
 /// The projections a LoRA can add to (`set_lora`): a full-attention layer's q (with its output gate: [heads x 2 x
-/// head] rows, as the file stores it), k, v and o; every layer's MLP gate, up and down
+/// head] rows, as the file stores it), k, v and o; a DeltaNet layer's qkv, z (its output gate) and out, in the file's
+/// layout (llama.cpp's: the value heads tiled, not grouped by key head as transformers stores them - a LoRA from
+/// transformers' names has its rows (qkv's v part, z) or its columns (out) put in that order first); every layer's MLP
+/// gate, up and down
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proj {
     Q,
     K,
     V,
     O,
+    Qkv,
+    Z,
+    Out,
     Gate,
     Up,
     Down,
@@ -146,10 +152,14 @@ pub struct HostLora {
     pub scale: f32,
 }
 
-/// A LoRA on the card: y += B (A x), A [rank, in] and B [out, rank] float32 on the layer's GPU, the scale in B
+/// A LoRA on the card: y += B (A x), A [rank, in] and B [out, rank] half on the layer's GPU (the half product's
+/// operands: a prompt chunk's float32 matrix went to half for it anyway), the scale in B
 struct LoraPair {
-    a: Mat,
-    b: Mat,
+    a: DevBuf,
+    b: DevBuf,
+    rank: usize,
+    n: usize,
+    k: usize,
 }
 
 /// One layer's LoRAs, by `Proj`
@@ -495,6 +505,9 @@ pub struct Qwen35<'g> {
     prof: Option<Mutex<Profile>>,
     /// LoRAs added to the layers' projections (`set_lora`), a layer each; empty: none
     lora: std::sync::RwLock<Vec<LayerLora>>,
+    /// the pass's last rows that attend to each other both ways in the full-attention layers (`forward_tail`; 0:
+    /// causal throughout)
+    bidir: std::sync::atomic::AtomicUsize,
     /// the GPU of the head and the draft block (an index into devs)
     head: usize,
     /// the prompt products from the stored blocks (q35_tiles.cu's; NS_Q35_MMQ=0: by the half expansion and cuBLAS)
@@ -1040,7 +1053,7 @@ impl<'g> Qwen35<'g> {
                     work: Mutex::new(()), mtp, dspine, dsp_pipe, drafts, snaps: Mutex::new(Snaps { layers: snap_layers, of: None }), vh, next_id: 0.into(), load_s,
                     load_bytes: loaded, pictures: Mutex::new(HashMap::new()), vision,
                     mmq: !std::env::var("NS_Q35_MMQ").is_ok_and(|v| v == "0") && !exact_x(), exact: exact_x(), head, kv_ty, kv_rot, pipe,
-                    xq: Mutex::new(Vec::new()), verify_mmq, vq8, vq8_check, vq8_types, lora: std::sync::RwLock::new(Vec::new()),
+                    xq: Mutex::new(Vec::new()), verify_mmq, vq8, vq8_check, vq8_types, lora: std::sync::RwLock::new(Vec::new()), bidir: 0.into(),
                     prof: ["NS_Q35_PROFILE", "NS_PROFILE"].iter().any(|k| std::env::var(k).is_ok_and(|v| v == "1")).then(|| Mutex::new(Profile::default())) })
     }
 
@@ -1301,15 +1314,26 @@ impl<'g> Qwen35<'g> {
         self.op("add", String::new, 12 * n, n, || unsafe { (self.k.add)(self.raw(), y.fp(), x.fp(), n as i64) })
     }
 
-    /// y [t, out] += B (A x) for x [t, in]: a LoRA's two thin products (float32 matrices, as `matmul` takes them) and
-    /// the add, in the arena
+    /// y [t, out] += B (A x) for x [t, in]: a LoRA's two thin half products (x and A x to half first) and the add,
+    /// in the arena
     fn lora_add(&self, p: Option<&LoraPair>, x: &DevBuf, t: usize, y: &DevBuf) -> Result<()> {
         let Some(p) = p else { return Ok(()) };
-        let mid = self.arena().f32(t * p.a.rows)?;
-        self.matmul("lora a", &p.a, x, None, t, &mid)?;
-        let d = self.arena().f32(t * p.b.rows)?;
-        self.matmul("lora b", &p.b, &mid, None, t, &d)?;
-        self.add(y, &d, t * p.b.rows)
+        let k = self.k;
+        let (r, n, kk) = (p.rank, p.n, p.k);
+        let xh = self.arena().bytes(t * kk.max(r) * 2)?;
+        let mid = self.arena().f32(t * r)?;
+        let d = self.arena().f32(t * n)?;
+        let key = || format!("lora {r} {n}x{kk}");
+        // SAFETY: x [t, kk] float32 -> half in xh; A [r, kk] half; mid [t, r]; B [n, r] half; d [t, n].
+        unsafe {
+            self.op("x to half", key, 6 * t * kk, 0, || (k.to_half)(self.raw(), x.fp(), xh.ptr(), (t * kk) as i64))?;
+            self.op("lora a", key, 2 * (t * kk + r * kk) + 4 * t * r, 2 * t * r * kk,
+                    || (k.gemm_f16)(self.raw(), p.a.ptr(), xh.ptr(), mid.fp(), t as i64, r as i64, kk as i64))?;
+            self.op("x to half", key, 6 * t * r, 0, || (k.to_half)(self.raw(), mid.fp(), xh.ptr(), (t * r) as i64))?;
+            self.op("lora b", key, 2 * (t * r + n * r) + 4 * t * n, 2 * t * n * r,
+                    || (k.gemm_f16)(self.raw(), p.b.ptr(), xh.ptr(), d.fp(), t as i64, n as i64, r as i64))?;
+        }
+        self.add(y, &d, t * n)
     }
 
     /// `embed_from` with pictures' tokens: their rows the picture's (the vision tower's), the others the table's
@@ -1486,11 +1510,28 @@ impl<'g> Qwen35<'g> {
             self.op("kv store", none, 12 * t * hk * d, 0,
                     || store(self.raw(), kn.fp(), (hk * d) as i64, vr.fp(), (hk * d) as i64, t as i64, hk as i64, d as i64, cap as i64, p0 as i64,
                                     kc.ptr(), vc.ptr()))?;
-            let sc = (k.attn_scratch)(t as i64, hq as i64, hk as i64, d as i64, p0 as i64) as usize;
-            let part = if sc > 0 { Some(self.arena().f32(sc)?) } else { None };
-            self.op("attention", none, keys * hk * d * 4 + 8 * t * hq * d, 4 * keys * hq * d,
-                    || attn(self.raw(), q.fp(), (hq * d) as i64, kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64, cap as i64, p0 as i64,
-                                att.fp(), part.as_ref().map_or(std::ptr::null_mut(), |p| p.fp())))?;
+            // `forward_tail`'s last rows see every row of the pass (each a one-row query at the pass's last position);
+            // the rows before them stay causal
+            let bidir = self.bidir.load(std::sync::atomic::Ordering::Relaxed).min(t);
+            let tc = t - bidir;
+            if tc > 0 {
+                let sc = (k.attn_scratch)(tc as i64, hq as i64, hk as i64, d as i64, p0 as i64) as usize;
+                let part = if sc > 0 { Some(self.arena().f32(sc)?) } else { None };
+                self.op("attention", none, keys * hk * d * 4 + 8 * tc * hq * d, 4 * keys * hq * d,
+                        || attn(self.raw(), q.fp(), (hq * d) as i64, kc.ptr(), vc.ptr(), tc as i64, hq as i64, hk as i64, d as i64, cap as i64, p0 as i64,
+                                    att.fp(), part.as_ref().map_or(std::ptr::null_mut(), |p| p.fp())))?;
+            }
+            if bidir > 0 {
+                let last = (p0 + t - 1) as i64;
+                let sc = (k.attn_scratch)(1, hq as i64, hk as i64, d as i64, last) as usize;
+                let part = if sc > 0 { Some(self.arena().f32(sc)?) } else { None };
+                for r in tc..t {
+                    let off = r * hq * d;
+                    self.op("attention both ways", none, (p0 + t) * hk * d * 4 + 8 * hq * d, 4 * (p0 + t) * hq * d,
+                            || attn(self.raw(), q.fp().add(off), (hq * d) as i64, kc.ptr(), vc.ptr(), 1, hq as i64, hk as i64, d as i64, cap as i64, last,
+                                        att.fp().add(off), part.as_ref().map_or(std::ptr::null_mut(), |p| p.fp())))?;
+                }
+            }
             if rot {
                 self.op("rotate", none, 8 * t * hq * d, 5 * t * hq * d, || (k.fwht32)(self.raw(), att.fp(), (t * hq) as i64, d as i64, d as i64))?;
             }
@@ -1506,13 +1547,18 @@ impl<'g> Qwen35<'g> {
     /// A DeltaNet layer on h [t, n_embd]: its output [t, n_embd]
     /// `snap`: where the state after each row but the last goes (a verify pass's: its recurrence's, its conv's)
     #[allow(clippy::too_many_arguments)]
-    fn linear(&self, a: &Linear, s: &DevBuf, conv: &DevBuf, h: &DevBuf, hq8: Option<&Q8>, t: usize, snap: Option<(&DevBuf, &DevBuf)>) -> Result<DevBuf> {
+    #[allow(clippy::too_many_arguments)]
+    fn linear(&self, a: &Linear, s: &DevBuf, conv: &DevBuf, h: &DevBuf, hq8: Option<&Q8>, t: usize, snap: Option<(&DevBuf, &DevBuf)>,
+              lo: Option<&LayerLora>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let (hv, hk, d, cd) = (g.v_heads, g.k_heads, g.state, g.conv_dim());
         let qkv = self.arena().f32(t * cd)?;
         let z = self.arena().f32(t * g.inner)?;
         self.matmul("qkv", &a.qkv, h, hq8, t, &qkv)?;
         self.matmul("z", &a.z, h, hq8, t, &z)?;
+        let lp = |p: Proj| lo.and_then(|x| x.of(p));
+        self.lora_add(lp(Proj::Qkv), h, t, &qkv)?;
+        self.lora_add(lp(Proj::Z), h, t, &z)?;
         // one row: alpha and beta from their stacked matrix in one product
         let (alpha, beta) = match &a.ab {
             Some(ab) if t == 1 => {
@@ -1559,6 +1605,7 @@ impl<'g> Qwen35<'g> {
         }
         let out = self.arena().f32(t * g.n_embd)?;
         self.matmul("out", &a.out, &y, None, t, &out)?;
+        self.lora_add(lp(Proj::Out), &y, t, &out)?;
         Ok(out)
     }
 
@@ -1572,6 +1619,11 @@ impl<'g> Qwen35<'g> {
     /// snapshots; with MTP the draft block runs over the rows behind it
     /// `add`: float32 rows [t, n_embd] added to the token embeddings (`forward_rows_add`)
     fn pass_in(&self, s: &mut Session, tokens: &[u32], add: Option<&[f32]>, n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        self.pass_in_from(s, tokens, add, usize::MAX, n_out, tap)
+    }
+
+    /// `pass_in` whose rows from `given` on are `add`'s alone (their token rows zeroed first: `forward_tail`)
+    fn pass_in_from(&self, s: &mut Session, tokens: &[u32], add: Option<&[f32]>, given: usize, n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         let t = tokens.len();
         self.check_rows(s, s.pos, t)?;
         for d in &self.devs {
@@ -1588,6 +1640,10 @@ impl<'g> Qwen35<'g> {
         if let Some(rows) = add {
             if rows.len() != t * self.g.n_embd {
                 return Err(e(format!("{} values added to {t} rows of {}", rows.len(), self.g.n_embd)));
+            }
+            if given < t {
+                let ne = self.g.n_embd;
+                x.view(given * ne * 4, (t - given) * ne * 4)?.fill(0)?;
             }
             // through a pinned slot, queued (no wait for the GPU), then added on it
             let (b, slot) = self.upload_with(rows.len() * 4, &mut |raw| {
@@ -1679,7 +1735,7 @@ impl<'g> Qwen35<'g> {
                 (LState::Linear { s: rs, conv }, _, Some(a)) => {
                     let sn = snaps.map(|sn| (&sn.layers[li].0, &sn.layers[li].1));
                     li += 1;
-                    self.linear(a, rs, conv, &h, hq8.as_ref(), t, sn)?
+                    self.linear(a, rs, conv, &h, hq8.as_ref(), t, sn, lo)?
                 }
                 _ => return Err(e(format!("layer {l}: its state and its weights disagree"))),
             };
@@ -2484,10 +2540,16 @@ impl<'g> Qwen35<'g> {
                 (Proj::K, Some(f)) => &f.k,
                 (Proj::V, Some(f)) => &f.v,
                 (Proj::O, Some(f)) => &f.o,
+                (Proj::Qkv | Proj::Z | Proj::Out, _) => match (&ly.linear, p) {
+                    (Some(a), Proj::Qkv) => &a.qkv,
+                    (Some(a), Proj::Z) => &a.z,
+                    (Some(a), _) => &a.out,
+                    (None, _) => return Err(e(format!("a {p:?} LoRA for layer {l}, a full-attention layer (qkv, z and out are DeltaNet's)"))),
+                },
                 (Proj::Gate, _) => &ly.gate,
                 (Proj::Up, _) => &ly.up,
                 (Proj::Down, _) => &ly.down,
-                (p, None) => return Err(e(format!("a {p:?} LoRA for layer {l}, a DeltaNet layer (attention LoRAs go on the full-attention layers)"))),
+                (p, None) => return Err(e(format!("a {p:?} LoRA for layer {l}, a DeltaNet layer (q, k, v and o go on the full-attention layers)"))),
             };
             let (n, k, r) = (m.rows, m.cols, h.rank);
             if r == 0 || h.a.len() != r * k || h.b.len() != n * r {
@@ -2495,9 +2557,19 @@ impl<'g> Qwen35<'g> {
             }
             let gpu = &self.devs[self.layer_dev[l]].gpu;
             let b: Vec<f32> = h.b.iter().map(|v| v * h.scale).collect();
-            let pair = LoraPair { a: Mat { buf: DevBuf::from_f32(gpu, &h.a)?, ty: GType::F32, rows: r, cols: k },
-                                  b: Mat { buf: DevBuf::from_f32(gpu, &b)?, ty: GType::F32, rows: n, cols: r } };
-            bytes += 4 * (h.a.len() + b.len()) as u64;
+            let half = |v: &[f32]| -> Result<DevBuf> {
+                let f = DevBuf::from_f32(gpu, v)?;
+                let o = DevBuf::new(gpu, v.len() * 2)?;
+                // SAFETY: v.len() floats -> as many halfs on the same GPU.
+                let rc = unsafe { (self.k.to_half)(gpu.raw(), f.fp(), o.ptr(), v.len() as i64) };
+                if rc != 0 {
+                    return Err(e(format!("a LoRA to half: {}", nextcuda_core::api().map(|a| a.error()).unwrap_or_default())));
+                }
+                gpu.sync()?;
+                Ok(o)
+            };
+            let pair = LoraPair { a: half(&h.a)?, b: half(&b)?, rank: r, n, k };
+            bytes += 2 * (h.a.len() + b.len()) as u64;
             by[l].by.retain(|(q, _)| *q != p);
             by[l].by.push((p, pair));
         }
@@ -2511,6 +2583,28 @@ impl<'g> Qwen35<'g> {
     pub fn forward_rows_add(&self, s: &mut Session, tokens: &[u32], add: &[f32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         let _w = self.work.lock().unwrap();
         self.pass_in(s, tokens, Some(add), n_out, tap)
+    }
+
+    /// A pass over a prompt's tokens followed by `tail` rows given as they are (float32 [n, n_embd], host; no token
+    /// row under them) that attend to each other both ways in the full-attention layers - a prompt then a block of
+    /// queries read together (Jeveration's decision tokens; the DeltaNet layers stay a recurrence over every row). One
+    /// pass (at most `prefill_chunk` rows) on a reset session, no head: what it gives is what `tap` reads (`result_norm`:
+    /// every row's normed state, the tail's last)
+    pub fn forward_tail(&self, s: &mut Session, tokens: &[u32], tail: &[f32], tap: Tap) -> Result<()> {
+        let ne = self.g.n_embd;
+        if tail.is_empty() || !tail.len().is_multiple_of(ne) {
+            return Err(e(format!("a tail of {} values; rows of {ne}", tail.len())));
+        }
+        let n = tail.len() / ne;
+        let mut ids = tokens.to_vec();
+        ids.extend(std::iter::repeat_n(0u32, n));
+        let mut add = vec![0f32; tokens.len() * ne];
+        add.extend_from_slice(tail);
+        let _w = self.work.lock().unwrap();
+        self.bidir.store(n, std::sync::atomic::Ordering::Relaxed);
+        let r = self.pass_in_from(s, &ids, Some(&add), tokens.len(), HIDDEN_ONLY, tap);
+        self.bidir.store(0, std::sync::atomic::Ordering::Relaxed);
+        r.map(|_| ())
     }
 
     pub fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {

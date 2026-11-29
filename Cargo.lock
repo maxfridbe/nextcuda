@@ -836,6 +836,7 @@ dependencies = [
  "nextcuda-image",
  "nextcuda-image-depthanything",
  "nextcuda-image-flashvsr",
+ "nextcuda-image-jeveration",
  "nextcuda-image-mingimage",
  "nextcuda-image-mossimage",
  "nextcuda-image-olmocr2",
@@ -1093,6 +1094,18 @@ dependencies = [
  "nextcuda-diffusion",
  "nextcuda-gguf",
  "nextcuda-image",
+]
+
+[[package]]
+name = "nextcuda-image-jeveration"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-image",
+ "nextcuda-qwen35",
+ "nextcuda-tok",
 ]
 
 [[package]]

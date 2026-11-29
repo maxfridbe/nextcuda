@@ -308,6 +308,37 @@ diffusers itself on the Q8_0 files 0.9908 - the same scene and composition, deta
 Q8_0 text encoder against the official bf16 one (ref.py on Tongyi-MAI's text_encoder shards): 6.3e-3 / 3.9e-3 / 7.0e-3
 after layers 1 / 18 / 35 - Qwen's Qwen3-4B GGUF is Z-Image's encoder up to its quantization.
 
+## Jeveration: a 512 x 512 picture in one forward pass
+
+Jeveration (`image/jeveration`, card `jeveration`; Apache-2.0, arXiv 2611.24738): a frozen Qwen3.5-4B with rank-256
+LoRAs answers a prompt with all 128 of a picture's TA-TiTok codes at once - one pass of the language model, no
+denoising steps, no guidance - and TA-TiTok's text-aware decoder (fine-tuned for 512 px) makes the pixels, reading
+CLIP ViT-L/14's states of the prompt. The reference is the authors' code (github.com/Carol-lyh/Jeveration,
+`jeveration/pipeline.py`); nextcuda runs it in Rust and CUDA on one card:
+
+```text
+  random state: 128 positions, each mask (p 0.6) or a random code's standardised codebook row, + 0.1 noise; t = masked share
+  [<|im_start|>user\nGenerate an image: PROMPT<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n] [128 decision rows]
+    -> Qwen3.5-4B (ggml-org's Q8_0) + the LoRAs, one pass (crates/qwen35: `forward_tail` - the decision rows see each
+       other both ways in the 8 full-attention layers; the DeltaNet layers stay a recurrence) -> their normed states
+  -> the image head (8 adaLN-Zero blocks of 2048, float32) -> softmax over 8,192 codes at each position, drawn at once
+  codes -> TA-TiTok's decoder (ViT-L, 1,230 rows: class, 32 x 32 mask tokens, the codes, CLIP's 77) -> 16 x 16 patches
+    -> 3 x 3 conv_out -> RGB
+```
+
+- **The LoRAs** go on every projection the checkpoint names (attention q k v o, DeltaNet qkv z out, the MLPs), in
+  half beside the Q8_0 matrices (`Qwen35::set_lora`, 975 MB); the DeltaNet ones are put in llama.cpp's value-head
+  order first (transformers groups the value heads by key head, the GGUF tiles them).
+- **Its files**: the Q8_0 backbone, `jeveration.pt` (read in place: `pthst` takes nested dicts), `decoder512.pt`,
+  TA-TiTok VQ-128's safetensors (its codebook only), CLIP ViT-L/14-336 (open_clip's file; its text tower) and CLIP's
+  merges (open_clip's tokenizer is made from them). The image-to-image decoder and the dense heads are not served.
+- **Not exact to the reference's seed**: the random state and the code draws use nextcuda's own generator, and the
+  backbone is Q8_0 where the reference runs bfloat16 - a seed is another picture of the same prompt, as good.
+- **Measured** (2026-11-29, `nextcuda image gen --local`, 512 x 512): RTX 5070 - load 3.0 s (files in the page
+  cache; 7.1 s the first time), the first picture 0.24 s, then **0.15 s** a picture (backbone 0.057, head 0.015, CLIP
+  0.005, decoder 0.079); RTX 3060 - load 8.9 s, then 0.32 s (backbone 0.114, decoder 0.17). 9.9 GiB of the card at
+  the peak (weights 8.6 GiB, the Qwen3.5 core's 2,048-row arena).
+
 ## Upscaling: Real-ESRGAN and waifu2x
 
 `image.upscale` and `video.upscale` (every frame, the sound copied; an MP4 back): the graphs and weights
