@@ -1,6 +1,6 @@
 {
   "about": "tooling/gate.sh's baselines: each engine's quick run on a fixed seed - `outputs` hashed (exact: a file's bytes, `frames:FILE` a clip's decoded frames, `lines:FILE:REGEX` lines of it) and its throughputs (`speed`: a number read from the run's stderr or stdout by `re`, `better` lower or higher; the best of its runs: two, or `runs` (pictures 3)) - per card, keyed by the card's id (`nextcuda silo`: its name, SM count and memory, rtx-3060-28u-12g; a run over several GPUs: their ids joined by +, in the order the run takes them) with what the card reports (`device`) and the box it was recorded on (`host`). `gpus` are the GPUs (or sets) the run takes on brainiac-nvidia (GPU 0 the RTX 5070, 1 the RTX 3060; NS_GATE_GPUS elsewhere), `run` its paths there (NS_GATE_PATHS maps them elsewhere; {gpu}, {out} the run's directory, {in} the copy's inputs: `setup` makes them), and the shared parts' engines. Recorded with NS_GATE_RECORD=1 on the commit named; a change that moves a number on purpose records it again in its pull request, and a contributor's card gets its own entry recorded on that card.",
-  "recorded": "2026-11-22: llm/qwen35, image/mossimage (with bf91372), image/qwenimage21, audio/yue2, model3d/skintokens, model3d/unimate on 2ef50c8; the other 20 engines on 0e738a5 (steps 1-2, before step 3); llm/inkling2 and llm/inkling2#one on 7bcb8c6 (2026-11-23)",
+  "recorded": "b79822e (2026-11-30)",
   "tolerance": 0.03,
   "shared": {
     "crates/": [
@@ -105,9 +105,9 @@
             }
           ],
           "host": "brainiac-nvidia",
-          "recorded": "7bcb8c6 (2026-11-23)",
-          "pp": 162.1,
-          "tg": 75.14
+          "recorded": "b79822e (2026-11-30)",
+          "pp": 161.1,
+          "tg": 74.97
         }
       }
     },
@@ -144,9 +144,9 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "7bcb8c6 (2026-11-23)",
-          "pp": 113.6,
-          "tg": 43.42
+          "recorded": "b79822e (2026-11-30)",
+          "pp": 114.4,
+          "tg": 44.05
         }
       }
     },
@@ -174,7 +174,7 @@
       ],
       "cards": {
         "rtx-3060-28u-12g+rtx-5070-48u-11g": {
-          "exact": "5ff011fe9b3476fd",
+          "exact": "94e861788fdb6248",
           "device": [
             {
               "name": "NVIDIA GeForce RTX 3060",
@@ -192,9 +192,9 @@
             }
           ],
           "host": "brainiac-nvidia",
-          "recorded": "2ef50c8 + bf91372 (the MOSS-Image symbol fix) (2026-11-22)",
-          "pp": 558.4,
-          "tg": 62.02
+          "recorded": "b79822e (2026-11-30)",
+          "pp": 438.6,
+          "tg": 58.09
         }
       }
     },
@@ -235,8 +235,8 @@
             }
           ],
           "host": "brainiac-nvidia",
-          "recorded": "2ef50c8 + bf91372 (the MOSS-Image symbol fix) (2026-11-22)",
-          "s": 1.0
+          "recorded": "b79822e (2026-11-30)",
+          "s": 0.9
         }
       },
       "runs": 3
@@ -270,8 +270,8 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "2ef50c8 (2026-11-22)",
-          "s": 3.5
+          "recorded": "b79822e (2026-11-30)",
+          "s": 4.7
         },
         "rtx-3060-28u-12g": {
           "exact": "e31349b99d82d74e",
@@ -283,8 +283,8 @@
             "cc": 86
           },
           "host": "brainiac-nvidia",
-          "recorded": "2ef50c8 (2026-11-22)",
-          "s": 8.7
+          "recorded": "b79822e (2026-11-30)",
+          "s": 9.3
         }
       },
       "runs": 3
@@ -326,8 +326,8 @@
             }
           ],
           "host": "brainiac-nvidia",
-          "recorded": "2ef50c8 (2026-11-22)",
-          "s": 6.0
+          "recorded": "b79822e (2026-11-30)",
+          "s": 5.7
         }
       }
     },
@@ -360,8 +360,8 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "2ef50c8 (2026-11-22)",
-          "s": 2.5
+          "recorded": "b79822e (2026-11-30)",
+          "s": 2.6
         },
         "rtx-3060-28u-12g": {
           "exact": "2e176022398ada15",
@@ -373,8 +373,8 @@
             "cc": 86
           },
           "host": "brainiac-nvidia",
-          "recorded": "2ef50c8 (2026-11-22)",
-          "s": 5.1
+          "recorded": "b79822e (2026-11-30)",
+          "s": 5.4
         }
       }
     },
@@ -407,7 +407,7 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "2ef50c8 (2026-11-22)",
+          "recorded": "b79822e (2026-11-30)",
           "s": 10.2
         },
         "rtx-3060-28u-12g": {
@@ -420,8 +420,8 @@
             "cc": 86
           },
           "host": "brainiac-nvidia",
-          "recorded": "2ef50c8 (2026-11-22)",
-          "s": 23.3
+          "recorded": "b79822e (2026-11-30)",
+          "s": 23.4
         }
       }
     },
@@ -462,7 +462,7 @@
             }
           ],
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
+          "recorded": "b79822e (2026-11-30)",
           "s": 3.1
         }
       },
@@ -505,8 +505,8 @@
             }
           ],
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s": 12.5
+          "recorded": "b79822e (2026-11-30)",
+          "s": 12.7
         }
       },
       "runs": 3
@@ -548,8 +548,8 @@
             }
           ],
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s": 2.6
+          "recorded": "b79822e (2026-11-30)",
+          "s": 2.5
         }
       },
       "runs": 3
@@ -583,8 +583,8 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s": 1.160
+          "recorded": "b79822e (2026-11-30)",
+          "s": 1.193
         },
         "rtx-3060-28u-12g": {
           "exact": "7b3969750230177b",
@@ -596,8 +596,8 @@
             "cc": 86
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s": 2.550
+          "recorded": "b79822e (2026-11-30)",
+          "s": 2.545
         }
       },
       "runs": 3
@@ -624,7 +624,7 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)"
+          "recorded": "b79822e (2026-11-30)"
         }
       },
       "runs": 3
@@ -651,7 +651,7 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)"
+          "recorded": "b79822e (2026-11-30)"
         }
       },
       "runs": 3
@@ -678,7 +678,7 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)"
+          "recorded": "b79822e (2026-11-30)"
         }
       },
       "runs": 3
@@ -705,7 +705,7 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)"
+          "recorded": "b79822e (2026-11-30)"
         }
       },
       "runs": 3
@@ -747,8 +747,8 @@
             }
           ],
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s_frame": 0.072
+          "recorded": "b79822e (2026-11-30)",
+          "s_frame": 0.081
         }
       },
       "runs": 3
@@ -782,7 +782,7 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
+          "recorded": "b79822e (2026-11-30)",
           "s": 2.3
         },
         "rtx-3060-28u-12g": {
@@ -795,7 +795,7 @@
             "cc": 86
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
+          "recorded": "b79822e (2026-11-30)",
           "s": 3.2
         }
       }
@@ -828,8 +828,8 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s": 0.7
+          "recorded": "b79822e (2026-11-30)",
+          "s": 0.8
         }
       }
     },
@@ -854,8 +854,7 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s": 1.0
+          "recorded": "b79822e (2026-11-30)"
         }
       },
       "speed_note": "its time is printed in tenths of a second on a run of under 1 s (0.3 / 1.0 s), too coarse for 3%: a gate of bda37f6 read +10% / +33% and the same build again +0.0% (2026-11-23); only the output is held"
@@ -881,8 +880,7 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s": 0.3
+          "recorded": "b79822e (2026-11-30)"
         }
       },
       "speed_note": "its time is printed in tenths of a second on a run of under 1 s (0.3 / 1.0 s), too coarse for 3%: a gate of bda37f6 read +10% / +33% and the same build again +0.0% (2026-11-23); only the output is held"
@@ -915,7 +913,7 @@
             "cc": 86
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
+          "recorded": "b79822e (2026-11-30)",
           "s": 3.7
         }
       }
@@ -957,8 +955,8 @@
             }
           ],
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s": 29.3
+          "recorded": "b79822e (2026-11-30)",
+          "s": 29.4
         }
       }
     },
@@ -991,8 +989,8 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22); s re-measured 2026-11-23 from the 2ef50c8 binary, alternated with HEAD (50.4 / 50.4 against 50.6 / 50.2): the first recording (23.6) was not repeatable",
-          "s": 50.4
+          "recorded": "b79822e (2026-11-30)",
+          "s": 53.9
         }
       }
     },
@@ -1016,7 +1014,7 @@
       ],
       "cards": {
         "rtx-5070-48u-11g": {
-          "exact": "062be44fc7914a3c/68d288f15bbac94b",
+          "exact": "40bf949ff2b93ba5/b7eda9620cc58fd1",
           "device": {
             "name": "NVIDIA GeForce RTX 5070",
             "units": 48,
@@ -1025,8 +1023,8 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s": 8.7
+          "recorded": "b79822e (2026-11-30)",
+          "s": 9.5
         }
       },
       "nondeterministic": "two runs of one build and seed give different meshes (2026-11-22)"
@@ -1060,7 +1058,7 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
+          "recorded": "b79822e (2026-11-30)",
           "s": 14.3
         },
         "rtx-3060-28u-12g": {
@@ -1073,8 +1071,8 @@
             "cc": 86
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s": 30.5
+          "recorded": "b79822e (2026-11-30)",
+          "s": 30.8
         }
       }
     },
@@ -1090,7 +1088,7 @@
       ],
       "cards": {
         "rtx-5070-48u-11g": {
-          "exact": "54616afc0572dac9/91e6e0c232ccd642",
+          "exact": "0ca69ef5685aa1d2/e06fd5d5b1f5bc0a",
           "device": {
             "name": "NVIDIA GeForce RTX 5070",
             "units": 48,
@@ -1099,8 +1097,7 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s": 0.8
+          "recorded": "b79822e (2026-11-30)"
         }
       },
       "nondeterministic": "two runs of one build and seed give different rigs (2026-11-22); its time is printed in tenths of a second on a 0.8 s run, too coarse for 3%: only that it runs is checked"
@@ -1133,8 +1130,8 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "0e738a5 (2026-11-22)",
-          "s": 5.8
+          "recorded": "b79822e (2026-11-30)",
+          "s": 5.9
         }
       }
     },
@@ -1167,8 +1164,8 @@
             "cc": 120
           },
           "host": "brainiac-nvidia",
-          "recorded": "81d7774 (2026-11-23; the binary built at 81d7774, deployed; two runs each, the same bytes)",
-          "s": 1.75
+          "recorded": "b79822e (2026-11-30)",
+          "s": 1.92
         },
         "rtx-3060-28u-12g": {
           "exact": "aedd2076f4fd64e5",
@@ -1180,8 +1177,8 @@
             "cc": 86
           },
           "host": "brainiac-nvidia",
-          "recorded": "81d7774 (2026-11-23; the binary built at 81d7774, deployed; two runs each, the same bytes)",
-          "s": 4.16
+          "recorded": "b79822e (2026-11-30)",
+          "s": 4.15
         }
       }
     },
@@ -1206,7 +1203,32 @@
       "timeout_s": 900,
       "gpus": [
         "1,0"
-      ]
+      ],
+      "cards": {
+        "rtx-3060-28u-12g+rtx-5070-48u-11g": {
+          "exact": "0b16879f5d0b6b3f",
+          "device": [
+            {
+              "name": "NVIDIA GeForce RTX 3060",
+              "units": 28,
+              "mhz": 1807,
+              "vram_mb": 11909,
+              "cc": 86
+            },
+            {
+              "name": "NVIDIA GeForce RTX 5070",
+              "units": 48,
+              "mhz": 2542,
+              "vram_mb": 11772,
+              "cc": 120
+            }
+          ],
+          "host": "brainiac-nvidia",
+          "recorded": "b79822e (2026-11-30)",
+          "pp": 276.2,
+          "tg": 35.54
+        }
+      }
     },
     "llm/qwen35loop#spec": {
       "run": "NS_SPLIT=23 NS_LLM_ARCH=qwen35_loop NS_QL_ADAPTER=/home/maxfridbe/nextcuda/models/looped-qwen3.8-27b/ckpt_200.safetensors NS_Q35_VISION=0 NS_Q35_KV=q8 NS_Q35_CHUNK=256 dist/nextcuda llm spec-check /home/maxfridbe/nextcuda/models/qwen3.8-27b-gsq/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf --n 48 --gpu {gpu} --prompt \"Explain TCP slow start.\"",
@@ -1217,7 +1239,30 @@
       "timeout_s": 900,
       "gpus": [
         "1,0"
-      ]
+      ],
+      "cards": {
+        "rtx-3060-28u-12g+rtx-5070-48u-11g": {
+          "exact": "e6ae1d05f93c3aa5",
+          "device": [
+            {
+              "name": "NVIDIA GeForce RTX 3060",
+              "units": 28,
+              "mhz": 1807,
+              "vram_mb": 11909,
+              "cc": 86
+            },
+            {
+              "name": "NVIDIA GeForce RTX 5070",
+              "units": 48,
+              "mhz": 2542,
+              "vram_mb": 11772,
+              "cc": 120
+            }
+          ],
+          "host": "brainiac-nvidia",
+          "recorded": "b79822e (2026-11-30)"
+        }
+      }
     },
     "llm/qwen35#spec": {
       "run": "NS_SPLIT=23 NS_Q35_VISION=0 NS_Q35_KV=q8 NS_Q35_CHUNK=256 dist/nextcuda llm spec-check /home/maxfridbe/nextcuda/models/qwen3.8-27b-gsq/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf --n 48 --gpu {gpu} --prompt \"Explain TCP slow start.\"",
@@ -1228,7 +1273,30 @@
       "timeout_s": 900,
       "gpus": [
         "1,0"
-      ]
+      ],
+      "cards": {
+        "rtx-3060-28u-12g+rtx-5070-48u-11g": {
+          "exact": "e6ae1d05f93c3aa5",
+          "device": [
+            {
+              "name": "NVIDIA GeForce RTX 3060",
+              "units": 28,
+              "mhz": 1807,
+              "vram_mb": 11909,
+              "cc": 86
+            },
+            {
+              "name": "NVIDIA GeForce RTX 5070",
+              "units": 48,
+              "mhz": 2542,
+              "vram_mb": 11772,
+              "cc": 120
+            }
+          ],
+          "host": "brainiac-nvidia",
+          "recorded": "b79822e (2026-11-30)"
+        }
+      }
     }
   }
 }
