@@ -144,6 +144,39 @@ fn tile_heads(x: &[f32], heads: usize, nk: usize, dim: usize, inner: usize) -> V
     out
 }
 
+/// Each row's place in a `<think>` span from the state before the first (`inside`), and the state after the last: as
+/// the vLLM plugin's compute_thinking_token_mask with include_end_token=False - the `<think>` row in, the rows after it
+/// in, the `</think>` row out
+fn think_mask(ids: (u32, u32), mut inside: bool, tokens: &[u32]) -> (Vec<bool>, bool) {
+    let mask = tokens.iter().map(|&tk| {
+        if tk == ids.0 {
+            inside = true;
+        } else if tk == ids.1 {
+            inside = false;
+        }
+        inside
+    }).collect();
+    (mask, inside)
+}
+
+/// The runs [a, b) of true in a mask
+fn runs_of(mask: &[bool]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < mask.len() {
+        if mask[i] {
+            let a = i;
+            while i < mask.len() && mask[i] {
+                i += 1;
+            }
+            out.push((a, i));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// One LoRA on the GPU: A [r, k], B [n, r] with the scale and the pass's rank gate in it
 struct Lora {
     p: Proj,
@@ -174,6 +207,11 @@ struct Entry {
 pub struct Adapter {
     pub passes: usize,
     pub omega: f32,
+    /// LoopCD only on the rows of a `<think>` span (its `<think>` and `</think>` token ids; None: on every row)
+    think: Option<(u32, u32)>,
+    /// whether a row at a position is inside a span, at the positions a pass may start from (`set_start`, and the
+    /// end of each pass the exit saw)
+    starts: std::sync::Mutex<Vec<(usize, bool)>>,
     n: usize,
     core: (usize, usize),
     /// the loop's GPU (the entry, the mixers, the loop's LoRAs)
@@ -197,7 +235,9 @@ pub struct Adapter {
 
 impl Adapter {
     /// The checkpoint folded for `passes` passes onto the core's GPUs; `omega`: LoopCD-Hidden's (0: none)
-    pub fn upload(core: &Qwen35, ck: &Checkpoint, passes: usize, omega: f32, log: &mut dyn FnMut(String)) -> Result<Adapter> {
+    /// `think`: LoopCD on the rows of `<think>` spans only (these token ids), as the release's vLLM plugin with its
+    /// thinking ids set; None: on every row
+    pub fn upload(core: &Qwen35, ck: &Checkpoint, passes: usize, omega: f32, think: Option<(u32, u32)>, log: &mut dyn FnMut(String)) -> Result<Adapter> {
         let g: &Geometry = &core.g;
         let (cs, ce) = ck.cfg.core;
         let steps = ce - cs;
@@ -340,7 +380,7 @@ impl Adapter {
         };
         log(format!("qwen35loop: the adapter for {passes} passes: {count} LoRAs, {} mixers, LoopCD omega {omega}; {:.0} MiB; {silo}",
                     mixers.iter().map(|m| m.len()).sum::<usize>(), bytes as f64 / (1u64 << 20) as f64));
-        Ok(Adapter { passes, omega, n, core: (cs, ce), gpu: lgpu, norm_s, norm_a, entry_a, entry_b, entry_r, entries, mixers, loras, silos, k, bytes })
+        Ok(Adapter { passes, omega, think, starts: std::sync::Mutex::new(Vec::new()), n, core: (cs, ce), gpu: lgpu, norm_s, norm_a, entry_a, entry_b, entry_r, entries, mixers, loras, silos, k, bytes })
     }
 
     /// The GPU's silo (NS_SILO=0: none - `nextcuda_core::silo_for`)
@@ -400,8 +440,28 @@ impl LoopAdapter for Adapter {
         if self.omega == 0.0 {
             return Ok(());
         }
-        // SAFETY: x, prev [t, n] on the loop's GPU.
-        ffi::check(unsafe { (self.k.loopcd)(cx.gpu.raw(), x.fp(), prev.fp(), t as i64, self.n as i64, self.omega, 1) }, "ns_ql_loopcd")
+        // the rows it applies to: all, or the runs inside <think> spans
+        let runs = match self.think {
+            None => vec![(0, t)],
+            Some(ids) => {
+                let mut st = self.starts.lock().unwrap();
+                let at = st.iter().rev().find(|(p, _)| *p == cx.p0).map_or(false, |x| x.1);
+                let (mask, end) = think_mask(ids, at, &cx.tokens[..t.min(cx.tokens.len())]);
+                st.retain(|(p, _)| *p != cx.p0 + t);
+                st.push((cx.p0 + t, end));
+                if st.len() > 64 {
+                    st.drain(..32);
+                }
+                runs_of(&mask)
+            }
+        };
+        let n = self.n;
+        for (a, b) in runs {
+            // SAFETY: rows [a, b) of x, prev [t, n] on the loop's GPU.
+            ffi::check(unsafe { (self.k.loopcd)(cx.gpu.raw(), x.fp().add(a * n), prev.fp().add(a * n), (b - a) as i64, n as i64, self.omega, 1) },
+                       "ns_ql_loopcd")?;
+        }
+        Ok(())
     }
 
     fn proj(&self, cx: &Cx, app: usize, x: &DevBuf, t: usize, ys: &[(Proj, &DevBuf)]) -> Result<()> {
@@ -438,6 +498,18 @@ impl LoopAdapter for Adapter {
 }
 
 impl Adapter {
+    /// A pass from position `pos` starts inside a `<think>` span or not (the session's state there: the engine's)
+    pub fn set_start(&self, pos: usize, inside: bool) {
+        let mut st = self.starts.lock().unwrap();
+        st.clear();
+        st.push((pos, inside));
+    }
+
+    /// The span state after `tokens` from `inside` (None ids: always outside)
+    pub fn advance(&self, inside: bool, tokens: &[u32]) -> bool {
+        self.think.map_or(false, |ids| think_mask(ids, inside, tokens).1)
+    }
+
     /// What the checkpoint fingerprint of a session carries: the passes, LoopCD and the adapter's size
     pub fn fingerprint(&self) -> String {
         format!("loop {}-{} x{} cd {} {}", self.core.0, self.core.1, self.passes, self.omega, self.bytes)
@@ -452,6 +524,17 @@ impl Adapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_think_span_takes_its_open_tag_not_its_close() {
+        let ids = (7, 8);
+        // the plugin's mask (include_end_token=False): <think> in, the rows inside in, </think> out
+        assert_eq!(think_mask(ids, false, &[1, 7, 2, 3, 8, 4]), (vec![false, true, true, true, false, false], false));
+        // a pass that starts inside a span (decode rows), and one that opens a span at its end (a prompt)
+        assert_eq!(think_mask(ids, true, &[5, 6]), (vec![true, true], true));
+        assert_eq!(think_mask(ids, false, &[1, 7]).1, true);
+        assert_eq!(runs_of(&[false, true, true, false, true]), vec![(1, 3), (4, 5)]);
+    }
 
     #[test]
     fn value_heads_tile_as_llama_cpp() {

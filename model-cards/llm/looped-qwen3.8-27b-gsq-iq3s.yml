@@ -9,12 +9,13 @@ arch: qwen35_loop
 license: mit
 commercial: true
 license_note: 'The adapter is MIT; the frozen base it runs on (ISTA-DASLab''s Qwen3.8-27B GSQ-RCO GGUF) is Apache-2.0.'
-title: Looped Qwen3.8-27B (v3.1, three passes + LoopCD; IQ3_S, two cards)
-about: 'sliderforthewin''s Looped Qwen3.8-27B: the frozen Qwen3.8-27B with its middle layers 24-39 run three times a token (96 layer applications) through a 62.8M-parameter gated workspace adapter - an entry gate into each extra pass, a cross-pass mixer before each looped layer, per-pass LoRAs (rank 16) on the looped layers and the 12 after them, LoopCD-Hidden (omega 0.15) before the coda; trained to think in fewer tokens. Its v3.1 checkpoint over ISTA-DASLab''s GSQ-RCO IQ3_S GGUF with its MTP head; split over the RTX 5070 (the loop and everything after it) and the RTX 3060, nothing streamed. Text only.'
+title: Looped Qwen3.8-27B (v3.1, three passes + LoopCD; IQ3_S, two cards; text and pictures)
+about: 'sliderforthewin''s Looped Qwen3.8-27B: the frozen Qwen3.8-27B with its middle layers 24-39 run three times a token (96 layer applications) through a 62.8M-parameter gated workspace adapter - an entry gate into each extra pass, a cross-pass mixer before each looped layer, per-pass LoRAs (rank 16) on the looped layers and the 12 after them, LoopCD-Hidden (omega 0.15) before the coda on the thinking rows; trained to think in fewer tokens. Its v3.1 checkpoint over ISTA-DASLab''s GSQ-RCO IQ3_S GGUF with its MTP head; split over the RTX 5070 (the loop and everything after it) and the RTX 3060, nothing streamed. Text and pictures (the vision tower: the mmproj beside it, on the 3060).'
 gpus: '1,0'                      # the order the engine takes them: the last (the 5070) is filled first, the loop on it
 split: true
-vram_gib: 10.9                   # measured serving 32K: the 5070 11,073 MiB (layers 23-63: the loop's 48 applications, the coda, the head, MTP)
-split_vram_gib: 4.6              # the 3060: 4,601 MiB (layers 0-22)
+vram_gib: 10.8                   # measured serving 32K with a picture: the 5070 11,031 MiB (layers 23-63: the loop's 48 applications, the
+                                 # coda, the head, MTP)
+split_vram_gib: 5.4              # the 3060: 5,519 MiB (layers 0-22, the vision tower)
 ctx: '32768'                     # one session of 32K: the loop's extra passes have their own caches; at 64K the plan moves the loop
                                  # to the 3060 (prompts 425 tok/s, not 958)
 tools: true
@@ -24,7 +25,6 @@ env:
   NS_QL_ADAPTER: '{adapter}'     # its json (the loop's layers, the trained slots) beside it
   NS_PARALLEL: '1'               # one session: all of the cache to it
   NS_Q35_KV: 'q8'                # the cache q8_0 on both cards
-  NS_Q35_VISION: '0'             # no vision tower: its room goes to the loop's caches
 silo:                            # its tuned kernels: kernels/llm/qwen35loop/silo (dist/silo/libnextcuda-qwen35loop.so)
   name: qwen35loop
   required: false                # its own kernels run it too (slower decode)
@@ -42,4 +42,5 @@ files:
     size: 528
     sha256: 01e3d0977358d94aa873de978c932cde40e03293b8e870198fc62dff068d61fb
     path: looped-qwen3.8-27b/ckpt_200.json
+  mmproj: qwen3.8-27b-mmproj-bf16       # defined in qwen3.8-27b-gsq-iq3s.yml: the vision tower, found beside the model
 guide: guides/chat.md

@@ -91,8 +91,8 @@ once for the products that read it; four drafts a step load at 80K.
 above with its layers 24-39 run three times a token through sliderforthewin's gated workspace adapter (v3.1: an entry
 gate into each extra pass, a mixer before each looped layer, per-pass LoRAs, LoopCD-Hidden) - trained to think in fewer
 tokens. The qwen35 core with a looped depth (each pass its own caches; the loop and everything after it on the 5070),
-the adapter on its own kernels and its silo. 32K context; prompts ~950 tok/s, writing ~40 tok/s with MTP drafts (0.64x
-the plain model's: 96 layer applications a token, not 64). `NS_QL_PASSES` (1: Qwen3.8 bit for bit), `NS_QL_LOOPCD`;
+the adapter on its own kernels and its silo; LoopCD on the `<think>` rows; pictures through the vision tower. 32K context; prompts ~950 tok/s, writing ~40 tok/s with MTP drafts (0.64x
+the plain model's: 96 layer applications a token, not 64). `NS_QL_PASSES` (1: Qwen3.8 bit for bit), `NS_QL_LOOPCD`, `NS_QL_LOOPCD_SPAN`, `NS_QL_MTP` (the release's calibrated MTP head);
 checked against a float32 reference of the release's code. The port, its checks and numbers:
 [ports/looped-qwen.md](ports/looped-qwen.md).
 

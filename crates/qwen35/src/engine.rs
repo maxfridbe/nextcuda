@@ -174,11 +174,27 @@ impl Depth {
     }
 }
 
+/// A loop adapter's call on a layer application's projections: the adapter, the application, the pass's tokens and
+/// first position
+type Hook<'a> = (&'a dyn LoopAdapter, usize, &'a [u32], usize);
+
+/// A draft block from another file than the model's (`load_looped`): a GGUF of its `blk.<layers>.*` tensors alone -
+/// without a token embedding or a head it shares the model's - and whether it reads the last layer's rows before the
+/// output norm (`pre_norm`) rather than after it
+#[derive(Clone, Debug)]
+pub struct MtpFrom {
+    pub file: std::path::PathBuf,
+    pub pre_norm: bool,
+}
+
 /// Where a loop adapter's kernels go: the GPU the rows are on (its handle: the kernels' stream) and the pass's work
 /// memory there (what an adapter call takes from it is given back after the layer)
 pub struct Cx<'a> {
     pub gpu: &'a Arc<Gpu>,
     pub arena: &'a Arena,
+    /// the pass's rows' tokens and the first one's position
+    pub tokens: &'a [u32],
+    pub p0: usize,
 }
 
 /// What a looped model adds to the frozen layers (`Qwen35::set_loop`): kernels it queues on `cx`'s GPU, in the pass's
@@ -407,7 +423,8 @@ impl Decoder {
 /// The MTP draft block (its own file: block `layers`, its token embedding and head)
 struct Mtp {
     file: Box<Gguf>,
-    embd: Tensor,
+    /// its token embedding (None: the model's - a block file without one)
+    embd: Option<Tensor>,
     vocab: usize,
     /// eh_proj's columns for the embedding and for the hidden state (split at load: two products, no concatenation)
     eh_e: Mat,
@@ -558,6 +575,8 @@ pub struct Qwen35<'g> {
     snaps: Mutex<Snaps>,
     /// the normed hidden states of the last pass's rows (up to 8: a rollback's pending state)
     vh: DevBuf,
+    /// the draft block reads the last layer's rows before the output norm (`MtpFrom::pre_norm`)
+    mtp_pre_norm: bool,
     next_id: std::sync::atomic::AtomicU64,
     load_s: f64,
     load_bytes: u64,
@@ -702,12 +721,15 @@ impl<'g> Qwen35<'g> {
     /// head and the draft block on the last. `kv`: the context the sessions reserve (tokens in all; 0: 32K) - a split
     /// plans their caches on the GPUs of their layers.
     pub fn load(f: &'g Gguf, gpus: &[Arc<Gpu>], draft: bool, kv: (usize, usize), log: &mut dyn FnMut(String)) -> Result<Qwen35<'g>> {
-        Self::load_looped(f, gpus, draft, kv, None, log)
+        Self::load_looped(f, gpus, draft, kv, None, None, log)
     }
 
     /// `load` with a looped depth (`Depth`: the loop's layers run more than once, `set_loop` adds what runs between
     /// them): the loop's layers all on one GPU (a split never inside it), each pass's caches and states planned there
-    pub fn load_looped(f: &'g Gguf, gpus: &[Arc<Gpu>], draft: bool, kv: (usize, usize), depth: Option<Depth>, log: &mut dyn FnMut(String)) -> Result<Qwen35<'g>> {
+    /// `mtp`: the draft block from that file instead of the model's own
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_looped(f: &'g Gguf, gpus: &[Arc<Gpu>], draft: bool, kv: (usize, usize), depth: Option<Depth>, mtp: Option<MtpFrom>,
+                       log: &mut dyn FnMut(String)) -> Result<Qwen35<'g>> {
         let t0 = Instant::now();
         if gpus.is_empty() {
             return Err(e("no GPU"));
@@ -771,7 +793,8 @@ impl<'g> Qwen35<'g> {
             None => 0,
         };
         let has_dsp = dsp_dir.is_some();
-        let mfile = match (drafts > 0 && !has_dsp).then(|| mtp_path(f, g.layers)).flatten() {
+        let mtp_pre_norm = mtp.as_ref().is_some_and(|m| m.pre_norm);
+        let mfile = match (drafts > 0 && !has_dsp).then(|| mtp.as_ref().map(|m| m.file.clone()).or_else(|| mtp_path(f, g.layers))).flatten() {
             Some(p) => match Gguf::open(&p) {
                 Ok(m) => Some(Box::new(m)),
                 Err(x) => {
@@ -784,7 +807,8 @@ impl<'g> Qwen35<'g> {
         let lin_state = (g.v_heads * g.state * g.state + (g.conv - 1) * g.conv_dim()) * 4;
         let snap_bytes = (0..g.layers).filter(|l| !g.full(*l)).map(runs).sum::<usize>() * drafts * lin_state;
         // in the model's own file: the block's tensors only (its head is the model's)
-        let in_file = mfile.as_ref().is_some_and(|m| m.paths.first() == f.paths.first());
+        // (a block file without a head or an embedding of its own shares the model's, as one in the model's file does)
+        let in_file = mfile.as_ref().is_some_and(|m| m.paths.first() == f.paths.first() || (m.tensor("output.weight").is_none() && m.tensor("token_embd.weight").is_none()));
         let mtp_w = mfile.as_ref().map_or(0, |m| m.tensors.iter().filter(|t| if in_file { t.name.starts_with(&format!("blk.{}.", g.layers)) } else { t.name != "token_embd.weight" })
             .map(|t| t.bytes).sum::<u64>());
         let mtp_bytes = mtp_w + if mfile.is_some() || has_dsp { snap_bytes as u64 } else { 0 };
@@ -1160,7 +1184,7 @@ impl<'g> Qwen35<'g> {
             log(format!("qwen35: layers {}-{} looped {} times: {} layer applications a token", d.core.0, d.core.1 - 1, d.passes, apps.len()));
         }
         Ok(Qwen35 { g, file: f, devs, layer_dev, apps, depth, adapter: std::sync::RwLock::new(None), cur: 0.into(), staging: Mutex::new(None), k, layers, output_norm, output, embd, chunk,
-                    work: Mutex::new(()), mtp, dspine, dsp_pipe, drafts, snaps: Mutex::new(Snaps { layers: snap_layers, of: None }), vh, next_id: 0.into(), load_s,
+                    work: Mutex::new(()), mtp, dspine, dsp_pipe, drafts, snaps: Mutex::new(Snaps { layers: snap_layers, of: None }), vh, mtp_pre_norm, next_id: 0.into(), load_s,
                     load_bytes: loaded, pictures: Mutex::new(HashMap::new()), vision,
                     mmq: !std::env::var("NS_Q35_MMQ").is_ok_and(|v| v == "0") && !exact_x(), exact: exact_x(), head, kv_ty, kv_rot, pipe,
                     xq: Mutex::new(Vec::new()), verify_mmq, vq8, vq8_check, vq8_types, lora: std::sync::RwLock::new(Vec::new()), bidir: 0.into(),
@@ -1448,10 +1472,10 @@ impl<'g> Qwen35<'g> {
 
     /// A loop adapter's terms on the products ys (each [t, n]) of the projections that read x [t, k]: `hook` the
     /// adapter and the application; its scratch given back after
-    fn hook(&self, hook: Option<(&dyn LoopAdapter, usize)>, x: &DevBuf, t: usize, ys: &[(Proj, &DevBuf)]) -> Result<()> {
-        let Some((ad, a)) = hook else { return Ok(()) };
+    fn hook(&self, hook: Option<Hook>, x: &DevBuf, t: usize, ys: &[(Proj, &DevBuf)]) -> Result<()> {
+        let Some((ad, a, tokens, p0)) = hook else { return Ok(()) };
         let m = self.arena().mark();
-        ad.proj(&Cx { gpu: &self.dev().gpu, arena: self.arena() }, a, x, t, ys)?;
+        ad.proj(&Cx { gpu: &self.dev().gpu, arena: self.arena(), tokens, p0 }, a, x, t, ys)?;
         self.arena().rewind(m);
         Ok(())
     }
@@ -1569,7 +1593,7 @@ impl<'g> Qwen35<'g> {
     /// `lo`: the layer's LoRAs (q, k, v, o), when it has any
     #[allow(clippy::too_many_arguments)]
     fn full(&self, a: &Full, kc: &DevBuf, vc: &DevBuf, cap: usize, h: &DevBuf, hq8: Option<&Q8>, t: usize, p0: usize, rope: &Rope,
-            lo: Option<&LayerLora>, hook: Option<(&dyn LoopAdapter, usize)>) -> Result<DevBuf> {
+            lo: Option<&LayerLora>, hook: Option<Hook>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let (hq, hk, d) = (g.heads, g.heads_kv, g.head);
         let qf = self.arena().f32(t * hq * 2 * d)?;
@@ -1671,7 +1695,7 @@ impl<'g> Qwen35<'g> {
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn linear(&self, a: &Linear, s: &DevBuf, conv: &DevBuf, h: &DevBuf, hq8: Option<&Q8>, t: usize, snap: Option<(&DevBuf, &DevBuf)>,
-              lo: Option<&LayerLora>, hook: Option<(&dyn LoopAdapter, usize)>) -> Result<DevBuf> {
+              lo: Option<&LayerLora>, hook: Option<Hook>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let (hv, hk, d, cd) = (g.v_heads, g.k_heads, g.state, g.conv_dim());
         let qkv = self.arena().f32(t * cd)?;
@@ -1781,7 +1805,7 @@ impl<'g> Qwen35<'g> {
         }
         tap(TAP_EMBD, &x)?;
         let mut part = None;
-        let x = self.run_layers(s, 0..self.apps.len(), x, t, p0, &rope, snapping.then_some(&*snaps), &mut *tap, &mut part)?;
+        let x = self.run_layers(s, 0..self.apps.len(), x, tokens, p0, &rope, snapping.then_some(&*snaps), &mut *tap, &mut part)?;
         if snapping {
             snaps.of = Some((s.id, p0, t));
         }
@@ -1812,8 +1836,9 @@ impl<'g> Qwen35<'g> {
     /// `part`: DSpine's partial context sum for these rows (made here when a target layer is in the range and none came
     /// in; it crosses with the rows)
     #[allow(clippy::too_many_arguments)]
-    fn run_layers(&self, s: &Session, range: std::ops::Range<usize>, mut x: DevBuf, t: usize, p0: usize, rope: &Rope, snaps: Option<&Snaps>,
+    fn run_layers(&self, s: &Session, range: std::ops::Range<usize>, mut x: DevBuf, tokens: &[u32], p0: usize, rope: &Rope, snaps: Option<&Snaps>,
                   tap: Tap, part: &mut Option<DspPart>) -> Result<DevBuf> {
+        let t = tokens.len();
         let g = &self.g;
         self.xq.lock().unwrap().clear();
         let mut h = self.arena().f32(t * g.n_embd)?;
@@ -1869,7 +1894,7 @@ impl<'g> Qwen35<'g> {
                 if p > 0 {
                     let (anchor, prev) = kept.as_ref().ok_or_else(|| e(format!("application {a}: a pass of the loop without its first")))?;
                     self.phase("loop");
-                    let cx = Cx { gpu: &self.dev().gpu, arena: self.arena() };
+                    let cx = Cx { gpu: &self.dev().gpu, arena: self.arena(), tokens, p0 };
                     let m = self.arena().mark();
                     if i == 0 {
                         prev.copy_within(0, &x, 0, n * 4)?;
@@ -1883,7 +1908,7 @@ impl<'g> Qwen35<'g> {
             let mark = self.arena().mark();
             self.phase(if ly.full.is_some() { "attention" } else { "deltanet" });
             let hq8 = self.norm(&x, &ly.attn_norm, &h, t, g.n_embd)?;
-            let hook = adapter.as_deref().map(|ad| (ad, a));
+            let hook = adapter.as_deref().map(|ad| (ad, a, tokens, p0));
             let out = match (st, &ly.full, &ly.linear) {
                 (LState::Full { k, v }, Some(w), _) => self.full(w, k, v, s.max_ctx, &h, hq8.as_ref(), t, p0, rope, lo, hook)?,
                 (LState::Linear { s: rs, conv }, _, Some(w)) => {
@@ -1915,7 +1940,7 @@ impl<'g> Qwen35<'g> {
                     let (_, prev) = kept.as_ref().ok_or_else(|| e("the loop's last pass without its first"))?;
                     self.phase("loop");
                     let m = self.arena().mark();
-                    ad.exit(&Cx { gpu: &self.dev().gpu, arena: self.arena() }, &x, prev, t)?;
+                    ad.exit(&Cx { gpu: &self.dev().gpu, arena: self.arena(), tokens, p0 }, &x, prev, t)?;
                     self.arena().rewind(m);
                 }
             }
@@ -1988,15 +2013,17 @@ impl<'g> Qwen35<'g> {
             tap("result_norm", &all.view((t - n) * ne * 4, n * ne * 4)?)?;
             // the rows kept for a rollback; the draft block over this pass's rows: row i pairs token i with the hidden
             // state before it (the pending one, then this pass's)
-            self.vh.copy_within(0, &all, 0, t.min(8) * ne * 4)?;
+            // (the draft block's hidden state: the normed rows, or with `MtpFrom::pre_norm` the rows before the norm)
+            let hid = if self.mtp_pre_norm { &x } else { &all };
+            self.vh.copy_within(0, hid, 0, t.min(8) * ne * 4)?;
             self.phase("mtp");
             let hs = self.arena().f32(t * ne)?;
             hs.copy_within(0, &ms.pending, 0, ne * 4)?;
             if t > 1 {
-                hs.copy_within(ne * 4, &all, 0, (t - 1) * ne * 4)?;
+                hs.copy_within(ne * 4, hid, 0, (t - 1) * ne * 4)?;
             }
             self.mtp_rows(ms, tokens, &hs, p0, rope, s.max_ctx, false)?;
-            ms.pending.copy_within(0, &all, (t - 1) * ne * 4, ne * 4)?;
+            ms.pending.copy_within(0, hid, (t - 1) * ne * 4, ne * 4)?;
             if no_head {
                 return Ok(Vec::new());
             }
@@ -2058,7 +2085,7 @@ impl<'g> Qwen35<'g> {
             shift = shift_after;
             let (here, slot) = self.rope_here(&rope)?;
             let mut part = None;
-            let x = self.stage(s, 0..split, x, t, p0, &here, k > 0, &mut *tap, &mut part)?;
+            let x = self.stage(s, 0..split, x, c, p0, &here, k > 0, &mut *tap, &mut part)?;
             if let Some(sl) = slot {
                 self.release(sl)?;
             }
@@ -2101,7 +2128,7 @@ impl<'g> Qwen35<'g> {
     /// the stage's thousand kernels one entry in the GPU's queue. A capture that fails is run again as launches
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    fn stage(&self, s: &Session, range: std::ops::Range<usize>, x: DevBuf, t: usize, p0: usize, rope: &Rope, graph: bool, tap: Tap,
+    fn stage(&self, s: &Session, range: std::ops::Range<usize>, x: DevBuf, tokens: &[u32], p0: usize, rope: &Rope, graph: bool, tap: Tap,
              part: &mut Option<DspPart>) -> Result<DevBuf> {
         // (DSpine's debug dump reads rows back mid-stage: no graph)
         let graph = graph && self.prof.is_none() && !std::env::var("NS_Q35_GRAPHS").is_ok_and(|v| v == "0")
@@ -2113,7 +2140,7 @@ impl<'g> Qwen35<'g> {
                 Some(p) => Some((p.buf.view(0, p.buf.len)?, p.filled)),
                 None => None,
             };
-            match self.dev().gpu.graph(|| self.run_layers(s, range.clone(), xv, t, p0, rope, None, &mut *tap, part))? {
+            match self.dev().gpu.graph(|| self.run_layers(s, range.clone(), xv, tokens, p0, rope, None, &mut *tap, part))? {
                 Ok(y) => return Ok(y),
                 Err(why) => {
                     static SAID: std::sync::Once = std::sync::Once::new();
@@ -2124,7 +2151,7 @@ impl<'g> Qwen35<'g> {
                 }
             }
         }
-        self.run_layers(s, range, x, t, p0, rope, None, tap, part)
+        self.run_layers(s, range, x, tokens, p0, rope, None, tap, part)
     }
 
     /// The last GPU's part of a pipelined chunk (rows x there, at p0 = the session's position): its layers, the
@@ -2138,7 +2165,7 @@ impl<'g> Qwen35<'g> {
         self.on(1);
         let (here, slot) = self.rope_here(rope)?;
         let mut part = part;
-        let x = self.stage(s, self.devs[1].ab..self.apps.len(), x, t, p0, &here, graph, &mut *tap, &mut part)?;
+        let x = self.stage(s, self.devs[1].ab..self.apps.len(), x, tokens, p0, &here, graph, &mut *tap, &mut part)?;
         s.pos += t;
         s.shift = shift_after;
         s.last_rows = t;
@@ -2156,7 +2183,10 @@ impl<'g> Qwen35<'g> {
         let Some(m) = &self.mtp else { return Ok(None) };
         let g = &self.g;
         let (t, ne) = (tokens.len(), g.n_embd);
-        let emb = self.embed_with(&m.file, &m.embd, m.vocab, tokens)?;
+        let emb = match &m.embd {
+            Some(t) => self.embed_with(&m.file, t, m.vocab, tokens)?,
+            None => self.embed_with(self.file, &self.embd, self.g.vocab, tokens)?,
+        };
         let en = self.arena().f32(t * ne)?;
         self.rms(&emb, &m.enorm, &en, t, ne)?;
         let hn = self.arena().f32(t * ne)?;
@@ -3206,8 +3236,11 @@ fn load_mtp(m: Box<Gguf>, g: &Geometry, gpu: &Arc<Gpu>, k: &ffi::Api, shared_hea
     let (be, bh) = (DevBuf::new(gpu, ea.len())?, DevBuf::new(gpu, ha.len())?);
     be.write(0, &ea)?;
     bh.write(0, &ha)?;
-    let embd = f.tensor("token_embd.weight").ok_or_else(|| e("the MTP file has no token_embd.weight"))?.clone();
-    let vocab = embd.shape[0] as usize;
+    let embd = f.tensor("token_embd.weight").cloned();
+    if embd.is_none() && !shared_head {
+        return Err(e("the MTP file has no token_embd.weight"));
+    }
+    let vocab = embd.as_ref().map_or(g.vocab, |t| t.shape[0] as usize);
     Ok(Mtp { eh_e: Mat { buf: be, ty: t.ty, rows, cols: g.n_embd }, eh_h: Mat { buf: bh, ty: t.ty, rows, cols: g.n_embd }, enorm, hnorm, head_norm,
              attn_norm, post_norm, attn, gate, up, down, output, embd, vocab, file: m })
 }

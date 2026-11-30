@@ -300,6 +300,8 @@ apply to it as well.
 | `NS_QL_ADAPTER` | none (the load fails) | the loop adapter's safetensors (Looped-Qwen3.8-27B's `ckpt_*.safetensors`; its `ckpt_*.json` beside it gives the loop's layers, LoRA alpha and trained slots) (--opt-adapter) | llm qwen35loop |
 | `NS_QL_PASSES` | 3 | the loop's passes T (1: Qwen3.8 itself, bit for bit; at most 8; each pass after the first its own caches) (--opt-passes) | llm qwen35loop |
 | `NS_QL_LOOPCD` | 0.15 with 3 passes or more, else 0 | LoopCD-Hidden's omega on the last pass's output before the coda (h + omega (h - m_{T-2}), RMS-matched; 0: off) (--opt-loopcd) | llm qwen35loop |
+| `NS_QL_LOOPCD_SPAN` | think | the rows LoopCD changes: think, those of `<think>` spans (the `<think>` row in, the `</think>` row out, a session's span carried across passes; the release's thinking-only LoopCD) or all, every row (--opt-loopcd-span) | llm qwen35loop |
+| `NS_QL_MTP` | gguf (the model's own MTP block) | the draft block: the release's calibrated MTP head (`model-mtp.safetensors`: written once beside it as `model-mtp.nextcuda-q8_0-v1.gguf`, read from the last layer's rows before the output norm) or gguf (--opt-mtp-head) | llm qwen35loop |
 
 ### inkling2
 

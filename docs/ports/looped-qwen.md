@@ -33,8 +33,40 @@ delta_kappa, the LoRA rank gates) is its base plus a per-pass and a per-remainin
 checkpoint is transformers' layout: a DeltaNet layer's 48 value heads grouped by key head, where llama.cpp's GGUF
 tiles them, so in_proj_qkv's v rows, in_proj_b's and in_proj_a's rows and out_proj's columns are reordered at load.
 
-Not taken: the calibrated MTP head (`model-mtp.safetensors`, BF16) - the GGUF's own MTP head drafts (and is verified
-exactly as always); the vLLM plugin's thinking-span mask for LoopCD (applied to every row, as the MLX reference does).
+The rest of the release, ported after (each in the engine; the core only gained the hooks named below):
+
+- **LoopCD on the thinking rows** (`NS_QL_LOOPCD_SPAN=think`, the default). The release means LoopCD for `<think>`
+  generation ("thinking-only; 0.0 when thinking=False", docs/V31_AND_LOOPCD_REVIEW.md); its vLLM plugin, given the
+  thinking token ids, masks the rows with `compute_thinking_token_mask(..., include_end_token=False)` - the `<think>`
+  row in, the rows after it in, the `</think>` row out. The engine applies that mask (`adapter::think_mask`, the same
+  three rules; LoopCD launched on each run of masked rows) but carries the span state across passes in each session
+  (in checkpoints, copies and rollbacks too), so decode rows inside a span get it - the plugin is stateless and gives a
+  tagless decode slice `continuation_thinking=False`, which would leave the thinking itself without LoopCD. `all`: every
+  row (the MLX reference's default). Checks: a prompt with no tags gives exactly the omega-0 logits; a span from the
+  first row gives exactly every-row LoopCD's logits up to the `</think>` row and differs from it after; a span opened
+  later gives exactly omega 0's up to its `<think>` row; spec-check in a thinking answer: 0 difference (default plan).
+- **The calibrated MTP head** (`NS_QL_MTP=model-mtp.safetensors`): the release's BF16 head, written once beside it as a
+  Q8_0 GGUF of `blk.64.*` (`mtp.rs`; 451 MB), sharing the model's embedding and head, reading the last layer's rows
+  before the output norm (`mtp_hidden_state_mode = "pre_norm"`). Its q / k norms and final norm are stored
+  zero-centred and the release's runtimes use them as stored (neither its +1 heuristics fires on this file), so they are
+  taken so - adding 1 drops acceptance (141 of 202 against 150 of 190). Measured against the GGUF's own head (T = 3, 32K,
+  greedy, 256 tokens, two runs each, the same tokens out):
+
+  | drafts a step | prompt | GGUF head: accepted, tok/s | calibrated: accepted, tok/s |
+  |---|---|---|---|
+  | 2 | hash-map explanation | 151 of 187, 42.7 | 150 of 190, 42.0 |
+  | 2 | ISO-date parser (code) | 149 of 192, 41.3 | 148 of 197, 40.4 |
+  | 2 | "is 391 prime" | 164 of 179, 47.6 | 164 of 178, 48.5 |
+  | 2 | 4.7K-token document, 128 written | 79 of 89, 44.7 | 75 of 96, 41.1 |
+  | 3 | hash map / code | 154 of 228, 36.4 / 157 of 223, 38.6 | 155 of 234, 37.2 / 151 of 226, 36.1 |
+  | 4 | hash map / code | 173 of 234, 28.7 / 164 of 238, 25.9 | 169 of 240, 27.2 / 157 of 242, 24.5 |
+
+  No better here (its 3.57 drafts a round were measured on the release's own runtime and its bf16 / 8-bit base, not on
+  this IQ3_S file), so the card keeps the GGUF's head; the calibrated one is an option.
+- **Pictures**: the release's vLLM plugin registers `LoopedQwen3_5ForConditionalGeneration` (Qwen3-VL's vision tower in
+  front of the looped language model), so pictures go through the loop like any row. The card loads the mmproj beside
+  the model (on the 3060; the plan unchanged: layers 23-63 still on the 5070 at 32K). A drawn red circle and blue square:
+  "There are two shapes on a white background: a red circle on the left side, a blue square on the right side."
 
 ## How
 
@@ -51,6 +83,13 @@ exactly as always); the vLLM plugin's thinking-span mask for LoopCD (applied to 
 - **Its silo** (`kernels/llm/qwen35loop/silo/qls.cu`, `dist/silo/libnextcuda-qwen35loop.so`): decode and verify rows
   (at most 8) of a projection group's LoRAs in two launches (their ranks, then all their outputs), a mixer in two (the
   norm folded into its rank sums, the element-wise end into its outputs), started from `ns_ql_mm` / `ns_ql_mix`.
+- **What the core holds of it** (`crates/qwen35`, shared by qwen35, MOSS-Image, Haru, Jeveration): only the generic
+  parts - the looped depth (`Depth`: the applications list, each pass's states, the plan keeping the loop on one GPU),
+  the hook points (`LoopAdapter`: entry, mix, exit, projection groups; `Cx` carries the pass's tokens and position) and a
+  draft block from another file (`MtpFrom`: no embedding or head of its own, read before the output norm). Everything
+  about this model - its adapter's arithmetic, LoRA layouts, LoopCD's spans, the MTP conversion - is in `llm/qwen35loop`
+  and its kernels / silo. Without a depth, an adapter or `MtpFrom`, the qwen35 engine's output is unchanged (its gate
+  prompt's text and top-3 log-probabilities identical to the deployed build's).
 - **Picking the engine**: the file says `qwen35`; `NS_LLM_ARCH=qwen35_loop` (the card's env) makes
   `nextcuda_llm::kind_for` take this engine for it.
 
