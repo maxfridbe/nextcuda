@@ -128,7 +128,8 @@ pub struct Q8 {
 /// head] rows, as the file stores it), k, v and o; a DeltaNet layer's qkv, z (its output gate) and out, in the file's
 /// layout (llama.cpp's: the value heads tiled, not grouped by key head as transformers stores them - a LoRA from
 /// transformers' names has its rows (qkv's v part, z) or its columns (out) put in that order first); every layer's MLP
-/// gate, up and down
+/// gate, up and down. A loop adapter (`LoopAdapter::proj`) also sees a DeltaNet layer's beta and alpha (a row a value
+/// head, tiled as well)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proj {
     Q,
@@ -141,6 +142,59 @@ pub enum Proj {
     Gate,
     Up,
     Down,
+    Beta,
+    Alpha,
+}
+
+/// A looped depth (`Qwen35::load_looped`): layers [core.0, core.1) run `passes` times in a row, each pass with its own
+/// attention caches and DeltaNet states - the layers' applications in order are 0 .. core.0, then core.0 .. core.1
+/// `passes` times, then core.1 .. layers. `work_per_row`: the bytes of work memory a prompt row's adapter calls take
+/// at most beside the core's own (LoopAdapter's scratch, out of the pass's arena); `adapter_bytes`: the adapter's
+/// weights, planned on the loop's GPU
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Depth {
+    pub core: (usize, usize),
+    pub passes: usize,
+    pub work_per_row: usize,
+    pub adapter_bytes: u64,
+}
+
+impl Depth {
+    /// the weights' layer of each application
+    fn apps(&self, layers: usize) -> Vec<usize> {
+        let (cs, ce) = self.core;
+        (0..cs).chain((0..self.passes).flat_map(move |_| cs..ce)).chain(ce..layers).collect()
+    }
+
+    /// application a's place in the loop: (pass, step) when it is one of the loop's
+    fn place(&self, a: usize) -> Option<(usize, usize)> {
+        let (cs, ce) = self.core;
+        let n = ce - cs;
+        (a >= cs && a < cs + n * self.passes).then(|| ((a - cs) / n, (a - cs) % n))
+    }
+}
+
+/// Where a loop adapter's kernels go: the GPU the rows are on (its handle: the kernels' stream) and the pass's work
+/// memory there (what an adapter call takes from it is given back after the layer)
+pub struct Cx<'a> {
+    pub gpu: &'a Arc<Gpu>,
+    pub arena: &'a Arena,
+}
+
+/// What a looped model adds to the frozen layers (`Qwen35::set_loop`): kernels it queues on `cx`'s GPU, in the pass's
+/// order (a prompt stage captured as a graph captures them too - no host waits, no allocation but the arena's)
+pub trait LoopAdapter: Send + Sync {
+    /// pass p's (1 .. passes) input rows x [t, n_embd], from the loop's input (`anchor`, pass 0's) and pass p - 1's
+    /// output (`prev`)
+    fn entry(&self, cx: &Cx, p: usize, anchor: &DevBuf, prev: &DevBuf, x: &DevBuf, t: usize) -> Result<()>;
+    /// the rows x into step i (the loop's i-th layer) of pass p (1 ..), changed in place, from pass p - 1's output
+    fn mix(&self, cx: &Cx, p: usize, i: usize, x: &DevBuf, prev: &DevBuf, t: usize) -> Result<()>;
+    /// the last pass's output x, changed in place before the layers after the loop, from the pass before's (`prev`;
+    /// called only with two passes or more)
+    fn exit(&self, cx: &Cx, x: &DevBuf, prev: &DevBuf, t: usize) -> Result<()>;
+    /// each y [t, n] += the adapter's term on its projection of application `app`, the projections that read one input
+    /// x [t, k] together (q k v; qkv z beta alpha; o; out; gate up; down)
+    fn proj(&self, cx: &Cx, app: usize, x: &DevBuf, t: usize, ys: &[(Proj, &DevBuf)]) -> Result<()>;
 }
 
 /// One projection's LoRA as the host has it: A [rank, inputs] and B [outputs, rank], row-major float32; `scale`
@@ -226,7 +280,8 @@ struct Layer {
 }
 
 /// A conversation: per full-attention layer its key / value cache ([kv heads][max_ctx][256] half), per DeltaNet layer
-/// its recurrent state ([48][128][128] float32) and the conv's last inputs ([3][channels])
+/// its recurrent state ([48][128][128] float32) and the conv's last inputs ([3][channels]) - one a layer's application
+/// (a looped model's loop has its own for each pass)
 pub struct Session {
     pub pos: usize,
     pub max_ctx: usize,
@@ -419,6 +474,9 @@ struct Dev {
     w16: DevBuf,
     lb: usize,
     le: usize,
+    /// its applications of the layers [ab, ae) (the same as its layers unless the model is looped)
+    ab: usize,
+    ae: usize,
     /// pinned rows for the passes' token embeddings, used in turn (each slot's ticket: its last reader), so an upload
     /// never waits for the GPU's queue - the host queues the next chunk while the GPUs are on this one
     uploads: Mutex<Uploads>,
@@ -468,6 +526,12 @@ pub struct Qwen35<'g> {
     devs: Vec<Dev>,
     /// each layer's GPU (an index into devs)
     layer_dev: Vec<usize>,
+    /// the layers' applications in order: each one's layer (0 .. layers, unless looped: `Depth`)
+    apps: Vec<usize>,
+    /// the looped depth (`load_looped`)
+    depth: Option<Depth>,
+    /// what the loop adds (`set_loop`)
+    adapter: std::sync::RwLock<Option<Arc<dyn LoopAdapter>>>,
     /// the GPU the kernels go to now (set under `work`: a pass walks the GPUs in order)
     cur: std::sync::atomic::AtomicUsize,
     /// host memory a pass's rows cross between GPUs through
@@ -503,7 +567,7 @@ pub struct Qwen35<'g> {
     vision: Option<crate::vision::Vision>,
     /// NS_Q35_PROFILE=1: the kernels' times
     prof: Option<Mutex<Profile>>,
-    /// LoRAs added to the layers' projections (`set_lora`), a layer each; empty: none
+    /// LoRAs added to the layers' projections (`set_lora`), an application each; empty: none
     lora: std::sync::RwLock<Vec<LayerLora>>,
     /// the pass's last rows that attend to each other both ways in the full-attention layers (`forward_tail`; 0:
     /// causal throughout)
@@ -638,11 +702,25 @@ impl<'g> Qwen35<'g> {
     /// head and the draft block on the last. `kv`: the context the sessions reserve (tokens in all; 0: 32K) - a split
     /// plans their caches on the GPUs of their layers.
     pub fn load(f: &'g Gguf, gpus: &[Arc<Gpu>], draft: bool, kv: (usize, usize), log: &mut dyn FnMut(String)) -> Result<Qwen35<'g>> {
+        Self::load_looped(f, gpus, draft, kv, None, log)
+    }
+
+    /// `load` with a looped depth (`Depth`: the loop's layers run more than once, `set_loop` adds what runs between
+    /// them): the loop's layers all on one GPU (a split never inside it), each pass's caches and states planned there
+    pub fn load_looped(f: &'g Gguf, gpus: &[Arc<Gpu>], draft: bool, kv: (usize, usize), depth: Option<Depth>, log: &mut dyn FnMut(String)) -> Result<Qwen35<'g>> {
         let t0 = Instant::now();
         if gpus.is_empty() {
             return Err(e("no GPU"));
         }
         let g = Geometry::read(f).map_err(e)?;
+        if let Some(d) = depth {
+            let (cs, ce) = d.core;
+            if !(0 < cs && cs < ce && ce < g.layers) || d.passes == 0 {
+                return Err(e(format!("a loop over layers {cs}-{} run {} times: 0 < first < end < {}, one pass or more", ce.max(1) - 1, d.passes, g.layers)));
+            }
+        }
+        // each layer's applications (its passes: 1 unless it is in the loop)
+        let runs = |l: usize| depth.map_or(1, |d| if l >= d.core.0 && l < d.core.1 { d.passes } else { 1 });
         let k = ffi::api()?;
         log("qwen35: nextcuda's kernels (no silo)".into());
         // the plan: every tensor but the token embedding, a prompt chunk's work, 768 MiB to spare (cuBLAS's workspace,
@@ -704,7 +782,7 @@ impl<'g> Qwen35<'g> {
             None => None,
         };
         let lin_state = (g.v_heads * g.state * g.state + (g.conv - 1) * g.conv_dim()) * 4;
-        let snap_bytes = (g.layers - (0..g.layers).filter(|l| g.full(*l)).count()) * drafts * lin_state;
+        let snap_bytes = (0..g.layers).filter(|l| !g.full(*l)).map(runs).sum::<usize>() * drafts * lin_state;
         // in the model's own file: the block's tensors only (its head is the model's)
         let in_file = mfile.as_ref().is_some_and(|m| m.paths.first() == f.paths.first());
         let mtp_w = mfile.as_ref().map_or(0, |m| m.tensors.iter().filter(|t| if in_file { t.name.starts_with(&format!("blk.{}.", g.layers)) } else { t.name != "token_embd.weight" })
@@ -724,7 +802,9 @@ impl<'g> Qwen35<'g> {
         // the draft block's pass behind a chunk's: its inputs and outputs beside the main pass's
         let has_mtp = mfile.is_some();
         // DSpine's behind it: the context's partial sum, its normed rows, the draft layers' keys and values (3 x n_embd a row)
-        let arena_of = |c: usize| arena_bytes(&g, c) + if has_mtp { c * 8 * g.n_embd * 4 } else { 0 } + if has_dsp { c * 3 * g.n_embd * 4 } else { 0 };
+        // a loop's: its input and the pass before's output kept through it, and the adapter's own work
+        let arena_of = |c: usize| arena_bytes(&g, c) + if has_mtp { c * 8 * g.n_embd * 4 } else { 0 } + if has_dsp { c * 3 * g.n_embd * 4 } else { 0 }
+            + depth.map_or(0, |d| c * (2 * g.n_embd * 4 + d.work_per_row));
         // the head and the draft block: on the last GPU, or (NS_Q35_HEAD=first) on the first - the slower card when the
         // server orders them weakest first, so the faster one's room goes to layers (a prompt pass runs ~2.7x faster
         // there; decode reads the head and the draft block from the slower card)
@@ -733,8 +813,11 @@ impl<'g> Qwen35<'g> {
             return Err(e("the DSpine draft runs on the last GPU (the head's): not with NS_Q35_HEAD=first"));
         }
         let head_i = if head_first { 0 } else { gpus.len() - 1 };
+        if depth.is_some() && has_dsp {
+            return Err(e("the DSpine draft reads the layers' outputs by layer: not with a looped depth"));
+        }
         let (chunk, bounds, kv_q8s) = if gpus.len() == 1 {
-            let fixed = weights + mtp_bytes + dsp_all + vision_bytes + w16_bytes as u64 + margin;
+            let fixed = weights + mtp_bytes + dsp_all + vision_bytes + w16_bytes as u64 + margin + depth.map_or(0, |d| d.adapter_bytes);
             let chunk = chunk_setting().unwrap_or_else(|| {
                 [2048, 1024].into_iter().find(|c| fixed + arena_bytes(&g, *c) as u64 + SESSION_ROOM <= free[0]).unwrap_or(512)
             });
@@ -756,9 +839,9 @@ impl<'g> Qwen35<'g> {
             // (a layer with a matrix MMQ does not take: its GPU's half buffer as large as it)
             let cost_of = |ty: KvTy| -> Vec<u64> {
                 let row = kv_row_bytes(&g, ty);
-                (0..g.layers).map(|l| layer_w[l] + layer_x16[l] as u64 + if g.full(l) { (2 * g.heads_kv * ctx * row) as u64 } else {
+                (0..g.layers).map(|l| layer_w[l] + layer_x16[l] as u64 + runs(l) as u64 * if g.full(l) { (2 * g.heads_kv * ctx * row) as u64 } else {
                     (lin_state * (1 + if snaps_on { drafts } else { 0 })) as u64
-                }).collect()
+                } + depth.filter(|d| d.core.0 == l).map_or(0, |d| d.adapter_bytes)).collect()
             };
             let costs = [cost_of(KvTy::F16), cost_of(KvTy::Q8), cost_of(KvTy::Q4)];
             let cost_for = |ty: KvTy| &costs[ty as usize];
@@ -793,6 +876,9 @@ impl<'g> Qwen35<'g> {
                     let mut lb = 0;
                     for i in 0..n {
                         let le = if i + 1 == n { g.layers } else { *sp.get(i).ok_or("NS_SPLIT: a first layer for each GPU after the first")? };
+                        if let Some(d) = depth.filter(|d| le > d.core.0 && le < d.core.1 && i + 1 < n) {
+                            return Err(format!("NS_SPLIT {le}: inside the loop (layers {}-{} stay on one GPU)", d.core.0, d.core.1 - 1));
+                        }
                         bounds.push((lb, le.min(g.layers)));
                         lb = le.min(g.layers);
                     }
@@ -810,9 +896,18 @@ impl<'g> Qwen35<'g> {
                         } else {
                             let cost = cost_for(tys[i]);
                             let mut have = room[i];
-                            while lb > 0 && cost[lb - 1] as i64 <= have {
-                                have -= cost[lb - 1] as i64;
-                                lb -= 1;
+                            while lb > 0 {
+                                // a loop's layers all or none (from its last: the whole loop)
+                                let from = match depth {
+                                    Some(d) if lb == d.core.1 => d.core.0,
+                                    _ => lb - 1,
+                                };
+                                let c = cost[from..lb].iter().sum::<u64>() as i64;
+                                if c > have {
+                                    break;
+                                }
+                                have -= c;
+                                lb = from;
                             }
                         }
                         rev.push((lb, le));
@@ -882,6 +977,17 @@ impl<'g> Qwen35<'g> {
         for (i, &(lb, le)) in bounds.iter().enumerate() {
             for d in &mut layer_dev[lb..le] {
                 *d = i;
+            }
+        }
+        // the applications in order, and each GPU's run of them (a loop never split: its applications are one GPU's)
+        let apps = depth.map_or_else(|| (0..g.layers).collect::<Vec<_>>(), |d| d.apps(g.layers));
+        let app_bounds: Vec<(usize, usize)> = (0..gpus.len()).map(|i| {
+            let on: Vec<usize> = (0..apps.len()).filter(|a| layer_dev[apps[*a]] == i).collect();
+            (on.first().copied().unwrap_or(0), on.last().map_or(0, |x| x + 1))
+        }).collect();
+        for (i, &(ab, ae)) in app_bounds.iter().enumerate() {
+            if (ab..ae).any(|a| layer_dev[apps[a]] != i) {
+                return Err(e(format!("the plan splits the loop over GPUs (layers {:?})", bounds)));
             }
         }
         // (a GPU dropped by the plan is never the first: the head's index is kept)
@@ -977,7 +1083,7 @@ impl<'g> Qwen35<'g> {
         let drafts = if mtp.is_some() || dspine.is_some() { drafts } else { 0 };
         let mut snap_layers = Vec::new();
         if drafts > 0 {
-            for l in (0..g.layers).filter(|l| !g.full(*l)) {
+            for l in apps.iter().copied().filter(|l| !g.full(*l)) {
                 let gpu = &gpus[layer_dev[l]];
                 snap_layers.push((DevBuf::f32(gpu, drafts * g.v_heads * g.state * g.state)?, DevBuf::f32(gpu, drafts * (g.conv - 1) * g.conv_dim())?));
             }
@@ -1000,7 +1106,8 @@ impl<'g> Qwen35<'g> {
             gpu.sync()?;
             // its half buffer: its own layers' largest matrix to expand (the last GPU: the head's and the draft block's too)
             let own = layer_x16[lb..le].iter().copied().max().unwrap_or(0).max(if i == head { tail_x16 } else { 0 }).max(1 << 20);
-            devs.push(Dev { gpu: gpu.clone(), w16: DevBuf::new(gpu, own)?, arena: Arena::new(gpu, arena_of(chunk))?, lb, le,
+            let (ab, ae) = app_bounds[i];
+            devs.push(Dev { gpu: gpu.clone(), w16: DevBuf::new(gpu, own)?, arena: Arena::new(gpu, arena_of(chunk))?, lb, le, ab, ae,
                                 uploads: Mutex::new(Uploads { slots: (0..UPLOAD_SLOTS).map(|_| (None, None)).collect(), next: 0 }) });
         }
         // the prompt products' split room on each GPU now (a captured stage cannot allocate it)
@@ -1049,7 +1156,10 @@ impl<'g> Qwen35<'g> {
         let vq8 = rows_setting("NS_Q35_VQ8", devs.len(), 9);
         let vq8_check = std::env::var("NS_Q35_VQ8_CHECK").is_ok_and(|v| v == "1");
         let vq8_types = std::env::var("NS_Q35_VQ8_TYPES").ok().map(|v| v.split(',').map(|x| x.trim().to_uppercase()).collect());
-        Ok(Qwen35 { g, file: f, devs, layer_dev, cur: 0.into(), staging: Mutex::new(None), k, layers, output_norm, output, embd, chunk,
+        if let Some(d) = depth {
+            log(format!("qwen35: layers {}-{} looped {} times: {} layer applications a token", d.core.0, d.core.1 - 1, d.passes, apps.len()));
+        }
+        Ok(Qwen35 { g, file: f, devs, layer_dev, apps, depth, adapter: std::sync::RwLock::new(None), cur: 0.into(), staging: Mutex::new(None), k, layers, output_norm, output, embd, chunk,
                     work: Mutex::new(()), mtp, dspine, dsp_pipe, drafts, snaps: Mutex::new(Snaps { layers: snap_layers, of: None }), vh, next_id: 0.into(), load_s,
                     load_bytes: loaded, pictures: Mutex::new(HashMap::new()), vision,
                     mmq: !std::env::var("NS_Q35_MMQ").is_ok_and(|v| v == "0") && !exact_x(), exact: exact_x(), head, kv_ty, kv_rot, pipe,
@@ -1336,6 +1446,16 @@ impl<'g> Qwen35<'g> {
         self.add(y, &d, t * n)
     }
 
+    /// A loop adapter's terms on the products ys (each [t, n]) of the projections that read x [t, k]: `hook` the
+    /// adapter and the application; its scratch given back after
+    fn hook(&self, hook: Option<(&dyn LoopAdapter, usize)>, x: &DevBuf, t: usize, ys: &[(Proj, &DevBuf)]) -> Result<()> {
+        let Some((ad, a)) = hook else { return Ok(()) };
+        let m = self.arena().mark();
+        ad.proj(&Cx { gpu: &self.dev().gpu, arena: self.arena() }, a, x, t, ys)?;
+        self.arena().rewind(m);
+        Ok(())
+    }
+
     /// `embed_from` with pictures' tokens: their rows the picture's (the vision tower's), the others the table's
     fn embed_with(&self, file: &Gguf, embd: &Tensor, vocab: usize, tokens: &[u32]) -> Result<DevBuf> {
         if !tokens.iter().any(|t| t & PICTURE != 0) {
@@ -1449,7 +1569,7 @@ impl<'g> Qwen35<'g> {
     /// `lo`: the layer's LoRAs (q, k, v, o), when it has any
     #[allow(clippy::too_many_arguments)]
     fn full(&self, a: &Full, kc: &DevBuf, vc: &DevBuf, cap: usize, h: &DevBuf, hq8: Option<&Q8>, t: usize, p0: usize, rope: &Rope,
-            lo: Option<&LayerLora>) -> Result<DevBuf> {
+            lo: Option<&LayerLora>, hook: Option<(&dyn LoopAdapter, usize)>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let (hq, hk, d) = (g.heads, g.heads_kv, g.head);
         let qf = self.arena().f32(t * hq * 2 * d)?;
@@ -1462,6 +1582,7 @@ impl<'g> Qwen35<'g> {
         self.lora_add(lp(Proj::Q), h, t, &qf)?;
         self.lora_add(lp(Proj::K), h, t, &kr)?;
         self.lora_add(lp(Proj::V), h, t, &vr)?;
+        self.hook(hook, h, t, &[(Proj::Q, &qf), (Proj::K, &kr), (Proj::V, &vr)])?;
         let q = self.arena().f32(t * hq * d)?;
         let kn = self.arena().f32(t * hk * d)?;
         let att = self.arena().f32(t * hq * d)?;
@@ -1541,6 +1662,7 @@ impl<'g> Qwen35<'g> {
         let out = self.arena().f32(t * g.n_embd)?;
         self.matmul("o", &a.o, &att, None, t, &out)?;
         self.lora_add(lp(Proj::O), &att, t, &out)?;
+        self.hook(hook, &att, t, &[(Proj::O, &out)])?;
         Ok(out)
     }
 
@@ -1549,7 +1671,7 @@ impl<'g> Qwen35<'g> {
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn linear(&self, a: &Linear, s: &DevBuf, conv: &DevBuf, h: &DevBuf, hq8: Option<&Q8>, t: usize, snap: Option<(&DevBuf, &DevBuf)>,
-              lo: Option<&LayerLora>) -> Result<DevBuf> {
+              lo: Option<&LayerLora>, hook: Option<(&dyn LoopAdapter, usize)>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let (hv, hk, d, cd) = (g.v_heads, g.k_heads, g.state, g.conv_dim());
         let qkv = self.arena().f32(t * cd)?;
@@ -1574,6 +1696,7 @@ impl<'g> Qwen35<'g> {
                 (alpha, beta)
             }
         };
+        self.hook(hook, h, t, &[(Proj::Qkv, &qkv), (Proj::Z, &z), (Proj::Beta, &beta), (Proj::Alpha, &alpha)])?;
         let eg = self.arena().f32(t * hv * d)?;
         let co = self.arena().f32(t * cd)?;
         let q = self.arena().f32(t * hv * d)?;
@@ -1606,6 +1729,7 @@ impl<'g> Qwen35<'g> {
         let out = self.arena().f32(t * g.n_embd)?;
         self.matmul("out", &a.out, &y, None, t, &out)?;
         self.lora_add(lp(Proj::Out), &y, t, &out)?;
+        self.hook(hook, &y, t, &[(Proj::Out, &out)])?;
         Ok(out)
     }
 
@@ -1657,7 +1781,7 @@ impl<'g> Qwen35<'g> {
         }
         tap(TAP_EMBD, &x)?;
         let mut part = None;
-        let x = self.run_layers(s, 0..self.g.layers, x, t, p0, &rope, snapping.then_some(&*snaps), &mut *tap, &mut part)?;
+        let x = self.run_layers(s, 0..self.apps.len(), x, t, p0, &rope, snapping.then_some(&*snaps), &mut *tap, &mut part)?;
         if snapping {
             snaps.of = Some((s.id, p0, t));
         }
@@ -1682,8 +1806,9 @@ impl<'g> Qwen35<'g> {
         Ok(())
     }
 
-    /// Layers `range` over the rows x [t, n_embd] at p0 (on the current GPU, its arena from where it is; the rows
-    /// cross to the next GPU where its layers start): the rows after them. `snaps`: a verify pass's DeltaNet snapshots.
+    /// The layers' applications `range` (the layers themselves unless the model is looped) over the rows x [t, n_embd]
+    /// at p0 (on the current GPU, its arena from where it is; the rows cross to the next GPU where its layers start):
+    /// the rows after them. `snaps`: a verify pass's DeltaNet snapshots.
     /// `part`: DSpine's partial context sum for these rows (made here when a target layer is in the range and none came
     /// in; it crosses with the rows)
     #[allow(clippy::too_many_arguments)]
@@ -1705,12 +1830,16 @@ impl<'g> Qwen35<'g> {
         let dump = dsp.and_then(|_| std::env::var("NS_Q35_DSPINE_DUMP").ok());
         // the LoRAs on the projections (`set_lora`; none: an empty list)
         let lora = self.lora.read().unwrap();
-        // the DeltaNet layers before the range (their snapshots' index)
-        let mut li = (0..range.start).filter(|l| !g.full(*l)).count();
+        // a loop's adapter (`set_loop`), and the loop's input and last pass's output (made at its first application)
+        let adapter = self.adapter.read().unwrap().clone();
+        let mut kept: Option<(DevBuf, DevBuf)> = None;
+        // the DeltaNet applications before the range (their snapshots' index)
+        let mut li = (0..range.start).filter(|a| !g.full(self.apps[*a])).count();
         // the arena past this point is the layer's own, made again each layer
-        for l in range {
-            let (ly, st) = (&self.layers[l], &s.layers[l]);
-            let lo = lora.get(l);
+        for a in range {
+            let l = self.apps[a];
+            let (ly, st) = (&self.layers[l], &s.layers[a]);
+            let lo = lora.get(a);
             let lp = |p: Proj| lo.and_then(|x| x.of(p));
             // the next GPU's layers: the rows cross over, its own buffers for them
             if self.layer_dev[l] != self.cur.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1727,15 +1856,40 @@ impl<'g> Qwen35<'g> {
                     _ => None,
                 };
             }
+            // a loop's pass (with its adapter): its input kept at its first application; a later pass's made from it and
+            // the pass before's output, and each of its layers' input mixed with that output
+            let place = self.depth.and_then(|d| d.place(a)).filter(|_| adapter.is_some());
+            if let (Some((p, i)), Some(ad)) = (place, adapter.as_deref()) {
+                let n = t * g.n_embd;
+                if p == 0 && i == 0 {
+                    let (anchor, prev) = (self.arena().f32(n)?, self.arena().f32(n)?);
+                    anchor.copy_within(0, &x, 0, n * 4)?;
+                    kept = Some((anchor, prev));
+                }
+                if p > 0 {
+                    let (anchor, prev) = kept.as_ref().ok_or_else(|| e(format!("application {a}: a pass of the loop without its first")))?;
+                    self.phase("loop");
+                    let cx = Cx { gpu: &self.dev().gpu, arena: self.arena() };
+                    let m = self.arena().mark();
+                    if i == 0 {
+                        prev.copy_within(0, &x, 0, n * 4)?;
+                        ad.entry(&cx, p, anchor, prev, &x, t)?;
+                        self.arena().rewind(m);
+                    }
+                    ad.mix(&cx, p, i, &x, prev, t)?;
+                    self.arena().rewind(m);
+                }
+            }
             let mark = self.arena().mark();
             self.phase(if ly.full.is_some() { "attention" } else { "deltanet" });
             let hq8 = self.norm(&x, &ly.attn_norm, &h, t, g.n_embd)?;
+            let hook = adapter.as_deref().map(|ad| (ad, a));
             let out = match (st, &ly.full, &ly.linear) {
-                (LState::Full { k, v }, Some(a), _) => self.full(a, k, v, s.max_ctx, &h, hq8.as_ref(), t, p0, rope, lo)?,
-                (LState::Linear { s: rs, conv }, _, Some(a)) => {
+                (LState::Full { k, v }, Some(w), _) => self.full(w, k, v, s.max_ctx, &h, hq8.as_ref(), t, p0, rope, lo, hook)?,
+                (LState::Linear { s: rs, conv }, _, Some(w)) => {
                     let sn = snaps.map(|sn| (&sn.layers[li].0, &sn.layers[li].1));
                     li += 1;
-                    self.linear(a, rs, conv, &h, hq8.as_ref(), t, sn, lo)?
+                    self.linear(w, rs, conv, &h, hq8.as_ref(), t, sn, lo, hook)?
                 }
                 _ => return Err(e(format!("layer {l}: its state and its weights disagree"))),
             };
@@ -1746,14 +1900,26 @@ impl<'g> Qwen35<'g> {
             self.matmul("up", &ly.up, &h, hq8.as_ref(), t, &ffn_u)?;
             self.lora_add(lp(Proj::Gate), &h, t, &ffn_g)?;
             self.lora_add(lp(Proj::Up), &h, t, &ffn_u)?;
+            self.hook(hook, &h, t, &[(Proj::Gate, &ffn_g), (Proj::Up, &ffn_u)])?;
             let nf = t * g.n_ff;
             // SAFETY: n floats each.
             self.op("swiglu", String::new, 12 * nf, 6 * nf,
                     || unsafe { (self.k.swiglu)(self.raw(), ffn_g.fp(), ffn_u.fp(), ffn_g.fp(), nf as i64, f32::INFINITY) })?;
             self.matmul("down", &ly.down, &ffn_g, None, t, &ffn)?;
             self.lora_add(lp(Proj::Down), &ffn_g, t, &ffn)?;
+            self.hook(hook, &ffn_g, t, &[(Proj::Down, &ffn)])?;
             self.add(&x, &ffn, t * g.n_embd)?;
-            tap(&format!("l_out-{l}"), &x)?;
+            // the loop's last application: the adapter's change to its output before the layers after it
+            if let (Some((p, i)), Some(ad), Some(d)) = (place, adapter.as_deref(), self.depth) {
+                if p + 1 == d.passes && i + 1 == d.core.1 - d.core.0 && d.passes > 1 {
+                    let (_, prev) = kept.as_ref().ok_or_else(|| e("the loop's last pass without its first"))?;
+                    self.phase("loop");
+                    let m = self.arena().mark();
+                    ad.exit(&Cx { gpu: &self.dev().gpu, arena: self.arena() }, &x, prev, t)?;
+                    self.arena().rewind(m);
+                }
+            }
+            tap(&format!("l_out-{a}"), &x)?;
             // DSpine: this layer's share of the context, fc_j . x, into the partial sum
             if let (Some(ds), Some(pt)) = (dsp, part.as_mut()) {
                 if let Some(j) = ds.cfg.target_layers.iter().position(|y| *y == l) {
@@ -1865,7 +2031,7 @@ impl<'g> Qwen35<'g> {
         }
         let _w = self.work.lock().unwrap();
         self.snaps.lock().unwrap().of = None;
-        let split = self.devs[1].lb;
+        let split = self.devs[1].ab;
         let ne = self.g.n_embd;
         // (chunk, its p0, its rows on the last GPU, its positions, the shift after it) waiting for the last GPU's part
         let mut pending: Option<Pending> = None;
@@ -1972,7 +2138,7 @@ impl<'g> Qwen35<'g> {
         self.on(1);
         let (here, slot) = self.rope_here(rope)?;
         let mut part = part;
-        let x = self.stage(s, self.devs[1].lb..self.g.layers, x, t, p0, &here, graph, &mut *tap, &mut part)?;
+        let x = self.stage(s, self.devs[1].ab..self.apps.len(), x, t, p0, &here, graph, &mut *tap, &mut part)?;
         s.pos += t;
         s.shift = shift_after;
         s.last_rows = t;
@@ -2003,7 +2169,7 @@ impl<'g> Qwen35<'g> {
         self.add(&cur, &tmp, t * ne)?;
         let h = self.arena().f32(t * ne)?;
         let hq8 = self.norm(&cur, &m.attn_norm, &h, t, ne)?;
-        let att = self.full(&m.attn, &ms.k, &ms.v, cap, &h, hq8.as_ref(), t, p0, rope, None)?;
+        let att = self.full(&m.attn, &ms.k, &ms.v, cap, &h, hq8.as_ref(), t, p0, rope, None, None)?;
         self.add(&cur, &att, t * ne)?;
         let hq8 = self.norm(&cur, &m.post_norm, &h, t, ne)?;
         let fg = self.arena().f32(t * g.n_ff)?;
@@ -2347,10 +2513,10 @@ impl<'g> Qwen35<'g> {
         let mtp_kv = if self.mtp.is_some() { 2 * g.heads_kv * max_ctx * self.mtp_row() } else { 0 } + self.dsp_ring_bytes(max_ctx);
         // per GPU: its layers' share (the draft block's cache on the last)
         for (i, d) in self.devs.iter().enumerate() {
-            let full = (d.lb..d.le).filter(|l| g.full(*l)).count();
+            let full = (d.ab..d.ae).filter(|a| g.full(self.apps[*a])).count();
             let kv = if i == self.last() { mtp_kv } else { 0 };
             let row = kv_row_bytes(g, self.kv_ty[i]);
-            let need = (full * 2 * g.heads_kv * max_ctx * row + kv + (d.le - d.lb - full) * (g.v_heads * g.state * g.state + (g.conv - 1) * g.conv_dim()) * 4) as u64;
+            let need = (full * 2 * g.heads_kv * max_ctx * row + kv + (d.ae - d.ab - full) * (g.v_heads * g.state * g.state + (g.conv - 1) * g.conv_dim()) * 4) as u64;
             let (total, free) = d.gpu.memory()?;
             let free = free.unwrap_or(total);
             if need + (512 << 20) > free {
@@ -2358,8 +2524,8 @@ impl<'g> Qwen35<'g> {
                                      d.gpu.name, free as f64 / (1u64 << 30) as f64)));
             }
         }
-        let mut layers = Vec::with_capacity(g.layers);
-        for l in 0..g.layers {
+        let mut layers = Vec::with_capacity(self.apps.len());
+        for &l in &self.apps {
             let gpu = &self.devs[self.layer_dev[l]].gpu;
             layers.push(if g.full(l) {
                 let n = g.heads_kv * max_ctx * self.row_of(l);
@@ -2526,15 +2692,38 @@ impl<'g> Qwen35<'g> {
         self.pass(s, tokens, HIDDEN_ONLY, tap).map(|_| ())
     }
 
-    /// LoRAs added to the layers' projections from now on, replacing any set before (empty: none): (layer,
-    /// projection, its A and B). Each goes onto its layer's GPU as float32; q, k, v and o only on a full-attention
-    /// layer. A text encoder's adapter (H3's stand-in encoder keys), a few hundred MB beside the model.
+    /// What a looped model adds (`LoopAdapter`) from now on (None: the loop's passes as the frozen layers alone)
+    pub fn set_loop(&self, adapter: Option<Arc<dyn LoopAdapter>>) {
+        let _w = self.work.lock().unwrap();
+        *self.adapter.write().unwrap() = adapter;
+    }
+
+    /// The looped depth it was loaded with
+    pub fn depth(&self) -> Option<Depth> {
+        self.depth
+    }
+
+    /// The layers' applications in order: each one's layer
+    pub fn apps(&self) -> &[usize] {
+        &self.apps
+    }
+
+    /// The GPU layer l runs on (its weights', its caches')
+    pub fn layer_gpu(&self, l: usize) -> &Arc<Gpu> {
+        &self.devs[self.layer_dev[l]].gpu
+    }
+
+    /// LoRAs added to the layers' projections from now on, replacing any set before (empty: none): (the layer's
+    /// application - the layer itself unless the model is looped -, projection, its A and B). Each goes onto its layer's
+    /// GPU as float32; q, k, v and o only on a full-attention layer. A text encoder's adapter (H3's stand-in encoder
+    /// keys), a few hundred MB beside the model.
     pub fn set_lora(&self, adds: Vec<(usize, Proj, HostLora)>) -> Result<u64> {
         let _w = self.work.lock().unwrap();
-        let mut by: Vec<LayerLora> = (0..self.g.layers).map(|_| LayerLora::default()).collect();
+        let mut by: Vec<LayerLora> = (0..self.apps.len()).map(|_| LayerLora::default()).collect();
         let mut bytes = 0u64;
-        for (l, p, h) in adds {
-            let ly = self.layers.get(l).ok_or_else(|| e(format!("a LoRA for layer {l}; the model has {}", self.g.layers)))?;
+        for (a, p, h) in adds {
+            let l = *self.apps.get(a).ok_or_else(|| e(format!("a LoRA for layer application {a}; the model has {}", self.apps.len())))?;
+            let ly = &self.layers[l];
             let m = match (p, &ly.full) {
                 (Proj::Q, Some(f)) => &f.q,
                 (Proj::K, Some(f)) => &f.k,
@@ -2549,6 +2738,7 @@ impl<'g> Qwen35<'g> {
                 (Proj::Gate, _) => &ly.gate,
                 (Proj::Up, _) => &ly.up,
                 (Proj::Down, _) => &ly.down,
+                (Proj::Beta | Proj::Alpha, _) => return Err(e(format!("a {p:?} LoRA (layer {l}): not taken (a loop adapter's alone)"))),
                 (p, None) => return Err(e(format!("a {p:?} LoRA for layer {l}, a DeltaNet layer (q, k, v and o go on the full-attention layers)"))),
             };
             let (n, k, r) = (m.rows, m.cols, h.rank);
@@ -2570,8 +2760,8 @@ impl<'g> Qwen35<'g> {
             };
             let pair = LoraPair { a: half(&h.a)?, b: half(&b)?, rank: r, n, k };
             bytes += 2 * (h.a.len() + b.len()) as u64;
-            by[l].by.retain(|(q, _)| *q != p);
-            by[l].by.push((p, pair));
+            by[a].by.retain(|(q, _)| *q != p);
+            by[a].by.push((p, pair));
         }
         *self.lora.write().unwrap() = if by.iter().all(|x| x.by.is_empty()) { Vec::new() } else { by };
         Ok(bytes)
@@ -3020,4 +3210,18 @@ fn load_mtp(m: Box<Gguf>, g: &Geometry, gpu: &Arc<Gpu>, k: &ffi::Api, shared_hea
     let vocab = embd.shape[0] as usize;
     Ok(Mtp { eh_e: Mat { buf: be, ty: t.ty, rows, cols: g.n_embd }, eh_h: Mat { buf: bh, ty: t.ty, rows, cols: g.n_embd }, enorm, hnorm, head_norm,
              attn_norm, post_norm, attn, gate, up, down, output, embd, vocab, file: m })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Depth;
+
+    #[test]
+    fn a_looped_depth_runs_its_layers_in_order() {
+        let d = Depth { core: (2, 4), passes: 3, work_per_row: 0, adapter_bytes: 0 };
+        assert_eq!(d.apps(6), vec![0, 1, 2, 3, 2, 3, 2, 3, 4, 5]);
+        assert_eq!((d.place(1), d.place(2), d.place(5), d.place(7), d.place(8)), (None, Some((0, 0)), Some((1, 1)), Some((2, 1)), None));
+        // one pass: the layers themselves
+        assert_eq!(Depth { passes: 1, ..d }.apps(6), (0..6).collect::<Vec<_>>());
+    }
 }

@@ -330,8 +330,12 @@ pub const COMMON_OPTIONS: &[EngineOption] = &[
     EngineOption { name: "profile", env: "NS_PROFILE", value: "1|gpu", help: "time the passes by part (gpu: device timestamps)", at: At::Load },
 ];
 
-/// The entry of `kinds` serving `g`'s architecture
+/// The entry of `kinds` serving `g`'s architecture - or the engine NS_LLM_ARCH names (a model whose file is another
+/// architecture's with more beside it: Looped Qwen3.8, qwen35_loop, is a qwen35 GGUF and its loop adapter)
 pub fn kind_for<'k>(kinds: &'k [EngineKind], g: &Gguf) -> std::result::Result<&'k EngineKind, String> {
+    if let Some(a) = std::env::var("NS_LLM_ARCH").ok().filter(|a| !a.is_empty()) {
+        return kinds.iter().find(|k| k.archs.contains(&a.as_str())).ok_or_else(|| format!("NS_LLM_ARCH={a}: no engine here serves it"));
+    }
     let arch = g.architecture();
     kinds.iter().find(|k| k.archs.contains(&arch)).ok_or_else(|| {
         let known: Vec<&str> = kinds.iter().flat_map(|k| k.archs.iter().copied()).collect();

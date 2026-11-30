@@ -1,0 +1,14 @@
+[package]
+name = "nextcuda-llm-qwen35loop"
+description = "Looped Qwen3.8-27B (qwen35_loop): the frozen Qwen3.8-27B with its middle layers run more than once through a gated workspace adapter (entry gate, cross-pass mixers, per-pass LoRAs, LoopCD) - over the qwen35 core's cards"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-qwen35.workspace = true
+nextcuda-gguf.workspace = true
+nextcuda-llm.workspace = true
+nextcuda-tok.workspace = true
+serde_json.workspace = true

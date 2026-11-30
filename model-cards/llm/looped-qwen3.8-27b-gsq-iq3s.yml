@@ -1,0 +1,45 @@
+# Looped Qwen3.8-27B (v3.1 adapter, T = 3 + LoopCD) over Qwen3.8-27B GSQ-RCO IQ3_S, the two 12 GB cards, whole
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# The engine (llm/qwen35loop, docs/ports/looped-qwen.md) is the qwen35 core run with a looped depth - its layers 24-39
+# three times a token, each pass with its own caches - and the release's gated workspace adapter between and inside the
+# passes. The GGUF is the qwen35 card's (one download for both); NS_LLM_ARCH picks this engine for it.
+id: looped-qwen3.8-27b-gsq-iq3s
+kind: llm
+arch: qwen35_loop
+license: mit
+commercial: true
+license_note: 'The adapter is MIT; the frozen base it runs on (ISTA-DASLab''s Qwen3.8-27B GSQ-RCO GGUF) is Apache-2.0.'
+title: Looped Qwen3.8-27B (v3.1, three passes + LoopCD; IQ3_S, two cards)
+about: 'sliderforthewin''s Looped Qwen3.8-27B: the frozen Qwen3.8-27B with its middle layers 24-39 run three times a token (96 layer applications) through a 62.8M-parameter gated workspace adapter - an entry gate into each extra pass, a cross-pass mixer before each looped layer, per-pass LoRAs (rank 16) on the looped layers and the 12 after them, LoopCD-Hidden (omega 0.15) before the coda; trained to think in fewer tokens. Its v3.1 checkpoint over ISTA-DASLab''s GSQ-RCO IQ3_S GGUF with its MTP head; split over the RTX 5070 (the loop and everything after it) and the RTX 3060, nothing streamed. Text only.'
+gpus: '1,0'                      # the order the engine takes them: the last (the 5070) is filled first, the loop on it
+split: true
+vram_gib: 10.9                   # measured serving 32K: the 5070 11,073 MiB (layers 23-63: the loop's 48 applications, the coda, the head, MTP)
+split_vram_gib: 4.6              # the 3060: 4,601 MiB (layers 0-22)
+ctx: '32768'                     # one session of 32K: the loop's extra passes have their own caches; at 64K the plan moves the loop
+                                 # to the 3060 (prompts 425 tok/s, not 958)
+tools: true
+tasks: true
+env:
+  NS_LLM_ARCH: qwen35_loop       # the file is a qwen35 GGUF: this engine runs it
+  NS_QL_ADAPTER: '{adapter}'     # its json (the loop's layers, the trained slots) beside it
+  NS_PARALLEL: '1'               # one session: all of the cache to it
+  NS_Q35_KV: 'q8'                # the cache q8_0 on both cards
+  NS_Q35_VISION: '0'             # no vision tower: its room goes to the loop's caches
+silo:                            # its tuned kernels: kernels/llm/qwen35loop/silo (dist/silo/libnextcuda-qwen35loop.so)
+  name: qwen35loop
+  required: false                # its own kernels run it too (slower decode)
+files:
+  model: qwen3.8-27b-gsq-rco-iq3s-mtp   # defined in qwen3.8-27b-gsq-iq3s.yml
+  adapter:
+    key: looped-qwen3.8-27b-v31-ckpt200
+    url: https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/121768407da1c98dc883dc5b2390cfaa06d234a3/v3.1/ckpt_200.safetensors
+    size: 251489886
+    sha256: f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6
+    path: looped-qwen3.8-27b/ckpt_200.safetensors
+  adapter_config:
+    key: looped-qwen3.8-27b-v31-ckpt200-json
+    url: https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/121768407da1c98dc883dc5b2390cfaa06d234a3/v3.1/ckpt_200.json
+    size: 528
+    sha256: 01e3d0977358d94aa873de978c932cde40e03293b8e870198fc62dff068d61fb
+    path: looped-qwen3.8-27b/ckpt_200.json
+guide: guides/chat.md

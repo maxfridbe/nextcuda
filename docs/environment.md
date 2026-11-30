@@ -288,6 +288,19 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_Q35_MTP` | the first .gguf in an MTP/ folder beside the model | the MTP draft block's GGUF (--opt-mtp) | llm qwen35 |
 | `NS_Q35_PROFILE` | off | Debug: 1 times every kernel on the device with its bytes and arithmetic (needs NS_PROFILE=gpu; one GPU only) | llm qwen35 |
 
+### qwen35loop
+
+Looped Qwen3.8-27B (`llm/qwen35loop`, its silo `kernels/llm/qwen35loop/silo`; docs/ports/looped-qwen.md): the qwen35 core with its
+layers 24-39 run T times and the release's loop adapter. The qwen35 settings above (NS_Q35_KV, NS_Q35_CHUNK, NS_Q35_DRAFTS, NS_SPLIT ...)
+apply to it as well.
+
+| Variable | Default | What it does | Read by |
+|---|---|---|---|
+| `NS_LLM_ARCH` | the file's architecture | the llm engine that serves the model whatever its GGUF's `general.architecture` (qwen35_loop: a qwen35 file run looped; the card sets it) | llm (every engine's choice: nextcuda_llm::kind_for) |
+| `NS_QL_ADAPTER` | none (the load fails) | the loop adapter's safetensors (Looped-Qwen3.8-27B's `ckpt_*.safetensors`; its `ckpt_*.json` beside it gives the loop's layers, LoRA alpha and trained slots) (--opt-adapter) | llm qwen35loop |
+| `NS_QL_PASSES` | 3 | the loop's passes T (1: Qwen3.8 itself, bit for bit; at most 8; each pass after the first its own caches) (--opt-passes) | llm qwen35loop |
+| `NS_QL_LOOPCD` | 0.15 with 3 passes or more, else 0 | LoopCD-Hidden's omega on the last pass's output before the coda (h + omega (h - m_{T-2}), RMS-matched; 0: off) (--opt-loopcd) | llm qwen35loop |
+
 ### inkling2
 
 Inkling-2-Mini (`llm/inkling2`, its silo `kernels/llm/inkling2/silo`; docs/ports/inkling2.md).

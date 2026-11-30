@@ -85,6 +85,17 @@ Also done: prompts with pictures are pipelined too (their positions and rows thr
 tensors are one allocation (one each had lost ~260 MB on the 5070 to 2 MiB rounding); a shared input is quantized
 once for the products that read it; four drafts a step load at 80K.
 
+## Looped Qwen3.8-27B over both cards
+
+**Looped Qwen3.8-27B** (`llm/qwen35loop`, arch `qwen35_loop`; card `looped-qwen3.8-27b-gsq-iq3s`): the same GGUF as
+above with its layers 24-39 run three times a token through sliderforthewin's gated workspace adapter (v3.1: an entry
+gate into each extra pass, a mixer before each looped layer, per-pass LoRAs, LoopCD-Hidden) - trained to think in fewer
+tokens. The qwen35 core with a looped depth (each pass its own caches; the loop and everything after it on the 5070),
+the adapter on its own kernels and its silo. 32K context; prompts ~950 tok/s, writing ~40 tok/s with MTP drafts (0.64x
+the plain model's: 96 layer applications a token, not 64). `NS_QL_PASSES` (1: Qwen3.8 bit for bit), `NS_QL_LOOPCD`;
+checked against a float32 reference of the release's code. The port, its checks and numbers:
+[ports/looped-qwen.md](ports/looped-qwen.md).
+
 ## Inkling-2-Mini over both cards
 
 **Inkling-2-Mini UD-Q4_K_XL** (`llm/inkling2`; a looped MoE: 24 layers, the middle twelve run three times, 128 NVFP4
