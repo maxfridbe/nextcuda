@@ -1207,6 +1207,28 @@
       "gpus": [
         "1,0"
       ]
+    },
+    "llm/qwen35loop#spec": {
+      "run": "NS_SPLIT=23 NS_LLM_ARCH=qwen35_loop NS_QL_ADAPTER=/home/maxfridbe/nextcuda/models/looped-qwen3.8-27b/ckpt_200.safetensors NS_Q35_VISION=0 NS_Q35_KV=q8 NS_Q35_CHUNK=256 dist/nextcuda llm spec-check /home/maxfridbe/nextcuda/models/qwen3.8-27b-gsq/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf --n 48 --gpu {gpu} --prompt \"Explain TCP slow start.\"",
+      "outputs": [
+        "lines:stdout:^worst"
+      ],
+      "speed": [],
+      "timeout_s": 900,
+      "gpus": [
+        "1,0"
+      ]
+    },
+    "llm/qwen35#spec": {
+      "run": "NS_SPLIT=23 NS_Q35_VISION=0 NS_Q35_KV=q8 NS_Q35_CHUNK=256 dist/nextcuda llm spec-check /home/maxfridbe/nextcuda/models/qwen3.8-27b-gsq/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf --n 48 --gpu {gpu} --prompt \"Explain TCP slow start.\"",
+      "outputs": [
+        "lines:stdout:^worst"
+      ],
+      "speed": [],
+      "timeout_s": 900,
+      "gpus": [
+        "1,0"
+      ]
     }
   }
 }

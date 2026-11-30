@@ -68,7 +68,7 @@ __global__ void __launch_bounds__(128) mmvq_k(const uint8_t* __restrict__ w, siz
                 if (c < ncols) {
                     const Q8_1 xb = x[(size_t) c * nsub + j];
 #pragma unroll
-                    for (int r = 0; r < R; ++r) acc[r][c] += nsq::dot<T>(s[r], xb);
+                    for (int r = 0; r < R; ++r) acc[r][c] = nsq::acc_add(acc[r][c], nsq::dot<T>(s[r], xb));
                 }
         }
     if (KS == 1) {
@@ -116,7 +116,7 @@ __global__ void __launch_bounds__(128) mmvq_ptrs_k(const unsigned long long* __r
     for (int j = threadIdx.x; j < nsub; j += 32) {
         Sub s;
         nsq::sub<T>(wr + (size_t) (j / spb) * Fmt<T>::bytes, j % spb, s);
-        acc += nsq::dot<T>(s, xr[j]);
+        acc = nsq::acc_add(acc, nsq::dot<T>(s, xr[j]));
     }
     acc = warp_sum(acc);
     if (threadIdx.x == 0) y[(size_t) e * n_out + row] = acc;

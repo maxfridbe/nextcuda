@@ -111,8 +111,12 @@ The rest of the release, ported after (each in the engine; the core only gained 
   layout are what the reference computes. (The reference: `ref.py` run over 71 tokens, ~30 min on the box's CPU from a
   float16 cache of the dequantized layers; not kept in the tree - Python is not a runtime here.)
 
-- Verify rows against one-row passes (`llm spec-check`, MTP drafts on, the silo): 0 difference, top-1 the same in all
-  46 rows. Greedy decode with the silo and without it (`NS_SILO=0`): the same 96 tokens.
+- Verify rows against one-row passes (`llm spec-check`, MTP drafts on, the silo): 0 difference at the card's split
+  (NS_SPLIT=23: layers 0-22 on the 3060), four prompts x 94 rows, and at 18. Until the shared decode products' fix
+  (kernels/llm/nemotronh: each float step rounded on its own) the 3060's one- and two-column products disagreed in the
+  last bits for some rows - plain Qwen3.8 too (two of four prompts up to 9e-3 relative at that split) - and the drift
+  carried on through the states; round 1's build had it (9.1e-3). The gate runs `llm/qwen35#spec` and
+  `llm/qwen35loop#spec` now hold it. Greedy decode with the silo and without it (`NS_SILO=0`): the same 96 tokens.
 
 ## Speed and memory (brainiac-nvidia: RTX 5070 + RTX 3060, q8_0 cache, no vision tower)
 

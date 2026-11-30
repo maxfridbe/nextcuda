@@ -425,7 +425,10 @@ struct Q8_1 {
 };
 static_assert(sizeof(Q8_1) == 36, "Q8_1 is 36 bytes");
 
-// piece p of a row of `t` against one Q8_1 block of the activation
+// piece p of a row of `t` against one Q8_1 block of the activation. Every float step rounded on its own (the _rn
+// intrinsics, which the compiler never fuses): a row's sum is the same bits whichever kernel shape (rows a group,
+// columns a launch) inlines it - a verify pass's row equals its one-row pass (with plain operators the contraction into
+// FMAs differed between the shapes: the 3060's one- and two-column products disagreed in the last bits)
 template<int T> __device__ __forceinline__ float dot(const Sub& w, const Q8_1& y) {
     const int* yq = (const int*) y.qs;
     int i0 = 0, i1 = 0;
@@ -435,8 +438,8 @@ template<int T> __device__ __forceinline__ float dot(const Sub& w, const Q8_1& y
         i1 = __dp4a(w.v[i + 4], yq[i + 4], i1);
     }
     const float2 ds = __half22float2(y.ds);
-    float r = ds.x * (w.s0 * (float) i0 + w.s1 * (float) i1);
-    if (Fmt<T>::mins == 1) r += w.m0 * ds.y;
+    float r = __fmul_rn(ds.x, __fmaf_rn(w.s1, (float) i1, __fmul_rn(w.s0, (float) i0)));
+    if (Fmt<T>::mins == 1) r = __fmaf_rn(w.m0, ds.y, r);
     if (Fmt<T>::mins >= 2) {
         int a = 0, c = 0;
 #pragma unroll
@@ -444,9 +447,15 @@ template<int T> __device__ __forceinline__ float dot(const Sub& w, const Q8_1& y
             a = __dp4a(0x01010101, yq[i], a);
             c = __dp4a(0x01010101, yq[i + 4], c);
         }
-        r += Fmt<T>::mins == 2 ? ds.x * (w.m0 * (float) a + w.m1 * (float) c) : ds.x * w.m0 * (float) (a + c);
+        r = __fadd_rn(r, Fmt<T>::mins == 2 ? __fmul_rn(ds.x, __fmaf_rn(w.m1, (float) c, __fmul_rn(w.m0, (float) a)))
+                                           : __fmul_rn(__fmul_rn(ds.x, w.m0), (float) (a + c)));
     }
     return r;
+}
+
+// acc + a piece's dot, rounded once (never fused with the dot's last product)
+__device__ __forceinline__ float acc_add(float acc, float v) {
+    return __fadd_rn(acc, v);
 }
 
 }  // namespace nsq

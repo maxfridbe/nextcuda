@@ -22,3 +22,9 @@
   same lines: the same error rate - the trouble was the mode (continuing a recording) and the symbols, not the port.
 - **A cache needs a floor, not just a budget.** Checkpoints of forms the engine no longer makes filled the drive; the
   cache now drops them at start and keeps 8 GiB of its drive free.
+
+- **The same sum, the same bits, only if nothing fuses it.** The decode products' row sum was written with plain `*` and
+  `+`; the compiler fused them into FMAs differently in the one-column and the two-column kernel shapes the 3060 takes,
+  so a verify row differed from its one-row pass in the last bits - rarely visible, then carried on through the
+  states (Qwen3.8 and the looped engine at the card's split, layers 0-22 on the 3060). Every step `__fmul_rn` /
+  `__fmaf_rn` / `__fadd_rn` (never fused) made them equal; `llm spec-check` at NS_SPLIT=23 is now a gate run.
