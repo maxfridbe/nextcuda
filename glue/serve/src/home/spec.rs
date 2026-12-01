@@ -518,6 +518,21 @@ pub fn result(method: &str) -> Option<String> {
         "video.canvases.list" => r#"{"type": "object", "properties": {"canvases": {"type": "array", "items": {"type": "object", "properties": {
   "width": {"type": "integer"}, "height": {"type": "integer"}, "aspect": {"type": "string"}, "note": {"type": "string"}, "mpx": {"type": "number"},
   "cost": {"type": "number", "description": "time relative to 640 x 480"}, "default": {"type": "boolean"}}}}}}"#.into(),
+        "video.plan" => r#"{"type": "object", "properties": {
+  "cap_gib": {"type": "number", "description": "the most memory a card holds, in GiB: a size and length whose memory is over it does not run"},
+  "margin_gib": {"type": "number", "description": "kept free beyond the estimate"},
+  "gib_per_token": {"type": "number", "description": "the estimate's slope for a size nobody measured: GiB per token of the clip"},
+  "step_a": {"type": "number"}, "step_b": {"type": "number"},
+  "defaults": {"type": "object", "description": "engine, width, height, seconds, steps", "additionalProperties": true},
+  "engines": {"type": "array", "items": {"type": "object", "properties": {"quant": {"type": "string"}, "file": {"type": "string"}, "gib": {"type": "number", "description": "the denoiser's weights"}, "ready": {"type": "boolean"}, "default": {"type": "boolean"}}, "additionalProperties": true}},
+  "canvases": {"type": "array", "items": {"type": "object", "properties": {"width": {"type": "integer"}, "height": {"type": "integer"}, "aspect": {"type": "string"}, "mpx": {"type": "number"}, "cost": {"type": "number"}, "default": {"type": "boolean"}, "note": {"type": "string"}}}},
+  "gpus": {"type": "array", "description": "each card: the sizes and lengths run on it", "items": {"type": "object", "properties": {
+    "gpu": {"type": "integer"}, "name": {"type": "string"}, "shared": {"type": "boolean", "description": "the chat model shares it"},
+    "cells": {"type": "object", "description": "keyed \"<width>x<height>|<seconds>\": a measured pair has gib, s_per_step and tokens; one that does not fit has over true and its tokens", "additionalProperties": {"type": "object", "properties": {"gib": {"type": "number"}, "s_per_step": {"type": "number"}, "tokens": {"type": "number"}, "over": {"type": "boolean"}}}},
+    "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "[tokens, seconds a step] pairs of the card's step curve"},
+    "clip_tokens": {"type": "number"}, "step_a": {"type": "number"}, "step_b": {"type": "number"}, "step_scale": {"type": "number"}}, "additionalProperties": true}},
+  "measured": {"description": "what was measured, as the studio keeps it", "additionalProperties": true},
+  "chain_modes": {"type": "object", "additionalProperties": true}, "samplers": {"type": "array", "items": {"type": "string"}}, "schedules": {"type": "array", "items": {"type": "string"}}}}"#.into(),
         "video.films.list" => r#"{"type": "object", "properties": {"films": {"type": "array", "items": {"type": "object", "properties": {
   "file": {"type": "string"}, "mb": {"type": "number"}, "seconds": {"type": "number", "nullable": true}, "mtime": {"type": "number"}}}}}}"#.into(),
         "video.templates.list" => r#"{"type": "object", "properties": {"templates": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "text": {"type": "string"}}}}}}"#.into(),
