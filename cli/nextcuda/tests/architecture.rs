@@ -595,3 +595,96 @@ fn every_silo_variant_has_a_gate_baseline_on_a_card_it_matches() {
     }
     assert!(bad.is_empty(), "gate baselines missing (CONTRIBUTING.md, the merge gate):\n  {}", bad.join("\n  "));
 }
+
+/// The user's API standard (docs/api-standard.md): what a server may answer outside /internal_api/. Public: POST
+/// /rpc/<kind>.<method>; the established standards - OpenAI's routes the box serves, the OpenAPI document; /health and
+/// /cert.pem (the user's word, 2026-12-01); the pages (what a browser navigates to) and their static files
+const PUBLIC_ROUTES: &[&str] = &[
+    "/rpc/",
+    // OpenAI's own paths (only those served: no /v1/completions)
+    "/v1/models", "/v1/chat/completions", "/v1/images/generations", "/v1/images/edits", "/v1/audio/speech",
+    "/v1/audio/transcriptions", "/v1/realtime",
+    "/openapi.yml",
+    "/health", "/cert.pem",
+    // pages and their static files; /open/<id>/ is a model's page through the front door
+    "/", "/index.html", "/ui/", "/static/", "/roll", "/open/",
+];
+
+/// Deprecated aliases, kept only until the platform reads files through system.files.get: removal
+/// step R1 in docs/api-standard.md deletes the routes and these names
+const DEPRECATED_ROUTES: &[&str] = &[
+    "/v1/images/files/", "/v1/audio/files/", "/v1/video/files/", "/v1/video/thumbs/", "/v1/model3d/files/", "/v1/audio/voices/",
+];
+
+/// The sources that answer HTTP: every file of glue/serve that binds a listener must be here, so its routes are read
+const SERVERS: &[&str] = &[
+    "glue/serve/src/home/mod.rs", "glue/serve/src/home/api.rs", "glue/serve/src/image.rs", "glue/serve/src/audio.rs",
+    "glue/serve/src/model3d.rs", "glue/serve/src/serve.rs", "glue/serve/src/switch.rs", "glue/serve/src/video/studio/mod.rs",
+    "glue/serve/src/video/daemon.rs", "glue/serve/src/describe.rs", "glue/serve/src/realtime.rs",
+];
+
+/// The paths a line of a server's code answers: the literals of a match arm on (method, path) or on the path, and the
+/// prefixes and paths it compares the request's path with
+fn routes_of(code: &str) -> Vec<String> {
+    let c = code.trim_start();
+    let arm = ["(\"GET\"", "(\"POST\"", "(\"PUT\"", "(\"DELETE\"", "(\"PATCH\"", "(\"HEAD\"", "(\"OPTIONS\"", "(_,", "(\"GET\" |", "| (\""]
+        .iter().any(|k| c.contains(k)) && c.contains("=>");
+    let compared = ["path ==", "path.starts_with(", "path.strip_prefix(", "p.starts_with(", "p.strip_prefix(", "req.path ==",
+                    "req.path.starts_with(", "req.path.strip_prefix(", "req.path.as_str(),", "p @ ("].iter().any(|k| c.contains(k));
+    let bare_arm = c.starts_with("\"/") && c.contains("=>");
+    // a typed route: `#[route(get = "/api/plan", alias = "/x", ...)]` (glue/serve's route macro, nextcuda gen-api)
+    let attribute = c.starts_with("#[route(");
+    if attribute {
+        return c.split('"').skip(1).step_by(2).filter(|l| l.starts_with('/')).map(str::to_string).collect();
+    }
+    if !(arm || compared || bare_arm) {
+        return Vec::new();
+    }
+    code.split('"').skip(1).step_by(2).filter(|l| l.starts_with('/')).map(str::to_string).collect()
+}
+
+/// Every route a server registers is public by the standard, a deprecated alias by name, or under /internal_api/
+#[test]
+fn every_route_follows_the_api_standard() {
+    let code = engine_and_glue_code();
+    // a server not listed would go unread
+    for (path, lines) in code.iter().filter(|(p, _)| p.starts_with("glue/serve/src/")) {
+        if lines.iter().any(|(_, l)| l.contains("TcpListener::bind") || l.contains("UnixListener::bind") || l.contains("listen_with(")) {
+            assert!(SERVERS.contains(&path.as_str()) || path.ends_with("tls.rs") || path.ends_with("http.rs"),
+                    "{path} listens: add it to SERVERS so its routes are checked");
+        }
+    }
+    let mut bad = Vec::new();
+    let mut seen = 0;
+    for (path, lines) in code.iter().filter(|(p, _)| SERVERS.contains(&p.as_str())) {
+        for (n, l) in lines {
+            for r in routes_of(l) {
+                seen += 1;
+                let ok = r.starts_with("/internal_api/")
+                    || PUBLIC_ROUTES.iter().any(|p| if p.ends_with('/') && p.len() > 1 { r.starts_with(p) } else { r == *p })
+                    || DEPRECATED_ROUTES.iter().any(|p| r.starts_with(p));
+                if !ok {
+                    bad.push(format!("{path}:{n}: {r}"));
+                }
+            }
+        }
+    }
+    assert!(seen > 50, "the route scan found only {seen} routes: has the way servers match paths changed?");
+    assert!(bad.is_empty(), "routes outside the API standard (docs/api-standard.md: public /rpc, OpenAI's served paths, \
+            /openapi.yml, /health, /cert.pem, pages; everything else under /internal_api/):\n{}", bad.join("\n"));
+}
+
+/// The scan reads the shapes the servers use (a guard that the guard sees)
+#[test]
+fn the_route_scan_reads_each_shape() {
+    assert_eq!(routes_of(r#"            ("GET", "/api/gpu") => http::respond(s),"#), vec!["/api/gpu"]);
+    assert_eq!(routes_of(r#"            ("GET", p) if p.starts_with("/v1/x/files/") => self.file(&mut s, &p["/v1/x/files/".len()..]),"#),
+               vec!["/v1/x/files/", "/v1/x/files/"]);
+    assert_eq!(routes_of(r#"            ("POST", p @ ("/a" | "/b")) => {"#), vec!["/a", "/b"]);
+    assert_eq!(routes_of(r#"            "/api/summary" => respond_json(&x),"#), vec!["/api/summary"]);
+    assert_eq!(routes_of(r#"        if req.method == "GET" && req.path == "/keep" {"#), vec!["/keep"]);
+    assert_eq!(routes_of(r#"        if let Some(m) = path.strip_prefix("/rpc/") {"#), vec!["/rpc/"]);
+    assert!(routes_of(r#"    let v = call_for(&t, "GET", "/api/info", None, 5);"#).is_empty(), "a call is not a route");
+    assert_eq!(routes_of(r#"#[route(get = "/openapi.yml", alias = "/openapi.yaml", tags = "documents", produces = "application/yaml")]"#), vec!["/openapi.yml", "/openapi.yaml"]);
+    assert_eq!(routes_of(r#"#[route(post = "/api/queue/pause", tags = "queue")]"#), vec!["/api/queue/pause"]);
+}
