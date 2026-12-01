@@ -2731,6 +2731,15 @@ pub struct VideoCanvasesListReq {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What video.plan takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct VideoPlanReq {
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
 /// What video.summary takes.
 #[derive(Deserialize, Serialize, Rpc)]
 #[allow(non_snake_case)]
@@ -3547,6 +3556,12 @@ fn video_canvases_list(h: &Arc<Home>, req: VideoCanvasesListReq) -> Answer {
     h.legacy("video.canvases.list", req)
 }
 
+/// What fits on the cards, for a platform to choose a clip's size and length by: `cap_gib` (the most a card holds), `gib_per_token` and `margin_gib` (the estimate beyond a measured size), `engines` (each denoiser's weights in GiB), `canvases`, and per GPU in `gpus` its `cells`: the sizes and lengths measured as `"<w>x<h>|<seconds>"` with `gib`, `s_per_step` and `tokens`, or `over: true` for a pair that does not fit. A GPU with no measured cell has an empty `cells` (run `nextcuda video plan measure`)
+#[rpc(name = "video.plan", tags = "video", example = r#"{}"#)]
+fn video_plan(h: &Arc<Home>, req: VideoPlanReq) -> Answer {
+    h.legacy("video.plan", req)
+}
+
 /// Measured GPU time per second of video, energy, queue ETA
 #[rpc(name = "video.summary", tags = "video", example = r#"{}"#)]
 fn video_summary(h: &Arc<Home>, req: VideoSummaryReq) -> Answer {
@@ -3588,7 +3603,7 @@ rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
     model3d_upload, model3d_cancel, model3d_describe_prompt_guide_md, video_generate, video_status, video_wait,
     video_cancel, video_queue_list, video_queue_move, video_queue_remove, video_queue_pause, video_queue_resume,
     video_queue_clear, video_jobs_list, video_jobs_get, video_timeline, video_projects_list, video_films_list,
-    video_templates_list, video_engines_list, video_canvases_list, video_summary, video_upload, video_control, video_describe_prompt_guide_md,
+    video_templates_list, video_engines_list, video_canvases_list, video_plan, video_summary, video_upload, video_control, video_describe_prompt_guide_md,
 ];
 
 #[cfg(test)]
