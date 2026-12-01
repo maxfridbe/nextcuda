@@ -71,6 +71,7 @@ controls:
     multiple: 16
     max_pixels: 262144
     default: 512x512
+    sizes: ['512x512']             # its decoder makes 512 x 512 from 128 codes, nothing else (the engine refuses others)
   seed: true
   n: 8
   loras: false

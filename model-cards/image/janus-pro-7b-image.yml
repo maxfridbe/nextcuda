@@ -32,7 +32,8 @@ guide: guides/janus-pro.md
 
 # The request rules (docs/models.md "Image controls", schema 1), as the engine (image/janus/src/lib.rs) refuses: the
 # steps are the picture's 576 tokens (fixed), cfg 0..20 (5), no negative prompt (its guidance is the prompt padded
-# out), 384 x 384 offered (the engine also takes squares of 256..512 on 16s - a grid it was not trained on), at most 4
+# out), 384 x 384 (its grid) or 512 x 512 offered (the user, 2026-11-30: 512 pickable - 32 x 32 tokens, ~14 s, looser
+# composition; the engine takes any square of 256..512 on 16s), at most 4
 # pictures a request (decoded together), no pictures in, no alpha, no LoRAs; `temperature` its own option.
 controls:
   version: 1
@@ -41,11 +42,11 @@ controls:
   negative: false
   size:
     min_side: 384
-    max_side: 384
+    max_side: 512
     multiple: 16
-    max_pixels: 147456
+    max_pixels: 262144
     default: 384x384
-    sizes: ['384x384']
+    sizes: ['384x384', '512x512']
   seed: true
   n: 4
   loras: false
@@ -53,4 +54,4 @@ controls:
   transparent: false
   options:
     - {name: temperature, type: number, min: 0.1, max: 2, default: 1, help: 'the picture tokens'' sampling temperature (the release: 1)'}
-  note: 'Janus-Pro makes 384 x 384; upscale for larger (image.upscale).'
+  note: 'Janus-Pro is made for 384 x 384; 512 x 512 draws too (slower, looser composition); upscale for larger (image.upscale).'
