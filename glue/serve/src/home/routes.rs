@@ -504,12 +504,6 @@ pub struct Spec {
     pub spec: Value,
 }
 
-/// A run by its id
-#[derive(Serialize, Deserialize, Rpc)]
-pub struct RunId {
-    pub id: i64,
-}
-
 /// What a page button does
 #[derive(Serialize, Deserialize, Rpc)]
 #[serde(rename_all = "snake_case")]
@@ -567,7 +561,7 @@ fn health(_h: &Arc<Home>, _cx: &mut Cx) -> Result<Health, Fail> {
 }
 
 /// The OpenAPI document of what the enabled kinds offer (no token needed; its examples say <token>)
-#[route(get = "/openapi.yml", alias = "/openapi.yaml", tags = "documents", produces = "application/yaml")]
+#[route(get = "/openapi.yml", tags = "documents", produces = "application/yaml")]
 fn openapi_yml(h: &Arc<Home>, cx: &mut Cx) -> Result<Sent, Fail> {
     let spec = h.openapi(&cx.req, false);
     cx.bytes(200, "application/yaml; charset=utf-8", yaml::to_yaml(&spec).as_bytes(), "Cache-Control: no-cache\r\n");
@@ -576,7 +570,7 @@ fn openapi_yml(h: &Arc<Home>, cx: &mut Cx) -> Result<Sent, Fail> {
 
 /// The https port's certificate (PEM; never its key): trust it once on a device instead of clicking through the
 /// browser's warning (NS_TLS_PORT, the same routes over https)
-#[route(get = "/cert.pem", alias = "/cert.crt", tags = "documents", produces = "application/x-pem-file")]
+#[route(get = "/cert.pem", tags = "documents", produces = "application/x-pem-file")]
 fn cert_pem(h: &Arc<Home>, cx: &mut Cx) -> Result<Sent, Fail> {
     let (cert, _) = h.tls_files();
     let pem = std::fs::read(&cert).map_err(|_| (404, "no https certificate: the https port is off (NS_TLS_PORT=0) or has not started".to_string()))?;
@@ -584,38 +578,26 @@ fn cert_pem(h: &Arc<Home>, cx: &mut Cx) -> Result<Sent, Fail> {
     Ok(Sent::new())
 }
 
-/// The same document as JSON
-#[route(get = "/openapi.json", tags = "documents")]
-fn openapi_json(h: &Arc<Home>, cx: &mut Cx) -> Result<Value, Fail> {
-    Ok(h.openapi(&cx.req, false))
-}
-
 /// The box at a glance: the cards, the models, the services, the drives, the downloads (the page polls it)
-#[route(get = "/api/state", tags = "page")]
+#[route(get = "/internal_api/state", tags = "page")]
 fn state(h: &Arc<Home>, _cx: &mut Cx) -> Result<Checked<State>, Fail> {
     Ok(Checked::new(h.state()))
 }
 
 /// The settings file and what each setting is
-#[route(get = "/api/config", tags = "page")]
+#[route(get = "/internal_api/config", tags = "page")]
 fn config(h: &Arc<Home>, _cx: &mut Cx) -> Result<Checked<Config>, Fail> {
     Ok(Checked::new(h.config()))
 }
 
 /// The API tab: the token and the document with it in the examples
-#[route(get = "/api/spec", tags = "page")]
+#[route(get = "/internal_api/spec", tags = "page")]
 fn spec(h: &Arc<Home>, cx: &mut Cx) -> Result<Spec, Fail> {
     Ok(Spec { token: h.token.clone(), spec: h.openapi(&cx.req, true) })
 }
 
-/// A run's output (its last 64 KiB)
-#[route(get = "/api/runs/{id}", tags = "page")]
-fn run(h: &Arc<Home>, _cx: &mut Cx, req: RunId) -> Result<Checked<RunView>, Fail> {
-    h.run_json(req.id.max(0) as u64, 64 * 1024).map(Checked::new).ok_or_else(|| (404, format!("no run {}", req.id)))
-}
-
 /// A page button: enable, disable, gpus, load, unload, config, restart, maintenance, measure, move, move_cancel, pull, pull_cancel, auto_pull; a load, a measurement and a move run on (the state shows them), the others answer when done
-#[route(post = "/api/action", tags = "page")]
+#[route(post = "/internal_api/action", tags = "page")]
 fn action(h: &Arc<Home>, _cx: &mut Cx, req: Action) -> Result<Map<String, Value>, Fail> {
     let b = serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?;
     match h.action(&b)? {
@@ -624,7 +606,7 @@ fn action(h: &Arc<Home>, _cx: &mut Cx, req: Action) -> Result<Map<String, Value>
     }
 }
 
-routes![sync Arc<Home>, Cx, Fail; health, openapi_yml, cert_pem, openapi_json, state, config, spec, run, action];
+routes![sync Arc<Home>, Cx, Fail; health, openapi_yml, cert_pem, state, config, spec, action];
 
 /// The table, made once
 pub fn table() -> &'static [rpcgen::SyncRoute<Arc<Home>, Cx, Fail>] {

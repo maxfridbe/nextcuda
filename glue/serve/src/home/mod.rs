@@ -612,7 +612,7 @@ impl Home {
                        "port": p.switch, "up": m.is_some(), "detail": n.map(|n| format!("{n} chat models listed")), "api": "/v1"})
             }),
             Box::new(move || {
-                let up = call_for(&Target::Tcp(format!("127.0.0.1:{}", p.video)), "POST", "/rpc/status", Some(&json!({})), 3).is_ok();
+                let up = call_for(&Target::Tcp(format!("127.0.0.1:{}", p.video)), "POST", "/internal_api/studio/status", Some(&json!({})), 3).is_ok();
                 json!({"id": "studio", "title": "Video studio", "what": "nextcuda video studio (MiniMax H3): clips, queue, projects", "port": p.video,
                        "up": up, "link": "/", "href": studio})
             }),

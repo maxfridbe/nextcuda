@@ -503,7 +503,7 @@ pub struct Reading {
 }
 
 /// The card: its name, memory, power and temperatures
-#[route(get = "/api/gpu", tags = "page")]
+#[route(get = "/internal_api/gpu", tags = "page")]
 fn gpu(s: &ImageServer, _cx: &mut Cx) -> Result<Gpu, Fail> {
     Ok(s.gpu_json())
 }
@@ -519,19 +519,19 @@ fn health(s: &ImageServer, cx: &mut Cx) -> Result<Sent<Health>, Fail> {
 }
 
 /// The model served, as OpenAI lists models
-#[route(get = "/v1/models", alias = "/models", tags = "openai")]
+#[route(get = "/internal_api/v1/models", tags = "openai")]
 fn models(s: &ImageServer, _cx: &mut Cx) -> Result<ModelList, Fail> {
     Ok(ModelList::of(&s.model))
 }
 
 /// The model and what it takes: its defaults, samplers, LoRAs, options; an OCR model's instructions, an upscaler's variants
-#[route(get = "/api/info", tags = "page")]
+#[route(get = "/internal_api/info", tags = "page")]
 fn info(s: &ImageServer, _cx: &mut Cx) -> Result<Checked<Info>, Fail> {
     Ok(Checked::new(crate::page::with_license(s.info(), &s.license)))
 }
 
 /// What the server is doing now (the page polls it)
-#[route(get = "/api/progress", tags = "page")]
+#[route(get = "/internal_api/progress", tags = "page")]
 fn progress(s: &ImageServer, _cx: &mut Cx) -> Result<Checked<Progress>, Fail> {
     let mut p = s.progress.lock().unwrap().clone();
     p["waiting"] = json!(s.waiting.load(Ordering::Relaxed));
@@ -540,7 +540,7 @@ fn progress(s: &ImageServer, _cx: &mut Cx) -> Result<Checked<Progress>, Fail> {
 }
 
 /// What the server made, newest first
-#[route(get = "/api/history", tags = "page")]
+#[route(get = "/internal_api/history", tags = "page")]
 fn history(s: &ImageServer, _cx: &mut Cx) -> Result<Checked<History>, Fail> {
     // files deleted since (system.files.delete) drop out
     let mut h = s.history.lock().unwrap();
@@ -551,7 +551,7 @@ fn history(s: &ImageServer, _cx: &mut Cx) -> Result<Checked<History>, Fail> {
 }
 
 /// Stops a request: the one named (running or waiting), else the one running
-#[route(post = "/api/cancel", tags = "page")]
+#[route(post = "/internal_api/cancel", tags = "page")]
 fn cancel(s: &ImageServer, _cx: &mut Cx, req: CancelReq) -> Result<Cancelled, Fail> {
     let busy = s.progress.lock().unwrap()["busy"] == true;
     let running = s.cancel.request(req.id.as_deref(), busy);
@@ -559,14 +559,14 @@ fn cancel(s: &ImageServer, _cx: &mut Cx, req: CancelReq) -> Result<Cancelled, Fa
 }
 
 /// A picture (or an upscaled clip) an answer links
-#[route(get = "/v1/images/files/{name}", tags = "files", produces = "image/png, video/mp4")]
+#[route(get = "/internal_api/files/{name}", tags = "files", produces = "image/png, video/mp4")]
 fn file(s: &ImageServer, cx: &mut Cx, req: FileName) -> Result<Sent, Fail> {
     s.file(cx, &req.name);
     Ok(Sent::new())
 }
 
 /// Pictures from a prompt (OpenAI's images API, and ours: steps, seed, sampler, schedule, cfg, negative_prompt, loras); an init picture (image) makes it an img2img
-#[route(post = "/v1/images/generations", alias = "/images/generations", tags = "openai")]
+#[route(post = "/internal_api/v1/images/generations", tags = "openai")]
 fn generations(s: &ImageServer, cx: &mut Cx, req: ImageGenerateBody) -> Result<Checked<Pictures>, Fail> {
     let mut body = serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?;
     // an init picture: a plain img2img (the denoise starts from it; it is no edit's reference)
@@ -579,38 +579,38 @@ fn generations(s: &ImageServer, cx: &mut Cx, req: ImageGenerateBody) -> Result<C
 }
 
 /// An edit: pictures (up to 8) and the instructions, as OpenAI's multipart form (image, image[] files) or JSON with images (base64 / data URLs)
-#[route(post = "/v1/images/edits", alias = "/images/edits", tags = "openai", body = "json, multipart", form = "ImageEditBody")]
+#[route(post = "/internal_api/v1/images/edits", tags = "openai", body = "json, multipart", form = "ImageEditBody")]
 fn edits(s: &ImageServer, cx: &mut Cx) -> Result<Checked<Pictures>, Fail> {
     let (body, pics) = edit_body(&cx.req).map_err(|m| (400, m))?;
     s.generate(&body, &cx.base(), pics).map(Checked::new)
 }
 
 /// A picture written as SVG by a vectorizer (StarVector)
-#[route(post = "/v1/images/vectorize", tags = "openai")]
+#[route(post = "/internal_api/images/vectorize", tags = "openai")]
 fn vectorize(s: &ImageServer, _cx: &mut Cx, req: ImageVectorizeBody) -> Result<Checked<Vectorized>, Fail> {
     s.vectorize(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?).map(Checked::new)
 }
 
 /// A picture fitted with SVG paths (svgrender: LIVE's optimisation on the vector rasterizer)
-#[route(post = "/v1/images/svg-fit", tags = "openai")]
+#[route(post = "/internal_api/images/svg-fit", tags = "openai")]
 fn svg_fit(s: &ImageServer, _cx: &mut Cx, req: ImageSvgFitBody) -> Result<Checked<SvgFit>, Fail> {
     s.svg_fit(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?).map(Checked::new)
 }
 
 /// A picture upscaled (Real-ESRGAN, waifu2x): a link, or the PNG as base64
-#[route(post = "/v1/images/upscale", tags = "openai")]
+#[route(post = "/internal_api/images/upscale", tags = "openai")]
 fn upscale(s: &ImageServer, cx: &mut Cx, req: ImageUpscaleBody) -> Result<Checked<Upscaled>, Fail> {
     s.upscale(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?, &cx.base()).map(Checked::new)
 }
 
 /// A picture's background removed (BiRefNet, IS-Net): the RGBA PNG and with mask the mask, linked or as base64
-#[route(post = "/v1/images/remove-background", tags = "openai")]
+#[route(post = "/internal_api/images/remove-background", tags = "openai")]
 fn remove_background(s: &ImageServer, cx: &mut Cx, req: ImageRemoveBackgroundBody) -> Result<Checked<CutOut>, Fail> {
     s.remove_background(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?, &cx.base()).map(Checked::new)
 }
 
 /// A clip upscaled frame by frame (ffmpeg decodes and encodes, the audio copied): the MP4 linked, or as base64
-#[route(post = "/v1/videos/upscale", tags = "openai")]
+#[route(post = "/internal_api/videos/upscale", tags = "openai")]
 fn upscale_video(s: &ImageServer, cx: &mut Cx, req: VideoUpscaleBody) -> Result<Checked<Upscaled>, Fail> {
     s.upscale_video(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?, &cx.base()).map(Checked::new)
 }
@@ -665,7 +665,7 @@ pub struct DepthVideo {
 
 /// A clip made a depth control video beside it (a depth model: Depth Anything V2) - every frame's depth, the clip
 /// scaled by one range, near bright
-#[route(post = "/v1/videos/depth", tags = "openai")]
+#[route(post = "/internal_api/videos/depth", tags = "openai")]
 fn depth_video(s: &ImageServer, _cx: &mut Cx, req: VideoDepthBody) -> Result<Checked<DepthVideo>, Fail> {
     s.depth_video(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?).map(Checked::new)
 }
@@ -735,13 +735,13 @@ pub struct NativeDescribed {
 }
 
 /// A picture described by the model's own text encoder (its vision tower and language model): image.describe's describer "native"
-#[route(post = "/v1/images/describe", tags = "openai")]
+#[route(post = "/internal_api/images/describe", tags = "openai")]
 fn describe(s: &ImageServer, _cx: &mut Cx, req: ImageDescribeNativeBody) -> Result<Checked<NativeDescribed>, Fail> {
     s.describe(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?).map(Checked::new)
 }
 
 /// Pages read (an OCR model): pictures or PDFs, the text as the model writes it
-#[route(post = "/v1/ocr", tags = "openai")]
+#[route(post = "/internal_api/ocr", tags = "openai")]
 fn ocr(s: &ImageServer, _cx: &mut Cx, req: ImageOcrReq) -> Result<Checked<Reading>, Fail> {
     s.ocr(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?).map(Checked::new)
 }

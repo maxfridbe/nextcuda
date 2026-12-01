@@ -122,8 +122,8 @@ impl Home {
             return Value::Null;
         }
         let t = self.target("video");
-        let was_all = call_for(&t, "POST", "/rpc/projects.list", Some(&json!({})), 30).ok().is_some_and(|v| v["result"]["paused_all"] == true);
-        match call_for(&t, "POST", "/rpc/queue.pause", Some(&json!({})), 30) {
+        let was_all = call_for(&t, "POST", "/internal_api/studio/projects.list", Some(&json!({})), 30).ok().is_some_and(|v| v["result"]["paused_all"] == true);
+        match call_for(&t, "POST", "/internal_api/studio/queue.pause", Some(&json!({})), 30) {
             Ok(v) if v["ok"] != false => {
                 let r = &v["result"];
                 json!({"projects": r["paused_projects"], "batches": r["paused_batches"], "was_all": was_all})
@@ -145,12 +145,12 @@ impl Home {
             return;
         }
         let t = self.target("video");
-        let _ = call_for(&t, "POST", "/rpc/queue.resume", Some(&json!({})), 30);
+        let _ = call_for(&t, "POST", "/internal_api/studio/queue.resume", Some(&json!({})), 30);
         for p in r["projects"].as_array().into_iter().flatten() {
-            let _ = call_for(&t, "POST", "/rpc/queue.pause", Some(&json!({"project": p})), 30);
+            let _ = call_for(&t, "POST", "/internal_api/studio/queue.pause", Some(&json!({"project": p})), 30);
         }
         for b in r["batches"].as_array().into_iter().flatten() {
-            let _ = call_for(&t, "POST", "/rpc/queue.pause", Some(&json!({"batch": b})), 30);
+            let _ = call_for(&t, "POST", "/internal_api/studio/queue.pause", Some(&json!({"batch": b})), 30);
         }
     }
 

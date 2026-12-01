@@ -240,7 +240,7 @@ pub struct ShuttingDown {
 }
 
 /// The daemon: its denoisers, GPUs, engines and queue
-#[route(get = "/engine/status", tags = "engine")]
+#[route(get = "/internal_api/engine/status", tags = "engine")]
 fn status(d: &Daemon, _cx: &mut Cx) -> Result<Checked<Status>, Fail> {
     let mut s = d.s.lock().unwrap();
     let idle_limit = d.opts.idle;
@@ -274,7 +274,7 @@ fn status(d: &Daemon, _cx: &mut Cx) -> Result<Checked<Status>, Fail> {
 }
 
 /// The GPUs found at start, each marked served or not
-#[route(get = "/engine/gpus", tags = "engine")]
+#[route(get = "/internal_api/engine/gpus", tags = "engine")]
 fn gpus(d: &Daemon, _cx: &mut Cx) -> Result<Checked<Vec<FoundGpu>>, Fail> {
     let s = d.s.lock().unwrap();
     let served: Vec<usize> = s.slots.iter().map(|sl| sl.gpu).collect();
@@ -291,14 +291,14 @@ fn gpus(d: &Daemon, _cx: &mut Cx) -> Result<Checked<Vec<FoundGpu>>, Fail> {
 }
 
 /// Every job, newest first
-#[route(get = "/engine/jobs", tags = "engine")]
+#[route(get = "/internal_api/engine/jobs", tags = "engine")]
 fn jobs(d: &Daemon, _cx: &mut Cx) -> Result<Checked<Vec<JobSummary>>, Fail> {
     let s = d.s.lock().unwrap();
     Ok(Checked::new(json!(s.jobs.values().rev().map(JobRec::summary).collect::<Vec<_>>())))
 }
 
 /// A job in full
-#[route(get = "/engine/jobs/{id}", tags = "engine")]
+#[route(get = "/internal_api/engine/jobs/{id}", tags = "engine")]
 fn job(d: &Daemon, _cx: &mut Cx, req: JobRef) -> Result<Checked<Job>, Fail> {
     let s = d.s.lock().unwrap();
     match req.id.parse::<u64>().ok().and_then(|i| s.jobs.get(&i)) {
@@ -308,7 +308,7 @@ fn job(d: &Daemon, _cx: &mut Cx, req: JobRef) -> Result<Checked<Job>, Fail> {
 }
 
 /// Queues a job: a kind (bench-blocks, check-block, denoise, decode, encode, generate) and its keys, on an engine and a GPU the daemon has
-#[route(post = "/engine/jobs", tags = "engine")]
+#[route(post = "/internal_api/engine/jobs", tags = "engine")]
 fn submit(d: &Daemon, _cx: &mut Cx, req: JobSpec) -> Result<Queued, Fail> {
     let body = serde_json::to_value(&req).map_err(|e| fail(500, e.to_string()))?;
     let mut s = d.s.lock().unwrap();
@@ -340,7 +340,7 @@ fn submit(d: &Daemon, _cx: &mut Cx, req: JobSpec) -> Result<Queued, Fail> {
 }
 
 /// Stops a job: a queued one is dropped, a running one stops at its next block boundary
-#[route(post = "/engine/jobs/{id}/cancel", tags = "engine", body = "none")]
+#[route(post = "/internal_api/engine/jobs/{id}/cancel", tags = "engine", body = "none")]
 fn cancel(d: &Daemon, _cx: &mut Cx, req: JobRef) -> Result<Cancelling, Fail> {
     let Some(i) = req.id.parse::<u64>().ok() else { return Err(fail(404, format!("no job {}", req.id))) };
     let mut s = d.s.lock().unwrap();
@@ -362,7 +362,7 @@ fn cancel(d: &Daemon, _cx: &mut Cx, req: JobRef) -> Result<Cancelling, Fail> {
 }
 
 /// Forgets a job that is not running
-#[route(post = "/engine/jobs/{id}/remove", tags = "engine", body = "none")]
+#[route(post = "/internal_api/engine/jobs/{id}/remove", tags = "engine", body = "none")]
 fn remove(d: &Daemon, _cx: &mut Cx, req: JobRef) -> Result<Removed, Fail> {
     let Some(i) = req.id.parse::<u64>().ok() else { return Err(fail(404, format!("no job {}", req.id))) };
     let mut s = d.s.lock().unwrap();
@@ -392,7 +392,7 @@ pub struct Kept {
 }
 
 /// Keeps the loaded workers from unloading for idleness for a while (the front door asks this of a pinned or held model, and stops asking when the pin or hold ends)
-#[route(post = "/engine/keep", tags = "engine")]
+#[route(post = "/internal_api/engine/keep", tags = "engine")]
 fn keep(d: &Daemon, _cx: &mut Cx, req: KeepReq) -> Result<Kept, Fail> {
     let mut k = d.keep_until.lock().unwrap();
     *k = k.max(now() + req.seconds.clamp(0.0, 86400.0));
@@ -400,7 +400,7 @@ fn keep(d: &Daemon, _cx: &mut Cx, req: KeepReq) -> Result<Kept, Fail> {
 }
 
 /// Unloads a GPU's engine (every GPU's without one named): now, or after its running job
-#[route(post = "/engine/unload", tags = "engine")]
+#[route(post = "/internal_api/engine/unload", tags = "engine")]
 fn unload(d: &Daemon, _cx: &mut Cx, req: UnloadReq) -> Result<Unloads, Fail> {
     let want = req.gpu.as_ref().and_then(|g| g.as_u64()).map(|g| g as usize);
     let mut s = d.s.lock().unwrap();
@@ -418,7 +418,7 @@ fn unload(d: &Daemon, _cx: &mut Cx, req: UnloadReq) -> Result<Unloads, Fail> {
 }
 
 /// Stops the daemon: the queue cancelled, running jobs stop at their next block boundary, then the engines unload
-#[route(post = "/engine/shutdown", tags = "engine")]
+#[route(post = "/internal_api/engine/shutdown", tags = "engine")]
 fn shutdown(d: &Daemon, _cx: &mut Cx) -> Result<ShuttingDown, Fail> {
     let mut s = d.s.lock().unwrap();
     s.shutdown = true;

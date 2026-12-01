@@ -160,7 +160,7 @@ impl Switch {
 
     /// Whether the model server is answering right now (any client)
     fn busy(&self) -> bool {
-        http::call_for(&self.upstream, "GET", "/status", None, 4).ok().and_then(|v| v["busy"].as_bool()).unwrap_or(false)
+        http::call_for(&self.upstream, "GET", "/internal_api/status", None, 4).ok().and_then(|v| v["busy"].as_bool()).unwrap_or(false)
     }
 
     /// `want` loaded, swapping if another model holds the server: an error to answer with, or none
@@ -214,9 +214,14 @@ impl Switch {
             Ok(r) => r,
             Err(e) => return http::respond(&mut s, 400, &json!({"error": {"message": e}})),
         };
-        if let Some(img) = self.images.as_ref().filter(|_| req.path.starts_with("/v1/images/") || req.path.starts_with("/images/")) {
-            eprintln!("images: {} {} ({} bytes)", req.method, req.path.split('?').next().unwrap_or(""), req.body.len());
-            if let Err(e) = http::forward(&mut s, img, &req) {
+        // the API standard (docs/api-standard.md): this answers OpenAI's GET /v1/models, POST /v1/chat/completions and POST
+        // /v1/images/generations|edits (passed to the image server's /internal_api/v1/images/...), GET /internal_api/keep
+        // and nothing else: any other path is a 404, not passed on to a server that did not mean to answer it
+        let route = req.path.split('?').next().unwrap_or("").to_string();
+        if let Some(img) = self.images.as_ref().filter(|_| req.method == "POST" && matches!(route.as_str(), "/v1/images/generations" | "/v1/images/edits")) {
+            eprintln!("images: {} {} ({} bytes)", req.method, route, req.body.len());
+            let target = format!("/internal_api{}{}", route, req.path.find('?').map_or("", |i| &req.path[i..]));
+            if let Err(e) = http::forward_to(&mut s, img, &req, &target) {
                 eprintln!("  passing it on: {e}");
                 if e.contains("does not answer") {
                     http::respond(&mut s, 502, &json!({"error": {"message": "the image server is not running (nextcuda image start)"}}));
@@ -224,30 +229,27 @@ impl Switch {
             }
             return;
         }
-        if req.method == "GET" && req.path.trim_end_matches('/').ends_with("/models") {
+        if req.method == "GET" && route == "/v1/models" {
             let models = (self.models)();
             let cur = self.loaded();
             let on = cur.as_deref().and_then(|c| self.served(c, &models));
             let mut data: Vec<Value> = models.iter().map(|m| json!({"id": m.id, "object": "model", "owned_by": "nextcuda", "name": m.title,
                                                                      "loaded": on.as_deref() == Some(m.id.as_str())})).collect();
             // the image server's model, while it answers
-            if let Some(v) = self.images.as_ref().and_then(|t| http::call_for(t, "GET", "/v1/models", None, 2).ok()) {
+            if let Some(v) = self.images.as_ref().and_then(|t| http::call_for(t, "GET", "/internal_api/v1/models", None, 2).ok()) {
                 data.extend(v["data"].as_array().into_iter().flatten().map(|m| json!({"id": m["id"], "object": "model", "owned_by": "nextcuda",
                                                                                       "name": m["id"], "loaded": true, "kind": "image"})));
             }
             return http::respond(&mut s, 200, &json!({"object": "list", "data": data}));
         }
-        if req.method == "GET" && req.path == "/keep" {
+        if req.method == "GET" && route == "/internal_api/keep" {
             let kept: serde_json::Map<String, Value> = self.keep.lock().unwrap().iter()
                 .filter_map(|(m, until)| until.checked_duration_since(Instant::now()).map(|d| (m.clone(), json!(d.as_secs_f64().round()))))
                 .collect();
             return http::respond(&mut s, 200, &json!({"kept": kept}));
         }
-        if req.method != "POST" {
-            if let Err(e) = http::forward(&mut s, &self.upstream, &req) {
-                http::respond(&mut s, 502, &json!({"error": {"message": format!("the model server is not answering: {e}")}}));
-            }
-            return;
+        if req.method != "POST" || route != "/v1/chat/completions" {
+            return http::respond(&mut s, 404, &json!({"error": {"message": format!("no route {} {route}", req.method), "type": "not_found"}}));
         }
         if let Some(n) = self.maintenance.as_deref().and_then(crate::maintenance::read) {
             let m = crate::maintenance::message(&n);

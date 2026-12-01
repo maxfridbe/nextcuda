@@ -450,7 +450,7 @@ impl Home {
     /// The servers' requests running now: request id -> (port, progress)
     fn running_ids(&self, kind: &str) -> Vec<(String, Value)> {
         self.slots(kind).into_iter().filter_map(|p| {
-            let v = call_for(&Target::Tcp(format!("127.0.0.1:{p}")), "GET", "/api/progress", None, 2).ok()?;
+            let v = call_for(&Target::Tcp(format!("127.0.0.1:{p}")), "GET", "/internal_api/progress", None, 2).ok()?;
             Some((v["request_id"].as_str()?.to_string(), v))
         }).collect()
     }
@@ -713,7 +713,7 @@ impl Home {
         if label.is_empty() && reentrant(b).is_none() {
             let mut stopped = 0;
             for p in self.slots(kind) {
-                if call_for(&Target::Tcp(format!("127.0.0.1:{p}")), "POST", "/api/cancel", Some(&json!({})), 10).is_ok_and(|v| v["cancelled"] == true) {
+                if call_for(&Target::Tcp(format!("127.0.0.1:{p}")), "POST", "/internal_api/cancel", Some(&json!({})), 10).is_ok_and(|v| v["cancelled"] == true) {
                     stopped += 1;
                 }
             }
@@ -750,7 +750,7 @@ impl Home {
             }
             // every server of the kind hears it: the one running it stops, the others drop it should it come
             for p in self.slots(kind) {
-                if call_for(&Target::Tcp(format!("127.0.0.1:{p}")), "POST", "/api/cancel", Some(&json!({"id": id})), 10).is_ok_and(|v| v["cancelled"] == true) {
+                if call_for(&Target::Tcp(format!("127.0.0.1:{p}")), "POST", "/internal_api/cancel", Some(&json!({"id": id})), 10).is_ok_and(|v| v["cancelled"] == true) {
                     stopped += 1;
                 }
             }
@@ -766,7 +766,7 @@ impl Home {
         let mut out = std::collections::HashMap::new();
         for kind in KINDS {
             for p in self.slots(kind) {
-                let Ok(v) = call_for(&Target::Tcp(format!("127.0.0.1:{p}")), "GET", "/api/progress", None, 2) else { continue };
+                let Ok(v) = call_for(&Target::Tcp(format!("127.0.0.1:{p}")), "GET", "/internal_api/progress", None, 2) else { continue };
                 if let Some(j) = v["request_id"].as_str().and_then(|id| self.jobs.get(id)) {
                     out.insert(p.to_string(), (j["title"].clone(), j["label"].clone()));
                 }
@@ -777,7 +777,7 @@ impl Home {
 
     /// The clip the video studio is making: (gpu, title, label), when one runs
     pub(crate) fn running_video(&self) -> Option<(Value, Value, Value)> {
-        let st = call_for(&self.target("video"), "POST", "/rpc/status", Some(&json!({})), 4).ok()?["result"].clone();
+        let st = call_for(&self.target("video"), "POST", "/internal_api/studio/status", Some(&json!({})), 4).ok()?["result"].clone();
         (st["idle"] != true && !st["job"].is_null()).then(|| (st["gpu"].clone(), st["job"]["title"].clone(), st["job"]["label"].clone()))
     }
 

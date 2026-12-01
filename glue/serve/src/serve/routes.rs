@@ -304,20 +304,20 @@ fn health(_s: &Server, _cx: &mut Cx) -> Result<Health, Fail> {
 }
 
 /// Whether it is busy, and its prompt cache's figures
-#[route(get = "/status", tags = "server")]
+#[route(get = "/internal_api/status", tags = "server")]
 fn status(s: &Server, _cx: &mut Cx) -> Result<Checked<Status>, Fail> {
     let st = s.status_json();
     checked(json!({"busy": st["busy"], "prompt_cache": st["prompt_cache"]}))
 }
 
 /// The server in full: the model, its cards, the requests running, the cache (its socket only)
-#[route(get = "/server/status", tags = "control")]
+#[route(get = "/internal_api/server/status", tags = "control")]
 fn server_status(s: &Server, _cx: &mut Cx) -> Result<Checked<ServerStatus>, Fail> {
     checked(s.status_json())
 }
 
 /// The requests running and the last ones done (its socket only)
-#[route(get = "/server/requests", tags = "control")]
+#[route(get = "/internal_api/server/requests", tags = "control")]
 fn requests(s: &Server, _cx: &mut Cx) -> Result<Checked<Requests>, Fail> {
     let done: Vec<Value> = s.done.lock().unwrap().iter().rev().cloned().collect();
     let running: Vec<Value> = s.running.lock().unwrap().values().cloned().collect();
@@ -325,7 +325,7 @@ fn requests(s: &Server, _cx: &mut Cx) -> Result<Checked<Requests>, Fail> {
 }
 
 /// A request, running or among the last done (its socket only)
-#[route(get = "/server/requests/{id}", tags = "control")]
+#[route(get = "/internal_api/server/requests/{id}", tags = "control")]
 fn request(s: &Server, _cx: &mut Cx, req: RequestId) -> Result<Checked<RequestRow>, Fail> {
     let id: Option<u64> = req.id.trim_start_matches('#').parse().ok();
     let running = id.and_then(|i| s.running.lock().unwrap().get(&i).cloned());
@@ -336,7 +336,7 @@ fn request(s: &Server, _cx: &mut Cx, req: RequestId) -> Result<Checked<RequestRo
 }
 
 /// The prompt cache's entries (its socket only); 409 while a prompt is being read with it
-#[route(get = "/server/cache", tags = "control")]
+#[route(get = "/internal_api/server/cache", tags = "control")]
 fn cache(s: &Server, _cx: &mut Cx) -> Result<CacheList, Fail> {
     let c = s.cache.try_lock().map_err(|_| (409, "a prompt is being read; ask again when it is done".to_string()))?;
     let entries = c.list().iter().map(|(t, b, _, disk)| CacheEntry { tokens: *t as i64, bytes: *b as i64, disk: *disk }).collect();
@@ -345,34 +345,34 @@ fn cache(s: &Server, _cx: &mut Cx) -> Result<CacheList, Fail> {
 }
 
 /// Empties the prompt cache (its socket only); 409 while a prompt is being read with it
-#[route(post = "/server/cache/clear", tags = "control")]
+#[route(post = "/internal_api/server/cache/clear", tags = "control")]
 fn cache_clear(s: &Server, _cx: &mut Cx) -> Result<Cleared, Fail> {
     let mut c = s.cache.try_lock().map_err(|_| (409, "a prompt is being read; ask again when it is done".to_string()))?;
     Ok(Cleared { dropped: c.clear() as i64 })
 }
 
 /// Ends the server once the requests running end (its socket only)
-#[route(post = "/server/shutdown", tags = "control")]
+#[route(post = "/internal_api/server/shutdown", tags = "control")]
 fn shutdown(s: &Server, _cx: &mut Cx) -> Result<Stopping, Fail> {
     STOP.store(true, Ordering::SeqCst);
     Ok(Stopping { stopping: true, running: s.inflight.load(Ordering::SeqCst) > 0 })
 }
 
 /// The model served, as OpenAI lists models
-#[route(get = "/v1/models", alias = "/models", tags = "openai")]
+#[route(get = "/v1/models", tags = "openai")]
 fn models(s: &Server, _cx: &mut Cx) -> Result<LlmModels, Fail> {
     Ok(LlmModels { object: "list".into(), data: vec![LlmModel { id: s.name.clone(), object: "model".into(), owned_by: "nextcuda".into(),
         created: now() as i64, status: ModelState { value: "loaded".into() }, context: s.max_ctx as i64 }] })
 }
 
 /// A chat (OpenAI's chat completions: stream for server-sent events; tools); the answer is OpenAI's chat.completion, or its chunks
-#[route(post = "/v1/chat/completions", alias = "/chat/completions", tags = "openai", produces = "application/json, text/event-stream")]
+#[route(post = "/v1/chat/completions", tags = "openai", produces = "application/json, text/event-stream")]
 fn chat(s: &Server, cx: &mut Cx, req: ChatBody) -> Result<Sent<Value>, Fail> {
     s.chat_route(cx, req, Api::OpenAi)
 }
 
 /// A chat for the page: the answer streamed as lines of JSON (effort, thinking as /api/chat names them)
-#[route(post = "/api/chat", tags = "page", produces = "application/x-ndjson")]
+#[route(post = "/internal_api/chat", tags = "page", produces = "application/x-ndjson")]
 fn chat_lines(s: &Server, cx: &mut Cx, req: ChatBody) -> Result<Sent<Value>, Fail> {
     s.chat_route(cx, req, Api::Lines)
 }

@@ -74,7 +74,7 @@ impl Home {
         let r = self.relay_with_room(&id, &|| {
             let t = self.ensure_for(&id, job)?;
             self.sent(job);
-            relay(&t, "POST", "/v1/videos/depth", Some(&body), 86400)
+            relay(&t, "POST", "/internal_api/videos/depth", Some(&body), 86400)
         })?;
         let made = r["frames"].as_u64().unwrap_or(0) as u32;
         let mut a = control::answer(&name, &st, made, seconds, t0.elapsed().as_secs_f64());

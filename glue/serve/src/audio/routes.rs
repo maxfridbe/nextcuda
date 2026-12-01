@@ -419,7 +419,7 @@ pub struct AudioSpeechBody {
 }
 
 /// The card: its name, memory, power and temperatures
-#[route(get = "/api/gpu", tags = "page")]
+#[route(get = "/internal_api/gpu", tags = "page")]
 fn gpu(s: &AudioServer, _cx: &mut Cx) -> Result<Gpu, Fail> {
     Ok(s.gpu_json())
 }
@@ -431,19 +431,19 @@ fn health(_s: &AudioServer, _cx: &mut Cx) -> Result<Health, Fail> {
 }
 
 /// The model served, as OpenAI lists models
-#[route(get = "/v1/models", alias = "/models", tags = "openai")]
+#[route(get = "/internal_api/v1/models", tags = "openai")]
 fn models(s: &AudioServer, _cx: &mut Cx) -> Result<ModelList, Fail> {
     Ok(ModelList::of(&s.model))
 }
 
 /// The model and what it takes: its defaults, options, a speech engine's voices, a recogniser's languages
-#[route(get = "/api/info", tags = "page")]
+#[route(get = "/internal_api/info", tags = "page")]
 fn info(s: &AudioServer, _cx: &mut Cx) -> Result<Checked<Info>, Fail> {
     Ok(Checked::new(crate::page::with_license(s.info(), &s.license)))
 }
 
 /// What the server is doing now (the page polls it)
-#[route(get = "/api/progress", tags = "page")]
+#[route(get = "/internal_api/progress", tags = "page")]
 fn progress(s: &AudioServer, _cx: &mut Cx) -> Result<Checked<Progress>, Fail> {
     let mut p = s.progress.lock().unwrap().clone();
     p["waiting"] = json!(s.waiting.load(Ordering::Relaxed));
@@ -459,7 +459,7 @@ fn progress(s: &AudioServer, _cx: &mut Cx) -> Result<Checked<Progress>, Fail> {
 }
 
 /// The songs and speech made here, newest first (their settings from the WAVs)
-#[route(get = "/api/history", tags = "page")]
+#[route(get = "/internal_api/history", tags = "page")]
 fn history(s: &AudioServer, _cx: &mut Cx) -> Result<Checked<History>, Fail> {
     // files deleted since (system.files.delete) drop out
     let mut h = s.history.lock().unwrap();
@@ -470,7 +470,7 @@ fn history(s: &AudioServer, _cx: &mut Cx) -> Result<Checked<History>, Fail> {
 }
 
 /// Stops a request: the one named (running or waiting), else the one running (between frames or steps)
-#[route(post = "/api/cancel", tags = "page")]
+#[route(post = "/internal_api/cancel", tags = "page")]
 fn cancel(s: &AudioServer, _cx: &mut Cx, req: CancelReq) -> Result<Cancelled, Fail> {
     let busy = s.progress.lock().unwrap()["busy"] == true;
     let running = s.cancel.request(req.id.as_deref(), busy);
@@ -478,20 +478,20 @@ fn cancel(s: &AudioServer, _cx: &mut Cx, req: CancelReq) -> Result<Cancelled, Fa
 }
 
 /// A song or speech an answer links, whole or the byte range asked for (the player seeks)
-#[route(get = "/v1/audio/files/{name}", tags = "files", produces = "audio/wav", ranges = true)]
+#[route(get = "/internal_api/files/{name}", tags = "files", produces = "audio/wav", ranges = true)]
 fn file(s: &AudioServer, cx: &mut Cx, req: FileName) -> Result<Sent, Fail> {
     s.file(cx, &req.name);
     Ok(Sent::new())
 }
 
 /// The saved voices (none without an output directory)
-#[route(get = "/api/voices", tags = "voices")]
+#[route(get = "/internal_api/voices", tags = "voices")]
 fn voices(s: &AudioServer, _cx: &mut Cx) -> Result<Checked<Voices>, Fail> {
     Ok(Checked::new(json!({"data": s.voices().map(|l| l.list()).unwrap_or_default()})))
 }
 
 /// A saved voice's sample
-#[route(get = "/v1/audio/voices/{name}", tags = "voices", produces = "audio/wav")]
+#[route(get = "/internal_api/voices/{name}", tags = "voices", produces = "audio/wav")]
 fn voice_sample(s: &AudioServer, cx: &mut Cx, req: VoiceName) -> Result<Sent, Fail> {
     let name = req.name.trim_end_matches(".wav");
     match s.voices().and_then(|l| l.sample_path(name)).and_then(|p| std::fs::read(p).ok()) {
@@ -502,21 +502,21 @@ fn voice_sample(s: &AudioServer, cx: &mut Cx, req: VoiceName) -> Result<Sent, Fa
 }
 
 /// Saves a voice: a recording sent, or a file made here (its text, description and language with it)
-#[route(post = "/api/voices/add", tags = "voices")]
+#[route(post = "/internal_api/voices/add", tags = "voices")]
 fn voice_add(s: &AudioServer, _cx: &mut Cx, req: VoiceAdd) -> Result<Checked<SavedVoice>, Fail> {
     let b = serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?;
     s.voice_op("/api/voices/add", &b).map(Checked::new).map_err(|m| (400, m))
 }
 
 /// Removes a saved voice
-#[route(post = "/api/voices/remove", tags = "voices")]
+#[route(post = "/internal_api/voices/remove", tags = "voices")]
 fn voice_remove(s: &AudioServer, _cx: &mut Cx, req: VoiceRemove) -> Result<Checked<VoiceRemoved>, Fail> {
     let b = serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?;
     s.voice_op("/api/voices/remove", &b).map(Checked::new).map_err(|m| (400, m))
 }
 
 /// A recording written down (a recogniser: whisper): its text, language, timed stretches and words (JSON only, no multipart form)
-#[route(post = "/v1/audio/transcriptions", alias = "/audio/transcriptions", tags = "openai")]
+#[route(post = "/internal_api/v1/audio/transcriptions", tags = "openai")]
 fn transcriptions(s: &AudioServer, cx: &mut Cx, req: AudioTranscribeBody) -> Result<Sent<Transcript>, Fail> {
     let b = serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?;
     // the answer first: retiring ends the process
@@ -529,7 +529,7 @@ fn transcriptions(s: &AudioServer, cx: &mut Cx, req: AudioTranscribeBody) -> Res
 }
 
 /// A song or speech, as the model is (the reference server's speech endpoint, and OpenAI's): speech streamed (chunked, sent as each stretch of the text is spoken) in mp3 (the default), opus, aac, flac, wav or pcm (raw s16le, 24 kHz, mono); a song's WAV, or another of those formats streamed; with response_format url JSON with its link
-#[route(post = "/v1/audio/speech", alias = "/audio/speech", tags = "openai", produces = "application/json, audio/mpeg, audio/ogg, audio/aac, audio/flac, audio/wav, audio/L16")]
+#[route(post = "/internal_api/v1/audio/speech", tags = "openai", produces = "application/json, audio/mpeg, audio/ogg, audio/aac, audio/flac, audio/wav, audio/L16")]
 fn speech(s: &AudioServer, cx: &mut Cx, req: AudioSpeechBody) -> Result<Sent<Sound>, Fail> {
     let b = serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?;
     // OpenAI's formats, streamed as the sound is made (stream.rs)
@@ -549,7 +549,7 @@ fn speech(s: &AudioServer, cx: &mut Cx, req: AudioSpeechBody) -> Result<Sent<Sou
 
 /// Speech editing (a model that edits: zonos3-mini): the recording with the words the target changes said anew in its
 /// voice, the rest kept frame for frame; JSON with its link and the regions (response_format wav: the file)
-#[route(post = "/v1/audio/edit", tags = "audio", produces = "application/json, audio/wav")]
+#[route(post = "/internal_api/audio/edit", tags = "audio", produces = "application/json, audio/wav")]
 fn edit(s: &AudioServer, cx: &mut Cx, req: AudioEditBody) -> Result<Sent<Value>, Fail> {
     let b = serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?;
     let base = cx.base();
@@ -564,7 +564,7 @@ fn edit(s: &AudioServer, cx: &mut Cx, req: AudioEditBody) -> Result<Sent<Value>,
 
 /// A recording's voice isolated (a voice isolator: voice-isolator): JSON with the voice's and the rest's links - the rest
 /// is the recording less the voice - float32 WAVs (response_format wav: the voice's file)
-#[route(post = "/v1/audio/isolate", tags = "audio", produces = "application/json, audio/wav")]
+#[route(post = "/internal_api/audio/isolate", tags = "audio", produces = "application/json, audio/wav")]
 fn isolate(s: &AudioServer, cx: &mut Cx, req: AudioIsolateBody) -> Result<Sent<Value>, Fail> {
     let b = serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?;
     let base = cx.base();

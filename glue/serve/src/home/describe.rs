@@ -625,7 +625,7 @@ impl Home {
             body["seed"] = json!(seed);
         }
         let deadline = t0 + Duration::from_secs(MAX_DESCRIBE_S);
-        let (text, done) = stream_lines(&t, "/api/chat", &body, deadline, &|n| {
+        let (text, done) = stream_lines(&t, "/internal_api/chat", &body, deadline, &|n| {
             if n > 0 {
                 self.note(job, "running", &format!("{id} writing: {n} tokens"));
             }
@@ -674,7 +674,7 @@ impl Home {
         let out = self.relay_with_room(host, &|| {
             let t = self.ensure_for(host, job)?;
             self.sent(job);
-            super::api::relay(&t, "POST", "/v1/images/describe", Some(&body), MAX_DESCRIBE_S)
+            super::api::relay(&t, "POST", "/internal_api/images/describe", Some(&body), MAX_DESCRIBE_S)
         })?;
         let num = |k: &str| out[k].as_f64().unwrap_or(0.0);
         let enc = out["encoder"].as_str().filter(|e| !e.is_empty()).unwrap_or(kind.base);
