@@ -214,6 +214,12 @@ pub struct Progress {
     pub svg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svg_at: Option<i64>,
+    /// the picture so far (a PNG data URL) after step `preview_at`, from an engine that shows one (Nemotron-Labs-Image:
+    /// the rows drawn, decoded)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_at: Option<i64>,
     /// requests waiting for the engine
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<i64>,

@@ -56,7 +56,27 @@ pub const SYSTEM: &str = "Generate an image matching the requested resolution by
 const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "temperature", env: "NS_NLI_TEMPERATURE", value: "T", help: "the picture codes' sampling temperature (default 0.9, the release's)", at: At::Request },
     EngineOption { name: "top-p", env: "NS_NLI_TOP_P", value: "P", help: "nucleus sampling over the picture codes (default 1: all, the release's)", at: At::Request },
+    EngineOption { name: "preview-every", env: "NS_NLI_PREVIEW_EVERY", value: "ROWS", help: "the picture so far decoded every ROWS rows for the page (default 8; 0: none)", at: At::Request },
 ];
+
+/// The rows drawn so far as a half-size PNG (the page's preview): the decoder works at any grid, so the top rows decode
+/// as a picture of their own (a little different at its lower edge from what the whole grid gives)
+fn preview_png(dec: &Decoder, codes: &[u32], rows: usize, gw: usize) -> Result<Vec<u8>> {
+    let rgb = dec.decode(&codes[..rows * gw], rows, gw)?;
+    let (w, h) = (gw * PATCH, rows * PATCH);
+    let (hw, hh) = (w / 2, h / 2);
+    let mut half = vec![0u8; hw * hh * 3];
+    for y in 0..hh {
+        for x in 0..hw {
+            for c in 0..3 {
+                let at = |yy: usize, xx: usize| rgb[((2 * y + yy) * w + 2 * x + xx) * 3 + c] as u32;
+                half[(y * hw + x) * 3 + c] = ((at(0, 0) + at(0, 1) + at(1, 0) + at(1, 1) + 2) / 4) as u8;
+            }
+        }
+    }
+    let pic = nextcuda_diffusion::picture::Picture { width: hw as u32, height: hh as u32, channels: 3, data: half };
+    pic.png_bytes(&[]).map_err(Error)
+}
 
 pub fn kind() -> ImageKind {
     ImageKind {
@@ -171,7 +191,8 @@ impl NemotronImage {
 
     /// The picture's codes, row by row: `gh` rows of `gw` codes
     #[allow(clippy::too_many_arguments)]
-    fn codes(&self, prompt: &str, w: u32, h: u32, temp: f32, top_p: f32, seed: u64, progress: &mut dyn FnMut(usize) -> Result<()>) -> Result<Vec<u32>> {
+    fn codes(&self, prompt: &str, w: u32, h: u32, temp: f32, top_p: f32, seed: u64, preview_every: usize, at0: usize,
+             progress: &mut dyn FnMut(usize) -> Result<()>) -> Result<Vec<u32>> {
         let (gh, gw) = ((h / PATCH as u32) as usize, (w / PATCH as u32) as usize);
         let mut ids = self.tok.encode(&template(prompt, w, h));
         ids.push(IMG_START);
@@ -194,6 +215,13 @@ impl NemotronImage {
                     if c + 1 == gw {
                         logits = self.lm.forward(&mut s, &[VIS_ROW], 1)?.pop().ok_or_else(|| Error("no logits".into()))?;
                     }
+                }
+            }
+            // the picture so far for the page, every few rows (not the last: the whole picture follows at once)
+            if preview_every > 0 && (r + 1) % preview_every == 0 && r + 1 < gh {
+                match preview_png(&self.dec, &out, r + 1, gw) {
+                    Ok(png) => nextcuda_image::preview::set((at0 + r + 1) as u32, png),
+                    Err(e) => eprintln!("{ARCH}: the preview after row {}: {}", r + 1, e.0),
                 }
             }
             progress(r + 1)?;
@@ -280,6 +308,7 @@ impl ImageEngine for NemotronImage {
         };
         let temp = num("temperature", "NS_NLI_TEMPERATURE", TEMPERATURE)?;
         let top_p = num("top-p", "NS_NLI_TOP_P", 1.0)?;
+        let preview_every = num("preview-every", "NS_NLI_PREVIEW_EVERY", 8.0)?.max(0.0) as usize;
         if !(0.0..=2.0).contains(&temp) || !(0.0..=1.0).contains(&top_p) || top_p <= 0.0 {
             return Err(Error(format!("temperature {temp} (0 to 2), top-p {top_p} (above 0, at most 1)")));
         }
@@ -293,7 +322,7 @@ impl ImageEngine for NemotronImage {
         let tag = |e: Error| Error(nextcuda_image::tag_device_oom(&e.0, None));
         for i in 0..n {
             progress(Step { picture: i as u32, at: (i * gh) as u32, of, seconds: t0.elapsed().as_secs_f64() })?;
-            let codes = self.codes(prompt, w, h, temp, top_p, req.seed.wrapping_add(i as u64), &mut |row| {
+            let codes = self.codes(prompt, w, h, temp, top_p, req.seed.wrapping_add(i as u64), preview_every, i * gh, &mut |row| {
                 progress(Step { picture: i as u32, at: (i * gh + row) as u32, of, seconds: t0.elapsed().as_secs_f64() })
             }).map_err(tag)?;
             let tc = t0.elapsed().as_secs_f64();

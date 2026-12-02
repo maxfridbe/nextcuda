@@ -5,6 +5,34 @@
 
 pub mod layout;
 
+/// The picture so far of a request being made, for the page (`progress`: preview, preview_at): an engine that can show
+/// one (Nemotron-Labs-Image decodes the rows drawn so far) puts a PNG here every few steps; the image server passes the
+/// latest along with the progress. One request runs at a time in a model's server, so one slot is enough.
+pub mod preview {
+    use std::sync::Mutex;
+
+    static LATEST: Mutex<Option<(u32, Vec<u8>)>> = Mutex::new(None);
+
+    /// The picture after step `at` (a PNG)
+    pub fn set(at: u32, png: Vec<u8>) {
+        if let Ok(mut l) = LATEST.lock() {
+            *l = Some((at, png));
+        }
+    }
+
+    /// The latest picture and its step, if a request has one
+    pub fn latest() -> Option<(u32, Vec<u8>)> {
+        LATEST.lock().ok().and_then(|l| l.clone())
+    }
+
+    /// No picture (a request starts or ends)
+    pub fn clear() {
+        if let Ok(mut l) = LATEST.lock() {
+            *l = None;
+        }
+    }
+}
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;

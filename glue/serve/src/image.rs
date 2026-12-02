@@ -344,9 +344,10 @@ impl ImageServer {
 
     /// The page: index.html with the stylesheet inlined (H3's server does the same)
     fn page(&self, s: &mut Conn, cors: &str) {
-        // a model that reads pictures gets the OCR page
-        let reads = self.engine.lock().map(|g| g.as_ref().is_some_and(|(e, _)| e.reads())).unwrap_or(false);
-        let (root, app) = (self.wfe.as_ref().expect("checked by the route"), if reads { "ocr" } else { "image" });
+        // a model that reads pictures gets the OCR page; Nemotron-Labs-Image its own (the picture drawn row by row)
+        let (reads, arch) = self.engine.lock().map(|g| g.as_ref().map_or((false, ""), |(e, _)| (e.reads(), e.arch()))).unwrap_or((false, ""));
+        let app = if reads { "ocr" } else if arch == "nemotron-labs-image" { "nli" } else { "image" };
+        let root = self.wfe.as_ref().expect("checked by the route");
         let dir = root.join(app);
         match (crate::wfe::text(root, &format!("{app}/index.html")), crate::wfe::text(root, &format!("{app}/style.css"))) {
             (Some(h), Some(c)) => http::respond_bytes(s, 200, "text/html; charset=utf-8", h.replace("__CSS__", &c).as_bytes(),
@@ -1388,15 +1389,23 @@ impl ImageServer {
         let run_info = engine.run_info(&req);
         let rendered = engine.rendered_prompt(&req);
         let p = &self.progress;
+        nextcuda_image::preview::clear();
         let pics = engine.generate(&req, &mut |st| {
-            *p.lock().unwrap() = json!({"busy": true, "prompt": prompt, "picture": st.picture + 1, "pictures": n, "at": st.at, "of": st.of,
-                                        "seconds": st.seconds});
+            let mut v = json!({"busy": true, "prompt": prompt, "picture": st.picture + 1, "pictures": n, "at": st.at, "of": st.of,
+                               "seconds": st.seconds});
+            // the picture so far, when the engine shows one (Nemotron-Labs-Image: the rows drawn, decoded)
+            if let Some((at, png)) = nextcuda_image::preview::latest() {
+                v["preview"] = json!(format!("data:image/png;base64,{}", http::base64(&png)));
+                v["preview_at"] = json!(at);
+            }
+            *p.lock().unwrap() = v;
             if self.cancel.stopping() {
                 return Err(nextcuda_core::Error("cancelled".into()));
             }
             Ok(())
         });
         *p.lock().unwrap() = json!({"busy": false});
+        nextcuda_image::preview::clear();
         let pics = pics.map_err(|e| engine_fail(e, false))?;
         let seconds = t0.elapsed().as_secs_f64();
         // the card's energy over the request (its counter's rise), watt-hours

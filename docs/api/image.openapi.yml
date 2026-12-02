@@ -1652,6 +1652,15 @@ components:
           anyOf:
           - type: integer
           - type: 'null'
+        preview:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the picture so far (a PNG data URL) after step `preview_at`, from an engine that shows one (Nemotron-Labs-Image: the rows drawn, decoded)'
+        preview_at:
+          anyOf:
+          - type: integer
+          - type: 'null'
         waiting:
           anyOf:
           - type: integer

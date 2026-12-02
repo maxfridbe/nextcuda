@@ -649,6 +649,9 @@ export interface Progress {
   /** an SVG fit: the SVG as it stood at `svg_at` (every preview_every steps and each layer's end) */
   svg?: string | null;
   svg_at?: number | null;
+  /** the picture so far (a PNG data URL) after step `preview_at`, from an engine that shows one (Nemotron-Labs-Image: the rows drawn, decoded) */
+  preview?: string | null;
+  preview_at?: number | null;
   /** requests waiting for the engine */
   waiting?: number | null;
   /** the front door's job running, if it named one */
