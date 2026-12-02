@@ -1,0 +1,59 @@
+# NVIDIA Nemotron-Labs-Image-30B-A3B: text to image by autoregression - Nemotron 3 Nano's hybrid 30B-A3B writes a
+# picture's 16 x 16 patches as codes row by row, the L24SQ ViT decoder makes the pixels
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# The language model is made on the box (the release is 130 GB of float32 safetensors: convert.sh downloads nothing,
+# it converts a download of the repository to bfloat16 and quantizes to Q4_K_M - its down projections, 1,856 and 3,712
+# wide, fall back to Q5_0, which the nemotronh engine reads); the decoder is the release's own file, pinned.
+id: nemotron-labs-image
+kind: image
+arch: nemotron-labs-image
+license: nvidia-oneway-noncommercial
+commercial: false
+license_note: 'NVIDIA One-Way Noncommercial License: research and other non-commercial use only.'
+title: 'Nemotron-Labs-Image 30B-A3B (text to image by autoregression: codes row by row, the L24SQ decoder; Rust + CUDA)'
+about: 'NVIDIA''s Nemotron-Labs-Image-30B-A3B, the raster generator of Nemotron-Labs-VisualCreation: Nemotron 3 Nano''s hybrid 30B-A3B (Mamba-2, 128 experts with 6 a token, attention; Q4_K_M made on the box, the nemotronh engine with its experts through pinned host memory) reads the release''s chat prompt and size header and writes the picture''s 16 x 16 patches as codes, a row at a time (196,560 codes: the Leech lattice''s shortest vectors), at temperature 0.9; the L24SQ ViT decoder (24 blocks, 2-D rotary positions, float32 on the second card) makes the pixels. 1024 x 1024 is 4,096 codes; the release recommends 1024x1024, 1184x880, 1248x832 and 880x1184. Its own page draws the picture as it grows.'
+summary: 'NVIDIA''s Nemotron-Labs-Image draws a picture as image tokens written row by row by a 30B-A3B language model, decoded by a ViT. Strong on text in pictures and composition with no steps or guidance to tune, but each 1024x1024 picture is 4,096 tokens, so it is slower than the diffusion models; non-commercial.'
+gpus: '0,1'
+vram_gib: 12
+defaults:
+  steps: 4096
+  size: 1024x1024
+env: {}
+files:
+  lm:
+    key: nemotron-labs-image-lm-q4km
+    made: 'tooling/nemotron-labs-image/convert.sh <the repository downloaded: hf download nvidia/Nemotron-Labs-Image-30B-A3B --revision 64f7f6d863abad9ab265063b27470429c701041e> <models folder>/nemotron-labs-image'
+    size: 25444495520
+    sha256: 43ad2d81526660b59a6fb5994c708f5a16a72747ce11fddd763a3d04f3025559
+    path: nemotron-labs-image/Nemotron-Labs-Image-30B-A3B-Q4_K_M.gguf
+  decoder:
+    key: nemotron-labs-image-decoder
+    url: https://huggingface.co/nvidia/Nemotron-Labs-Image-30B-A3B/resolve/64f7f6d863abad9ab265063b27470429c701041e/Nemotron-Labs-Image-Tokenizer/model.safetensors
+    size: 2569713904
+    sha256: 1d94c3f77f601d7b2c8ccffe87a8851234fb12dd6f25d2070ababfaabedbbb95
+    path: nemotron-labs-image/Nemotron-Labs-Image-Tokenizer/model.safetensors
+guide: guides/nemotron-labs-image.md
+
+# The request rules (docs/models.md "Image controls", schema 1), as the engine (image/nemotronimage) refuses: no steps
+# (a picture is as many codes as patches), no guidance or negative prompt, sides multiples of 16 from 256 to 1536 within
+# 4,256 codes, at most 4 pictures, no pictures in, no alpha, no LoRAs; temperature, top-p and the preview its options.
+controls:
+  version: 1
+  steps: {min: 4096, max: 4096, default: 4096}
+  negative: false
+  size:
+    min_side: 256
+    max_side: 1536
+    multiple: 16
+    max_pixels: 1089536
+    default: 1024x1024
+    sizes: ['1024x1024', '1184x880', '1248x832', '880x1184']
+  seed: true
+  n: 4
+  loras: false
+  edit: null
+  transparent: false
+  options:
+    - {name: temperature, type: number, min: 0, max: 2, default: 0.9, help: 'the codes'' sampling temperature (the release: 0.9)'}
+    - {name: top-p, type: number, min: 0.05, max: 1, default: 1, help: 'nucleus sampling over the codes (the release: 1, all)'}
+  note: 'An autoregressive image model: no steps or guidance; the picture is drawn row by row (1024 x 1024: 4,096 codes, about a minute or more).'
