@@ -134,10 +134,10 @@ fn edited() -> String {
 
 /// audio.isolate's answer: the voice (as a sound) and the rest (the recording less the voice), float32 WAVs
 fn isolated() -> String {
-    format!(r#"{{"type": "object", "properties": {{"created": {{"type": "integer"}}, "data": {{"type": "array", "items": {SOUND_ITEM}, "description": "the voice"}},
-  "background": {{"allOf": [{SOUND_ITEM}], "description": "the rest: the recording less the voice (what was taken away); with the voice it gives the recording back"}},
-  "rate": {{"type": "integer", "description": "samples a second of both (the recording's, or the rate asked for)"}},
-  "run": {{"type": "object", "properties": {{"took": {{"type": "number"}}, "seconds": {{"type": "number"}}}}}}}}}}"#)
+    format!(r#"{{"type": "object", "properties": {{"created": {{"type": "integer"}}, "data": {{"type": "array", "description": "the voice, then the background (unless background: false) - the recording less the voice; together they give the recording back", "items": {{"allOf": [{SOUND_ITEM}, {{"type": "object", "properties": {{
+    "role": {{"type": "string", "enum": ["voice", "background"]}}, "rate": {{"type": "integer", "description": "samples a second (the recording's, or the rate asked for)"}}, "format": {{"type": "string"}}}}}}]}}}},
+  "run": {{"type": "object", "properties": {{"took": {{"type": "number"}}, "seconds": {{"type": "number", "description": "seconds of recording"}}, "rate": {{"type": "integer"}},
+    "lookahead_ms": {{"type": "integer", "nullable": true, "description": "the realtime model's look-ahead"}}, "realtime_factor": {{"type": "number", "description": "seconds of recording a second of work"}}}}}}}}}}"#)
 }
 
 fn sound() -> String {
@@ -449,7 +449,7 @@ pub fn result(method: &str) -> Option<String> {
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (audio.status {{label}} for the rest)"}}]}}"#, sound()),
         "audio.transcribe" => format!(r#"{{"oneOf": [{{"allOf": [{}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the transcript, and the job"}},
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (audio.status {{label}} for the rest)"}}]}}"#, transcript()),
-        "audio.isolate" => format!(r#"{{"oneOf": [{{"allOf": [{}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the voice and the rest, and the job"}},
+        "audio.isolate" => format!(r#"{{"oneOf": [{{"allOf": [{}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the voice and the background, and the job"}},
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (audio.status {{label}} for the rest)"}}]}}"#, isolated()),
         "audio.edit" => format!(r#"{{"oneOf": [{{"allOf": [{}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the edited recording, and the job"}},
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (audio.status {{label}} for the rest)"}}]}}"#, edited()),

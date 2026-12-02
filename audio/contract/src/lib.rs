@@ -457,8 +457,24 @@ pub struct IsolateRequest {
     pub rate: u32,
     /// the rate of the answer (None: the recording's)
     pub out_rate: Option<u32>,
+    /// a streaming model's look-ahead in milliseconds (one of its trained positions; None: its default)
+    pub lookahead_ms: Option<u32>,
+    /// an offline model's render windows and their crossfade in seconds (None: the checkpoint's own)
+    pub chunk_seconds: Option<f64>,
+    pub overlap_seconds: Option<f64>,
     /// the engine's own options (as AudioRequest::extra)
     pub extra: Given,
+}
+
+/// What a voice isolator takes (`AudioEngine::isolator`), as nextsycl's contract has it
+#[derive(Clone, Debug, Default)]
+pub struct Isolator {
+    /// a streaming model's trained look-ahead positions in ms (empty: an offline model) and the one it takes by default
+    pub lookahead_ms: Vec<u32>,
+    pub default_lookahead_ms: Option<u32>,
+    /// an offline model's render windows and crossfade in seconds (the checkpoint's)
+    pub chunk_seconds: Option<f64>,
+    pub overlap_seconds: Option<f64>,
 }
 
 /// An isolation's answer: the voice, and the rest (the recording less the voice: what was taken away), mono at the
@@ -467,6 +483,8 @@ pub struct IsolateRequest {
 pub struct Isolated {
     pub voice: Audio,
     pub background: Audio,
+    /// the look-ahead a streaming model ran with (ms; None offline)
+    pub lookahead_ms: Option<u32>,
 }
 
 // The realtime contract below is nextsycl's (audio/contract, 89b2dd1 and later), the user's own project, as it is.
@@ -627,6 +645,10 @@ pub trait AudioEngine: Send + Sync {
         Err(Error(format!("{} does not edit speech", self.arch())))
     }
     /// whether it isolates a recording's voice (`isolate`: a voice isolator)
+    /// What it takes, when it isolates voices (offline windows, or a stream's look-ahead positions)
+    fn isolator(&self) -> Option<Isolator> {
+        None
+    }
     fn isolates(&self) -> bool {
         false
     }

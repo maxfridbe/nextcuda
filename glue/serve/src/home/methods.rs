@@ -1589,13 +1589,28 @@ pub struct AudioIsolateReq {
 pub struct AudioIsolateBody {
     /// the recording: WAV, MP3, FLAC, Ogg or M4A as base64, a data: URL, or upload:<name> (audio.upload); any rate, mixed to mono
     pub audio: String,
-    /// the model's id (a voice isolator: voice-isolator); none: the loaded or first enabled one
+    /// the model's id (a voice isolator: voice-isolator, offline; voice-isolator-realtime, causal); none: the loaded or first enabled one
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// samples a second of the answer; none: the recording's own
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
     #[schema(min = 8000, max = 192000)]
     pub rate: Option<i64>,
+    /// voice-isolator-realtime: the look-ahead in ms, 0, 20 or 40 (default 20) - the stream it renders reads each frame's output this much later
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 0, max = 40)]
+    pub lookahead_ms: Option<i64>,
+    /// voice-isolator: the render's chunk in seconds (default the checkpoint's 8)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0.05, max = 8)]
+    pub chunk_seconds: Option<f64>,
+    /// voice-isolator: the chunks' crossfade in seconds (default 2; at most half a chunk)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0, max = 4)]
+    pub overlap_seconds: Option<f64>,
+    /// false: the voice alone (no background file)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
     /// wav (the voice's file) or url (JSON with the voice's and the rest's links, the default)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<String>,
@@ -3033,9 +3048,10 @@ fn audio_transcribe(h: &Arc<Home>, req: AudioTranscribeReq) -> Answer {
     h.legacy("audio.transcribe", req)
 }
 
-/// A recording's voice isolated (a voice isolator: Inworld's Voice Isolator, voice-isolator): its foreground voice kept and
-/// noise, music and other sounds taken away. The answer is the voice and the rest (the recording less the voice: what was
-/// taken away), float32 WAVs at the recording's rate and length; long recordings go in 8 s windows. A job like audio.speak
+/// A recording's voice and background (a voice isolator: Inworld's Voice Isolator - voice-isolator, offline; or
+/// voice-isolator-realtime, causal, rendering it as its live stream would with lookahead_ms 0, 20 or 40): data holds the
+/// voice and the background (the recording less the voice; background: false leaves it out), each with its role, float32
+/// WAVs at the recording's rate and length. The offline model goes in 8 s windows (chunk_seconds, overlap_seconds). A job like audio.speak
 #[rpc(name = "audio.isolate", tags = "audio", example = r#"{"audio": "upload:up_1792400000_take2.wav"}"#)]
 fn audio_isolate(h: &Arc<Home>, req: AudioIsolateReq) -> Answer {
     h.legacy("audio.isolate", req)

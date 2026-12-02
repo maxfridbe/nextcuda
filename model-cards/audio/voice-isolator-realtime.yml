@@ -1,0 +1,27 @@
+# Voice Isolator v1 realtime (Inworld, the causal checkpoint: a recording's voice and background as its live stream gives
+# them, look-ahead 0 / 20 / 40 ms)
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# The file is Inworld's own release (inworld/voice-isolator, denoiser_realtime.safetensors pinned at 9b0285b3: 58.2M
+# parameters, float32; its architecture in the file's metadata). Apache-2.0. The stream render follows nextsycl's port
+# (26881d3), which matched the package's own to 1e-7.
+id: voice-isolator-realtime
+kind: audio
+arch: voiceisolator
+title: 'Voice Isolator realtime (Inworld, causal: a recording''s voice and background as its live stream gives them, look-ahead 0 / 20 / 40 ms)'
+about: 'Inworld''s voice-isolator v1 realtime (58.2M parameters) in Rust and CUDA: the offline model''s band-split dual-path network made causal - its time attention sees only the past, its time Mamba runs forward only, and a frame''s output is read 0, 2 or 4 frames (0, 20, 40 ms) later, a trained embedding a position. audio.isolate renders the whole recording as the package''s stream would (6 s lanes crossfaded over 2 s, each lane''s attention from empty and its time Mamba from the previous lane''s states), so the answer is what a live session would have given; the latency such a session would have is the 2048-sample window plus the look-ahead (42.7 + 20 ms by default). The voice and the background, sample-aligned, at the recording''s rate and level, as float WAVs. Live streaming is not offered yet'
+summary: 'Inworld''s Voice Isolator made causal: splits a recording into voice and background as a live stream would, with 0, 20 or 40 ms of look-ahead. Slightly smaller than the offline model and answers what a live session would, at a little less quality than seeing the whole chunk.'
+license: apache-2.0
+commercial: true
+license_note: 'weights and code Apache-2.0 (Inworld AI); the reference package inworld-voice-isolation 1.0.0'
+gpus: '0'
+vram_gib: 2.0                   # a 600-frame lane's work beside 0.22 GiB of weights (the offline card measured 1.96 GiB)
+defaults: {}
+env: {}
+files:
+  model:
+    key: voice-isolator-realtime
+    url: https://huggingface.co/inworld/voice-isolator/resolve/9b0285b3fe8403aa8e2f1dbb2165a80a4294c970/denoiser_realtime.safetensors
+    size: 232780800
+    sha256: 76598f05523c0669e76562a8b2f31c9d395fca316e80c907ee11775e7497ae0f
+    path: voice-isolator/denoiser_realtime.safetensors
+guide: guides/voice-isolator.md

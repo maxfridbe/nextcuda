@@ -57,6 +57,19 @@ int ns_audio_vi_softplus(ns_gpu* g, float* x, int64_t n);
 int ns_audio_vi_scan(ns_gpu* g, const float* u, const float* delta, const float* a_log, const float* d, const float* xdbl, int64_t xs, int64_t bc,
                      const float* xz, int64_t zs, int64_t zc, int64_t S, int64_t L, int64_t C, int64_t N, int reverse, float* y);
 
+
+// The realtime (causal) checkpoint's: attention along time over each token's own past only (a stream's lane, its
+// attention starting empty), and the forward time Mamba carried from one lane to the next - the convolution's last
+// K-1 inputs [S, K-1, C] and the scan's states [S, C, N] read in (NULL: zeros) and kept after frame `at` (NULL: not kept).
+int ns_audio_vi_causal_attention(ns_gpu* g, const float* qkv, int64_t seqs, int64_t L, int64_t H, int64_t D, float* out);
+int ns_audio_vi_conv_silu_carry(ns_gpu* g, const float* xz, int64_t P, int64_t S, int64_t L, int64_t C, const float* w, int64_t K, const float* b,
+                                const float* tail_in, float* out);
+int ns_audio_vi_conv_tail(ns_gpu* g, const float* xz, int64_t P, int64_t S, int64_t L, int64_t C, int64_t K, int64_t at, const float* tail_in,
+                          float* tail_out);
+int ns_audio_vi_scan_carry(ns_gpu* g, const float* u, const float* delta, const float* a_log, const float* d, const float* xdbl, int64_t xs, int64_t bc,
+                           const float* xz, int64_t zs, int64_t zc, int64_t S, int64_t L, int64_t C, int64_t N, const float* h_in, float* h_out,
+                           int64_t at, float* y);
+
 #ifdef __cplusplus
 }
 #endif

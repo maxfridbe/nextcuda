@@ -121,8 +121,12 @@ impl Stft {
 
     /// torch.stft(center=True, pad_mode reflect when the clip is longer than n_fft / 2, else zeros), onesided
     pub fn forward(&self, x: &[f32]) -> Spectrum {
+        self.forward_padded(x, x.len() > self.n_fft / 2)
+    }
+
+    /// The same, centred with zeros (`reflect` false: the stream's analysis, which pads with zeros as it goes)
+    pub fn forward_padded(&self, x: &[f32], reflect: bool) -> Spectrum {
         let (nf, half, n) = (self.n_fft, self.n_fft / 2, x.len());
-        let reflect = n > half;
         let at = |i: isize| -> f32 {
             let j = i - half as isize;
             if j >= 0 && (j as usize) < n {

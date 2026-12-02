@@ -395,7 +395,7 @@ fn isolate(cfg: &Config, args: &[String]) -> Result<(), String> {
     let (samples, rate) = nextcuda_audio::decode_audio(&b).map_err(|e| format!("{file}: {e}"))?;
     let secs = samples.len() as f64 / rate.max(1) as f64;
     let out_rate = opt(args, "--rate").map(|r| r.parse::<u32>().map_err(|_| format!("--rate {r}: a number of Hz"))).transpose()?;
-    let req = nextcuda_audio::IsolateRequest { samples, rate, out_rate, extra: Default::default() };
+    let req = nextcuda_audio::IsolateRequest { samples, rate, out_rate, ..Default::default() };
     let t0 = std::time::Instant::now();
     let out = e.isolate(&req, &mut |s| {
         eprint!("\r{} {}/{} windows  {:.1} s   ", s.phase, s.at, s.of, s.seconds);

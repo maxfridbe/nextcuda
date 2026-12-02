@@ -453,6 +453,15 @@ impl AudioServer {
             Some(r) if !(8000..=192_000).contains(&r) => return Err(bad(format!("rate {r}: 8000 to 192000 Hz"))),
             r => r.map(|r| r as u32),
         };
+        let num = |k: &str| -> Result<Option<f64>, (u16, String)> {
+            match &b[k] {
+                Value::Null => Ok(None),
+                v => v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(Some).ok_or_else(|| bad(format!("{k}: a number of at least 0"))),
+            }
+        };
+        let lookahead_ms = num("lookahead_ms")?.map(|v| v.round() as u32);
+        let (chunk_seconds, overlap_seconds) = (num("chunk_seconds")?, num("overlap_seconds")?);
+        let keep_background = b["background"] != false;
         self.waiting.fetch_add(1, Ordering::Relaxed);
         let engine = self.engine.lock().unwrap_or_else(|p| p.into_inner());
         self.waiting.fetch_sub(1, Ordering::Relaxed);
@@ -460,10 +469,10 @@ impl AudioServer {
             return Err((499, "cancelled".into()));
         };
         if !engine.isolates() {
-            return Err(bad(format!("{} does not isolate voices (audio.isolate needs a voice isolator: voice-isolator)", self.model)));
+            return Err(bad(format!("{} does not isolate voices (audio.isolate needs a voice isolator: voice-isolator, voice-isolator-realtime)", self.model)));
         }
         let secs = samples.len() as f64 / rate.max(1) as f64;
-        let req = nextcuda_audio::IsolateRequest { samples, rate, out_rate, extra: Default::default() };
+        let req = nextcuda_audio::IsolateRequest { samples, rate, out_rate, lookahead_ms, chunk_seconds, overlap_seconds, extra: Default::default() };
         let t0 = Instant::now();
         let p = &self.progress;
         let what = format!("{secs:.1} s of recording");
@@ -486,20 +495,26 @@ impl AudioServer {
         let iso = out.map_err(|e| (if e.0 == "cancelled" { 499 } else { 400 }, e.0))?;
         let took = t0.elapsed().as_secs_f64();
         let created = now();
-        let meta = |part: &str| json!({"model": self.model, "took": took, "created": created, "isolate": part}).to_string();
+        let meta = |part: &str| json!({"model": self.model, "took": took, "created": created, "role": part, "lookahead_ms": iso.lookahead_ms}).to_string();
         let voice = iso.voice.wav_float(&[("INAM", "the voice"), ("ICMT", &meta("voice"))]);
         let mut answer = None;
         if b["response_format"].as_str() != Some("wav") {
             let dir = self.out_dir.as_ref().ok_or_else(|| bad("response_format url: this server keeps no files (response_format wav)".into()))?;
             let stem = format!("{created}-{}-{}", self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"), t0.elapsed().subsec_nanos() % 100_000);
             let rest = iso.background.wav_float(&[("INAM", "the rest"), ("ICMT", &meta("background"))]);
+            // nextsycl's answer: each file in data with its role, the voice first (the background unless background: false)
+            let parts: Vec<(&str, &Vec<u8>, u32)> = if keep_background { vec![("voice", &voice, iso.voice.rate), ("background", &rest, iso.background.rate)] }
+                                                     else { vec![("voice", &voice, iso.voice.rate)] };
             let mut items = Vec::new();
-            for (part, bytes) in [("voice", &voice), ("background", &rest)] {
+            for (part, bytes, r) in parts {
                 let name = format!("{stem}-{part}.wav");
                 let path = dir.join(&name);
                 std::fs::write(&path, bytes).map_err(|x| (500u16, format!("{}: {x}", dir.display())))?;
                 let mut v = entry(&path, created).unwrap_or_default();
                 v["url"] = json!(format!("{base}/v1/audio/files/{name}"));
+                v["role"] = json!(part);
+                v["rate"] = json!(r);
+                v["format"] = json!("wav, 32-bit float, mono");
                 items.push(v);
             }
             if let Some(e) = entry(&dir.join(format!("{stem}-voice.wav")), created) {
@@ -507,8 +522,10 @@ impl AudioServer {
                 h.push_front(e);
                 h.truncate(200);
             }
-            answer = Some(json!({"created": created, "data": [items[0].clone()], "background": items[1].clone(), "rate": iso.voice.rate,
-                                 "nextsycl": {"took": took, "seconds": iso.voice.seconds()}}));
+            let seconds = iso.voice.seconds();
+            answer = Some(json!({"created": created, "data": items,
+                                 "nextsycl": {"took": took, "seconds": seconds, "rate": iso.voice.rate, "lookahead_ms": iso.lookahead_ms,
+                                              "realtime_factor": if took > 0.0 { seconds / took } else { 0.0 }}}));
         }
         Ok((answer, voice))
     }

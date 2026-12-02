@@ -145,7 +145,7 @@ pub fn run(e: &VoiceIsolator, dir: &Path, stages: &[&str], log: &mut dyn FnMut(S
             let r = m["rate"].as_u64().unwrap_or(48000) as u32;
             let (_, x) = read_npy(&dir.join(format!("clip{k}_in.npy")))?;
             let t0 = Instant::now();
-            let out = e.run(&IsolateRequest { samples: x.clone(), rate: r, out_rate: None, extra: Default::default() }, &mut |_| Ok(()))?;
+            let out = e.run(&IsolateRequest { samples: x.clone(), rate: r, ..Default::default() }, &mut |_| Ok(()))?;
             let took = t0.elapsed().as_secs_f64();
             let secs = x.len() as f64 / r as f64;
             log(format!("clip{k} {} ({r} Hz, {secs:.2} s) in {took:.3} s (real-time factor {:.4})", m["name"].as_str().unwrap_or("?"), took / secs));

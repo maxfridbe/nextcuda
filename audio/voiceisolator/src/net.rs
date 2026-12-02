@@ -2,6 +2,10 @@
 //! TF32): the band encoders, seven blocks - time attention (rotary positions, exclusive self attention) then attention
 //! across the bands, or bidirectional Mamba along time then across the bands - and the per-band heads.
 //!
+//! The realtime checkpoint (denoiser_realtime.safetensors) is the same network made causal: its time attention sees
+//! only the past, its time Mamba runs forward only from the states the previous lane of a stream left (`Carry`), and the
+//! look-ahead position's embedding joins every token (lib.rs renders a recording as its stream would).
+//!
 //! The tokens are [bands, frames, width] (a band's frames one after another) for the time paths and [frames, bands,
 //! width] for the band paths, transposed between them. Origin: model.py of Inworld's voice isolator (Apache-2.0).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -40,20 +44,31 @@ pub struct Config {
     pub state: usize,
     pub conv: usize,
     pub expand: usize,
+    /// the realtime checkpoint: causal along time, its look-ahead positions in frames and the default one
+    pub causal: bool,
+    pub lookahead: usize,
+    pub lookahead_choices: Vec<usize>,
 }
+
+/// A stream's lanes (the package's stream render): windows of 600 frames (6 s) starting 200 frames (2 s) before the
+/// previous one ends; each lane's attention starts empty, its time Mamba from the states the previous lane left
+pub const LANE_FRAMES: usize = 600;
+pub const LANE_CROSSFADE: usize = 200;
 
 impl Config {
     pub fn from_json(v: &Value) -> Result<Config> {
         let n = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| Error(format!("the checkpoint's config has no {k}")));
         let f = |k: &str| v[k].as_f64().ok_or_else(|| Error(format!("the checkpoint's config has no {k}")));
-        // what this port runs: the two-sided (offline) checkpoint, one pass, bands, a complex mask with a residual
-        for (k, ok) in [("causal", v["causal"] != true), ("dual_mode", v["dual_mode"] != true), ("mode_film", v["mode_film"] != true),
+        // what this port runs: the offline (two-sided) or the realtime (causal) checkpoint, one pass, bands, a complex
+        // mask with a residual
+        let causal = v["causal"] == true;
+        for (k, ok) in [("dual_mode", v["dual_mode"] != true), ("mode_film", v["mode_film"] != true),
                         ("offline_passes", v["offline_passes"].as_u64().unwrap_or(1) == 1),
-                        ("lookahead_frames_choices", v["lookahead_frames_choices"].as_array().is_none_or(|a| a.is_empty())),
+                        ("attention_window_frames", !causal || v["attention_window_frames"].as_u64().is_none_or(|w| w as usize >= LANE_FRAMES)),
                         ("representation", v["representation"].as_str().is_none_or(|x| x == "bands")),
                         ("decoder_type", v["decoder_type"].as_str().is_none_or(|x| x == "complex_mask_residual"))] {
             if !ok {
-                return Err(Error(format!("this port runs the offline checkpoint (voice-isolator-v1); {k} = {} is not ported", v[k])));
+                return Err(Error(format!("this port runs voice-isolator-v1, offline or realtime; {k} = {} is not ported", v[k])));
             }
         }
         let axes = v["exclusive_axes"].as_str().unwrap_or("time");
@@ -77,6 +92,9 @@ impl Config {
             state: n("mamba_state")?,
             conv: n("mamba_conv")?,
             expand: n("mamba_expand")?,
+            causal,
+            lookahead: v["lookahead_frames"].as_u64().unwrap_or(0) as usize,
+            lookahead_choices: v["lookahead_frames_choices"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect()).unwrap_or_default(),
         };
         if c.blocks.iter().any(|b| b != "transformer" && b != "mamba") {
             return Err(Error(format!("block types {:?}: transformer or mamba", c.blocks)));
@@ -116,7 +134,8 @@ struct Mamba {
 
 struct BiMamba {
     fwd: Mamba,
-    bwd: Mamba,
+    /// none in the realtime checkpoint's time Mamba (forward only)
+    bwd: Option<Mamba>,
     out: Lin,
     norm: Ln,
 }
@@ -194,10 +213,10 @@ impl Loader<'_> {
             out_proj: self.lin(&format!("{p}.out_proj"), false)?,
         })
     }
-    fn bimamba(&self, p: &str) -> Result<BiMamba> {
+    fn bimamba(&self, p: &str, causal: bool) -> Result<BiMamba> {
         Ok(BiMamba {
             fwd: self.mamba(&format!("{p}.forward_blocks"))?,
-            bwd: self.mamba(&format!("{p}.backward_blocks"))?,
+            bwd: if causal { None } else { Some(self.mamba(&format!("{p}.backward_blocks"))?) },
             out: self.lin(&format!("{p}.output_proj"), true)?,
             norm: self.ln(&format!("{p}.norm"))?,
         })
@@ -232,7 +251,8 @@ pub struct Net {
     k: &'static ffi::Api,
     enc_norm: Vec<Ln>,
     enc_lin: Vec<Lin>,
-    band_emb: DevBuf,
+    /// the band embedding, with each look-ahead position's embedding added (the realtime checkpoint; else one)
+    band_emb: Vec<DevBuf>,
     blocks: Vec<Block>,
     film_scale: DevBuf,
     film_shift: DevBuf,
@@ -243,6 +263,19 @@ pub struct Net {
 }
 
 /// A stage's tokens, read back for the check
+/// The time Mamba's states a stream carries from one lane to the next, per Mamba block: the convolution's last K-1
+/// inputs [bands, K-1, inner] and the scan's states [bands, inner, state]
+pub struct Carry {
+    pub tails: Vec<DevBuf>,
+    pub states: Vec<DevBuf>,
+}
+
+/// A lane's carried states in use: read in (the previous lane's; none for the first) and kept after a frame
+pub struct Lane<'a> {
+    pub from: Option<&'a Carry>,
+    pub keep: Option<(&'a Carry, usize)>,
+}
+
 pub struct Taps<'a> {
     pub want: &'a [&'a str],
     pub got: Vec<(String, Vec<f32>)>,
@@ -252,7 +285,11 @@ impl Net {
     /// The checkpoint's network on `gpu`, its work buffers sized for the checkpoint's chunk
     pub fn load(st: &SafeTensors, cfg: Config, gpu: &Arc<Gpu>, log: &mut dyn FnMut(String)) -> Result<Net> {
         let edges = band_edges(cfg.n_fft, cfg.rate, &cfg.plan);
-        let frames = (cfg.chunk_seconds * cfg.rate as f64) as usize / cfg.hop + 1;
+        // a pass is a chunk of the offline render, or a lane of the stream
+        let frames = if cfg.causal { LANE_FRAMES } else { (cfg.chunk_seconds * cfg.rate as f64) as usize / cfg.hop + 1 };
+        if cfg.causal && ffi::api()?.causal.is_none() {
+            return Err(Error("the realtime voice isolator needs the causal kernels (ns_audio_vi_causal_attention ...): rebuild the audio kernel library (kernels/build.sh)".into()));
+        }
         let (w, nb) = (cfg.width, edges.len());
         let rows = nb * frames;
         let inner = cfg.expand * w;
@@ -262,7 +299,7 @@ impl Net {
         let weight_bytes: u64 = st.tensors.iter().map(|t| t.elements() * 4).sum();
         let work_floats = rows * (5 * w + 3 * w + ffw.max(2 * inner) + 2 * w + 3 * inner + 64) + frames * bins * 6 + frames * w;
         // the time attention's score table for one band (nsd's, float32 and its probabilities)
-        let scores = 2 * cfg.heads * frames * frames * 4;
+        let scores = if cfg.causal { 0 } else { 2 * cfg.heads * frames * frames * 4 };
         let need = weight_bytes + work_floats as u64 * 4 + scores as u64 + (256u64 << 20);
         let free = gpu.free_or_guess().map_err(|e| Error(e.0))?;
         if need > free {
@@ -278,7 +315,19 @@ impl Net {
             enc_norm.push(l.ln(&format!("encoders.{i}.0"))?);
             enc_lin.push(l.lin(&format!("encoders.{i}.1"), true)?);
         }
-        let band_emb = l.f("band_embedding")?;
+        let band_emb = if cfg.lookahead_choices.is_empty() {
+            vec![l.f("band_embedding")?]
+        } else {
+            // features + band_embedding + lookahead_embedding[position], the last the same for every band
+            let be = l.host("band_embedding")?;
+            let le = l.host("lookahead_embedding.weight")?;
+            if le.len() != cfg.lookahead_choices.len() * w || be.len() != nb * w {
+                return Err(Error(format!("lookahead_embedding: {} values for {} positions of width {w}", le.len(), cfg.lookahead_choices.len())));
+            }
+            (0..cfg.lookahead_choices.len())
+                .map(|p| DevBuf::from_f32(gpu, &(0..nb * w).map(|i| be[i] + le[p * w + i % w]).collect::<Vec<f32>>()))
+                .collect::<Result<Vec<_>>>()?
+        };
         let mut blocks = Vec::new();
         for (i, kind) in cfg.blocks.iter().enumerate() {
             let p = format!("blocks.{i}");
@@ -300,7 +349,7 @@ impl Net {
                     b_ff2: l.lin(&format!("{b}.linear2"), true)?,
                 }
             } else {
-                Block::Mamba { time: l.bimamba(&format!("{p}.time_mamba"))?, freq: l.bimamba(&format!("{p}.freq_mamba"))? }
+                Block::Mamba { time: l.bimamba(&format!("{p}.time_mamba"), cfg.causal)?, freq: l.bimamba(&format!("{p}.freq_mamba"), false)? }
             });
         }
         // the decoder's conditioning at its served controls (1, 0): scale | shift = W[:, 0] + b
@@ -395,10 +444,16 @@ impl Net {
             // SAFETY: qkv holds m rows of 3c, the table len rows.
             let sin = w.rope.fp().wrapping_add(w.frames * hd / 2);
             check(unsafe { (self.k.rope)(self.g(), w.qkv.fp(), m as i64, len as i64, h as i64, hd as i64, w.rope.fp(), sin) }, "rope")?;
-            let q = w.qkv.ptr() as P;
-            let kk = w.qkv.fp().wrapping_add(c) as P;
-            let v = w.qkv.fp().wrapping_add(2 * c) as P;
-            self.nsd.attention_batch(q, kk, v, Dt::F32, seqs, len, h, hd, 3 * c, w.att.ptr(), Dt::F32)?;
+            if self.cfg.causal {
+                let k = self.k.causal.as_ref().ok_or_else(|| Error("no causal kernels".into()))?;
+                // SAFETY: qkv holds m rows of 3c, att m rows of c.
+                check(unsafe { (k.attention)(self.g(), w.qkv.fp(), seqs as i64, len as i64, h as i64, hd as i64, w.att.fp()) }, "causal attention")?;
+            } else {
+                let q = w.qkv.ptr() as P;
+                let kk = w.qkv.fp().wrapping_add(c) as P;
+                let v = w.qkv.fp().wrapping_add(2 * c) as P;
+                self.nsd.attention_batch(q, kk, v, Dt::F32, seqs, len, h, hd, 3 * c, w.att.ptr(), Dt::F32)?;
+            }
         } else {
             // SAFETY: qkv holds m rows of 3c, att m rows of c.
             check(unsafe { (self.k.short_attention)(self.g(), w.qkv.fp(), seqs as i64, len as i64, h as i64, hd as i64, w.att.fp()) }, "band attention")?;
@@ -418,18 +473,38 @@ impl Net {
     }
 
     /// One Mamba direction over x [seqs, len, width], its output added into cat's half (`half` 0: forward, 1: backward;
-    /// cat already holds x in both)
-    fn mamba(&self, x: &DevBuf, seqs: usize, len: usize, mb: &Mamba, reverse: bool, half: usize) -> Result<()> {
+    /// cat already holds x in both; rows `ldo` apart); `carry` (the realtime time Mamba, forward): the states it starts
+    /// from and the ones it keeps (its block's in the lane's Carry)
+    #[allow(clippy::too_many_arguments)]
+    fn mamba(&self, x: &DevBuf, seqs: usize, len: usize, mb: &Mamba, reverse: bool, half: usize, ldo: usize, carry: Option<(Option<(&DevBuf, &DevBuf)>, Option<(&DevBuf, &DevBuf, usize)>)>)
+             -> Result<()> {
         let w = &self.work;
         let c = self.cfg.width;
         let m = seqs * len;
         let inner = mb.in_proj.n / 2;
         let n = self.cfg.state;
         self.lin(x.ptr(), m, &mb.in_proj, w.ff.ptr())?;
-        // SAFETY: ff holds m rows of 2 inner; u, dl, y m rows of inner; xdbl m rows of the dt rank and m of 2 n.
+        let causal = match carry {
+            Some(_) => Some(self.k.causal.as_ref().ok_or_else(|| Error("no causal kernels".into()))?),
+            None => None,
+        };
+        let tail_in = carry.and_then(|c| c.0).map_or(std::ptr::null(), |t| t.0.fp() as *const f32);
+        // SAFETY: ff holds m rows of 2 inner; u, dl, y m rows of inner; xdbl m rows of the dt rank and m of 2 n; a carry's
+        // tails [seqs, K-1, inner] and states [seqs, inner, n].
         unsafe {
-            check((self.k.conv_silu)(self.g(), w.ff.fp(), mb.in_proj.n as i64, seqs as i64, len as i64, inner as i64, mb.conv_w.fp(), self.cfg.conv as i64,
-                                     mb.conv_b.fp(), reverse as i32, w.u.fp()), "mamba conv")?;
+            match causal {
+                Some(k) => {
+                    // the inputs the next lane starts its convolution with, before this pass's own convolution reads them
+                    if let Some((tail, _, at)) = carry.and_then(|c| c.1) {
+                        check((k.conv_tail)(self.g(), w.ff.fp(), mb.in_proj.n as i64, seqs as i64, len as i64, inner as i64, self.cfg.conv as i64, at as i64,
+                                            tail_in, tail.fp()), "conv tail")?;
+                    }
+                    check((k.conv_silu)(self.g(), w.ff.fp(), mb.in_proj.n as i64, seqs as i64, len as i64, inner as i64, mb.conv_w.fp(), self.cfg.conv as i64,
+                                        mb.conv_b.fp(), tail_in, w.u.fp()), "mamba conv")?;
+                }
+                None => check((self.k.conv_silu)(self.g(), w.ff.fp(), mb.in_proj.n as i64, seqs as i64, len as i64, inner as i64, mb.conv_w.fp(),
+                                                 self.cfg.conv as i64, mb.conv_b.fp(), reverse as i32, w.u.fp()), "mamba conv")?,
+            }
         }
         // xdbl: the step sizes' low-rank rows [m, rank], then B | C [m, 2 n]
         let bc = w.xdbl.fp().wrapping_add(m * mb.x_dt.n);
@@ -440,21 +515,41 @@ impl Net {
         // SAFETY: as above.
         unsafe {
             check((self.k.softplus)(self.g(), w.dl.fp(), (m * inner) as i64), "mamba delta")?;
-            check((self.k.scan)(self.g(), w.u.fp(), w.dl.fp(), mb.a_log.fp(), mb.d.fp(), bc, mb.x_bc.n as i64, 0, w.ff.fp(), mb.in_proj.n as i64,
-                                inner as i64, seqs as i64, len as i64, inner as i64, n as i64, reverse as i32, w.y.fp()), "mamba scan")?;
+            match causal {
+                Some(k) => {
+                    let h_in = carry.and_then(|c| c.0).map_or(std::ptr::null(), |t| t.1.fp() as *const f32);
+                    let (h_out, at) = carry.and_then(|c| c.1).map_or((std::ptr::null_mut(), -1), |t| (t.1.fp(), t.2 as i64));
+                    check((k.scan)(self.g(), w.u.fp(), w.dl.fp(), mb.a_log.fp(), mb.d.fp(), bc, mb.x_bc.n as i64, 0, w.ff.fp(), mb.in_proj.n as i64,
+                                   inner as i64, seqs as i64, len as i64, inner as i64, n as i64, h_in, h_out, at, w.y.fp()), "mamba scan")?;
+                }
+                None => check((self.k.scan)(self.g(), w.u.fp(), w.dl.fp(), mb.a_log.fp(), mb.d.fp(), bc, mb.x_bc.n as i64, 0, w.ff.fp(), mb.in_proj.n as i64,
+                                            inner as i64, seqs as i64, len as i64, inner as i64, n as i64, reverse as i32, w.y.fp()), "mamba scan")?,
+            }
         }
         // cat[:, half] += y . out_proj^T
-        self.nsd.linear_acc(w.y.ptr(), Dt::F32, m, inner, mb.out_proj.w.ptr(), c, w.cat.fp().wrapping_add(half * c).cast(), 2 * c)
+        self.nsd.linear_acc(w.y.ptr(), Dt::F32, m, inner, mb.out_proj.w.ptr(), c, w.cat.fp().wrapping_add(half * c).cast(), ldo)
     }
 
-    /// x += norm(output_proj([fwd(x) + x, bwd(x) + x])) over x [seqs, len, width]
-    fn bimamba(&self, x: &DevBuf, seqs: usize, len: usize, b: &BiMamba) -> Result<()> {
+    /// x += norm(output_proj([fwd(x) + x, bwd(x) + x])) over x [seqs, len, width] (forward only: [fwd(x) + x], from
+    /// and into the lane's carried states)
+    fn bimamba(&self, x: &DevBuf, seqs: usize, len: usize, b: &BiMamba, carry: Option<(Option<(&DevBuf, &DevBuf)>, Option<(&DevBuf, &DevBuf, usize)>)>)
+               -> Result<()> {
         let w = &self.work;
         let m = seqs * len;
-        // SAFETY: x m rows of width, cat m rows of 2 width.
-        check(unsafe { (self.k.dup)(self.g(), x.fp(), m as i64, self.cfg.width as i64, w.cat.fp()) }, "dup")?;
-        self.mamba(x, seqs, len, &b.fwd, false, 0)?;
-        self.mamba(x, seqs, len, &b.bwd, true, 1)?;
+        let c = self.cfg.width;
+        match &b.bwd {
+            Some(bwd) => {
+                // SAFETY: x m rows of width, cat m rows of 2 width.
+                check(unsafe { (self.k.dup)(self.g(), x.fp(), m as i64, c as i64, w.cat.fp()) }, "dup")?;
+                self.mamba(x, seqs, len, &b.fwd, false, 0, 2 * c, None)?;
+                self.mamba(x, seqs, len, bwd, true, 1, 2 * c, None)?;
+            }
+            None => {
+                // cat holds x (a [1, m] to [m, 1] swap is a copy), the forward direction added onto it
+                self.swap(x, 1, m, &w.cat)?;
+                self.mamba(x, seqs, len, &b.fwd, false, 0, c, Some(carry.unwrap_or((None, None))))?;
+            }
+        }
         self.lin(w.cat.ptr(), m, &b.out, w.tmp.ptr())?;
         self.ln(w.tmp.ptr(), m, &b.norm, w.h.ptr())?;
         self.add(x.ptr(), w.h.ptr(), m)
@@ -462,7 +557,31 @@ impl Net {
 
     /// The network over one chunk's spectrum ([frames, bins] of (re, im)): the heads' output, per band [frames, 4 bins]
     /// one after another (band b from 4 frames start_b); `taps` reads stages back
-    pub fn run(&self, spec: &[[f32; 2]], frames: usize, mut taps: Option<&mut Taps>, step: &mut dyn FnMut(usize, usize) -> Result<()>) -> Result<Vec<f32>> {
+    pub fn run(&self, spec: &[[f32; 2]], frames: usize, taps: Option<&mut Taps>, step: &mut dyn FnMut(usize, usize) -> Result<()>) -> Result<Vec<f32>> {
+        self.run_lane(spec, frames, 0, &Lane { from: None, keep: None }, taps, step)
+    }
+
+    /// Empty carried states (a stream's first lane), on the card
+    pub fn carry(&self) -> Result<Carry> {
+        let nb = self.edges.len();
+        let inner = self.cfg.expand * self.cfg.width;
+        let (mut tails, mut states) = (Vec::new(), Vec::new());
+        for b in &self.blocks {
+            if let Block::Mamba { .. } = b {
+                let t = DevBuf::from_f32(&self.gpu, &vec![0f32; nb * (self.cfg.conv - 1) * inner])?;
+                let s = DevBuf::from_f32(&self.gpu, &vec![0f32; nb * inner * self.cfg.state])?;
+                tails.push(t);
+                states.push(s);
+            }
+        }
+        Ok(Carry { tails, states })
+    }
+
+    /// `run` with the look-ahead position `lookahead` (an index into the checkpoint's choices; 0 when it has none) and
+    /// a stream lane's carried states (the realtime checkpoint)
+    pub fn run_lane(&self, spec: &[[f32; 2]], frames: usize, lookahead: usize, lane: &Lane, mut taps: Option<&mut Taps>,
+                    step: &mut dyn FnMut(usize, usize) -> Result<()>) -> Result<Vec<f32>> {
+        let emb = self.band_emb.get(lookahead).ok_or_else(|| Error(format!("look-ahead position {lookahead} of {}", self.band_emb.len())))?;
         let w = &self.work;
         let bins = self.cfg.n_fft / 2 + 1;
         if frames == 0 || frames > w.frames || spec.len() != frames * bins {
@@ -491,7 +610,7 @@ impl Net {
             self.lin(hn as P, frames, &self.enc_lin[i], w.x.fp().wrapping_add(i * frames * c).cast())?;
         }
         // SAFETY: x [bands, frames, width], the embedding [bands, width].
-        check(unsafe { (self.k.add_seq)(self.g(), w.x.fp(), nb as i64, frames as i64, c as i64, self.band_emb.fp()) }, "band embedding")?;
+        check(unsafe { (self.k.add_seq)(self.g(), w.x.fp(), nb as i64, frames as i64, c as i64, emb.fp()) }, "band embedding")?;
         let mut tap = |name: &str, b: &DevBuf, n: usize| -> Result<()> {
             if let Some(t) = taps.as_deref_mut() {
                 if t.want.contains(&name) {
@@ -505,6 +624,7 @@ impl Net {
         };
         tap("tokens", &w.x, m * c)?;
         let nblocks = self.blocks.len();
+        let mut mamba_i = 0;
         for (bi, b) in self.blocks.iter().enumerate() {
             match b {
                 Block::Attn { t_norm1, t_qkv, t_proj, t_norm2, t_ff1, t_ff2, b_norm1, b_qkv, b_proj, b_norm2, b_ff1, b_ff2 } => {
@@ -515,10 +635,14 @@ impl Net {
                     self.swap(&w.xb, frames, nb, &w.x)?;
                 }
                 Block::Mamba { time, freq } => {
-                    self.bimamba(&w.x, nb, frames, time)?;
+                    let carry = self.cfg.causal.then(|| {
+                        (lane.from.map(|f| (&f.tails[mamba_i], &f.states[mamba_i])), lane.keep.map(|(k, at)| (&k.tails[mamba_i], &k.states[mamba_i], at)))
+                    });
+                    mamba_i += 1;
+                    self.bimamba(&w.x, nb, frames, time, carry)?;
                     tap(&format!("block{bi}_time"), &w.x, m * c)?;
                     self.swap(&w.x, nb, frames, &w.xb)?;
-                    self.bimamba(&w.xb, frames, nb, freq)?;
+                    self.bimamba(&w.xb, frames, nb, freq, None)?;
                     self.swap(&w.xb, frames, nb, &w.x)?;
                 }
             }
