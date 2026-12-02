@@ -553,6 +553,79 @@ pub fn check_host(need: u64, room: Option<u64>) -> Result<()> {
     }
 }
 
+/// Where the denoiser's blocks go when the cards' links to host memory differ (`rates`: GB/s each, `Device::upload_rate`):
+/// the experts of a block live with its attention, and a streamed block's copy runs at its card's rate, so the blocks that
+/// run the experts go to the fast card (streamed through its staging buffers), the slow card takes the dense blocks, and
+/// what it has left holds a few MoE blocks whole (their experts resident - never streamed over the slow link).
+/// `rooms`: bytes each card can give the blocks (its free memory less the run's reserve), `bytes[j]`: block j's matrices
+/// without the experts, `routed[j]`: whether it runs them, `block`: one block's experts. `None` when no card is much
+/// slower than the best (`load_split` places as before). Errors when the blocks do not fit.
+pub fn place(rates: &[f64], rooms: &[u64], bytes: &[u64], routed: &[bool], block: u64) -> Result<Option<Vec<usize>>> {
+    let best = rates.iter().cloned().fold(0.0, f64::max);
+    if rates.len() < 2 || best <= 0.0 || rates.iter().any(|r| *r <= 0.0) {
+        return Ok(None);
+    }
+    let fast = rates.iter().position(|r| *r == best).unwrap_or(0);
+    let slow: Vec<usize> = (0..rates.len()).filter(|d| rates[*d] < 0.5 * best).collect();
+    if slow.is_empty() {
+        return Ok(None);
+    }
+    let gib = |b: u64| b as f64 / 1073741824.0;
+    let n = bytes.len();
+    let mut room = rooms.to_vec();
+    let mut dev_of = vec![usize::MAX; n];
+    let take = |room: &mut Vec<u64>, d: usize, b: u64| -> bool {
+        if room[d] >= b {
+            room[d] -= b;
+            true
+        } else {
+            false
+        }
+    };
+    // the fast card's staging buffers (two when it has the room for them and for the blocks, else one)
+    let slots = if room[fast] >= 2 * block { 2 } else { 1 };
+    if !take(&mut room, fast, slots * block) {
+        return Err(Error(format!("the fast card has {:.2} GiB, not enough for even one staging buffer ({:.2} GiB)", gib(room[fast]), gib(block))));
+    }
+    for j in (0..n).filter(|j| routed[*j]) {
+        if !take(&mut room, fast, bytes[j]) {
+            return Err(Error(format!("block {j} (attention only: {:.2} GiB) does not fit on the fast card", gib(bytes[j]))));
+        }
+        dev_of[j] = fast;
+    }
+    // the dense blocks beside the MoE range first (fewer hops between cards), while the fast card has room
+    let mut dense: Vec<usize> = (0..n).filter(|j| !routed[*j]).collect();
+    let near = |j: usize| (0..n).filter(|k| routed[*k]).map(|k| k.abs_diff(j)).min().unwrap_or(0);
+    dense.sort_by_key(|j| (near(*j), *j));
+    for j in dense {
+        if dev_of[j] == usize::MAX && room[fast] >= bytes[j] {
+            room[fast] -= bytes[j];
+            dev_of[j] = fast;
+        }
+    }
+    // the rest on the slow cards, the one with most room first
+    for j in 0..n {
+        if dev_of[j] != usize::MAX {
+            continue;
+        }
+        let d = *slow.iter().max_by_key(|d| room[**d]).unwrap_or(&slow[0]);
+        if !take(&mut room, d, bytes[j]) {
+            return Err(Error(format!("the blocks do not fit on the cards: block {j} ({:.2} GiB) has no room left on the slow card ({:.2} GiB)", gib(bytes[j]), gib(room[d]))));
+        }
+        dev_of[j] = d;
+    }
+    // what the slow cards have left: MoE blocks whole (the first ones), their experts resident
+    for j in (0..n).filter(|j| routed[*j]) {
+        let d = *slow.iter().max_by_key(|d| room[**d]).unwrap_or(&slow[0]);
+        if room[d] >= bytes[j] + block {
+            room[d] -= bytes[j] + block;
+            room[fast] += bytes[j];
+            dev_of[j] = d;
+        }
+    }
+    Ok(Some(dev_of))
+}
+
 /// A card's host-side copies of its streamed blocks' experts, kept across the engine's releases of the blocks.
 #[derive(Default)]
 pub struct HostCache {
@@ -1248,6 +1321,31 @@ mod tests {
         assert!(host_room().is_some_and(|r| r > 0));
     }
 
+    #[test]
+    fn blocks_that_run_experts_go_to_the_card_with_the_fast_link() {
+        const G: u64 = 1 << 30;
+        let g = |x: f64| (x * G as f64) as u64;
+        // 50 blocks: attention 0.14 GiB, dense FFN 0.215 more; 20 of them (15..34) run experts of 0.785 GiB
+        let routed: Vec<bool> = (0..50).map(|j| (15..=34).contains(&j)).collect();
+        let bytes: Vec<u64> = routed.iter().map(|r| g(if *r { 0.144 } else { 0.359 })).collect();
+        let block = g(0.785);
+        // the box: a 5070 on x16 and a 3060 on x1; rooms after the reserve
+        let dev_of = place(&[28.9, 1.6], &[g(8.7), g(8.9)], &bytes, &routed, block).unwrap().unwrap();
+        let on = |d: usize| (0..50).filter(|j| dev_of[*j] == d).collect::<Vec<_>>();
+        let slow_moe = on(1).iter().filter(|j| routed[**j]).count();
+        let fast_moe = on(0).iter().filter(|j| routed[**j]).count();
+        assert_eq!(slow_moe + fast_moe, 20);
+        assert!(fast_moe >= 17 && slow_moe >= 1, "fast {fast_moe} slow {slow_moe}");
+        // every card's blocks fit its room (the slow card's MoE blocks with their experts, the fast card's with two buffers)
+        let used = |d: usize| on(d).iter().map(|j| bytes[*j] + if routed[*j] && d == 1 { block } else { 0 }).sum::<u64>() + if d == 0 { 2 * block } else { 0 };
+        assert!(used(0) <= g(8.7) && used(1) <= g(8.9), "{} {}", used(0) as f64 / G as f64, used(1) as f64 / G as f64);
+        // links alike: the usual split
+        assert!(place(&[28.9, 25.0], &[g(8.7), g(8.9)], &bytes, &routed, block).unwrap().is_none());
+        assert!(place(&[28.9], &[g(8.7)], &bytes, &routed, block).unwrap().is_none());
+        // nothing fits
+        assert!(place(&[28.9, 1.6], &[g(2.0), g(2.0)], &bytes, &routed, block).is_err());
+    }
+
     // ---- on the GPU (skipped where there is none or no kernel library) ----
 
     fn bf16_bytes(v: &[f32]) -> Vec<u8> {
@@ -1387,6 +1485,27 @@ mod tests {
         eprintln!("{r}");
         for d in &e.devs {
             eprintln!("memory : end: {} {:.2} of {:.2} GiB", d.name(), d.mem_used() as f64 / 1073741824.0, d.mem_cap() as f64 / 1073741824.0);
+        }
+    }
+
+    /// Host -> card copy rate of each GPU through pinned memory (what the experts' streaming runs at).
+    #[test]
+    #[ignore]
+    fn pcie_speed() {
+        use crate::device::Device;
+        for g in Device::list().unwrap() {
+            let dev = Device::open_index(g.index).unwrap();
+            let n = 800usize << 20;
+            let pin = dev.alloc_pinned(n).unwrap();
+            let buf = dev.alloc(n).unwrap();
+            buf.upload(0, &pin, 0, n).unwrap();
+            dev.upload_wait().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..5 {
+                buf.upload(0, &pin, 0, n).unwrap();
+                dev.upload_wait().unwrap();
+            }
+            eprintln!("pcie   : {} {:.1} GB/s host to card", g.name, 5.0 * n as f64 / 1e9 / t.elapsed().as_secs_f64());
         }
     }
 }

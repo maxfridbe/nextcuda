@@ -125,7 +125,19 @@ impl Engine {
         let mut b = match (&self.moe, self.devs.len() > 1) {
             (_, true) if self.moe.is_none() => dit::Blocks::load_split(&self.devs, &self.ck, &reserve, &self.side, self.threads)?,
             (None, _) => dit::Blocks::load(&self.dev, &self.ck, self.count, self.threads)?,
-            (Some(_), true) => dit::Blocks::load_split_cfg(&self.devs, &self.ck, self.cfg, &reserve, &self.side, self.threads)?,
+            (Some((file, _)), true) => {
+                // cards whose links to host memory differ: the blocks that stream experts go to the fast one
+                let rates: Vec<f64> = self.devs.iter().map(|d| d.upload_rate().unwrap_or(0.0)).collect();
+                eprintln!("moe    : host to card: {}", self.devs.iter().zip(&rates).map(|(d, r)| format!("{} {r:.1} GB/s", d.name())).collect::<Vec<_>>().join(", "));
+                let rooms: Vec<u64> = self.devs.iter().map(|d| d.free_or_guess().saturating_sub(self.reserve)).collect();
+                let n = self.cfg.blocks;
+                let routed: Vec<bool> = (0..n).map(|i| self.cfg.routed("blocks", i)).collect();
+                let bytes: Vec<u64> = (0..n).map(|i| dit::Blocks::block_bytes_of(&self.ck, "blocks", i, routed[i]) + self.side.get(i).copied().unwrap_or(0)).collect();
+                match crate::moe::place(&rates, &rooms, &bytes, &routed, file.layout.bytes as u64)? {
+                    Some(dev_of) => dit::Blocks::load_placed(&self.devs, &self.ck, "blocks", self.cfg, dev_of, self.threads)?,
+                    None => dit::Blocks::load_split_cfg(&self.devs, &self.ck, self.cfg, &reserve, &self.side, self.threads)?,
+                }
+            }
             (Some(_), false) => dit::Blocks::load_from(&self.dev, &self.ck, "blocks", self.cfg, self.threads)?,
         };
         let report = |what: &str, b: &dit::Blocks| {
