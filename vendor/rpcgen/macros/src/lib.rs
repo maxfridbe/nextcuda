@@ -27,11 +27,11 @@ use syn::{parse_macro_input, Attribute, Data, DeriveInput, Error, Expr, Fields, 
 /// The verbs a method name starts with (the RPC rule: named for what it does).
 const VERBS: &[&str] = &[
     "Get", "List", "Set", "Start", "Stop", "Cancel", "Preview", "Create", "Generate", "Update", "Delete", "Upload", "Fetch",
-    "Retry", "Add", "Remove", "Approve", "Skip", "Rerun", "Save", "Download", "Restore", "Pick", "Render", "Test", "Pull",
+    "Retry", "Recover", "Add", "Remove", "Approve", "Skip", "Rerun", "Save", "Download", "Restore", "Pick", "Render", "Test", "Pull",
     "Reset", "Rename", "Clone", "Import", "Export", "Inspect", "Assign", "Split", "Slice", "Cut", "Vectorize", "Transcribe",
     "Design", "Prepare", "Rewrite", "Plan", "Refresh", "Regenerate", "Troubleshoot", "Restart", "Job", "Rpc", "Check",
     "Calibrate", "Analyze", "Inspect", "Merge", "Move", "Use", "Mark", "Open", "Run", "Send", "Write", "Read", "Find", "Search",
-    "Paste", "Edit", "Recast", "Renarrate", "Remeasure", "Assemble", "Describe", "Replace", "Upscale", "Apply", "Choose",
+    "Paste", "Edit", "Recast", "Renarrate", "Remeasure", "Assemble", "Describe", "Replace", "Upscale", "Apply", "Choose", "Redo",
 ];
 
 fn doc_lines(attrs: &[Attribute]) -> Vec<String> {
