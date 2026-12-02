@@ -891,7 +891,7 @@ impl Home {
                 self.sent(job);
                 let mut body = b.clone();
                 body["model"] = json!(id);
-                relay(&t, "POST", "/v1/images/vectorize", Some(&body), 3600)
+                relay(&t, "POST", "/internal_api/images/vectorize", Some(&body), 3600)
             }
             ("image", "svg_fit") => {
                 let id = self.svg_fitter(b, &all)?;

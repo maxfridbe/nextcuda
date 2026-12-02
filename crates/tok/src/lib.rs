@@ -266,11 +266,12 @@ impl Tokenizer {
             "qwen2" => (QWEN2_SPLIT, &[]),
             "gpt-4o" | "llama4" | "inkling2" => (GPT4O_SPLIT, &[]),
             // Nemotron 3.5's
-            "tekken" => (TEKKEN_SPLIT, &[]),
+            // pixtral: llama.cpp's name for the same split (Nemotron-Labs-Image's GGUF, whose tokenizer is Mistral's)
+            "tekken" | "pixtral" => (TEKKEN_SPLIT, &[]),
             // DeepSeek-V4's `joyai-llm`: llama.cpp gives it DeepSeek-V3's three patterns
             "deepseek-v3" | "joyai-llm" => (DEEPSEEK3_SPLITS[2], &DEEPSEEK3_SPLITS[..2]),
             "deepseek-llm" => (DEEPSEEK_LLM_SPLITS[5], &DEEPSEEK_LLM_SPLITS[..5]),
-            _ => return Err(format!("pre-tokenizer {pre:?} is not one this tokenizer has (glm4, qwen2, qwen35, deepseek-v3, deepseek-llm, joyai-llm, llama4, tekken)")),
+            _ => return Err(format!("pre-tokenizer {pre:?} is not one this tokenizer has (glm4, qwen2, qwen35, deepseek-v3, deepseek-llm, joyai-llm, llama4, tekken, pixtral)")),
         };
         let tokens = strs(g.meta("tokenizer.ggml.tokens"));
         let types: Vec<u64> = g.meta("tokenizer.ggml.token_type").and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_u64().unwrap_or(1)).collect()).unwrap_or_default();
@@ -307,7 +308,7 @@ impl Tokenizer {
             split: Regex::new(split).map_err(|e| e.to_string())?,
             pre: pre_splits.iter().map(|p| Regex::new(p).map_err(|e| e.to_string())).collect::<Result<_, _>>()?,
             // llama.cpp takes a piece the vocabulary has whole for GLM's (not the old chatglm-bpe); Qwen's merge by rank
-            ignore_merges: matches!(pre, "glm4" | "glm5" | "tekken"),
+            ignore_merges: matches!(pre, "glm4" | "glm5" | "tekken" | "pixtral"),
             sentencepiece: false,
             prepend: false,
             byte_enc,

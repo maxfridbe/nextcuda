@@ -1019,11 +1019,11 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
      */
     edits: (body: ImageEditBody | FormData): Promise<Pictures> => r.either("POST", r.url("/v1/images/edits", {}, true), body, false),
     /**
-     * A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written. (No /v1/svg: OpenAI has no such route - nextsycl dropped it in 4daae1d; the API standard moves this one under /internal_api/)
-     * @route POST /v1/images/vectorize
-     * @tags openai
+     * A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written. Internal (OpenAI has no vectorize route): the public call is image.vectorize on the front door
+     * @route POST /internal_api/images/vectorize
+     * @tags internal
      */
-    vectorize: (req: ImageVectorizeBody): Promise<Vectorized> => r.json("POST", r.url("/v1/images/vectorize", req, false), JSON.stringify(req), "application/json", false),
+    vectorize: (req: ImageVectorizeBody): Promise<Vectorized> => r.json("POST", r.url("/internal_api/images/vectorize", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A picture fitted with SVG paths (svgrender: LIVE's optimisation on the vector rasterizer)
      * @route POST /v1/images/svg-fit

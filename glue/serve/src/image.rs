@@ -563,7 +563,7 @@ impl ImageServer {
                   "prompt_seconds": out.prompt_seconds, "read_tok_s": read_tok_s, "write_seconds": out.seconds, "tok_s": tok_s, "seconds": seconds, "wh": wh}))
     }
 
-    /// POST /v1/images/vectorize: {image (base64 / data URL), max_length, beams, sample, top_p, temperature,
+    /// POST /internal_api/images/vectorize: {image (base64 / data URL), max_length, beams, sample, top_p, temperature,
     /// repetition_penalty, seed} - the picture written as SVG by a vectorizer (StarVector)
     fn vectorize(&self, b: &Value) -> Result<Value, (u16, String)> {
         let bad = |m: String| (400u16, m);
@@ -948,7 +948,7 @@ impl ImageServer {
         }
     }
 
-    /// POST /v1/images/upscale: {image (base64 / data URL), variant, scale, noise, tile, response_format} (POST /v1/images/vectorize: see `vectorize`)
+    /// POST /v1/images/upscale: {image (base64 / data URL), variant, scale, noise, tile, response_format} (the vectorize route: see `vectorize`)
     fn upscale(&self, b: &Value, base: &str) -> Result<Value, (u16, String)> {
         let bad = |m: String| (400u16, m);
         let raw = b["image"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| bad("image: the picture (base64 or a data: URL) is required".into()))?;

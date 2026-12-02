@@ -196,13 +196,13 @@ paths:
           description: 'an error: the body''s `error` says what'
       x-aliases:
       - /images/edits
-  /v1/images/vectorize:
+  /internal_api/images/vectorize:
     post:
       operationId: vectorize
       summary: 'A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid,'
       tags:
-      - openai
-      description: 'A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written. (No /v1/svg: OpenAI has no such route - nextsycl dropped it in 4daae1d; the API standard moves this one under /internal_api/)'
+      - internal
+      description: 'A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written. Internal (OpenAI has no vectorize route): the public call is image.vectorize on the front door'
       requestBody:
         required: true
         content:

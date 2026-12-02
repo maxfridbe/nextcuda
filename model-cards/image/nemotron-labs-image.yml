@@ -14,7 +14,8 @@ title: 'Nemotron-Labs-Image 30B-A3B (text to image by autoregression: codes row 
 about: 'NVIDIA''s Nemotron-Labs-Image-30B-A3B, the raster generator of Nemotron-Labs-VisualCreation: Nemotron 3 Nano''s hybrid 30B-A3B (Mamba-2, 128 experts with 6 a token, attention; Q4_K_M made on the box, the nemotronh engine with its experts through pinned host memory) reads the release''s chat prompt and size header and writes the picture''s 16 x 16 patches as codes, a row at a time (196,560 codes: the Leech lattice''s shortest vectors), at temperature 0.9; the L24SQ ViT decoder (24 blocks, 2-D rotary positions, float32 on the second card) makes the pixels. 1024 x 1024 is 4,096 codes; the release recommends 1024x1024, 1184x880, 1248x832 and 880x1184. Its own page draws the picture as it grows.'
 summary: 'NVIDIA''s Nemotron-Labs-Image draws a picture as image tokens written row by row by a 30B-A3B language model, decoded by a ViT. Strong on text in pictures and composition with no steps or guidance to tune, but each 1024x1024 picture is 4,096 tokens, so it is slower than the diffusion models; non-commercial.'
 gpus: '0,1'
-vram_gib: 12
+vram_gib: 10                    # the experts in pinned host memory: the GPU holds attention, Mamba, the shared experts and the cache
+split: true                     # the language model on the first card, the decoder on the second
 defaults:
   steps: 4096
   size: 1024x1024

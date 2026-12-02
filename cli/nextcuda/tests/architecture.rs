@@ -61,6 +61,13 @@ fn layer(dir: &str) -> (&'static str, String) {
     }
 }
 
+/// Image engines that are language models making pictures (an autoregressive generator writes image codes with an LLM
+/// engine): the only engines that may use another kind's engine, each named - a new one fails until it is listed here
+const IMAGE_ENGINES_ON_LLMS: &[(&str, &str)] = &[
+    ("nextcuda-image-janus", "nextcuda-llm"), ("nextcuda-image-janus", "nextcuda-llm-llama"),
+    ("nextcuda-image-nemotronimage", "nextcuda-llm-nemotronh"),
+];
+
 #[test]
 fn layers_depend_only_downward() {
     let crates = crates();
@@ -77,7 +84,7 @@ fn layers_depend_only_downward() {
                 "glue" => dl == "foundation" || dl == "contract",
                 _ => true,
             };
-            if !ok {
+            if !ok && !IMAGE_ENGINES_ON_LLMS.contains(&(name.as_str(), d.as_str())) {
                 bad.push(format!("{name} ({l}{}) depends on {d} ({dl}{})", if kind.is_empty() { String::new() } else { format!(" {kind}") },
                                  if dkind.is_empty() { String::new() } else { format!(" {dkind}") }));
             }
@@ -766,7 +773,6 @@ const PENDING: &[&str] = &[
     "glue/serve/src/image/routes.rs: /v1/images/remove-background",
     "glue/serve/src/image/routes.rs: /v1/images/svg-fit",
     "glue/serve/src/image/routes.rs: /v1/images/upscale",
-    "glue/serve/src/image/routes.rs: /v1/images/vectorize",
     "glue/serve/src/image/routes.rs: /v1/ocr",
     "glue/serve/src/image/routes.rs: /v1/videos/depth",
     "glue/serve/src/image/routes.rs: /v1/videos/upscale",

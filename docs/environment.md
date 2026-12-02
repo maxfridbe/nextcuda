@@ -567,3 +567,15 @@ Read by `build.sh`, `kernels/build.sh`, `wfe/build.sh` and the scripts beside th
 | `USER` | empty | whose processes `restart` looks for (pgrep -u) | serve |
 | `XDG_RUNTIME_DIR` | /tmp | the base of the socket directory (nextsycl/) and the front door's run logs (nextsycl-serve/) | cli, serve |
 
+| `KEEP_BF16` | empty | 1: convert.sh keeps the bfloat16 GGUF beside the Q4_K_M it quantizes from it | tooling/nemotron-labs-image/convert.sh |
+| `LLAMA_CPP` | ~/llama.cpp | the llama.cpp checkout whose convert_hf_to_gguf.py and llama-quantize convert.sh runs | tooling/nemotron-labs-image/convert.sh |
+| `NLI_DECODER`, `NLI_CODES`, `NLI_GRID`, `NLI_OUT` | none | the ignored real_decoder test: the decoder's safetensors, the codes (comma separated), the grid (rows,cols), the PNG to write | image/nemotronimage (test) |
+| `NS_JANUS_TEMPERATURE` | 1 | Janus-Pro: the picture tokens' sampling temperature (the engine option temperature) | image/janus |
+| `NS_LLAMA_CHUNK` | 512 | the llama engine: a prompt pass's rows (the engine option chunk) | llm/llama |
+| `NS_LLAMA_RESERVE_MIB` | 600 | the llama engine: VRAM left free when planning the largest context (the engine option reserve-mib) | llm/llama |
+| `NS_NLI_TEMPERATURE` | 0.9 | Nemotron-Labs-Image: the codes' sampling temperature (the engine option temperature) | image/nemotronimage |
+| `NS_NLI_TOP_P` | 1 | Nemotron-Labs-Image: nucleus sampling over the codes (the engine option top-p) | image/nemotronimage |
+| `NS_NLI_PREVIEW_EVERY` | 8 | Nemotron-Labs-Image: decode a preview every so many rows of codes, 0 none (the engine option preview-every) | image/nemotronimage |
+| `NS_USVG_WEIGHTS` | half | Unlimited-SVG: the decoder's weights as loaded (the engine option weights) | image/unlimitedocr |
+| `NS_PLATFORM_DIR` | ../vibe-creative-platform | the platform checkout the vendored rpcgen is compared with (a test) | glue/serve (test) |
+| `PY` | python3 | the Python convert.sh runs llama.cpp's converter with (one with torch, safetensors, gguf) | tooling/nemotron-labs-image/convert.sh |
