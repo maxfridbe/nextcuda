@@ -128,6 +128,13 @@ impl Engine {
             (Some(_), true) => dit::Blocks::load_split_cfg(&self.devs, &self.ck, self.cfg, &reserve, &self.side, self.threads)?,
             (Some(_), false) => dit::Blocks::load_from(&self.dev, &self.ck, "blocks", self.cfg, self.threads)?,
         };
+        let report = |what: &str, b: &dit::Blocks| {
+            for d in &b.devs {
+                eprintln!("memory : {what}: {} {:.2} GiB counted of {:.2} (card free {:?})", d.name(), d.mem_used() as f64 / 1073741824.0, d.mem_cap() as f64 / 1073741824.0,
+                          d.mem_free().map(|f| f as f64 / 1073741824.0));
+            }
+        };
+        report("dense blocks placed", &b);
         if let Some((file, o)) = &self.moe {
             // each card's room for the experts: what it has free beside the denoiser, less the buffers a run needs and
             // the LoRAs' matrices that will ride beside the blocks
@@ -139,6 +146,7 @@ impl Engine {
                 .collect();
             let mut host = self.moe_host.lock().unwrap_or_else(|e| e.into_inner());
             b = b.with_moe(file, &room, o.resident, self.threads, &mut host, &mut |l| eprintln!("{l}"))?;
+            report("experts placed", &b);
         }
         let b = Arc::new(b);
         *m = Some(b.clone());
@@ -325,7 +333,14 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, ctl: &mut 
     let xb: Vec<u8> = pattern.iter().copied().cycle().take(tokens * cfg.hidden * 2).collect();
     ctl.check()?;
     let x = Tensor::from_bytes(dev, DType::BF16, &[tokens, cfg.hidden], &xb)?;
-    let n = blocks.unwrap_or(e.cfg.blocks).min(e.cfg.blocks);
+    let mut n = blocks.unwrap_or(e.cfg.blocks).min(e.cfg.blocks);
+    // the stream and scratch here are on the first card: a model split over cards is timed on the blocks that sit there
+    // (the denoiser itself moves the stream between cards)
+    let on_first = model.dev_of.iter().take_while(|d| **d == 0).count();
+    if on_first < n {
+        ctl.say(format!("note   : the blocks are split over {} cards; timing the first {on_first} (the ones on the first card)", model.devs.len()));
+        n = on_first;
+    }
 
     // warm-up: the first call of each kernel shape compiles it
     model.block(0, &x, &step, &scratch, None, None)?;

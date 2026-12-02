@@ -1285,4 +1285,29 @@ mod tests {
     fn want_src(x: &[f32], perm: &[i32], i: usize, c: usize) -> f32 {
         x[perm[i] as usize * HIDDEN + c]
     }
+
+    /// With the real files, on a GPU box: `H3_BASE=denoiser.safetensors H3_EXPERTS=experts.safetensors H3_TOKENS=2048 cargo test ... real_files -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_files() {
+        use crate::device::Device;
+        use std::sync::atomic::AtomicBool;
+        let (base, ex) = (std::env::var("H3_BASE").unwrap(), std::env::var("H3_EXPERTS").unwrap());
+        let tokens: usize = std::env::var("H3_TOKENS").ok().and_then(|t| t.parse().ok()).unwrap_or(2048);
+        let devs = Device::list().unwrap().iter().map(|g| Device::open_index(g.index).unwrap()).collect::<Vec<_>>();
+        let mut log = |l: String| eprintln!("{l}");
+        let moe = crate::jobs::MoeOptions { file: ex.into(), force: false, resident: std::env::var("H3_RESIDENT").ok().and_then(|v| v.parse().ok()) };
+        let e = crate::jobs::Engine::load_cards_moe(devs, Path::new(&base), None, 8, Some(moe), &mut log).unwrap();
+        let model = e.blocks().unwrap();
+        // bench_blocks keeps its stream on the first card: only the blocks that sit there
+        let on_first = model.dev_of.iter().take_while(|d| **d == 0).count().min(std::env::var("H3_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX));
+        let cancel = AtomicBool::new(false);
+        let mut log2 = |l: String| eprintln!("{l}");
+        let mut ctl = crate::jobs::Ctl { log: &mut log2, cancel: &cancel, progress: None };
+        let r = crate::jobs::bench_blocks(&e, tokens, Some(on_first), &mut ctl);
+        for d in &e.devs {
+            eprintln!("memory : after the run: {} {:.2} of {:.2} GiB", d.name(), d.mem_used() as f64 / 1073741824.0, d.mem_cap() as f64 / 1073741824.0);
+        }
+        r.unwrap();
+    }
 }
