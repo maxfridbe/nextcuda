@@ -119,6 +119,9 @@ pub enum FileKind {
     Video,
     #[serde(rename = "model3d")]
     Model3d,
+    /// a saved voice's sample (system.files.get)
+    #[serde(rename = "voice")]
+    Voice,
 }
 
 /// How a picture comes back: a URL, or the bytes as base64 (OpenAI's names): url | b64_json
@@ -409,6 +412,17 @@ pub struct SystemLoadReq {
 #[derive(Deserialize, Serialize, Rpc)]
 #[allow(non_snake_case)]
 pub struct SystemUnloadReq {
+    /// true: unload now only if the model is idle - answering no request, running no job, not loading - else refused
+    /// with 409 busy (retryable; nothing is stopped mid-work); idle, it goes at once, over its pin (unpinned: the
+    /// answer says unpinned) and its hold (rsvp_s or keep: hold_ended). Default false: unloaded after the requests it
+    /// is answering, a pin kept (it loads it again)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_when_idle: Option<bool>,
+    /// with force_when_idle: only its copy on this card (system.cards' index; another card's copy at work still
+    /// refuses); not loaded there: nothing to do. Default: every copy
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 0, max = 15)]
+    pub gpu: Option<i64>,
     /// the model's registry id (system.models)
     pub model: String,
     /// what else the caller sent: passed on as it came
@@ -682,6 +696,7 @@ pub struct ImageGenerateBody {
     pub image: Option<String>,
     /// each "name:scale" (a registered LoRA's id or a file) or {"name", "scale"}; [] unloads them
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(json = r#"{"items": {"oneOf": [{"type": "string", "description": "name:scale"}, {"type": "object", "properties": {"name": {"type": "string"}, "scale": {"type": "number", "default": 1}}, "required": ["name"]}]}}"#)]
     pub loras: Option<Vec<Value>>,
     /// the model's id; none: the loaded one, else the first enabled
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -734,6 +749,11 @@ pub struct ImageEditReq {
 #[derive(Deserialize, Serialize, Rpc)]
 #[allow(non_snake_case)]
 pub struct ImageEditBody {
+    /// LoRAs for this edit, as image.generate takes them: each "name:scale" (a registered LoRA's id or a file) or
+    /// {"name", "scale"}; [] unloads them
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(json = r#"{"items": {"oneOf": [{"type": "string", "description": "name:scale"}, {"type": "object", "properties": {"name": {"type": "string"}, "scale": {"type": "number", "default": 1}}, "required": ["name"]}]}}"#)]
+    pub loras: Option<Vec<Value>>,
     /// p-h3-image-pdmd2 and p-h3-image: the deblock filter after the decoder (default true) - takes out the 16-pixel grid the H3 decoder leaves (each latent token's 16 x 16 tile written on its own): the fixed pattern every tile shares, estimated from the picture and subtracted at each tile's own amplitude, then a flatness-gated pass over the tile boundaries (H.264's edge test: off across real edges and texture). No blur. false: the decoder's pixels as they are. Other models refuse it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deblock: Option<bool>,
@@ -933,6 +953,15 @@ pub struct ImageDescribeBody {
 /// What image.vectorize takes.
 #[derive(Deserialize, Serialize, Rpc)]
 pub struct ImageVectorizeReq {
+    #[serde(flatten)]
+    pub job: JobOpts,
+    #[serde(flatten)]
+    pub body: ImageVectorizeBody,
+}
+
+/// What image.svg takes: image.vectorize's body (model: an Unlimited-SVG model, none: the enabled one)
+#[derive(Deserialize, Serialize, Rpc)]
+pub struct ImageSvgReq {
     #[serde(flatten)]
     pub job: JobOpts,
     #[serde(flatten)]
@@ -1461,6 +1490,14 @@ pub struct SpeechFields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(max_items = 4)]
     pub speakers: Option<Vec<serde_json::Value>>,
+    /// nextsycl's form of speakers: saved voices' names, Speaker 1's first (taken as speakers)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_items = 4)]
+    pub voices: Option<Vec<String>>,
+    /// nextsycl's form of speakers: recordings (base64, a data: URL or upload:<name>), Speaker 1's first (taken as speakers)
+    #[serde(rename = "ref_audios", default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_items = 4)]
+    pub ref_audios: Option<Vec<String>>,
     /// a built-in voice (qwen3-tts-custom: serena, vivian, uncle_fu, ryan, aiden, ono_anna, sohee, eric, dylan; audio.info lists them) or a saved one (audio.voices.list: spoken by a model that clones). Checked when submitted, the model loaded or not: an unknown name is a 400 at once (the message lists the voices). /v1/audio/speech also takes OpenAI's names (alloy, ash, ballad, coral, echo, fable, nova, onyx, sage, shimmer, verse): built-in voices of qwen3-tts-custom (vivian, ryan, aiden, serena), or a model's own voice
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
@@ -2736,6 +2773,33 @@ fn system_version(h: &Arc<Home>, req: SystemVersionReq) -> Answer {
     h.legacy("system.version", req)
 }
 
+/// A file an answer linked, its bytes in base64: one chunk of at most 16 MiB from offset (done: true when it reaches the end; ask again from offset + length for the rest), with the whole file's size, type and SHA-256. Replaces the deprecated GET /v1/<kind>/files/<name> links (nextsycl's call, alike)
+#[rpc(name = "system.files.get", tags = "system", example = r#"{"kind": "image", "name": "img_1792400000_0.png"}"#)]
+fn system_files_get(h: &Arc<Home>, req: SystemFilesGetReq) -> Answer {
+    h.legacy("system.files.get", req)
+}
+
+/// What system.files.get takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct SystemFilesGetReq {
+    pub kind: FileKind,
+    /// the file's name (the last part of the URL an answer gave; what system.files.stat takes)
+    pub name: String,
+    /// the first byte sent (default 0)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 0)]
+    pub offset: Option<i64>,
+    /// at most this many bytes: one chunk (default and largest 16 MiB); a larger file is read by asking again from
+    /// offset + length until done
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 1, max = 16777216)]
+    pub length: Option<i64>,
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
 /// A file an answer linked: its bytes and SHA-256 (to check a download), mtime, URL
 #[rpc(name = "system.files.stat", tags = "system", example = r#"{"kind": "video", "name": "h3_20261011_220723.mp4"}"#)]
 fn system_files_stat(h: &Arc<Home>, req: SystemFilesStatReq) -> Answer {
@@ -2802,9 +2866,12 @@ fn system_load(h: &Arc<Home>, req: SystemLoadReq) -> Answer {
     h.legacy("system.load", req)
 }
 
-/// Unload a model now (it stays enabled)
-#[rpc(name = "system.unload", tags = "system", example = r#"{"model": "minimax-music3"}"#)]
+/// Unload a model now (it stays enabled): after the requests it is answering, or with force_when_idle only while it is idle (409 busy otherwise, nothing stopped), over its pin and hold
+#[rpc(name = "system.unload", tags = "system", example = r#"{"model": "minimax-music3", "force_when_idle": true}"#)]
 fn system_unload(h: &Arc<Home>, req: SystemUnloadReq) -> Answer {
+    if req.force_when_idle == Some(true) {
+        return h.unload_when_idle(&req.model, req.gpu.map(|g| g.max(0) as u64)).map(Untyped).map_err(RpcFail);
+    }
     h.legacy("system.unload", req)
 }
 
@@ -2916,9 +2983,30 @@ fn image_upscale(h: &Arc<Home>, req: ImageUpscaleReq) -> Answer {
     h.legacy("image.upscale", req)
 }
 
-/// A picture written as SVG code (StarVector-1B im2svg: a CLIP encoder and StarCoder-1B; logos, icons, simple illustrations). As the model's own generate_im2svg: the picture flattened on white, 2 beams sampled (top_p 0.9) until </svg> or max_length; the SVG may stop short there (closed: false - the caller closes or cuts it). A job like image.generate (wait, reentrant_id, status, cancel)
+/// A picture written as SVG code by a vectorizer: StarVector-1B im2svg (a CLIP encoder and StarCoder-1B; logos, icons, simple illustrations: the picture flattened on white, 2 beams sampled, top_p 0.9) or Unlimited-SVG (diagrams, charts, logos, photos: image.svg). The answer's SVG is closed if the length stopped it and checked as XML (valid, parse_error; render: true adds a PNG of it); the SVG so far is in image.status's progress while it is written. A job like image.generate (wait, reentrant_id, status, cancel)
 #[rpc(name = "image.vectorize", tags = "image", example = r#"{"image": "upload:up_1792400000_logo.png", "max_length": 5000, "model": "starvector-1b-im2svg"}"#)]
 fn image_vectorize(h: &Arc<Home>, req: ImageVectorizeReq) -> Answer {
+    h.legacy("image.vectorize", req)
+}
+
+/// A picture redrawn as structured, editable SVG (Unlimited-SVG: the DeepSeek-OCR architecture - SAM-B + CLIP-L see the picture on white, padded to 2048 x 2048, as 1057 tokens; a 3B MoE decoder, 0.5B active, writes the SVG, often past 10,000 tokens). image.vectorize with an Unlimited-SVG model (the enabled one when model is not given): greedy by default as the model's own inference; temperature 0 - 0.3 for diagrams and charts, 0.5 - 0.8 for photos. The answer's SVG is closed if the length stopped it and checked as XML (valid, parse_error); the SVG so far is in image.status's progress while it is written. A job like image.generate (wait, reentrant_id, status, cancel)
+#[rpc(name = "image.svg", tags = "image", example = r#"{"image": "upload:up_1792400000_chart.png", "render": true}"#)]
+fn image_svg(h: &Arc<Home>, mut req: ImageSvgReq) -> Answer {
+    let all = h.models();
+    let usvg = |m: &Value| m["arch"] == "unlimited-svg";
+    match req.body.model.as_deref() {
+        Some(m) if !all.iter().any(|x| x["id"] == m && usvg(x)) => {
+            return Err(RpcFail((400, format!("model: {m} is not an Unlimited-SVG model (image.vectorize takes any vectorizer)"))));
+        }
+        Some(_) => {}
+        None => {
+            let pick = all.iter().find(|m| usvg(m) && m["enabled"] != false).or_else(|| all.iter().find(|m| usvg(m)));
+            let Some(m) = pick else {
+                return Err(RpcFail((503, "no Unlimited-SVG model here (system.models.pull unlimited-svg)".into())));
+            };
+            req.body.model = m["id"].as_str().map(str::to_string);
+        }
+    }
     h.legacy("image.vectorize", req)
 }
 
@@ -3396,12 +3484,12 @@ fn video_describe_prompt_guide_md(h: &Arc<Home>, req: VideoDescribePromptGuideMd
 }
 
 rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
-    system_state, system_busy, system_ping, system_version, system_files_stat, system_files_delete,
+    system_state, system_busy, system_ping, system_version, system_files_stat, system_files_get, system_files_delete,
     system_models, system_models_pull, system_models_pulls, system_models_pull_cancel, system_cards, system_enable,
     system_gpus, system_disable, system_load, system_unload, system_pin, system_unpin, system_eta, system_config, system_config_set,
     system_restart, system_maintenance, system_drives, system_drive_measure, system_move, system_move_cancel,
     llm_chat, llm_requests, llm_models, llm_describe_prompt_guide_md, image_generate, image_edit,
-    image_upscale, image_vectorize, image_svg_fit, image_svg_generate, image_remove_background, image_describe, image_describers, video_upscale, image_ocr, image_info, image_status,
+    image_upscale, image_vectorize, image_svg, image_svg_fit, image_svg_generate, image_remove_background, image_describe, image_describers, video_upscale, image_ocr, image_info, image_status,
     image_jobs, image_queue_list, image_queue_move, image_queue_pause, image_queue_resume, image_upload,
     image_cancel, image_canvases_list, image_progress, image_history, image_describe_prompt_guide_md, audio_generate,
     audio_speak, audio_transcribe, audio_edit, audio_isolate, audio_voices_list, audio_voices_add, audio_voices_design, audio_voices_remove,

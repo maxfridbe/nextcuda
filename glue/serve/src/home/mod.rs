@@ -36,6 +36,7 @@ pub(crate) mod methods;
 mod precheck;
 mod pulls;
 mod spec;
+mod unload;
 pub mod registry;
 pub mod rsvp;
 #[cfg(test)]

@@ -642,6 +642,22 @@ components:
           - type: 'null'
           maxItems: 4
           description: 'several speakers (VibeVoice: input a script of "Speaker N: words" lines): each speaker''s voice, Speaker 1''s first - a saved voice''s name, a recording (WAV, MP3, FLAC, Ogg, M4A as base64 or a data: URL) or upload:<name>, or {ref_audio | voice, ref_text}; a model that takes them is picked when model is not given'
+        voices:
+          anyOf:
+          - type: array
+            items:
+              type: string
+          - type: 'null'
+          maxItems: 4
+          description: 'nextsycl''s form of speakers: saved voices'' names, Speaker 1''s first (taken as speakers)'
+        ref_audios:
+          anyOf:
+          - type: array
+            items:
+              type: string
+          - type: 'null'
+          maxItems: 4
+          description: 'nextsycl''s form of speakers: recordings (base64, a data: URL or upload:<name>), Speaker 1''s first (taken as speakers)'
         voice:
           anyOf:
           - type: string

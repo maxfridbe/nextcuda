@@ -174,6 +174,11 @@ export interface ImageDescribeNativeBody {
 
 /** What image.edit makes from: the body its kind's server takes. */
 export interface ImageEditBody {
+  /**
+   * LoRAs for this edit, as image.generate takes them: each "name:scale" (a registered LoRA's id or a file) or {"name", "scale"}; [] unloads them
+   * @items {"oneOf":[{"type":"string","description":"name:scale"},{"type":"object","properties":{"name":{"type":"string"},"scale":{"type":"number","default":1}},"required":["name"]}]}
+   */
+  loras?: unknown[] | null;
   /** p-h3-image-pdmd2 and p-h3-image: the deblock filter after the decoder (default true) - takes out the 16-pixel grid the H3 decoder leaves (each latent token's 16 x 16 tile written on its own): the fixed pattern every tile shares, estimated from the picture and subtracted at each tile's own amplitude, then a flatness-gated pass over the tile boundaries (H.264's edge test: off across real edges and texture). No blur. false: the decoder's pixels as they are. Other models refuse it */
   deblock?: boolean | null;
   /**
@@ -242,7 +247,10 @@ export interface ImageGenerateBody {
   eta?: number | null;
   /** an init picture (base64, a data: URL, or upload:<name> from image.upload; at most 40 MP): a plain img2img - the denoise starts from it at strength and the prompt guides it (it is no reference: for an edit that reads the picture use image.edit). Needs strength below 1 */
   image?: string | null;
-  /** each "name:scale" (a registered LoRA's id or a file) or {"name", "scale"}; [] unloads them */
+  /**
+   * each "name:scale" (a registered LoRA's id or a file) or {"name", "scale"}; [] unloads them
+   * @items {"oneOf":[{"type":"string","description":"name:scale"},{"type":"object","properties":{"name":{"type":"string"},"scale":{"type":"number","default":1}},"required":["name"]}]}
+   */
   loras?: unknown[] | null;
   /** the model's id; none: the loaded one, else the first enabled */
   model?: string | null;

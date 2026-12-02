@@ -43,7 +43,8 @@ paths:
           description: ok
           content:
             application/json:
-              schema: {}
+              schema:
+                $ref: '#/components/schemas/ChatCompletion'
             text/event-stream:
               schema:
                 type: string
@@ -630,6 +631,22 @@ components:
           - type: 'null'
           maxItems: 4
           description: 'several speakers (VibeVoice: input a script of "Speaker N: words" lines): each speaker''s voice, Speaker 1''s first - a saved voice''s name, a recording (WAV, MP3, FLAC, Ogg, M4A as base64 or a data: URL) or upload:<name>, or {ref_audio | voice, ref_text}; a model that takes them is picked when model is not given'
+        voices:
+          anyOf:
+          - type: array
+            items:
+              type: string
+          - type: 'null'
+          maxItems: 4
+          description: 'nextsycl''s form of speakers: saved voices'' names, Speaker 1''s first (taken as speakers)'
+        ref_audios:
+          anyOf:
+          - type: array
+            items:
+              type: string
+          - type: 'null'
+          maxItems: 4
+          description: 'nextsycl''s form of speakers: recordings (base64, a data: URL or upload:<name>), Speaker 1''s first (taken as speakers)'
         voice:
           anyOf:
           - type: string
@@ -759,6 +776,95 @@ components:
       - messages
       additionalProperties: true
       description: 'A chat: OpenAI''s chat completions body (and /api/chat''s: effort, thinking)'
+    ChatChoice:
+      type: object
+      properties:
+        index:
+          type: integer
+        message:
+          $ref: '#/components/schemas/ChatMessage'
+        finish_reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: stop, length or tool_calls
+        logprobs:
+          anyOf:
+          - {}
+          - type: 'null'
+          description: 'logprobs: true - each token''s log-probability (OpenAI''s {content: [...]})'
+      required:
+      - index
+      - message
+      description: One answer of a chat
+    ChatCompletion:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          description: chat.completion
+        created:
+          type: integer
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatChoice'
+        usage:
+          $ref: '#/components/schemas/ChatUsage'
+        timings:
+          anyOf:
+          - {}
+          - type: 'null'
+          description: 'nextcuda''s: the prompt and the answer''s counts, times and energy (llama.cpp''s names)'
+      required:
+      - id
+      - object
+      - created
+      - model
+      - choices
+      - usage
+      description: 'A chat''s answer (OpenAI''s chat.completion; with stream: true its chat.completion.chunk events instead)'
+    ChatMessage:
+      type: object
+      properties:
+        role:
+          type: string
+          description: assistant
+        content:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: the text; null when the answer is only tool calls
+        reasoning_content:
+          type: string
+          description: the model's thinking (empty when it did not think)
+        tool_calls:
+          anyOf:
+          - type: array
+            items: {}
+          - type: 'null'
+          description: 'the tools it called: {id, type: function, function: {name, arguments}}'
+      required:
+      - role
+      description: The assistant's message
+    ChatUsage:
+      type: object
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+      required:
+      - prompt_tokens
+      - completion_tokens
+      - total_tokens
+      description: A chat's token counts
     DoorModel:
       type: object
       properties:
@@ -810,6 +916,25 @@ components:
     ImageEditBody:
       type: object
       properties:
+        loras:
+          anyOf:
+          - type: array
+            items: {}
+          - type: 'null'
+          items:
+            oneOf:
+            - type: string
+              description: name:scale
+            - type: object
+              properties:
+                name:
+                  type: string
+                scale:
+                  type: number
+                  default: 1
+              required:
+              - name
+          description: 'LoRAs for this edit, as image.generate takes them: each "name:scale" (a registered LoRA''s id or a file) or {"name", "scale"}; [] unloads them'
         deblock:
           anyOf:
           - type: boolean
@@ -923,6 +1048,19 @@ components:
           - type: array
             items: {}
           - type: 'null'
+          items:
+            oneOf:
+            - type: string
+              description: name:scale
+            - type: object
+              properties:
+                name:
+                  type: string
+                scale:
+                  type: number
+                  default: 1
+              required:
+              - name
           description: each "name:scale" (a registered LoRA's id or a file) or {"name", "scale"}; [] unloads them
         model:
           anyOf:

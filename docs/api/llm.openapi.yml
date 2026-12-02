@@ -179,7 +179,8 @@ paths:
           description: ok
           content:
             application/json:
-              schema: {}
+              schema:
+                $ref: '#/components/schemas/ChatCompletion'
             text/event-stream:
               schema:
                 type: string
@@ -346,6 +347,95 @@ components:
       - messages
       additionalProperties: true
       description: 'A chat: OpenAI''s chat completions body (and /api/chat''s: effort, thinking)'
+    ChatChoice:
+      type: object
+      properties:
+        index:
+          type: integer
+        message:
+          $ref: '#/components/schemas/ChatMessage'
+        finish_reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: stop, length or tool_calls
+        logprobs:
+          anyOf:
+          - {}
+          - type: 'null'
+          description: 'logprobs: true - each token''s log-probability (OpenAI''s {content: [...]})'
+      required:
+      - index
+      - message
+      description: One answer of a chat
+    ChatCompletion:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          description: chat.completion
+        created:
+          type: integer
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatChoice'
+        usage:
+          $ref: '#/components/schemas/ChatUsage'
+        timings:
+          anyOf:
+          - {}
+          - type: 'null'
+          description: 'nextcuda''s: the prompt and the answer''s counts, times and energy (llama.cpp''s names)'
+      required:
+      - id
+      - object
+      - created
+      - model
+      - choices
+      - usage
+      description: 'A chat''s answer (OpenAI''s chat.completion; with stream: true its chat.completion.chunk events instead)'
+    ChatMessage:
+      type: object
+      properties:
+        role:
+          type: string
+          description: assistant
+        content:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: the text; null when the answer is only tool calls
+        reasoning_content:
+          type: string
+          description: the model's thinking (empty when it did not think)
+        tool_calls:
+          anyOf:
+          - type: array
+            items: {}
+          - type: 'null'
+          description: 'the tools it called: {id, type: function, function: {name, arguments}}'
+      required:
+      - role
+      description: The assistant's message
+    ChatUsage:
+      type: object
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+      required:
+      - prompt_tokens
+      - completion_tokens
+      - total_tokens
+      description: A chat's token counts
     Cleared:
       type: object
       properties:

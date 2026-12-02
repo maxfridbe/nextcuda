@@ -288,7 +288,8 @@ pub(crate) fn capabilities(m: &Value) -> (Vec<&'static str>, Vec<&'static str>) 
         "image" if arch == "realesrgan" || arch == "waifu2x" => (vec!["upscale", "upscale_video", "tiles"], vec!["image.upscale", "video.upscale"]),
         // video super-resolution: the clip as a whole (temporal), pictures as still clips
         "image" if arch == "flashvsr" || arch == "seedvr2" => (vec!["upscale", "upscale_video", "video_sr", "temporal"], vec!["image.upscale", "video.upscale"]),
-        "image" if arch == "starvector" || arch == "unlimited-svg" => (vec!["vectorize", "svg"], vec!["image.vectorize"]),
+        "image" if arch == "unlimited-svg" => (vec!["vectorize", "svg"], vec!["image.vectorize", "image.svg"]),
+        "image" if arch == "starvector" => (vec!["vectorize", "svg"], vec!["image.vectorize"]),
         "image" if arch == "svgrender" => (vec!["svg_fit", "svg", "svg_generate"], vec!["image.svg_fit", "image.svg_generate"]),
         "image" if arch == "birefnet" || arch == "isnet" => (vec!["remove_background", "mask", "rgba"], vec!["image.remove_background"]),
         // a depth estimator: video.control's depth control video
@@ -797,6 +798,8 @@ impl Home {
             let licence = registry::licence(if m.get("license").is_some() { m } else { card.unwrap_or(m) });
             let mut row = json!({"id": id, "kind": kind, "title": m["title"], "summary": m.get("summary").or_else(|| card.and_then(|c| c.get("summary"))).cloned().unwrap_or(Value::Null), "arch": m["arch"], "enabled": enabled, "pinned": enabled && registry::pinned(m), "held_s": self.held_s(&id).round(), "gpus": gpus, "state": state,
                    "spans": spans_all(m, &mc),
+                   // an audio model's longest request (its entry's, else its card's max_seconds), as nextsycl answers it
+                   "max_seconds": if kind == "audio" { m.get("max_seconds").or_else(|| card.and_then(|c| c.get("max_seconds"))).cloned().unwrap_or(Value::Null) } else { Value::Null },
                    "capabilities": caps, "methods": methods,
                    "lockstep": m["speech"].as_array().is_some_and(|a| a.iter().any(|x| x == "lockstep")),
                    "vouch_mb": vouch.iter().map(|(g, mb)| (g.to_string(), json!(mb))).collect::<serde_json::Map<String, Value>>(),
@@ -889,7 +892,7 @@ impl Home {
         }
     }
 
-    fn entry(&self, id: &str) -> Result<Value, (u16, String)> {
+    pub(crate) fn entry(&self, id: &str) -> Result<Value, (u16, String)> {
         let m = registry::find(&self.o.cfg, id).map_err(|e| (500, e))?.ok_or_else(|| (404, format!("no model {id} (nextcuda models list)")))?;
         if registry::kind_of(&m) == "lora" {
             return Err((400, format!("{id} is a LoRA: it is enabled with the model that uses it")));
@@ -1071,12 +1074,30 @@ impl Home {
 
     /// Unload `id` if it is loaded (after the requests it is answering)
     pub(crate) fn unload(&self, id: &str) -> Result<(), (u16, String)> {
+        self.unload_on(id, None)
+    }
+
+    /// End model `id`'s hold (rsvp_s or keep): true when it had one
+    pub(crate) fn end_hold(&self, id: &str) -> bool {
+        let had = self.held_s(id) > 0.0;
+        self.holds.lock().unwrap().remove(id);
+        had
+    }
+
+    /// `unload`, or (`only`: a card and the ports of its copies) only that card's copies of an image, audio or 3D
+    /// model (a video model: every engine - the video daemon unloads them together)
+    pub(crate) fn unload_on(&self, id: &str, only: Option<(usize, &[u16])>) -> Result<(), (u16, String)> {
         let m = self.entry(id)?;
+        // an explicit unload ends the model's hold too (rsvp_s or keep): else the hold outlives the unload and other
+        // work keeps waiting on it (nextsycl's rule)
+        if self.end_hold(id) {
+            eprintln!("unload {id}: its hold ended");
+        }
         let kind = registry::kind_of(&m);
         match kind {
             "image" | "audio" | "model3d" => {
                 let _g = self.kind_lock[kind].lock().unwrap();
-                for x in self.servers(kind).iter().filter(|x| x.model.as_deref() == Some(id)) {
+                for x in self.servers(kind).iter().filter(|x| x.model.as_deref() == Some(id) && only.is_none_or(|(_, ports)| ports.contains(&x.port))) {
                     self.exec(format!("{kind} stop ({id})"), &[kind.into(), "stop".into(), "--slot".into(), x.slot.to_string()]).map_err(|e| (500, e))?;
                 }
                 Ok(())

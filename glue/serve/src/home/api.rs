@@ -33,7 +33,7 @@ const API_VERSION: u32 = 3;
 
 /// What this build does, by names a client can test for (system.version); names are added, never reused
 const FEATURES: &[&str] = &[
-    "system.busy", "system.busy.cards", "system.busy.slots", "system.ping", "system.version", "system.files.stat", "system.files.delete",
+    "system.busy", "system.busy.cards", "system.busy.slots", "system.ping", "system.version", "system.files.stat", "system.files.delete", "system.files.get", "system.unload.force_when_idle", "image.svg", "audio.speak.voices",
     "jobs.image", "jobs.audio", "jobs.cancel.label", "reentrant_id",
     "video.frames", "video.chain", "video.soundtrack", "video.priority", "video.cancel.label", "video.queue.move", "video.queue.remove", "video.engines.inputs",
     "video.negative_prompt.ignored", "image.canvases", "image.cancel", "spec.open",
@@ -584,10 +584,15 @@ impl Home {
             x["busy"] = json!(active > 0);
         }
         // each enabled model's copies now against its profile, for a dispatcher: {id, kind, copies_now, recommended_copies,
-        // max_copies_per_card, mode, status}
-        let engines: Vec<Value> = states.iter().filter(|m| m["enabled"] == true).map(|m| json!({
-            "id": m["id"], "kind": m["kind"], "copies_now": m["copies_now"], "recommended_copies": m["recommended_copies"],
-            "max_copies_per_card": m["max_copies_per_card"], "mode": m["coexistence"]["mode"], "status": m["concurrency"]["status"]})).collect();
+        // max_copies_per_card, mode, status}; and nextsycl's backplane counts: max_copies (a card's copies times the cards
+        // it is enabled on) and at_once (= recommended_copies), so a dispatcher reads either box alike
+        let engines: Vec<Value> = states.iter().filter(|m| m["enabled"] == true).map(|m| {
+            let cards = m["gpus"].as_array().map(|g| g.len().max(1)).unwrap_or(1) as u64;
+            let per = m["max_copies_per_card"].as_u64().unwrap_or(1);
+            json!({"id": m["id"], "kind": m["kind"], "copies_now": m["copies_now"], "recommended_copies": m["recommended_copies"],
+                   "at_once": m["recommended_copies"], "max_copies_per_card": per, "max_copies": per * cards,
+                   "mode": m["coexistence"]["mode"], "status": m["concurrency"]["status"]})
+        }).collect();
         let per_card: Vec<Value> = cards.as_array().into_iter().flatten().map(|c| {
             let g = c["index"].clone();
             let here: Vec<&Value> = slots.iter().filter(|x| x["gpu"] == g || x["gpus"].as_array().is_some_and(|a| a.contains(&g))).collect();
@@ -633,6 +638,9 @@ impl Home {
 
     /// A method's work, its request checked (what the handlers in methods.rs call)
     pub(super) fn rpc_inner(self: &Arc<Self>, name: &str, b: &Value) -> Result<Value, Fail> {
+        // nextsycl's multi-speaker lists (voices, ref_audios) as speakers: one request speaks on either box
+        let folded = if name == "audio.speak" { fold_speaker_lists(b)? } else { None };
+        let b = folded.as_ref().unwrap_or(b);
         // pictures and recordings sent before (upload:<name>) read in
         let resolved = self.uploads_in(name, b)?;
         let b = resolved.as_ref().unwrap_or(b);
@@ -704,6 +712,7 @@ impl Home {
                           "maintenance": self.maintenance().map(|n| super::maint::public(&n))}))
             }
             ("system", "files.stat" | "files.delete") => self.file_op(m.name, b),
+            ("system", "files.get") => self.file_get(b).map(|f| f.as_value()),
             ("system", "models") => {
                 let cards = self.named_cards(&all);
                 // the registered ones (downloaded), then the cards' that are not downloaded (added: no field renamed)
@@ -1450,6 +1459,128 @@ impl Home {
         Ok(json!({"deleted": [name]}))
     }
 
+    /// system.files.get: where a file is - a path here (pictures, sound, meshes, uploads, a voice's sample), or the
+    /// studio's route for a clip's files (its mp4, stills and thumbnail) - and its type (nextsycl's, on nextcuda's paths)
+    fn file_source(&self, kind: &str, name: &str) -> Result<(FileSource, &'static str), Fail> {
+        let missing = || (404, format!("no {kind} file {name}"));
+        let plain = crate::files::plain(name).ok_or_else(|| (400, "name: a plain file name (the last part of its URL)".to_string()))?;
+        let ext = plain.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+        let local = |dir: std::path::PathBuf, t: &'static str| {
+            let p = if plain.starts_with("up_") { dir.join("uploads").join(plain) } else { dir.join(plain) };
+            if p.is_file() { Ok((FileSource::Path(p), t)) } else { Err(missing()) }
+        };
+        match kind {
+            "image" => {
+                let t = match ext.as_str() {
+                    "png" => "image/png",
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    "mp4" => "video/mp4",
+                    _ => return Err(missing()),
+                };
+                local(self.out_dir("image"), t)
+            }
+            "audio" if ext == "wav" => local(self.out_dir("audio"), "audio/wav"),
+            "audio" => Err(missing()),
+            "model3d" => {
+                // a settings .json beside a mesh goes out as bytes: application/json is the envelope's alone
+                let t = match ext.as_str() {
+                    "glb" => "model/gltf-binary",
+                    "png" => "image/png",
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    "ply" | "obj" | "json" => "application/octet-stream",
+                    _ => return Err(missing()),
+                };
+                local(self.out_dir("model3d"), t)
+            }
+            "voice" => {
+                let v = plain.trim_end_matches(".wav");
+                self.voices().sample_path(v).map(|p| (FileSource::Path(p), "audio/wav")).ok_or_else(|| (404, format!("no saved voice {v}")))
+            }
+            "video" => {
+                if ext == "webp" {
+                    return Ok((FileSource::Studio(format!("/thumb/{plain}")), "image/webp"));
+                }
+                let t = if plain.ends_with(".preview.png") || plain.ends_with(".last.png") {
+                    "image/png"
+                } else if ext == "mp4" {
+                    "video/mp4"
+                } else {
+                    return Err(missing());
+                };
+                Ok((FileSource::Studio(format!("/out/{plain}")), t))
+            }
+            _ => Err((400, "kind: image, audio, video, model3d or voice".into())),
+        }
+    }
+
+    /// system.files.get: one chunk of a file (at most crate::files::CHUNK bytes from offset), with the whole file's size;
+    /// its SHA-256 with the first chunk (offset 0: hashing a clip of hundreds of MB again for each chunk would cost
+    /// seconds each), null after - and null for a clip's still, which the studio does not hash
+    fn file_get(&self, b: &Value) -> Result<FileBytes, Fail> {
+        let kind = s(b, "kind");
+        let name = s(b, "name");
+        let offset = b["offset"].as_u64().unwrap_or(0);
+        let length = b["length"].as_u64().unwrap_or(crate::files::CHUNK).clamp(1, crate::files::CHUNK);
+        let (src, ctype) = self.file_source(&kind, &name)?;
+        let past = |size: u64| (400u16, format!("offset {offset}: past the end ({size} bytes)"));
+        match src {
+            FileSource::Path(p) => {
+                use std::io::{Read, Seek, SeekFrom};
+                let size = std::fs::metadata(&p).map_err(|e| (404, format!("{name}: {e}")))?.len();
+                if offset > size {
+                    return Err(past(size));
+                }
+                let sha = if offset == 0 { crate::files::stat(&p).ok().and_then(|st| st["sha256"].as_str().map(str::to_string)) } else { None };
+                let mut f = std::fs::File::open(&p).map_err(|e| (404, format!("{name}: {e}")))?;
+                f.seek(SeekFrom::Start(offset)).map_err(|e| (500, e.to_string()))?;
+                let mut bytes = Vec::new();
+                f.take(length).read_to_end(&mut bytes).map_err(|e| (500, e.to_string()))?;
+                Ok(FileBytes { name, kind, content_type: ctype, bytes, size, sha256: sha, offset })
+            }
+            FileSource::Studio(path) => {
+                if !self.kinds_on(&self.models()).contains(&"video") {
+                    return Err((409, "no video model is enabled".into()));
+                }
+                let range = format!("bytes={offset}-{}", offset + length - 1);
+                let (st, head, body) = studio_get(&self.target("video"), &path, Some(&range)).map_err(|e| (502, format!("the video studio does not answer: {e}")))?;
+                let sha = |f: &FileBytes| if f.offset == 0 && f.content_type == "video/mp4" { self.studio_sha(&f.name) } else { None };
+                match st {
+                    // the part asked for: its place in the whole from Content-Range
+                    206 => {
+                        let size = String::from_utf8_lossy(&head).lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("content-range").then(|| v.rsplit('/').next().and_then(|t| t.trim().parse().ok())).flatten()
+                        }).unwrap_or(0);
+                        let mut f = FileBytes { name, kind, content_type: ctype, bytes: body, size, sha256: None, offset };
+                        f.sha256 = sha(&f);
+                        Ok(f)
+                    }
+                    // the whole file (a still: no ranges there), cut here
+                    200 => {
+                        let size = body.len() as u64;
+                        if offset > size {
+                            return Err(past(size));
+                        }
+                        let end = (offset + length).min(size);
+                        let mut f = FileBytes { name, kind, content_type: ctype, bytes: body[offset as usize..end as usize].to_vec(), size, sha256: None, offset };
+                        f.sha256 = sha(&f);
+                        Ok(f)
+                    }
+                    416 => Err((400, format!("offset {offset}: past the end of {name}"))),
+                    _ => Err((404, format!("no video file {name}"))),
+                }
+            }
+        }
+    }
+
+    /// A finished clip's SHA-256 as the studio's files.stat gives it
+    fn studio_sha(&self, name: &str) -> Option<String> {
+        let (_, v) = http::call_status(&self.target("video"), "POST", "/rpc/files.stat", Some(&json!({"name": name})), 120).ok()?;
+        v["result"]["sha256"].as_str().map(str::to_string)
+    }
+
     /// image.canvases.list: the model's tested sizes, with the time measured on the pictures kept
     fn image_canvases(&self, b: &Value, all: &[Value]) -> Result<Value, Fail> {
         let id = self.pick("image", b, all)?;
@@ -1766,4 +1897,92 @@ impl Home {
         self.loaded_of("image").into_iter().find(|l| on.iter().any(|m| m["id"] == l.as_str())).or_else(|| on.first().map(|m| s(m, "id")))
             .ok_or_else(|| (409, "no SVG fitter is enabled (system.enable svgrender-live)".to_string()))
     }
+}
+
+/// nextsycl's audio.speak takes a script's speakers as two lists, `voices` (saved voices) or `ref_audios` (recordings);
+/// nextcuda's `speakers` holds either (and a transcript each). Either list becomes speakers, so a caller writes one body
+/// for both boxes; with speakers given too they must say the same (the platform sends speakers and voices alike)
+pub(super) fn fold_speaker_lists(b: &Value) -> Result<Option<Value>, Fail> {
+    let list = |k: &str| b[k].as_array().filter(|a| !a.is_empty()).cloned();
+    let (voices, refs) = (list("voices"), list("ref_audios"));
+    if voices.is_none() && refs.is_none() {
+        return Ok(None);
+    }
+    if voices.is_some() && refs.is_some() {
+        return Err((400, "audio.speak: voices or ref_audios, not both (speakers takes saved voices and recordings together)".into()));
+    }
+    let named = voices.or(refs).unwrap_or_default();
+    if let Some(sp) = list("speakers") {
+        if sp != named {
+            return Err((400, "audio.speak: speakers and voices / ref_audios say different speakers: send one".into()));
+        }
+    }
+    let mut o = b.clone();
+    if let Some(m) = o.as_object_mut() {
+        m.remove("voices");
+        m.remove("ref_audios");
+        m.insert("speakers".into(), Value::Array(named));
+    }
+    Ok(Some(o))
+}
+
+#[cfg(test)]
+mod speaker_list_tests {
+    use super::fold_speaker_lists;
+    use serde_json::json;
+
+    #[test]
+    fn nextsycls_lists_become_speakers() {
+        let v = fold_speaker_lists(&json!({"input": "Speaker 1: hi", "voices": ["ann", "bo"]})).unwrap().unwrap();
+        assert_eq!(v, json!({"input": "Speaker 1: hi", "speakers": ["ann", "bo"]}));
+        let r = fold_speaker_lists(&json!({"ref_audios": ["upload:a.wav"]})).unwrap().unwrap();
+        assert_eq!(r["speakers"], json!(["upload:a.wav"]));
+        // the platform's body: both, the same
+        let both = fold_speaker_lists(&json!({"speakers": ["ann"], "voices": ["ann"]})).unwrap().unwrap();
+        assert_eq!(both, json!({"speakers": ["ann"]}));
+        assert!(fold_speaker_lists(&json!({"speakers": ["ann"], "voices": ["bo"]})).is_err());
+        assert!(fold_speaker_lists(&json!({"voices": ["ann"], "ref_audios": ["x"]})).is_err());
+        assert!(fold_speaker_lists(&json!({"speakers": ["ann"]})).unwrap().is_none());
+    }
+}
+
+/// Where system.files.get reads a file: a path here, or a GET route of the video studio
+enum FileSource {
+    Path(std::path::PathBuf),
+    Studio(String),
+}
+
+/// A file (or the part asked for) as system.files.get answers it
+struct FileBytes {
+    name: String,
+    kind: String,
+    content_type: &'static str,
+    bytes: Vec<u8>,
+    /// the whole file's
+    size: u64,
+    sha256: Option<String>,
+    offset: u64,
+}
+
+impl FileBytes {
+    /// system.files.get's result: done once this chunk reaches the end
+    fn as_value(&self) -> Value {
+        let len = self.bytes.len() as u64;
+        json!({"kind": self.kind, "name": self.name, "size": self.size, "sha256": self.sha256, "content_type": self.content_type,
+               "offset": self.offset, "length": len, "data_base64": http::base64(&self.bytes), "done": self.offset + len >= self.size})
+    }
+}
+
+/// A GET of the studio's (a clip's file), with a Range when asked: (status, the head, the body)
+fn studio_get(t: &crate::http::Target, path: &str, range: Option<&str>) -> Result<(u16, Vec<u8>, Vec<u8>), String> {
+    use std::io::{Read, Write};
+    let mut c = Conn::connect(t).map_err(|e| e.to_string())?;
+    write!(c, "GET {path} HTTP/1.1\r\nHost: studio\r\n{}Connection: close\r\n\r\n", range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    let mut all = Vec::new();
+    c.read_to_end(&mut all).map_err(|e| e.to_string())?;
+    let at = all.windows(4).position(|w| w == b"\r\n\r\n").ok_or("a malformed answer")?;
+    let head = all[..at + 4].to_vec();
+    let status = String::from_utf8_lossy(&head).split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or("a malformed status line")?;
+    Ok((status, head, all[at + 4..].to_vec()))
 }

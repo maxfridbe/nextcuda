@@ -467,6 +467,16 @@ export interface AudioSpeakReq {
    * @maxItems 4
    */
   speakers?: unknown[] | null;
+  /**
+   * nextsycl's form of speakers: saved voices' names, Speaker 1's first (taken as speakers)
+   * @maxItems 4
+   */
+  voices?: string[] | null;
+  /**
+   * nextsycl's form of speakers: recordings (base64, a data: URL or upload:<name>), Speaker 1's first (taken as speakers)
+   * @maxItems 4
+   */
+  ref_audios?: string[] | null;
   /** a built-in voice (qwen3-tts-custom: serena, vivian, uncle_fu, ryan, aiden, ono_anna, sohee, eric, dylan; audio.info lists them) or a saved one (audio.voices.list: spoken by a model that clones). Checked when submitted, the model loaded or not: an unknown name is a 400 at once (the message lists the voices). /v1/audio/speech also takes OpenAI's names (alloy, ash, ballad, coral, echo, fable, nova, onyx, sage, shimmer, verse): built-in voices of qwen3-tts-custom (vivian, ryan, aiden, serena), or a model's own voice */
   voice?: string | null;
   /**
@@ -668,7 +678,7 @@ export type ControlKind = "canny" | "gray" | "depth" | "pose";
 export type DescribeDetail = "short" | "medium" | "long";
 
 /** A file's kind (where it lives): image | audio | video | model3d */
-export type FileKind = "image" | "audio" | "video" | "model3d";
+export type FileKind = "image" | "audio" | "video" | "model3d" | "voice";
 
 /** H3's pace: standard (the options as named) | pika-flex (the model's six-step mode in one word) */
 export type H3Speed = "standard" | "pika-flex";
@@ -883,6 +893,11 @@ export interface ImageEditReq {
    * @default true
    */
   wait?: boolean | null;
+  /**
+   * LoRAs for this edit, as image.generate takes them: each "name:scale" (a registered LoRA's id or a file) or {"name", "scale"}; [] unloads them
+   * @items {"oneOf":[{"type":"string","description":"name:scale"},{"type":"object","properties":{"name":{"type":"string"},"scale":{"type":"number","default":1}},"required":["name"]}]}
+   */
+  loras?: unknown[] | null;
   /** p-h3-image-pdmd2 and p-h3-image: the deblock filter after the decoder (default true) - takes out the 16-pixel grid the H3 decoder leaves (each latent token's 16 x 16 tile written on its own): the fixed pattern every tile shares, estimated from the picture and subtracted at each tile's own amplitude, then a flatness-gated pass over the tile boundaries (H.264's edge test: off across real edges and texture). No blur. false: the decoder's pixels as they are. Other models refuse it */
   deblock?: boolean | null;
   /**
@@ -1008,7 +1023,10 @@ export interface ImageGenerateReq {
   eta?: number | null;
   /** an init picture (base64, a data: URL, or upload:<name> from image.upload; at most 40 MP): a plain img2img - the denoise starts from it at strength and the prompt guides it (it is no reference: for an edit that reads the picture use image.edit). Needs strength below 1 */
   image?: string | null;
-  /** each "name:scale" (a registered LoRA's id or a file) or {"name", "scale"}; [] unloads them */
+  /**
+   * each "name:scale" (a registered LoRA's id or a file) or {"name", "scale"}; [] unloads them
+   * @items {"oneOf":[{"type":"string","description":"name:scale"},{"type":"object","properties":{"name":{"type":"string"},"scale":{"type":"number","default":1}},"required":["name"]}]}
+   */
   loras?: unknown[] | null;
   /** the model's id; none: the loaded one, else the first enabled */
   model?: string | null;
@@ -1528,6 +1546,112 @@ export interface ImageSvgGenerateReq {
    * @minimum 0
    */
   rsvp_s?: number;
+  /** other keys */
+  [key: string]: unknown;
+}
+
+/** What image.svg takes: image.vectorize's body (model: an Unlimited-SVG model, none: the enabled one) */
+export interface ImageSvgReq {
+  /**
+   * a group inside the project
+   * @maxLength 60
+   */
+  batch?: string | null;
+  /**
+   * queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
+   * @default false
+   */
+  held?: boolean | null;
+  /**
+   * names the job for <kind>.status and <kind>.cancel (default: its id)
+   * @maxLength 120
+   */
+  label?: string | null;
+  /**
+   * what people call this job: free text, 120 characters, never matched on
+   * @maxLength 120
+   */
+  title?: string | null;
+  /**
+   * a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
+   * @minimum -9
+   * @maximum 9
+   * @default 0
+   */
+  priority?: number | null;
+  /**
+   * a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+   * @maxLength 60
+   */
+  project?: string | null;
+  /**
+   * false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
+   * @default true
+   */
+  queue?: boolean | null;
+  /**
+   * idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)
+   * @maxLength 200
+   */
+  reentrant_id?: string | null;
+  /**
+   * true: answer when it ends (the job goes on if the call drops); false: answer at once with the job
+   * @default true
+   */
+  wait?: boolean | null;
+  /**
+   *
+   * @minimum 1
+   * @maximum 8
+   * @default 2
+   */
+  beams?: number | null;
+  /** the picture: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload) */
+  image: string;
+  /**
+   * the sequence at most as the model counts it (StarVector: the picture's 257 rows and the prompt first, 5000 leaves 4741 tokens of SVG; Unlimited-SVG: up to 32768)
+   * @minimum 260
+   * @maximum 32768
+   * @default 5000
+   */
+  max_length?: number | null;
+  /**
+   * the SVG's tokens at most (the picture and the prompt not counted); none: from max_length, else the model's default
+   * @minimum 1
+   * @maximum 32768
+   */
+  max_tokens?: number | null;
+  /** true: the SVG drawn here too (a PNG on white, its longer side render_size) */
+  render?: boolean | null;
+  /**
+   * the drawn PNG's longer side in pixels (default 1024)
+   * @minimum 16
+   * @maximum 4096
+   */
+  render_size?: number | null;
+  /** the model's id; none: the loaded one, else the first enabled */
+  model?: string | null;
+  /**
+   *
+   * @default 1.0
+   */
+  repetition_penalty?: number | null;
+  /**
+   * false: the likeliest tokens (beam search, or greedy with beams 1)
+   * @default true
+   */
+  sample?: boolean | null;
+  seed?: number | null;
+  /**
+   *
+   * @default 1.0
+   */
+  temperature?: number | null;
+  /**
+   *
+   * @default 0.9
+   */
+  top_p?: number | null;
   /** other keys */
   [key: string]: unknown;
 }
@@ -2217,6 +2341,26 @@ export interface SystemFilesDeleteReq {
   [key: string]: unknown;
 }
 
+/** What system.files.get takes. */
+export interface SystemFilesGetReq {
+  kind: FileKind;
+  /** the file's name (the last part of the URL an answer gave; what system.files.stat takes) */
+  name: string;
+  /**
+   * the first byte sent (default 0)
+   * @minimum 0
+   */
+  offset?: number | null;
+  /**
+   * at most this many bytes: one chunk (default and largest 16 MiB); a larger file is read by asking again from offset + length until done
+   * @minimum 1
+   * @maximum 16777216
+   */
+  length?: number | null;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** What system.files.stat takes. */
 export interface SystemFilesStatReq {
   kind: FileKind;
@@ -2334,6 +2478,14 @@ export interface SystemStateReq {
 
 /** What system.unload takes. */
 export interface SystemUnloadReq {
+  /** true: unload now only if the model is idle - answering no request, running no job, not loading - else refused with 409 busy (retryable; nothing is stopped mid-work); idle, it goes at once, over its pin (unpinned: the answer says unpinned) and its hold (rsvp_s or keep: hold_ended). Default false: unloaded after the requests it is answering, a pin kept (it loads it again) */
+  force_when_idle?: boolean | null;
+  /**
+   * with force_when_idle: only its copy on this card (system.cards' index; another card's copy at work still refuses); not loaded there: nothing to do. Default: every copy
+   * @minimum 0
+   * @maximum 15
+   */
+  gpu?: number | null;
   /** the model's registry id (system.models) */
   model: string;
   /** other keys */
@@ -2996,6 +3148,12 @@ export interface Methods {
    */
   "system.files.stat": { req: SystemFilesStatReq; resp: any };
   /**
+   * A file an answer linked, its bytes in base64: one chunk of at most 16 MiB from offset (done: true when it reaches the end; ask again from offset + length for the rest), with the whole file's size, type and SHA-256. Replaces the deprecated GET /v1/<kind>/files/<name> links (nextsycl's call, alike)
+   * @tags system
+   * @example {"kind":"image","name":"img_1792400000_0.png"}
+   */
+  "system.files.get": { req: SystemFilesGetReq; resp: any };
+  /**
    * Delete a file: a picture, a song or speech, a clip (with its record, last frame, latents and sound tail; not while it is made) or an upload (ref_...)
    * @tags system
    * @example {"kind":"video","name":"h3_20261011_220723"}
@@ -3053,9 +3211,9 @@ export interface Methods {
    */
   "system.load": { req: SystemLoadReq; resp: any };
   /**
-   * Unload a model now (it stays enabled)
+   * Unload a model now (it stays enabled): after the requests it is answering, or with force_when_idle only while it is idle (409 busy otherwise, nothing stopped), over its pin and hold
    * @tags system
-   * @example {"model":"minimax-music3"}
+   * @example {"model":"minimax-music3","force_when_idle":true}
    */
   "system.unload": { req: SystemUnloadReq; resp: any };
   /**
@@ -3162,11 +3320,17 @@ export interface Methods {
    */
   "image.upscale": { req: ImageUpscaleReq; resp: any };
   /**
-   * A picture written as SVG code (StarVector-1B im2svg: a CLIP encoder and StarCoder-1B; logos, icons, simple illustrations). As the model's own generate_im2svg: the picture flattened on white, 2 beams sampled (top_p 0.9) until </svg> or max_length; the SVG may stop short there (closed: false - the caller closes or cuts it). A job like image.generate (wait, reentrant_id, status, cancel)
+   * A picture written as SVG code by a vectorizer: StarVector-1B im2svg (a CLIP encoder and StarCoder-1B; logos, icons, simple illustrations: the picture flattened on white, 2 beams sampled, top_p 0.9) or Unlimited-SVG (diagrams, charts, logos, photos: image.svg). The answer's SVG is closed if the length stopped it and checked as XML (valid, parse_error; render: true adds a PNG of it); the SVG so far is in image.status's progress while it is written. A job like image.generate (wait, reentrant_id, status, cancel)
    * @tags image
    * @example {"image":"upload:up_1792400000_logo.png","max_length":5000,"model":"starvector-1b-im2svg"}
    */
   "image.vectorize": { req: ImageVectorizeReq; resp: any };
+  /**
+   * A picture redrawn as structured, editable SVG (Unlimited-SVG: the DeepSeek-OCR architecture - SAM-B + CLIP-L see the picture on white, padded to 2048 x 2048, as 1057 tokens; a 3B MoE decoder, 0.5B active, writes the SVG, often past 10,000 tokens). image.vectorize with an Unlimited-SVG model (the enabled one when model is not given): greedy by default as the model's own inference; temperature 0 - 0.3 for diagrams and charts, 0.5 - 0.8 for photos. The answer's SVG is closed if the length stopped it and checked as XML (valid, parse_error); the SVG so far is in image.status's progress while it is written. A job like image.generate (wait, reentrant_id, status, cancel)
+   * @tags image
+   * @example {"image":"upload:up_1792400000_chart.png","render":true}
+   */
+  "image.svg": { req: ImageSvgReq; resp: any };
   /**
    * A picture fitted with SVG paths (svgrender: LIVE's layer-wise optimisation through DiffVG's differentiable rasterizer, in CUDA): paths added a layer at a time where the fit is worst and moved by Adam each step; styles iconography, pixelart, sketch, painting. Always a complete SVG. A job like image.vectorize (wait, reentrant_id, image.status - its progress carries the step, the loss and every preview_every steps the SVG so far -, image.cancel stops it at the next step)
    * @tags image
@@ -3669,6 +3833,12 @@ export function client(post: Post, raw?: PostRaw) {
      */
     "system.files.stat": (req: SystemFilesStatReq): Promise<any> => post("system.files.stat", req),
     /**
+     * A file an answer linked, its bytes in base64: one chunk of at most 16 MiB from offset (done: true when it reaches the end; ask again from offset + length for the rest), with the whole file's size, type and SHA-256. Replaces the deprecated GET /v1/<kind>/files/<name> links (nextsycl's call, alike)
+     * @tags system
+     * @example {"kind":"image","name":"img_1792400000_0.png"}
+     */
+    "system.files.get": (req: SystemFilesGetReq): Promise<any> => post("system.files.get", req),
+    /**
      * Delete a file: a picture, a song or speech, a clip (with its record, last frame, latents and sound tail; not while it is made) or an upload (ref_...)
      * @tags system
      * @example {"kind":"video","name":"h3_20261011_220723"}
@@ -3726,9 +3896,9 @@ export function client(post: Post, raw?: PostRaw) {
      */
     "system.load": (req: SystemLoadReq): Promise<any> => post("system.load", req),
     /**
-     * Unload a model now (it stays enabled)
+     * Unload a model now (it stays enabled): after the requests it is answering, or with force_when_idle only while it is idle (409 busy otherwise, nothing stopped), over its pin and hold
      * @tags system
-     * @example {"model":"minimax-music3"}
+     * @example {"model":"minimax-music3","force_when_idle":true}
      */
     "system.unload": (req: SystemUnloadReq): Promise<any> => post("system.unload", req),
     /**
@@ -3835,11 +4005,17 @@ export function client(post: Post, raw?: PostRaw) {
      */
     "image.upscale": (req: ImageUpscaleReq): Promise<any> => post("image.upscale", req),
     /**
-     * A picture written as SVG code (StarVector-1B im2svg: a CLIP encoder and StarCoder-1B; logos, icons, simple illustrations). As the model's own generate_im2svg: the picture flattened on white, 2 beams sampled (top_p 0.9) until </svg> or max_length; the SVG may stop short there (closed: false - the caller closes or cuts it). A job like image.generate (wait, reentrant_id, status, cancel)
+     * A picture written as SVG code by a vectorizer: StarVector-1B im2svg (a CLIP encoder and StarCoder-1B; logos, icons, simple illustrations: the picture flattened on white, 2 beams sampled, top_p 0.9) or Unlimited-SVG (diagrams, charts, logos, photos: image.svg). The answer's SVG is closed if the length stopped it and checked as XML (valid, parse_error; render: true adds a PNG of it); the SVG so far is in image.status's progress while it is written. A job like image.generate (wait, reentrant_id, status, cancel)
      * @tags image
      * @example {"image":"upload:up_1792400000_logo.png","max_length":5000,"model":"starvector-1b-im2svg"}
      */
     "image.vectorize": (req: ImageVectorizeReq): Promise<any> => post("image.vectorize", req),
+    /**
+     * A picture redrawn as structured, editable SVG (Unlimited-SVG: the DeepSeek-OCR architecture - SAM-B + CLIP-L see the picture on white, padded to 2048 x 2048, as 1057 tokens; a 3B MoE decoder, 0.5B active, writes the SVG, often past 10,000 tokens). image.vectorize with an Unlimited-SVG model (the enabled one when model is not given): greedy by default as the model's own inference; temperature 0 - 0.3 for diagrams and charts, 0.5 - 0.8 for photos. The answer's SVG is closed if the length stopped it and checked as XML (valid, parse_error); the SVG so far is in image.status's progress while it is written. A job like image.generate (wait, reentrant_id, status, cancel)
+     * @tags image
+     * @example {"image":"upload:up_1792400000_chart.png","render":true}
+     */
+    "image.svg": (req: ImageSvgReq): Promise<any> => post("image.svg", req),
     /**
      * A picture fitted with SVG paths (svgrender: LIVE's layer-wise optimisation through DiffVG's differentiable rasterizer, in CUDA): paths added a layer at a time where the fit is worst and moved by Adam each step; styles iconography, pixelart, sketch, painting. Always a complete SVG. A job like image.vectorize (wait, reentrant_id, image.status - its progress carries the step, the loss and every preview_every steps the SVG so far -, image.cancel stops it at the next step)
      * @tags image

@@ -558,7 +558,10 @@ impl Home {
             json!({"id": id, "name": chat_name(&id), "base": chat_name(&id), "kind": "chat", "own": "a chat model",
                    "size_gb": gb(files_bytes(m, &roles)), "models": [], "available": m["enabled"] != false,
                    "why": if m["enabled"] == false { json!(format!("{id} is disabled (system.enable {id})")) } else { Value::Null },
-                   "default": best.as_deref() == Some(id.as_str())})
+                   "default": best.as_deref() == Some(id.as_str()),
+                   // nextsycl's names beside nextcuda's, so a caller reads either box's list alike
+                   "best": best.as_deref() == Some(id.as_str()), "enabled": m["enabled"] != false, "downloaded": true,
+                   "vram_gib": m["vram_gib"], "base_model": chat_name(&id), "image_models": []})
         }).collect();
         for k in &NATIVES {
             let hosts: Vec<&Value> = all.iter().filter(|m| native_of(m) == Some(k)).collect();
@@ -572,9 +575,13 @@ impl Home {
             };
             list.push(json!({"id": k.id, "name": k.name, "base": k.base, "kind": "native", "own": k.own,
                              "size_gb": hosts.first().map(|m| gb(files_bytes(m, k.roles))), "models": hosts.iter().map(|m| s(m, "id")).collect::<Vec<_>>(),
-                             "available": !on.is_empty(), "why": why, "default": false}));
+                             "available": !on.is_empty(), "why": why, "default": false,
+                             "best": false, "enabled": !on.is_empty(), "downloaded": !hosts.is_empty(),
+                             "vram_gib": on.first().or(hosts.first()).map(|m| m["vram_gib"].clone()), "base_model": k.base,
+                             "image_models": hosts.iter().map(|m| s(m, "id")).collect::<Vec<_>>()}));
         }
-        json!({"describers": list})
+        // best / default: what image.describe uses without a describer (nextsycl's top-level pair)
+        json!({"describers": list, "best": best, "default": "best"})
     }
 
     /// image.describe as submitted: what would be refused when it runs, refused now (wait: false too)

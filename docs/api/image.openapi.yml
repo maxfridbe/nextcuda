@@ -720,6 +720,25 @@ components:
     ImageEditBody:
       type: object
       properties:
+        loras:
+          anyOf:
+          - type: array
+            items: {}
+          - type: 'null'
+          items:
+            oneOf:
+            - type: string
+              description: name:scale
+            - type: object
+              properties:
+                name:
+                  type: string
+                scale:
+                  type: number
+                  default: 1
+              required:
+              - name
+          description: 'LoRAs for this edit, as image.generate takes them: each "name:scale" (a registered LoRA''s id or a file) or {"name", "scale"}; [] unloads them'
         deblock:
           anyOf:
           - type: boolean
@@ -833,6 +852,19 @@ components:
           - type: array
             items: {}
           - type: 'null'
+          items:
+            oneOf:
+            - type: string
+              description: name:scale
+            - type: object
+              properties:
+                name:
+                  type: string
+                scale:
+                  type: number
+                  default: 1
+              required:
+              - name
           description: each "name:scale" (a registered LoRA's id or a file) or {"name", "scale"}; [] unloads them
         model:
           anyOf:

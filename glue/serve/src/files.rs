@@ -27,6 +27,10 @@ pub fn stat(p: &Path) -> Result<Value, String> {
     Ok(json!({"name": p.file_name().map(|n| n.to_string_lossy().into_owned()), "bytes": meta.len(), "sha256": sha, "mtime": mtime.round()}))
 }
 
+/// The most system.files.get sends in one answer (and its default): 16 MiB, 22 MiB as base64 in the envelope. A clip
+/// is read in a loop on offset
+pub const CHUNK: u64 = 16 << 20;
+
 /// A plain file name (no directory, not hidden): what a delete or stat may name
 pub fn plain(name: &str) -> Option<&str> {
     (!name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.starts_with('.') && name != "..").then_some(name)

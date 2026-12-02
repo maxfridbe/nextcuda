@@ -18,7 +18,7 @@ use crate::http::{self, Request};
 use crate::image::routes::Pictures;
 use crate::model3d::routes::Meshes;
 use crate::page::{Cx, FileName};
-use crate::serve::routes::ChatBody;
+use crate::serve::routes::{ChatBody, ChatCompletion};
 
 /// An enabled model, as OpenAI lists them (with its kind)
 #[derive(Serialize, Deserialize, Rpc)]
@@ -63,7 +63,7 @@ fn models(h: &Arc<Home>, _cx: &mut Cx) -> Result<DoorModels, Fail> {
 /// Chat (stream: true for server-sent events; tools), to the chat model named (its X-Keep-Up-S header keeps it loaded that long after)
 #[route(post = "/v1/chat/completions", tags = "openai", produces = "application/json, text/event-stream",
         example = r#"{"messages": [{"role": "user", "content": "Hello"}], "stream": false}"#)]
-fn chat(h: &Arc<Home>, cx: &mut Cx, req: ChatBody) -> Result<Sent<Value>, Fail> {
+fn chat(h: &Arc<Home>, cx: &mut Cx, req: ChatBody) -> Result<Sent<ChatCompletion>, Fail> {
     let model = req.model;
     // a card's model not downloaded is said as such (chat_target refuses or fetches it), not "none enabled"
     if !model.as_deref().is_some_and(|m| h.not_downloaded(m).is_some()) {

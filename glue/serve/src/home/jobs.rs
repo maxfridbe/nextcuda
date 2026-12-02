@@ -784,9 +784,12 @@ impl Home {
     /// The jobs not ended (system.busy)
     pub(crate) fn jobs_open(&self) -> Vec<Value> {
         let paused = self.jobs.paused.lock().unwrap().clone();
+        let stages = self.stages.lock().unwrap().clone();
+        // model: what the force unload's idle check matches on (unload.rs: an open job of the model refuses it)
         self.jobs.list.lock().unwrap().iter().filter(|j| !ended(j))
-            .map(|j| json!({"id": j["id"], "kind": j["kind"], "label": j["label"], "title": j["title"], "state": j["state"],
-                            "held": j["state"] == "queued" && held(j, &paused[j["kind"].as_str().unwrap_or("")])})).collect()
+            .map(|j| json!({"id": j["id"], "kind": j["kind"], "label": j["label"], "title": j["title"], "state": j["state"], "model": j["body"]["model"],
+                            "held": j["state"] == "queued" && held(j, &paused[j["kind"].as_str().unwrap_or("")]),
+                            "stage": j["id"].as_str().and_then(|id| stages.get(id)).map(|(st, _)| st.clone())})).collect()
     }
 }
 

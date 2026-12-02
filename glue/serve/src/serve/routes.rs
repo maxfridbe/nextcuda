@@ -358,6 +358,56 @@ fn shutdown(s: &Server, _cx: &mut Cx) -> Result<Stopping, Fail> {
     Ok(Stopping { stopping: true, running: s.inflight.load(Ordering::SeqCst) > 0 })
 }
 
+/// A chat's answer (OpenAI's chat.completion; with stream: true its chat.completion.chunk events instead)
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct ChatCompletion {
+    pub id: String,
+    /// chat.completion
+    pub object: String,
+    pub created: i64,
+    pub model: String,
+    pub choices: Vec<ChatChoice>,
+    pub usage: ChatUsage,
+    /// nextcuda's: the prompt and the answer's counts, times and energy (llama.cpp's names)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<Value>,
+}
+
+/// One answer of a chat
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct ChatChoice {
+    pub index: i64,
+    pub message: ChatMessage,
+    /// stop, length or tool_calls
+    pub finish_reason: Option<String>,
+    /// logprobs: true - each token's log-probability (OpenAI's {content: [...]})
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<Value>,
+}
+
+/// The assistant's message
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct ChatMessage {
+    /// assistant
+    pub role: String,
+    /// the text; null when the answer is only tool calls
+    pub content: Option<String>,
+    /// the model's thinking (empty when it did not think)
+    #[serde(default)]
+    pub reasoning_content: String,
+    /// the tools it called: {id, type: function, function: {name, arguments}}
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<Value>>,
+}
+
+/// A chat's token counts
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct ChatUsage {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+}
+
 /// The model served, as OpenAI lists models
 #[route(get = "/v1/models", alias = "/models", tags = "openai")]
 fn models(s: &Server, _cx: &mut Cx) -> Result<LlmModels, Fail> {
@@ -367,8 +417,8 @@ fn models(s: &Server, _cx: &mut Cx) -> Result<LlmModels, Fail> {
 
 /// A chat (OpenAI's chat completions: stream for server-sent events; tools); the answer is OpenAI's chat.completion, or its chunks
 #[route(post = "/v1/chat/completions", alias = "/chat/completions", tags = "openai", produces = "application/json, text/event-stream")]
-fn chat(s: &Server, cx: &mut Cx, req: ChatBody) -> Result<Sent<Value>, Fail> {
-    s.chat_route(cx, req, Api::OpenAi)
+fn chat(s: &Server, cx: &mut Cx, req: ChatBody) -> Result<Sent<ChatCompletion>, Fail> {
+    s.chat_route(cx, req, Api::OpenAi).map(|_| Sent::new())
 }
 
 /// A chat for the page: the answer streamed as lines of JSON (effort, thinking as /api/chat names them)
