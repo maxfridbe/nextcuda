@@ -622,8 +622,9 @@ fn edits(s: &ImageServer, cx: &mut Cx) -> Result<Checked<Pictures>, Fail> {
 }
 
 /// A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid,
-/// parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written
-#[route(post = "/v1/images/vectorize", alias = "/v1/svg", tags = "openai")]
+/// parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written. (No
+/// /v1/svg: OpenAI has no such route - nextsycl dropped it in 4daae1d; the API standard moves this one under /internal_api/)
+#[route(post = "/v1/images/vectorize", tags = "openai")]
 fn vectorize(s: &ImageServer, _cx: &mut Cx, req: ImageVectorizeBody) -> Result<Checked<Vectorized>, Fail> {
     s.vectorize(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?).map(Checked::new)
 }

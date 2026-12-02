@@ -665,3 +665,212 @@ fn the_sentence_count_reads_versions_and_abbreviations() {
     assert_eq!(sentences("One. Two. Three.").len(), 3);
     assert_eq!(sentences("No end mark").len(), 1);
 }
+
+/// The user's API standard (docs/api-standard.md): what a server may answer outside /internal_api/. Public: POST
+/// /rpc/<kind>.<method>; the established standards - OpenAI's routes the box serves, the OpenAPI document; /health and
+/// /cert.pem (the user's word, 2026-12-01); the pages (what a browser navigates to) and their static files
+const PUBLIC_ROUTES: &[&str] = &[
+    "/rpc/",
+    // OpenAI's own paths (only those served: no /v1/completions)
+    "/v1/models", "/v1/chat/completions", "/v1/images/generations", "/v1/images/edits", "/v1/audio/speech",
+    "/v1/audio/transcriptions", "/v1/realtime",
+    "/openapi.yml",
+    "/health", "/cert.pem",
+    // pages and their static files; /open/<id>/ is a model's page through the front door
+    "/", "/index.html", "/ui/", "/static/", "/roll", "/open/",
+];
+
+/// Deprecated aliases, kept only until the platform reads files through system.files.get: removal
+/// step R1 in docs/api-standard.md deletes the routes and these names
+const DEPRECATED_ROUTES: &[&str] = &[
+    "/v1/images/files/", "/v1/audio/files/", "/v1/video/files/", "/v1/video/thumbs/", "/v1/model3d/files/", "/v1/audio/voices/",
+];
+
+/// The sources that answer HTTP: every file of glue/serve that binds a listener must be here, so its routes are read
+const SERVERS: &[&str] = &[
+    "glue/serve/src/home/mod.rs", "glue/serve/src/home/api.rs", "glue/serve/src/image.rs", "glue/serve/src/audio.rs",
+    "glue/serve/src/model3d.rs", "glue/serve/src/serve.rs", "glue/serve/src/switch.rs", "glue/serve/src/video/studio/mod.rs",
+    "glue/serve/src/video/daemon.rs", "glue/serve/src/describe.rs", "glue/serve/src/realtime.rs",
+];
+
+/// The paths a line of a server's code answers: the literals of a match arm on (method, path) or on the path, and the
+/// prefixes and paths it compares the request's path with
+fn routes_of(code: &str) -> Vec<String> {
+    let c = code.trim_start();
+    let arm = ["(\"GET\"", "(\"POST\"", "(\"PUT\"", "(\"DELETE\"", "(\"PATCH\"", "(\"HEAD\"", "(\"OPTIONS\"", "(_,", "(\"GET\" |", "| (\""]
+        .iter().any(|k| c.contains(k)) && c.contains("=>");
+    let compared = ["path ==", "path.starts_with(", "path.strip_prefix(", "p.starts_with(", "p.strip_prefix(", "req.path ==",
+                    "req.path.starts_with(", "req.path.strip_prefix(", "req.path.as_str(),", "p @ ("].iter().any(|k| c.contains(k));
+    let bare_arm = c.starts_with("\"/") && c.contains("=>");
+    // a typed route: `#[route(get = "/api/plan", alias = "/x", ...)]` (glue/serve's route macro, nextcuda gen-api)
+    let attribute = c.starts_with("#[route(");
+    if attribute {
+        return c.split('"').skip(1).step_by(2).filter(|l| l.starts_with('/')).map(str::to_string).collect();
+    }
+    if !(arm || compared || bare_arm) {
+        return Vec::new();
+    }
+    code.split('"').skip(1).step_by(2).filter(|l| l.starts_with('/')).map(str::to_string).collect()
+}
+
+/// The files whose routes are read: the servers that bind a listener, and every file that declares a typed route
+/// (`#[route(...)]`: glue/serve's routes.rs files, where most routes live)
+fn route_files(code: &[(String, Vec<(usize, String)>)]) -> Vec<String> {
+    let mut v: Vec<String> = SERVERS.iter().map(|s| s.to_string()).collect();
+    for (path, lines) in code.iter().filter(|(p, _)| p.starts_with("glue/serve/src/")) {
+        if lines.iter().any(|(_, l)| l.trim_start().starts_with("#[route(")) && !v.contains(path) {
+            v.push(path.clone());
+        }
+    }
+    v
+}
+
+/// Routes outside the standard on main today, each "file: route": the API-standard port (branch api-standard) moves them
+/// under /internal_api/ and empties this. A ratchet: a route outside the standard that is not here fails (a new one may
+/// not be added - the user, 2026-12-02: "make it so i dont have to police you"), and one here that is gone fails too
+/// (take it off, so the list only shrinks)
+const PENDING: &[&str] = &[
+    "glue/serve/src/audio.rs: /realtime",
+    "glue/serve/src/audio/routes.rs: /api/cancel",
+    "glue/serve/src/audio/routes.rs: /api/gpu",
+    "glue/serve/src/audio/routes.rs: /api/history",
+    "glue/serve/src/audio/routes.rs: /api/info",
+    "glue/serve/src/audio/routes.rs: /api/progress",
+    "glue/serve/src/audio/routes.rs: /api/voices",
+    "glue/serve/src/audio/routes.rs: /api/voices/add",
+    "glue/serve/src/audio/routes.rs: /api/voices/remove",
+    "glue/serve/src/audio/routes.rs: /audio/speech",
+    "glue/serve/src/audio/routes.rs: /audio/transcriptions",
+    "glue/serve/src/audio/routes.rs: /models",
+    "glue/serve/src/audio/routes.rs: /v1/audio/edit",
+    "glue/serve/src/audio/routes.rs: /v1/audio/isolate",
+    "glue/serve/src/home/api/openai.rs: /v1/model3d/generate",
+    "glue/serve/src/home/api/openai.rs: /v1/model3d/rig",
+    "glue/serve/src/home/routes.rs: /api/action",
+    "glue/serve/src/home/routes.rs: /api/config",
+    "glue/serve/src/home/routes.rs: /api/runs/{id}",
+    "glue/serve/src/home/routes.rs: /api/spec",
+    "glue/serve/src/home/routes.rs: /api/state",
+    "glue/serve/src/home/routes.rs: /cert.crt",
+    "glue/serve/src/home/routes.rs: /openapi.json",
+    "glue/serve/src/home/routes.rs: /openapi.yaml",
+    "glue/serve/src/image/routes.rs: /api/cancel",
+    "glue/serve/src/image/routes.rs: /api/gpu",
+    "glue/serve/src/image/routes.rs: /api/history",
+    "glue/serve/src/image/routes.rs: /api/info",
+    "glue/serve/src/image/routes.rs: /api/progress",
+    "glue/serve/src/image/routes.rs: /images/edits",
+    "glue/serve/src/image/routes.rs: /images/generations",
+    "glue/serve/src/image/routes.rs: /models",
+    "glue/serve/src/image/routes.rs: /v1/images/describe",
+    "glue/serve/src/image/routes.rs: /v1/images/remove-background",
+    "glue/serve/src/image/routes.rs: /v1/images/svg-fit",
+    "glue/serve/src/image/routes.rs: /v1/images/upscale",
+    "glue/serve/src/image/routes.rs: /v1/images/vectorize",
+    "glue/serve/src/image/routes.rs: /v1/ocr",
+    "glue/serve/src/image/routes.rs: /v1/videos/depth",
+    "glue/serve/src/image/routes.rs: /v1/videos/upscale",
+    "glue/serve/src/model3d/routes.rs: /api/cancel",
+    "glue/serve/src/model3d/routes.rs: /api/gpu",
+    "glue/serve/src/model3d/routes.rs: /api/history",
+    "glue/serve/src/model3d/routes.rs: /api/info",
+    "glue/serve/src/model3d/routes.rs: /api/progress",
+    "glue/serve/src/model3d/routes.rs: /models",
+    "glue/serve/src/model3d/routes.rs: /v1/model3d/generate",
+    "glue/serve/src/model3d/routes.rs: /v1/model3d/rig",
+    "glue/serve/src/serve.rs: /server/",
+    "glue/serve/src/serve/routes.rs: /api/chat",
+    "glue/serve/src/serve/routes.rs: /chat/completions",
+    "glue/serve/src/serve/routes.rs: /models",
+    "glue/serve/src/serve/routes.rs: /server/cache",
+    "glue/serve/src/serve/routes.rs: /server/cache/clear",
+    "glue/serve/src/serve/routes.rs: /server/requests",
+    "glue/serve/src/serve/routes.rs: /server/requests/{id}",
+    "glue/serve/src/serve/routes.rs: /server/shutdown",
+    "glue/serve/src/serve/routes.rs: /server/status",
+    "glue/serve/src/serve/routes.rs: /status",
+    "glue/serve/src/switch.rs: /images/",
+    "glue/serve/src/switch.rs: /keep",
+    "glue/serve/src/switch.rs: /v1/images/",
+    "glue/serve/src/video/daemon/routes.rs: /engine/gpus",
+    "glue/serve/src/video/daemon/routes.rs: /engine/jobs",
+    "glue/serve/src/video/daemon/routes.rs: /engine/jobs/{id}",
+    "glue/serve/src/video/daemon/routes.rs: /engine/jobs/{id}/cancel",
+    "glue/serve/src/video/daemon/routes.rs: /engine/jobs/{id}/remove",
+    "glue/serve/src/video/daemon/routes.rs: /engine/keep",
+    "glue/serve/src/video/daemon/routes.rs: /engine/shutdown",
+    "glue/serve/src/video/daemon/routes.rs: /engine/status",
+    "glue/serve/src/video/daemon/routes.rs: /engine/unload",
+    "glue/serve/src/video/studio/mod.rs: /engine/",
+    "glue/serve/src/video/studio/routes.rs: /api/canvases",
+    "glue/serve/src/video/studio/routes.rs: /api/clip",
+    "glue/serve/src/video/studio/routes.rs: /api/engines",
+    "glue/serve/src/video/studio/routes.rs: /api/films",
+    "glue/serve/src/video/studio/routes.rs: /api/gen",
+    "glue/serve/src/video/studio/routes.rs: /api/gpu",
+    "glue/serve/src/video/studio/routes.rs: /api/job/{name}",
+    "glue/serve/src/video/studio/routes.rs: /api/join",
+    "glue/serve/src/video/studio/routes.rs: /api/list",
+    "glue/serve/src/video/studio/routes.rs: /api/plan",
+    "glue/serve/src/video/studio/routes.rs: /api/queue/clear",
+    "glue/serve/src/video/studio/routes.rs: /api/queue/pause",
+    "glue/serve/src/video/studio/routes.rs: /api/scene",
+    "glue/serve/src/video/studio/routes.rs: /api/scene/import",
+    "glue/serve/src/video/studio/routes.rs: /api/status",
+    "glue/serve/src/video/studio/routes.rs: /api/summary",
+    "glue/serve/src/video/studio/routes.rs: /api/templates",
+    "glue/serve/src/video/studio/routes.rs: /api/timeline",
+    "glue/serve/src/video/studio/routes.rs: /api/types.ts",
+    "glue/serve/src/video/studio/routes.rs: /api/upload",
+    "glue/serve/src/video/studio/routes.rs: /out/{name}",
+    "glue/serve/src/video/studio/routes.rs: /thumb/{name}",
+];
+
+/// Every route a server registers is public by the standard (docs/api-standard.md: POST /rpc/<kind>.<method>, OpenAI's
+/// own served paths, /openapi.yml, /health, /cert.pem, pages), a deprecated file link by name, or under /internal_api/
+/// - else it is on PENDING (the port's list) or the test fails
+#[test]
+fn every_route_follows_the_api_standard() {
+    let code = engine_and_glue_code();
+    // a server not listed would go unread
+    for (path, lines) in code.iter().filter(|(p, _)| p.starts_with("glue/serve/src/")) {
+        if lines.iter().any(|(_, l)| l.contains("TcpListener::bind") || l.contains("UnixListener::bind") || l.contains("listen_with(")) {
+            assert!(SERVERS.contains(&path.as_str()) || path.ends_with("tls.rs") || path.ends_with("http.rs"),
+                    "{path} listens: add it to SERVERS so its routes are checked");
+        }
+    }
+    let files = route_files(&code);
+    let mut bad = std::collections::BTreeSet::new();
+    let mut seen = 0;
+    for (path, lines) in code.iter().filter(|(p, _)| files.contains(p)) {
+        for (_, l) in lines {
+            for r in routes_of(l) {
+                seen += 1;
+                let ok = r.starts_with("/internal_api/")
+                    || PUBLIC_ROUTES.iter().any(|p| if p.ends_with('/') && p.len() > 1 { r.starts_with(p) } else { r == *p })
+                    || DEPRECATED_ROUTES.iter().any(|p| r.starts_with(p));
+                if !ok {
+                    bad.insert(format!("{path}: {r}"));
+                }
+            }
+        }
+    }
+    assert!(seen > 50, "the route scan found only {seen} routes: has the way servers match paths changed?");
+    let new: Vec<&String> = bad.iter().filter(|b| !PENDING.contains(&b.as_str())).collect();
+    assert!(new.is_empty(), "routes outside the API standard (docs/api-standard.md: public /rpc, OpenAI's served paths, /openapi.yml, \
+            /health, /cert.pem, pages; everything else under /internal_api/) - a new one may not be added:\n{}",
+            new.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"));
+    let gone: Vec<&&str> = PENDING.iter().filter(|p| !bad.contains(**p)).collect();
+    assert!(gone.is_empty(), "these PENDING routes follow the standard now (or are gone): take them off PENDING:\n{}",
+            gone.iter().map(|s| **s).collect::<Vec<_>>().join("\n"));
+}
+
+/// The scan reads the shapes the servers use (a guard that the guard sees)
+#[test]
+fn the_route_scan_reads_each_shape() {
+    assert_eq!(routes_of(r#"            ("GET", "/api/gpu") => http::respond(s),"#), vec!["/api/gpu"]);
+    assert_eq!(routes_of(r#"            ("POST", p @ ("/a" | "/b")) => {"#), vec!["/a", "/b"]);
+    assert_eq!(routes_of(r#"        if let Some(m) = path.strip_prefix("/rpc/") {"#), vec!["/rpc/"]);
+    assert!(routes_of(r#"    let v = call_for(&t, "GET", "/api/info", None, 5);"#).is_empty(), "a call is not a route");
+    assert_eq!(routes_of(r#"#[route(post = "/v1/images/vectorize", alias = "/v1/svg", tags = "openai")]"#), vec!["/v1/images/vectorize", "/v1/svg"]);
+}

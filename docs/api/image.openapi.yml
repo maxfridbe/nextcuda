@@ -202,7 +202,7 @@ paths:
       summary: 'A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid,'
       tags:
       - openai
-      description: 'A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written'
+      description: 'A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written. (No /v1/svg: OpenAI has no such route - nextsycl dropped it in 4daae1d; the API standard moves this one under /internal_api/)'
       requestBody:
         required: true
         content:
@@ -218,8 +218,6 @@ paths:
                 $ref: '#/components/schemas/Vectorized'
         default:
           description: 'an error: the body''s `error` says what'
-      x-aliases:
-      - /v1/svg
   /v1/images/svg-fit:
     post:
       operationId: svgFit

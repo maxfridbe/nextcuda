@@ -112,3 +112,12 @@ nextcuda image selftest --gpu 0   # the engine's kernels against host arithmetic
 - `cargo clippy --all-targets -- -D warnings` is clean; `unsafe` blocks carry a `// SAFETY:` line.
 - CUDA kernels: every exported function is `extern "C"`, returns 0 or -1 with `ns_fail(reason)`, and queues its work
   on the GPU's stream; a launch is checked with `NS_LAUNCH_CHECK()`.
+
+## Routes: the API standard, checked
+
+Every route a server answers is public by docs/api-standard.md - POST `/rpc/<kind>.<method>`, OpenAI's own served paths
+(`/v1/models`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/images/edits`, `/v1/audio/speech`,
+`/v1/audio/transcriptions`, `/v1/realtime`), `/openapi.yml`, `/health`, `/cert.pem`, the pages - or it is under
+`/internal_api/`. No new `/v1/...` path that OpenAI does not define, no new `/api/...`. `cargo test`
+(cli/nextcuda/tests/architecture.rs: `every_route_follows_the_api_standard`) fails on one; the routes on its PENDING list
+are the ones the API-standard port still has to move, and the list only shrinks.

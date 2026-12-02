@@ -1019,9 +1019,8 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
      */
     edits: (body: ImageEditBody | FormData): Promise<Pictures> => r.either("POST", r.url("/v1/images/edits", {}, true), body, false),
     /**
-     * A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written
+     * A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written. (No /v1/svg: OpenAI has no such route - nextsycl dropped it in 4daae1d; the API standard moves this one under /internal_api/)
      * @route POST /v1/images/vectorize
-     * @alias /v1/svg
      * @tags openai
      */
     vectorize: (req: ImageVectorizeBody): Promise<Vectorized> => r.json("POST", r.url("/v1/images/vectorize", req, false), JSON.stringify(req), "application/json", false),
