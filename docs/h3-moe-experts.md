@@ -1,8 +1,7 @@
 # H3 MoE experts (Agnes shared expert + 8 routed)
 
-Status: the apply path is implemented (`crates/h3/src/moe.rs`, kernels `nsd_moe_*`, engine option `moe-experts`), unit-tested
-on the host with synthetic tensors, **not run on a GPU** (the box this was written on has none): the kernels are uncompiled
-and the device path untried. See "What is tested".
+Status: implemented and run on brainiac-nvidia (5070 + 3060) with the real PRISM base and experts files: a clip is generated
+(see "Measured" at the end). The sections below the measurements were written before the first GPU run; where they differ, "Measured" wins.
 
 Source: Winnougan/MiniMax-H3-MoE-Experts (the files; licence "other") and the ComfyUI node pack Winnougan/ComfyUI-H3-MoE
 (`h3_moe_apply.py`, `h3_moe_build.py`, `h3_moe_convert.py`; the reference read here, not run). The partition, router and
@@ -122,3 +121,31 @@ and the real files (no download was made). First checks to run: `check-block` co
 7. `quantize_rows` is exact for the file's own format; the int8 GEMM's activation rotation/quantization are the existing
    kernel's, so the device numbers should match `reference::int8_linear` as the dense path does - unverified for the new
    shapes (n = 12288 / 6144 outputs, k = 6144 inputs).
+
+## Measured (brainiac-nvidia, 2026-12-02, release build of this branch, scratch install)
+
+* Kernels compile (sm_86 + sm_120) and the three of them plus the whole device forward (resident and streamed) match the host
+  reference in the GPU unit test; the real experts file opens and validates; a **real 384x288 clip** (1.6 s, 4 steps, prompt
+  "a red fox walking through a snowy forest at dawn") renders a coherent picture and sound (a frame is in the report).
+* The dense PRISM int8 base does **not** fit the two cards (18.0 GiB of blocks; "block 48 has no card"): with the experts' FFN
+  left out it is 13.4 GiB, so the MoE form is the only way this base runs here.
+* **The 3060 sits on PCIe x1: 1.6 GB/s host to card, the 5070 28.9.** Streaming over both cards made a step 7.2 s. The engine now
+  measures each card's rate (`Device::upload_rate`) and, when one is under half the best, `moe::place` puts the blocks that run
+  experts on the fast card (streamed there) and the dense blocks on the slow one, which also keeps a few MoE blocks whole
+  (resident): 18 blocks streamed on the 5070, 2 resident on the 3060, **a step 1.5 s** (1,441 tokens).
+* Memory per card (counted): 5070 8.5 GiB of 10.8, 3060 8.3 of 10.9, with two 0.79 GiB staging buffers on the 5070;
+  headroom beside the blocks ~2.7 / 3.1 GiB. Host: RAM used peaked at 18 GiB of 31 (13 GiB available at the low point):
+  15.7 GiB pinned experts less the 2 resident blocks, plus the text encoder.
+* Block timing (`bench-blocks`, first-card blocks, experts streamed at 29 GB/s): 2,048 tokens 31 ms per MoE block against 18 ms
+  dense (streaming-bound: 0.79 GiB / 29 GB/s = 27 ms); 8,000 tokens 164 ms for both (attention is 123 ms of it - the copy
+  hides entirely); 12,000 tokens 373 ms a block.
+* Headroom: two staging buffers leave room for ~11k tokens beside the 2 GiB reserve; `--opt-reserve-gib 3` (one buffer) runs
+  12,000; 16,500 does not fit either way (the int8 product's activation copy). `bench-blocks --tokens N` used to ignore N (the
+  CLI writes numbers as floats and the job read integers only: it always ran its default 16,500, which is what overran the
+  card); fixed. `bench-blocks` on a split model now times the first card's blocks.
+* Also fixed on the way: the dense placement counted `cap - used`, not the card's real free memory (another process's memory
+  was not seen: the live service holds ~1.9 GiB on the 5070 at times); and the text refiner now runs int8 ConvRot matrices
+  (this finetune's file stores them so; before, `generate` failed on it dense or not).
+* Host-RAM guard (nextsycl's rule): the experts' pinned copies must leave 8 GiB of MemAvailable (or the cgroup limit) free, else
+  the load fails with the reason before pinning anything.
+* Not measured: a dense baseline (does not fit), clip quality against dense, longer clips, the studio under load.
