@@ -34,6 +34,7 @@ nextcuda-image-starvector.workspace = true
 nextcuda-image-depthanything.workspace = true
 nextcuda-image-jeveration.workspace = true
 nextcuda-image-janus.workspace = true
+nextcuda-image-nemotronimage.workspace = true
 nextcuda-video.workspace = true
 nextcuda-video-h3.workspace = true
 nextcuda-video-ltx2.workspace = true

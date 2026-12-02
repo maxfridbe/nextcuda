@@ -840,6 +840,7 @@ dependencies = [
  "nextcuda-image-jeveration",
  "nextcuda-image-mingimage",
  "nextcuda-image-mossimage",
+ "nextcuda-image-nemotronimage",
  "nextcuda-image-olmocr2",
  "nextcuda-image-paddleocrvl",
  "nextcuda-image-ph3image",
@@ -1145,6 +1146,18 @@ dependencies = [
  "nextcuda-gguf",
  "nextcuda-image",
  "nextcuda-qwen35",
+ "nextcuda-tok",
+]
+
+[[package]]
+name = "nextcuda-image-nemotronimage"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-image",
+ "nextcuda-llm-nemotronh",
  "nextcuda-tok",
 ]
 

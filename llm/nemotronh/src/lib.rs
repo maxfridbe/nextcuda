@@ -3,7 +3,9 @@
 //! dt, a causal conv + SiLU over x B C, the selective scan, a SiLU(z)-gated group RMS norm, the output projection),
 //! latent MoE layers (a sigmoid router with a selection bias picks 22 of 512 experts, weights renormalized and scaled;
 //! the token projected to a 1024-wide latent, each expert relu^2(up) then down there, the sum projected back; plus a
-//! relu^2 shared expert on the full width) and attention layers (GQA, no positions). After nextsycl's `nemotronh`
+//! relu^2 shared expert on the full width) and attention layers (GQA, no positions). A file without a latent
+//! (`moe_latent_size` absent: Nemotron 3 Nano 30B-A3B's shape, Nemotron-Labs-Image-30B-A3B) runs its experts on the
+//! full width, nothing projected. After nextsycl's `nemotronh`
 //! engine (the same graph and names), on CUDA kernels: Strata's i-quant products and plain ones of its own.
 //!
 //! ```text
@@ -124,9 +126,6 @@ impl Geometry {
             w_norm: f.arch_meta("expert_weights_norm").and_then(|v| v.as_u64()).is_some_and(|v| v != 0),
             nextn,
         };
-        if g.latent == 0 {
-            return Err(format!("{arch}: no moe_latent_size (this engine reads latent-MoE files: Nemotron 3.5 Super)"));
-        }
         if g.head != 128 || g.heads_kv == 0 || !g.heads.is_multiple_of(g.heads_kv) {
             return Err(format!("attention heads of {} ({} / {}): head 128 with a multiple of the key heads", g.head, g.heads, g.heads_kv));
         }
@@ -145,6 +144,11 @@ impl Geometry {
     }
 
     /// z | x B C | dt: the mixer's input projection
+    /// the width the routed experts work at: the latent, or (a plain MoE) the full width
+    pub fn ew(&self) -> usize {
+        if self.latent > 0 { self.latent } else { self.n_embd }
+    }
+
     pub fn in_proj(&self) -> usize {
         2 * self.inner + 2 * self.groups * self.state + self.ssm_heads
     }
@@ -211,8 +215,9 @@ struct Moe {
     router: Mat,
     /// the selection bias (exp_probs_b)
     bias: Vec<f32>,
-    to_latent: Mat,
-    from_latent: Mat,
+    /// the latent projections (none: a plain MoE, the experts on the full width)
+    to_latent: Option<Mat>,
+    from_latent: Option<Mat>,
     up: Experts,
     down: Experts,
     sh_up: Mat,
@@ -1124,14 +1129,14 @@ impl NemotronH {
                         layer: l,
                         router,
                         bias,
-                        to_latent: read(&w("ffn_latent_down"))?,
-                        from_latent: read(&w("ffn_latent_up"))?,
+                        to_latent: if g.latent > 0 { Some(read(&w("ffn_latent_down"))?) } else { None },
+                        from_latent: if g.latent > 0 { Some(read(&w("ffn_latent_up"))?) } else { None },
                         up: experts(&f, &gpu, &w("ffn_up_exps"), homes[l], &loaded)?,
                         down: experts(&f, &gpu, &w("ffn_down_exps"), homes[l], &loaded)?,
                         sh_up: read(&w("ffn_up_shexp"))?,
                         sh_down: read(&w("ffn_down_shexp"))?,
                     };
-                    if m.router.rows != g.experts || m.bias.len() != g.experts || m.up.rows != g.n_ff_exp || m.up.cols != g.latent || m.down.rows != g.latent || m.down.cols != g.n_ff_exp {
+                    if m.router.rows != g.experts || m.bias.len() != g.experts || m.up.rows != g.n_ff_exp || m.up.cols != g.ew() || m.down.rows != g.ew() || m.down.cols != g.n_ff_exp {
                         return Err(e(format!("layer {l}: the experts' shapes ({} x {} up, {} x {} down, a router of {}) are not the metadata's", m.up.rows, m.up.cols, m.down.rows, m.down.cols, m.router.rows)));
                     }
                     for x in [&m.up, &m.down] {
@@ -1186,7 +1191,7 @@ impl NemotronH {
             let mats: Vec<&Mat> = match &ly.mix {
                 Mix::Mamba(m) => vec![&m.inp, &m.out],
                 Mix::Attn(a) => vec![&a.q, &a.k, &a.v, &a.o],
-                Mix::Moe(m) => vec![&m.to_latent, &m.from_latent, &m.sh_up, &m.sh_down],
+                Mix::Moe(m) => [m.to_latent.as_ref(), m.from_latent.as_ref(), Some(&m.sh_up), Some(&m.sh_down)].into_iter().flatten().collect(),
             };
             for x in mats {
                 if x.ty != GType::F32 {
@@ -1462,8 +1467,17 @@ impl NemotronH {
         // probabilities renormalized and scaled
         let logits = self.arena.f32(t * g.experts)?;
         self.matmul(&m.router, h, None, t, &logits)?;
-        let lat = self.arena.f32(t * g.latent)?;
-        self.matmul(&m.to_latent, h, Some(&hq8), t, &lat)?;
+        // the experts' input: the token in the latent, or (a plain MoE) the token itself
+        let ew = g.ew();
+        let lat_own;
+        let lat: &DevBuf = match &m.to_latent {
+            Some(tl) => {
+                lat_own = self.arena.f32(t * ew)?;
+                self.matmul(tl, h, Some(&hq8), t, &lat_own)?;
+                &lat_own
+            }
+            None => h,
+        };
         lap("router+latent");
         let guess = match x {
             Some(x) => self.predict_launch(m.layer, x)?,
@@ -1672,13 +1686,13 @@ impl NemotronH {
         }
         lap("route+fetch");
         self.times.lock().unwrap().moe_fetch += tf.elapsed().as_secs_f64();
-        let latq = self.quantize(lat.fp(), g.latent, t)?;
+        let latq = self.quantize(lat.fp(), ew, t)?;
         // the GPU's entries: those the CPU does not take
         let ent: Vec<(usize, usize, f32)> = if cpu_x.is_empty() { ent } else { ent.into_iter().filter(|x| !cpu_x.contains(&x.1)).collect() };
         let n_e = ent.len();
         // SAFETY: arithmetic only.
         let mo = if t <= SMALL && n_e == 0 {
-            let mo = self.arena.f32(t * g.latent)?;
+            let mo = self.arena.f32(t * ew)?;
             mo.fill(0)?;
             mo
         } else if t <= SMALL { {
@@ -1689,7 +1703,7 @@ impl NemotronH {
         let n_v = ent.iter().filter(|x| class(x.1) == 0).count();
         let n_a = ent.iter().filter(|x| class(x.1) < 2).count();
         let u = self.arena.f32(n_e * g.n_ff_exp)?;
-        let dn = self.arena.f32(n_e * g.latent)?;
+        let dn = self.arena.f32(n_e * ew)?;
         let api = nextcuda_core::api()?;
         for (bi, (b0, b1)) in [(0, n_v), (n_v, n_a), (n_a, n_e)].into_iter().enumerate() {
             if b0 == b1 {
@@ -1741,17 +1755,17 @@ impl NemotronH {
             let (up_p, down_p) = (pb.ptr().cast_const(), unsafe { pb.ptr().cast::<u8>().add(nb * 8).cast_const() });
             let (rows_p, seq_p) = unsafe { (pb.ptr().cast::<u8>().add(nb * 16).cast::<i32>().cast_const(), pb.ptr().cast::<u8>().add(nb * 16 + nb * 4).cast::<i32>().cast_const()) };
             // SAFETY: the batch's rows of u [n_e][n_ff] and dn [n_e][latent], from entry b0.
-            let (ub, dnb) = unsafe { (u.fp().add(b0 * g.n_ff_exp), dn.fp().add(b0 * g.latent)) };
+            let (ub, dnb) = unsafe { (u.fp().add(b0 * g.n_ff_exp), dn.fp().add(b0 * ew)) };
             // SAFETY: nb experts' up [n_ff, latent] in their blocks, the tokens' latent Q8_1 rows, ub [nb][n_ff].
             self.op("expert up", || unsafe {
-                (k.mmvq_ptrs)(self.raw(), m.up.ty.code() as i32, up_p.cast(), rows_p, latq.buf.ptr(), ub, g.latent as i64, g.n_ff_exp as i64, nb as i64)
+                (k.mmvq_ptrs)(self.raw(), m.up.ty.code() as i32, up_p.cast(), rows_p, latq.buf.ptr(), ub, ew as i64, g.n_ff_exp as i64, nb as i64)
             })?;
             // SAFETY: n floats.
             self.op("relu2", || unsafe { (k.relu2)(self.raw(), ub, (nb * g.n_ff_exp) as i64) })?;
             let uq8 = self.quantize(ub, g.n_ff_exp, nb)?;
             // SAFETY: the experts' down [latent, n_ff], entry j's Q8_1 row, dnb [nb][latent].
             self.op("expert down", || unsafe {
-                (k.mmvq_ptrs)(self.raw(), m.down.ty.code() as i32, down_p.cast(), seq_p, uq8.buf.ptr(), dnb, g.n_ff_exp as i64, g.latent as i64, nb as i64)
+                (k.mmvq_ptrs)(self.raw(), m.down.ty.code() as i32, down_p.cast(), seq_p, uq8.buf.ptr(), dnb, g.n_ff_exp as i64, ew as i64, nb as i64)
             })?;
         }
         if let (true, Some(c)) = (self.copy_lane && matches!(m.up.home, Home::Cached), &self.cache) {
@@ -1773,9 +1787,9 @@ impl NemotronH {
         let (tpb, wb) = (self.arena.bytes((t + 1) * 4)?, self.arena.bytes(n_e * 4)?);
         self.up(&tpb, &tp.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
         self.up(&wb, &ws.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-        let mo = self.arena.f32(t * g.latent)?;
+        let mo = self.arena.f32(t * ew)?;
         // SAFETY: mo [t, latent], dn [entries, latent], the token pointers and weights as named in nh.h.
-        self.op("moe combine", || unsafe { (k.moe_combine)(self.raw(), mo.fp(), dn.fp(), tpb.ptr().cast(), wb.fp(), t as i64, g.latent as i64) })?;
+        self.op("moe combine", || unsafe { (k.moe_combine)(self.raw(), mo.fp(), dn.fp(), tpb.ptr().cast(), wb.fp(), t as i64, ew as i64) })?;
         mo
         } } else {
             // a prompt pass: the entries by expert; an expert's rows (the tokens that chose it) in one product
@@ -1813,7 +1827,7 @@ impl NemotronH {
             self.up(&ib, &bytes(&ids))?;
             self.up(&wb, &ws.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
             // SAFETY: arithmetic only.
-            let (lq, uq) = unsafe { ((k.q8_1_bytes)(g.latent as i64, 1), (k.q8_1_bytes)(g.n_ff_exp as i64, 1)) };
+            let (lq, uq) = unsafe { ((k.q8_1_bytes)(ew as i64, 1), (k.q8_1_bytes)(g.n_ff_exp as i64, 1)) };
             let xg = self.arena.bytes(n_e * lq)?;
             // SAFETY: n_e rows of the latent's Q8_1 gathered in expert order.
             self.op("gather", || unsafe { (k.gather_rows)(self.raw(), latq.buf.ptr(), rb.ptr().cast(), xg.ptr(), lq as i64, n_e as i64) })?;
@@ -1822,11 +1836,11 @@ impl NemotronH {
             // quantized product
             let gemm_min: usize = std::env::var("NS_NH_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
             let big = groups.iter().any(|gr| gr.2 >= gemm_min);
-            let w16 = if big { Some(self.arena.bytes(g.latent * g.n_ff_exp * 2)?) } else { None };
-            let xh = if big { Some(self.arena.bytes(n_e * g.latent * 2)?) } else { None };
+            let w16 = if big { Some(self.arena.bytes(ew * g.n_ff_exp * 2)?) } else { None };
+            let xh = if big { Some(self.arena.bytes(n_e * ew * 2)?) } else { None };
             if let Some(xh) = &xh {
                 // SAFETY: n_e rows of the latent, half, in expert order.
-                self.op("gather", || unsafe { (k.gather_half)(self.raw(), lat.fp(), rb.ptr().cast(), xh.ptr(), g.latent as i64, n_e as i64) })?;
+                self.op("gather", || unsafe { (k.gather_half)(self.raw(), lat.fp(), rb.ptr().cast(), xh.ptr(), ew as i64, n_e as i64) })?;
             }
             let tmpw = self.arena.bytes(m.up.stride.max(m.down.stride))?;
             for &(x, first, n) in &groups {
@@ -1835,13 +1849,13 @@ impl NemotronH {
                     let (w16, xh) = (w16.as_ref().unwrap(), xh.as_ref().unwrap());
                     // SAFETY: expert x's up, dequantized to half [n_ff][latent], against n rows of xh, into rows of u.
                     unsafe {
-                        self.op("dequant up", || (k.dequant_f16)(self.raw(), m.up.ty.code() as i32, w, (g.n_ff_exp * g.latent) as i64, w16.ptr()))?;
-                        self.op("gemm up", || (k.gemm_f16)(self.raw(), w16.ptr(), xh.ptr().cast::<u8>().add(first * g.latent * 2).cast(), u.fp().add(first * g.n_ff_exp), n as i64, g.n_ff_exp as i64, g.latent as i64))?;
+                        self.op("dequant up", || (k.dequant_f16)(self.raw(), m.up.ty.code() as i32, w, (g.n_ff_exp * ew) as i64, w16.ptr()))?;
+                        self.op("gemm up", || (k.gemm_f16)(self.raw(), w16.ptr(), xh.ptr().cast::<u8>().add(first * ew * 2).cast(), u.fp().add(first * g.n_ff_exp), n as i64, g.n_ff_exp as i64, ew as i64))?;
                     }
                 } else {
                     // SAFETY: expert x's up against its n rows of xg, into rows of u.
                     self.op("expert up", || unsafe {
-                        (k.mmvq)(self.raw(), m.up.ty.code() as i32, w, xg.ptr().cast::<u8>().add(first * lq).cast(), u.fp().add(first * g.n_ff_exp), g.latent as i64, g.n_ff_exp as i64, n as i64)
+                        (k.mmvq)(self.raw(), m.up.ty.code() as i32, w, xg.ptr().cast::<u8>().add(first * lq).cast(), u.fp().add(first * g.n_ff_exp), ew as i64, g.n_ff_exp as i64, n as i64)
                     })?;
                 }
             }
@@ -1854,27 +1868,27 @@ impl NemotronH {
             // SAFETY: n floats.
             self.op("relu2", || unsafe { (k.relu2)(self.raw(), u.fp(), (n_e * g.n_ff_exp) as i64) })?;
             let uq8 = self.quantize(u.fp(), g.n_ff_exp, n_e)?;
-            let dn = self.arena.f32(n_e * g.latent)?;
+            let dn = self.arena.f32(n_e * ew)?;
             for &(x, first, n) in &groups {
                 let w = self.expert_dev(&m.down, m.layer, true, x, &tmpw)?;
                 if n >= gemm_min {
                     let (w16, uh) = (w16.as_ref().unwrap(), uh.as_ref().unwrap());
                     // SAFETY: expert x's down dequantized to half [latent][n_ff], against n rows of uh, into rows of dn.
                     unsafe {
-                        self.op("dequant down", || (k.dequant_f16)(self.raw(), m.down.ty.code() as i32, w, (g.latent * g.n_ff_exp) as i64, w16.ptr()))?;
-                        self.op("gemm down", || (k.gemm_f16)(self.raw(), w16.ptr(), uh.ptr().cast::<u8>().add(first * g.n_ff_exp * 2).cast(), dn.fp().add(first * g.latent), n as i64, g.latent as i64, g.n_ff_exp as i64))?;
+                        self.op("dequant down", || (k.dequant_f16)(self.raw(), m.down.ty.code() as i32, w, (ew * g.n_ff_exp) as i64, w16.ptr()))?;
+                        self.op("gemm down", || (k.gemm_f16)(self.raw(), w16.ptr(), uh.ptr().cast::<u8>().add(first * g.n_ff_exp * 2).cast(), dn.fp().add(first * ew), n as i64, ew as i64, g.n_ff_exp as i64))?;
                     }
                 } else {
                     // SAFETY: expert x's down against its n rows of uq8, into rows of dn.
                     self.op("expert down", || unsafe {
-                        (k.mmvq)(self.raw(), m.down.ty.code() as i32, w, uq8.buf.ptr().cast::<u8>().add(first * uq).cast(), dn.fp().add(first * g.latent), g.n_ff_exp as i64, g.latent as i64, n as i64)
+                        (k.mmvq)(self.raw(), m.down.ty.code() as i32, w, uq8.buf.ptr().cast::<u8>().add(first * uq).cast(), dn.fp().add(first * ew), g.n_ff_exp as i64, ew as i64, n as i64)
                     })?;
                 }
             }
             lap("expert down");
-            let mo = self.arena.f32(t * g.latent)?;
+            let mo = self.arena.f32(t * ew)?;
             // SAFETY: mo [t, latent], dn [entries, latent], the token pointers, places and weights as named in nh.h.
-            self.op("moe combine", || unsafe { (k.moe_combine_ids)(self.raw(), mo.fp(), dn.fp(), tb.ptr().cast(), ib.ptr().cast(), wb.fp(), t as i64, g.latent as i64) })?;
+            self.op("moe combine", || unsafe { (k.moe_combine_ids)(self.raw(), mo.fp(), dn.fp(), tb.ptr().cast(), ib.ptr().cast(), wb.fp(), t as i64, ew as i64) })?;
             mo
         };
         // the CPU's experts, multiplied while the GPU runs its own, then added to theirs
@@ -1883,9 +1897,9 @@ impl NemotronH {
                 let tc = Instant::now();
                 let v = cpu::experts(gg, pool, &cpu_jobs, m.up.ty.code() as i32, m.down.ty.code() as i32, xh, g.n_ff_exp);
                 self.times.lock().unwrap().cpu_s += tc.elapsed().as_secs_f64();
-                let cb = self.arena.f32(g.latent)?;
+                let cb = self.arena.f32(ew)?;
                 cb.write(0, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-                self.add(&mo, &cb, g.latent)?;
+                self.add(&mo, &cb, ew)?;
             }
         }
         lap("cpu experts");
@@ -1899,8 +1913,14 @@ impl NemotronH {
                 c.pre_done[b] = tk;
             }
         }
-        let out = self.arena.f32(t * g.n_embd)?;
-        self.matmul(&m.from_latent, &mo, None, t, &out)?;
+        let out = match &m.from_latent {
+            Some(fl) => {
+                let o = self.arena.f32(t * g.n_embd)?;
+                self.matmul(fl, &mo, None, t, &o)?;
+                o
+            }
+            None => mo,
+        };
         lap("combine+latent up");
         // the shared expert on the full width
         let su = self.arena.f32(t * g.n_ff_shared)?;
