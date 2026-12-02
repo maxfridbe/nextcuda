@@ -1829,7 +1829,9 @@ fn write_preview(path: &Path, v: &[f32], shape: Shape) -> Result<()> {
 /// One job, as the daemon receives it: `{"kind": "bench-blocks", "tokens": 47173}` and so on.
 pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
     let kind = spec.get("kind").and_then(|k| k.as_str()).ok_or("a job needs a \"kind\"")?;
-    let num = |k: &str| spec.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+    // a whole number: the CLI writes every number it can parse as a float ("--tokens 2048" arrives as 2048.0, which as_u64 refuses -
+    // bench-blocks then ran its default 16,500 tokens whatever was asked)
+    let num = |k: &str| spec.get(k).and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64))).map(|v| v as usize);
     match kind {
         "bench-blocks" => bench_blocks(e, num("tokens").unwrap_or(16500), num("blocks"), ctl),
         "check-block" => {

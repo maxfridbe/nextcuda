@@ -392,7 +392,7 @@ impl Blocks {
         // the expansion buffer each card needs beside its blocks (the widest matrix, bfloat16)
         let widest: u64 = linears_of(cfg.routed("blocks", 0)).iter().filter_map(|l| ck.get(&format!("blocks.0.{l}.weight")).ok()).map(|e| e.shape.iter().product::<usize>() as u64 * 2).max().unwrap_or(0);
         let mut room: Vec<u64> = devs.iter().enumerate()
-            .map(|(d, dev)| dev.mem_cap().saturating_sub(dev.mem_used()).saturating_sub(reserve.get(d).copied().unwrap_or(0)).saturating_sub(if kquant.is_some() { widest } else { 0 }))
+            .map(|(d, dev)| dev.free_or_guess().saturating_sub(reserve.get(d).copied().unwrap_or(0)).saturating_sub(if kquant.is_some() { widest } else { 0 }))
             .collect();
         // the cards left the same room beside the blocks (each at least its reserve): filling the first card to its
         // reserve left the 5070 2 GiB for a clip's buffers (a 10 s pass at 384x288, 8,600 tokens, did not get them)

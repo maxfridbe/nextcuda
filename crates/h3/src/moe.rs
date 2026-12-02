@@ -519,6 +519,40 @@ pub fn plan_residency(layers: usize, block: u64, room: u64, cap: Option<usize>) 
     Ok(Residency { resident: (fit - slots).min(want).min(layers - 1), slots })
 }
 
+/// Host memory that must stay free beside the experts' pinned copies (nextsycl's rule: the rest of the box needs it).
+pub const HOST_FLOOR: u64 = 8 << 30;
+
+/// What the host can still give a process: MemAvailable, less under a cgroup memory limit (that limit less what the group
+/// holds). `None` when neither can be read.
+pub fn host_room() -> Option<u64> {
+    let kib = |text: &str, key: &str| -> Option<u64> {
+        text.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).map(|k| k * 1024)
+    };
+    let avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| kib(&t, "MemAvailable:"));
+    let group = || -> Option<u64> {
+        let read = |f: &str| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok();
+        let (max, cur) = (read("/sys/fs/cgroup/memory.max")?, read("/sys/fs/cgroup/memory.current")?);
+        Some(max.saturating_sub(cur))
+    };
+    match (avail, group()) {
+        (Some(a), Some(g)) => Some(a.min(g)),
+        (a, g) => a.or(g),
+    }
+}
+
+/// Whether `need` bytes of pinned copies fit in `room` (`host_room`) with `HOST_FLOOR` left; the refusal says what to do.
+pub fn check_host(need: u64, room: Option<u64>) -> Result<()> {
+    let g = |b: u64| b as f64 / 1073741824.0;
+    match room {
+        Some(r) if need > 0 && r < need + HOST_FLOOR => Err(Error(format!(
+            "the experts of the streamed blocks need {:.1} GiB of pinned host memory and {:.1} GiB must stay free, but the host has {:.1} GiB available now \
+             (MemAvailable, or this process's memory limit): free host memory first (another worker's pinned text encoder, a chat model with host tiers), keep \
+             more blocks' experts on the cards (moe-resident), or run the dense model",
+            g(need), g(HOST_FLOOR), g(r)))),
+        _ => Ok(()),
+    }
+}
+
 /// A card's host-side copies of its streamed blocks' experts, kept across the engine's releases of the blocks.
 #[derive(Default)]
 pub struct HostCache {
@@ -607,6 +641,9 @@ impl Moe {
             let v = (0..p.slots).map(|_| devs[*d].alloc(layout.bytes)).collect::<Result<Vec<_>>>().ctx("a staging buffer for the experts")?;
             slots.insert(*d, v);
         }
+        // the host's room before any pinned memory is taken (blocks already held from an earlier load cost nothing more)
+        let fresh = jobs.iter().filter(|(l, d, res)| !*res && !cache.blocks.get(l).is_some_and(|(cd, _)| cd == d)).count() as u64;
+        check_host(fresh * block, host_room())?;
         let mut pinned: BTreeMap<usize, Arc<Pinned>> = BTreeMap::new();
         for (l, d, res) in &jobs {
             if !*res {
@@ -1199,6 +1236,18 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn the_host_check_leaves_the_floor_and_says_what_to_do() {
+        const G: u64 = 1 << 30;
+        assert!(check_host(16 * G, Some(25 * G)).is_ok());
+        let e = check_host(16 * G, Some(23 * G)).unwrap_err().0;
+        assert!(e.contains("16.0 GiB") && e.contains("23.0 GiB") && e.contains("moe-resident"), "{e}");
+        assert!(check_host(0, Some(0)).is_ok(), "nothing streamed needs no host memory");
+        assert!(check_host(16 * G, None).is_ok(), "an unreadable host is not a refusal");
+        // this machine's own figure reads
+        assert!(host_room().is_some_and(|r| r > 0));
+    }
+
     // ---- on the GPU (skipped where there is none or no kernel library) ----
 
     fn bf16_bytes(v: &[f32]) -> Vec<u8> {
@@ -1309,5 +1358,35 @@ mod tests {
             eprintln!("memory : after the run: {} {:.2} of {:.2} GiB", d.name(), d.mem_used() as f64 / 1073741824.0, d.mem_cap() as f64 / 1073741824.0);
         }
         r.unwrap();
+    }
+
+    /// A short clip with the real files (H3_BASE, H3_EXPERTS, H3_OUT, and the model's te / tokenizer / vae / audio_vae / te_visual
+    /// as H3_TE ...): `generate` as the job runs it. `H3_NO_EXPERTS=1`: the same without them (when the base fits).
+    #[test]
+    #[ignore]
+    fn real_clip() {
+        use crate::device::Device;
+        use std::sync::atomic::AtomicBool;
+        let var = |k: &str| std::env::var(k).unwrap();
+        let devs = Device::list().unwrap().iter().map(|g| Device::open_index(g.index).unwrap()).collect::<Vec<_>>();
+        let mut log = |l: String| eprintln!("{l}");
+        let moe = (std::env::var("H3_NO_EXPERTS").is_err()).then(|| crate::jobs::MoeOptions { file: var("H3_EXPERTS").into(), force: false, resident: None });
+        let e = crate::jobs::Engine::load_cards_moe(devs, Path::new(&var("H3_BASE")), None, 8, moe, &mut log).unwrap();
+        let spec = serde_json::json!({"kind": "generate", "prompt": var("H3_PROMPT"), "out": var("H3_OUT"), "width": 384, "height": 288, "seconds": 1.0,
+            "steps": var("H3_STEPS").parse::<u64>().unwrap(), "seed": 7, "te": var("H3_TE"), "tokenizer": var("H3_TOKENIZER"), "vae": var("H3_VAE"),
+            "audio_vae": var("H3_AUDIO_VAE")});
+        let cancel = AtomicBool::new(false);
+        let mut log2 = |l: String| eprintln!("{l}");
+        let mut last = std::time::Instant::now();
+        let mut prog = |d: usize, t: usize| {
+            eprintln!("step   : {d}/{t} (+{:.1} s)", last.elapsed().as_secs_f64());
+            last = std::time::Instant::now();
+        };
+        let mut ctl = crate::jobs::Ctl { log: &mut log2, cancel: &cancel, progress: Some(&mut prog) };
+        let r = crate::jobs::run(&e, &spec, &mut ctl).unwrap();
+        eprintln!("{r}");
+        for d in &e.devs {
+            eprintln!("memory : end: {} {:.2} of {:.2} GiB", d.name(), d.mem_used() as f64 / 1073741824.0, d.mem_cap() as f64 / 1073741824.0);
+        }
     }
 }
