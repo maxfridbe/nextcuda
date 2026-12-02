@@ -121,15 +121,30 @@ impl Outer {
     }
 }
 
+/// A refiner matrix: 16-bit, or int8 ConvRot (a finetune's int8 file stores the refiner so too: run by the int8 product)
+enum Lin {
+    F(Linear),
+    Q(crate::ops::Int8Linear),
+}
+
+impl Lin {
+    fn forward(&self, x: &Tensor, out: &Tensor) -> Result<()> {
+        match self {
+            Lin::F(l) => l.forward(x, out),
+            Lin::Q(l) => l.forward(x, out),
+        }
+    }
+}
+
 struct RefinerBlock {
     norm1: Tensor,
     norm2: Tensor,
     q_norm: Tensor,
     k_norm: Tensor,
-    qkv: Linear,
-    out_proj: Linear,
-    fc1: Linear,
-    fc2: Linear,
+    qkv: Lin,
+    out_proj: Lin,
+    fc1: Lin,
+    fc2: Lin,
 }
 
 /// The text side: projection to the model's width, then two plain blocks over the text tokens alone. About 1.6 GiB
@@ -145,12 +160,15 @@ impl TextRefiner {
         const LIN: [&str; 4] = ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"];
         let wanted = |name: &str| {
             name == "condition_proj.weight"
-                || name.strip_prefix("token_refiner.blocks.").and_then(|r| r.split_once('.')).is_some_and(|(_, t)| LIN.iter().any(|l| t == format!("{l}.weight")))
+                || name.strip_prefix("token_refiner.blocks.").and_then(|r| r.split_once('.')).is_some_and(|(_, t)| LIN.iter().any(|l| t == format!("{l}.weight") || t == format!("{l}.weight_scale")))
         };
         let mut big = load::load(dev, ck, threads, wanted).ctx("loading the text refiner")?.tensors;
         // a GGUF checkpoint's k-quant matrices: expanded to bfloat16 here (the int8 checkpoint stores them so)
         for (name, t) in big.iter_mut() {
             let e = ck.get(name)?;
+            if e.dtype == DType::I8 || name.ends_with(".weight_scale") {
+                continue; // int8 ConvRot: kept as is, run by the int8 product
+            }
             if let Some(kind) = e.kquant {
                 *t = ops::expand(t, kind, &e.shape, DType::BF16)?;
             } else if e.dtype != DType::BF16 {
@@ -163,7 +181,14 @@ impl TextRefiner {
         let mut blocks = Vec::with_capacity(n);
         for i in 0..n {
             let p = format!("token_refiner.blocks.{i}");
-            let mut lin = |l: &str| -> Result<Linear> { Ok(Linear { weight: take(format!("{p}.{l}.weight"))?, bias: None }) };
+            let mut lin = |l: &str| -> Result<Lin> {
+                let w = take(format!("{p}.{l}.weight"))?;
+                if w.dtype != DType::I8 {
+                    return Ok(Lin::F(Linear { weight: w, bias: None }));
+                }
+                let q = ck.quant(&format!("{p}.{l}"))?.ok_or_else(|| Error(format!("{p}.{l}: an int8 matrix without its quantization record")))?;
+                Ok(Lin::Q(crate::ops::Int8Linear::new(w, take(format!("{p}.{l}.weight_scale"))?, None, q.convrot.then_some(q.group))?))
+            };
             blocks.push(RefinerBlock {
                 qkv: lin(LIN[0])?,
                 out_proj: lin(LIN[1])?,
