@@ -286,7 +286,8 @@ impl Net {
     pub fn load(st: &SafeTensors, cfg: Config, gpu: &Arc<Gpu>, log: &mut dyn FnMut(String)) -> Result<Net> {
         let edges = band_edges(cfg.n_fft, cfg.rate, &cfg.plan);
         // a pass is a chunk of the offline render, or a lane of the stream
-        let frames = if cfg.causal { LANE_FRAMES } else { (cfg.chunk_seconds * cfg.rate as f64) as usize / cfg.hop + 1 };
+        // (a lane after the first starts LANE_CROSSFADE frames before the one before it ends: LANE_FRAMES + LANE_CROSSFADE)
+        let frames = if cfg.causal { LANE_FRAMES + LANE_CROSSFADE } else { (cfg.chunk_seconds * cfg.rate as f64) as usize / cfg.hop + 1 };
         if cfg.causal && ffi::api()?.causal.is_none() {
             return Err(Error("the realtime voice isolator needs the causal kernels (ns_audio_vi_causal_attention ...): rebuild the audio kernel library (kernels/build.sh)".into()));
         }
