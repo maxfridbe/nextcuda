@@ -14,6 +14,7 @@ commercial: false
 license_note: 'Qwen Research Licence: the weights may be used for non-commercial purposes only (research or evaluation); commercial use needs a separate licence from Qwen.'
 title: 'Qwen-Image 2.1 Turbo Q8_0 (fast mode, int8; Viggle v0.3: 6 steps, no guidance; Rust + CUDA)'
 about: 'Viggle''s Qwen-Image-2.1 turbo v0.3 (6 steps at cfg 1) merged into the base transformer, then Q8_0; the base model''s Qwen3-VL text encoder, projector and VAE; its 6 sigmas with the size''s shift. The transformer stays on the card (Rust engine): a card with about 11 GiB free. Fast mode: int8 matrices, 20-40% quicker; the same seed gives a slightly different picture'
+summary: 'Qwen-Image 2.1 Turbo (Viggle''s 6-step distillation, no guidance) at Q8_0 run with int8 matrices. The quickest Qwen-Image card, though the same seed gives a slightly different picture; research and evaluation use only.'
 gpus: '0'
 vram_gib: 11.0                 # the Rust engine keeps the 7.2 GiB transformer on the card, with the VAE and 1024x1024's activations
 defaults:

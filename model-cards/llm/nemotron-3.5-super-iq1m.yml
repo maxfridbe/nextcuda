@@ -9,6 +9,7 @@ license: openmdw-1.1
 commercial: true
 title: Nemotron 3.5 Super 120B-A12B UD-IQ1_M (one card, experts streamed)
 about: 'unsloth''s dynamic 1-bit quant of NVIDIA''s hybrid Mamba-2 / latent-MoE / attention model (43 GiB; IQ1_S / IQ2 / IQ3_XXS ups, Q2_0 downs). On one 12 GB card: dense weights and hot experts in VRAM, 22 GiB of experts in pinned host memory, the rest from the disk. Text only'
+summary: 'NVIDIA''s hybrid Mamba-2 and mixture-of-experts Nemotron 3.5 Super 120B-A12B in Unsloth''s dynamic 1-bit quant (43 GiB), on one 12 GB card. Hot experts stay in VRAM and the rest stream from host memory and disk, so it runs here but slowly; text only.'
 gpus: '0'
 vram_gib: 11.0
 ctx: '8192'

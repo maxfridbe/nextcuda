@@ -12,6 +12,7 @@ commercial: false
 license_note: 'Qwen Research Licence: the weights may be used for non-commercial purposes only (research or evaluation); commercial use needs a separate licence from Qwen.'
 title: 'Qwen-Image 2.1 Q8_0 (fast mode, int8; text to image, RGBA, edits; Rust + CUDA)'
 about: 'Qwen''s 7B single-stream DiT as leejet''s Q8_0 GGUF, the Qwen3-VL 8B text encoder as Q4_K_M with its vision projector, the 64-channel RGBA VAE. Fast mode: int8 matrices, 20-40% quicker; the same seed gives a slightly different picture'
+summary: 'Qwen-Image 2.1 at Q8_0 run with int8 matrices. About 20 to 40% quicker than the plain Q8_0 card, though the same seed gives a slightly different picture; research and evaluation use only.'
 gpus: '0'
 vram_gib: 11.0                 # the Rust engine keeps the transformer on the card, with the VAE and 1024x1024's activations
 defaults:

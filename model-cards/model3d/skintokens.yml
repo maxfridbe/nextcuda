@@ -7,6 +7,7 @@ license: mit
 commercial: true
 title: 'SkinTokens / TokenRig (a skeleton and skin weights for any mesh, written as one token sequence; MIT)'
 about: VAST-AI, 2026 - one Qwen3-shaped decoder (28 layers, width 896) over a Michelangelo shape encoding writes the skeleton's tokens and then four skin tokens a joint (codes of an FSQ-CVAE's 32,768-entry codebook); the skin VAE's decoder turns a joint's codes into its weights over 54,000 surface samples, carried to the mesh's vertices by the 8 nearest. Beam search with sampling as the demo; float32. The TokenRig checkpoint carries the skin VAE (bfloat16-rounded), so the standalone skin VAE file is optional and unused at inference; both are read as published, without Python
+summary: 'VAST-AI''s SkinTokens (TokenRig) rigs any mesh, writing the skeleton and skin weights as one token sequence. An MIT alternative to UniRig.'
 does: [rig]
 gpus: '0'
 vram_gib: 4.5                    # measured 4.0 GiB at the high point on the 5070 rigging a 3.6K-vertex humanoid with 10 beams (the weights: float32 plus the decoder's bfloat16 copy for the silo; the beams' key / value pool grows with longer skeletons)

@@ -11,6 +11,7 @@ commercial: true
 license_note: 'The adapter is MIT; the frozen base it runs on (ISTA-DASLab''s Qwen3.8-27B GSQ-RCO GGUF) is Apache-2.0.'
 title: Looped Qwen3.8-27B (v3.1, three passes + LoopCD; IQ3_S, two cards; text and pictures)
 about: 'sliderforthewin''s Looped Qwen3.8-27B: the frozen Qwen3.8-27B with its middle layers 24-39 run three times a token (96 layer applications) through a 62.8M-parameter gated workspace adapter - an entry gate into each extra pass, a cross-pass mixer before each looped layer, per-pass LoRAs (rank 16) on the looped layers and the 12 after them, LoopCD-Hidden (omega 0.15) before the coda on the thinking rows; trained to think in fewer tokens. Its v3.1 checkpoint over ISTA-DASLab''s GSQ-RCO IQ3_S GGUF with its MTP head; split over the RTX 5070 (the loop and everything after it) and the RTX 3060, nothing streamed. Text and pictures (the vision tower: the mmproj beside it, on the 3060).'
+summary: 'Qwen3.8-27B at IQ3_S with sliderforthewin''s looped-layer adapter (v3.1): its middle layers run three times a token, trained to think in fewer tokens. Text and pictures over both cards; more work a token than plain Qwen3.8-27B for shorter thinking.'
 gpus: '1,0'                      # the order the engine takes them: the last (the 5070) is filled first, the loop on it
 split: true
 vram_gib: 10.8                   # measured serving 32K with a picture: the 5070 11,031 MiB (layers 23-63: the loop's 48 applications, the

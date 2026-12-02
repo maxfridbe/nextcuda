@@ -10,6 +10,7 @@ commercial: true
 license_note: 'Thinking Machines'' Inkling 2 Mini (Apache-2.0); Unsloth''s GGUF (Mainline_Support layout, the same tensors as its root files) under the same terms.'
 title: Inkling-2-Mini UD-Q4_K_XL, long (the 5070 alone, experts streamed, the most context it holds, q8 cache)
 about: 'The files of inkling-2-mini-q4kxl on the RTX 5070 alone with the longest context it holds, found at load: the experts outside the loop in host memory (copied in as tokens ask for them), the attention cache as q8, no drafter. The 3060 stays free.'
+summary: 'Inkling 2 Mini UD-Q4_K_XL on the RTX 5070 alone with the longest context it holds, its outer experts streamed from host memory and a q8 cache. The 3060 stays free, at the cost of speed against the two-card cards.'
 gpus: '0'
 vram_gib: 11.3
 ctx: max

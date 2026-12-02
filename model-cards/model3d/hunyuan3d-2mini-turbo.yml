@@ -8,6 +8,7 @@ commercial: true
 license_note: 'Not licensed in the European Union, the United Kingdom or South Korea; a licensee with more than 1 million monthly active users must ask Tencent for a licence; its Acceptable Use Policy applies.'
 title: Hunyuan3D-2mini-turbo (a mesh from a picture in seconds; shape only)
 about: 'Tencent''s Hunyuan3D-2mini, turbo: DINOv2-giant at 1,022 px, the 0.6B Flux-style DiT (8 double + 16 single blocks, guidance-distilled) in 5 consistency steps over 3,072 latent tokens, the FlashVDM turbo shape decoder; marching cubes. No texture.'
+summary: 'Tencent''s small Hunyuan3D-2mini in its turbo form makes a mesh from a picture in 5 steps. Seconds and little memory, shape only with no texture, handy as a coarse mesh.'
 gpus: '0'
 vram_gib: 5.5                   # its memory on the card when it runs (measured on a B65: 5.1 GiB at the peak)
 does: [generate]

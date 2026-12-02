@@ -12,6 +12,7 @@ commercial: true
 license_note: 'Both parts are Apache-2.0: Qwen3.8-27B (via ISTA-DASLab''s GSQ-RCO GGUF) and Tencent''s Qwen3.8-27B-DSpine-b16 draft.'
 title: Qwen3.8-27B GSQ-RCO IQ3_S + DSpine draft (code; two cards, 48K)
 about: 'The qwen3.8-27b-gsq-iq3s files with Tencent''s DSpine-b16 draft (5 layers, 2 B; Apache-2.0) in MTP''s place: a block of 7 drafts from one pass, verified by the model (the output is the model''s own). Greedy 256 tokens on the 5070 + 3060: code 75 tok/s against the MTP card''s 57; prose 32-38 and a 15K-token document 47-49 against MTP''s 44 and 52, and prompts read ~15% slower (fewer layers on the faster card) - use it for code. 48K of context (the MTP card: 80K), text and pictures.'
+summary: 'Qwen3.8-27B at IQ3_S with Tencent''s DSpine draft in place of the MTP head, over both cards with 48K of context. Faster on code (about 75 tok/s against the MTP card''s 57), slower reading prompts; use it for code.'
 gpus: '1,0'                      # the order the engine takes them: the last (the 5070, with the head and the draft) is filled first
 split: true
 vram_gib: 10.8                   # measured at 48K, 7 drafts: 5070 11,073 MB, 3060 7,091 MB (the 3060 keeps ~5 GB for a speech model)

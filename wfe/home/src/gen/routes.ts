@@ -29,6 +29,8 @@ export interface Available {
   id: string;
   kind: string;
   title?: string | null;
+  /** two sentences for people choosing a model: what it is against its base model or siblings, and what that buys or costs (its entry's, else its model card's summary; none: not stated) */
+  summary?: string | null;
   about?: string | null;
   /** the cards it is made for, as its model card says */
   gpus?: string | null;
@@ -224,6 +226,8 @@ export interface ModelView {
   id: string;
   kind: string;
   title?: string | null;
+  /** two sentences for people choosing a model: what it is against its base model or siblings, and what that buys or costs (its entry's, else its model card's summary; none: not stated) */
+  summary?: string | null;
   arch?: string | null;
   enabled: boolean;
   /** pinned (system.pin): loaded and kept - no idle unload, never stopped for another model's room */

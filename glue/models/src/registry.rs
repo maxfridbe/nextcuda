@@ -70,6 +70,7 @@ pub fn all(cfg: &Config) -> Result<Vec<Value>, String> {
     if models.iter().any(|m| m.get("catalog").is_some()) {
         if let Ok(cat) = crate::catalog::Catalog::load(cfg) {
             cat.fill_license(&mut models);
+            cat.fill_summary(&mut models);
             cat.fill_annotations(&mut models);
         }
     }

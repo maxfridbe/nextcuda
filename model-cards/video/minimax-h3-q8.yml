@@ -8,6 +8,7 @@ commercial: true
 license_note: 'Not licensed in the European Union, the United Kingdom, South Korea or the United States; written authorization from MiniMax is needed above US$20 million yearly revenue; show MiniMax H3 on the interface of a commercial product; its Acceptable Use Policy applies; its outputs may not train another model.'
 title: MiniMax H3 Q8_0 (a reference form)
 about: the denoiser as a Q8_0 GGUF
+summary: 'MiniMax H3 with its denoiser as a Q8_0 GGUF, a reference form. Kept for checks rather than speed; the int8 card is the one to use.'
 gpus: '0'
 # nextcuda: too large for two 12 GB cards whole (the denoiser alone is over 20 GB); use q4km or q6k there
 defaults:

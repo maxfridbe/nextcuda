@@ -231,6 +231,11 @@ components:
           anyOf:
           - type: string
           - type: 'null'
+        summary:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'two sentences for people choosing a model: what it is against its base model or siblings, and what that buys or costs (its entry''s, else its model card''s summary; none: not stated)'
         about:
           anyOf:
           - type: string
@@ -728,6 +733,11 @@ components:
           anyOf:
           - type: string
           - type: 'null'
+        summary:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'two sentences for people choosing a model: what it is against its base model or siblings, and what that buys or costs (its entry''s, else its model card''s summary; none: not stated)'
         arch:
           anyOf:
           - type: string

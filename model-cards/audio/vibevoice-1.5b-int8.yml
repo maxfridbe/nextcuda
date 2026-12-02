@@ -7,6 +7,7 @@ license: mit
 commercial: true
 title: VibeVoice 1.5B, its language model in int8 (less VRAM)
 about: 'Microsoft''s VibeVoice 1.5B (the bf16 GGUF, as vibevoice-1.5b), its Qwen2.5-1.5B''s matrices int8 with a scale a row'
+summary: 'VibeVoice 1.5B with its language model in int8. Less card memory than the bf16 card for the same long multi-speaker scripts and cloned voices.'
 gpus: '0'
 vram_gib: 4.4                    # measured on the 5070: 4.3 GiB at its peak (the half one: 5.4)
 speech:

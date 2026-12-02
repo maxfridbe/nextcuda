@@ -13,6 +13,7 @@ license: apache-2.0
 commercial: true
 title: 'Jeveration (text to image in one forward pass, 512 x 512; Rust + CUDA)'
 about: 'Jeveration (Apache-2.0): a frozen vision-language model (Qwen3.5-4B + rank-256 LoRAs) that returns a whole 512 x 512 picture as one joint decision - 128 TA-TiTok codes drawn at once after a single forward pass, then TA-TiTok''s text-aware decoder. No steps, no guidance; fast small pictures (cover art). Everything on one card: the backbone Q8_0 (4.2 GiB), its LoRAs, the image head, the decoder and CLIP''s text tower'
+summary: 'Jeveration draws a 512x512 picture from text in one forward pass of a frozen vision-language model, with no steps and no guidance. By far the fastest picture maker here, for small pictures such as cover art.'
 gpus: '0'
 vram_gib: 10.0                    # measured: 9.9 GiB at the peak on the 5070 (weights 8.6: the backbone 4.2, LoRAs 1.0, head 1.9, decoder 1.2, CLIP 0.3)
 defaults:

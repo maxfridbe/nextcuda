@@ -8,6 +8,7 @@ commercial: true
 license_note: 'Not licensed in the European Union, the United Kingdom, South Korea or the United States; written authorization from MiniMax is needed above US$20 million yearly revenue; show MiniMax H3 on the interface of a commercial product; its Acceptable Use Policy applies; its outputs may not train another model.'
 title: 'MiniMax H3 (int8 ConvRot denoiser: the fastest; text, pictures, a voice to video with sound)'
 about: the 50-block FL2VA DiT in ComfyUI's int8 ConvRot (int8 GEMMs), the Qwen3-VL 32B text encoder (Q4_K_M), video and audio VAEs, the latent upscaler
+summary: 'MiniMax H3 with its denoiser in int8: text, pictures and a voice to video with sound. The fastest full-quality H3, under the MiniMax H3 Community License.'
 gpus: '0'
 # nextcuda: too large for two 12 GB cards whole (the denoiser alone is over 20 GB); use q4km or q6k there
 defaults:

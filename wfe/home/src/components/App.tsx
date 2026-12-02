@@ -1,13 +1,29 @@
 /** The page: the host strip and the tabs - Status (the GPUs with what holds them and what is vouched for them, the
  *  models by kind with enable / start / stop, the front ends, the actions' output) and API. */
 import { jsx } from "../jsx.js";
-import { act, autoPull, copy, maintenance, render, setTab, since, toggleKind, toggleRsvp, ui } from "../main.js";
+import { act, autoPull, copy, maintenance, render, setTab, since, toggleKind, toggleRsvp, toggleSummary, ui } from "../main.js";
 import { agesText, unloadText } from "../ages.js";
 import type { Available, Card, Model, Proc, Service } from "../types.js";
 import { Api } from "./Api.js";
 import { ConfigView } from "./Config.js";
 import { NonCommercial } from "./Licence.js";
 import { Spinner } from "./Spinner.js";
+
+/** A model's summary under its name: a small "about" toggle, folded by default, that shows its card's two sentences
+ *  (none when its card has no summary) */
+function Summary(id: string, text: string | null | undefined) {
+  if (!text) return null;
+  const open = !!ui.summaryOpen[id];
+  return (
+    <div class="summary">
+      <span class="sumtog" attrs={{ role: "button", tabindex: 0, "aria-expanded": String(open), title: open ? "fold the summary away" : "what this model is and what sets it apart" }}
+        on={{ click: () => toggleSummary(id), keydown: (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleSummary(id); } } }}>
+        <span class="chev" props={{ innerHTML: open ? "&#9662;" : "&#9656;" }} />about
+      </span>
+      {open ? <div class="sumtext">{text}</div> : null}
+    </div>
+  );
+}
 
 const gib = (mb: number) => (mb / 1024).toFixed(1);
 /** A GPU as the pages show it (the same function in every app's util.ts). */
@@ -266,6 +282,7 @@ function ModelRow(m: Model) {
       <span class={{ dot: true, off: !loaded, busy: m.state === "busy" || m.state === "loading" }} />
       <div class="mname">
         <div class="name">{m.title ?? m.id}{NonCommercial(m)}</div>
+        {Summary(m.id, m.summary)}
         <div class="sub">{m.id} · <span attrs={{ title: m.concurrency.status === "measured" ? `measured: up to ${m.max_copies_per_card} copies a card, ${m.recommended_copies} worth running; ${m.coexistence.mode === "exclusive" ? "exclusive: " + m.coexistence.exclusive_reason : "shares a card"}` : "unmeasured: one copy, shared with anything that fits (nextcuda models bench measures it)" }}>
           {m.concurrency.status === "measured" ? `${m.copies_now}/${m.recommended_copies} copies${m.coexistence.mode === "exclusive" ? " · exclusive" : ""}` : "unmeasured"}</span> · <span attrs={{ title: m.measured ? "as seen while it ran" : "an estimate from its files, until it has run" }}>{vouch}{m.measured ? "" : " (est.)"}</span></div>
       </div>
@@ -365,6 +382,7 @@ function AvailableRow(a: Available) {
       <span class={{ dot: true, off: !going, busy: going }} />
       <div class="mname">
         <div class="name">{a.title ?? a.id}{NonCommercial(a)}</div>
+        {Summary(a.id, a.summary)}
         <div class="sub">{a.id} · {size(a.bytes)} · to {a.drive}{a.fits ? "" : <span class="bad"> - not enough room ({size(a.free)} free)</span>}</div>
         {a.runs_here === false ? <div class="hint bad">won't run here: {a.why_not}</div> : null}
         {going && d

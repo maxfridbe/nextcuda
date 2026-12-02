@@ -8,6 +8,7 @@ commercial: true
 license_note: 'Show MiniMax-Music3 prominently on the interface of a commercial product that uses it; written authorization from MiniMax is needed above US$20 million yearly revenue; its Acceptable Use Policy applies.'
 title: MiniMax Music 3, its language model in int8 (half the VRAM, faster frames)
 about: the 8B semantic language model (Qwen3-8B's shape) and RVQ depth decoder, the 2.4B flow-matching transformer, the Flow-VAE decoder (MiniMax's diffusers checkpoint)
+summary: 'MiniMax Music 3 with its language model in int8. About half the card memory of the half-precision card and faster frames, with the same songs.'
 gpus: '0,1'
 split: true                      # nextcuda: the language model on the first card, the flow stage and the decoder on the second
 vram_gib: 10.6                   # its memory on the first card (the language model in int8 and a six-minute song's cache;

@@ -17,6 +17,7 @@ license: apache-2.0             # the licence of the weights it downloads (an SP
 commercial: true                # false only when that licence forbids commercial use: the pages tag the model "non-commercial"
 license_note: 'A sentence.'     # optional: the conditions a commercial licence puts on use (territories, user or revenue limits, a notice)
 about: Qwen's dense Qwen3.8 27B ...
+summary: Qwen3.8-27B at IQ3_S ...   # two sentences for people choosing a model (below: Summary)
 gpus: '0'                       # the GPUs it loads on: '0', '1', '0,1', or 'all' (weakest first)
 vram_gib: 29.0                  # its memory on each card when it runs, as measured (the front door keeps the card
                                 #   free for it before it has measured the model itself; else from the files' sizes)
@@ -149,3 +150,15 @@ a card names is defined; links are https and pinned, with a size and a SHA-256; 
 `{role}` in `env` is one of its files or local parts; it has a `license` and `commercial: true` or `false` (and a
 `license_note`, when present, that is a sentence). An entry registered without a card (`models add`) gets the
 guide of a card of its architecture, else of its kind.
+
+## Summary
+
+`summary` is two plain sentences for someone choosing a model; the front door's page shows them folded under the
+model's name (its registered rows and the ones not downloaded), and its model rows carry them (`summary`: the entry's,
+else the card's, read live). The first says what the card is against its base model - `Qwen3.8-27B at IQ3_S with
+Tencent's DSpine draft`, `the int8 version of VoxCPM2`; a model with no other card says what it is and does. The second
+says what that buys or costs against the base or its siblings, with the card's own numbers where there are some (on
+this box's cards: the RTX 5070 and RTX 3060): speed (pp / tg for a language model), memory or size, what quality it gives
+up, what it gains or loses, a licence limit that matters (non-commercial). No internal paths and no parity figures;
+nothing the card does not say. `cargo test` (`every_model_card_has_a_two_sentence_summary`) holds every card to exactly
+two sentences.

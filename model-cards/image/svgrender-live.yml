@@ -9,6 +9,7 @@ commercial: true
 license_note: 'No weights: a port of PyTorch-SVGRender''s LIVE pipeline (MPL-2.0) and DiffVG''s rasterizer (Apache-2.0); the SVGs it writes are the caller''s. image.svg_generate''s drawing is under its drawing model''s licence (z-image-turbo: Apache-2.0)'
 title: 'svgrender LIVE (pictures fitted with SVG paths: iconography, pixel art, sketch, painting)'
 about: 'A picture fitted with editable SVG paths by LIVE''s layer-wise optimisation (paths added where the fit is worst, Adam on every control point and colour, the distance-weighted MSE and the xing loss) through DiffVG''s prefiltered rasterizer, all on the GPU; VectorFusion''s styles. Checked against DiffVG (pixels 1e-6, colour gradients 1e-6, point gradients 7e-4 - 2e-2) and upstream LIVE (the same PSNR, 230x faster than its CPU run). 128 paths at 384 px in about 1 s on the 5070'
+summary: 'svgrender fits a picture with editable SVG paths by LIVE''s layer-wise optimisation on the GPU, in iconography, pixel art, sketch or painting styles. About 1 second for 128 paths at 384 pixels on the RTX 5070, far faster than LIVE''s own CPU run.'
 gpus: '1'
 vram_gib: 0.2                   # measured (nvidia-smi, the process): 158 MiB on the 3060 during a 1024-path fit at 1024 px
 defaults: {}

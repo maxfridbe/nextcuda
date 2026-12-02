@@ -9,6 +9,7 @@ license: apache-2.0
 commercial: true
 title: 'Qwen-Image 2512 Q4_K_M (20B MMDiT, Qwen2.5-VL; Lightning 4-step LoRA below 20 steps)'
 about: 'Qwen-Image-2512 as unsloth''s Q4_K_M GGUF (13.2 GB: the blocks that fit on a 12 GB card, the rest streamed from host memory each step), the Qwen2.5-VL 7B text encoder as Q4_K_M, the 16-channel VAE, and lightx2v''s Lightning 4-step LoRA'
+summary: 'Qwen-Image 2512, a 20B MMDiT with a Qwen2.5-VL text encoder, as a Q4_K_M GGUF with the Lightning 4-step LoRA below 20 steps. A larger model than Qwen-Image 2.1 under Apache-2.0, but blocks that do not fit a 12 GB card stream from host memory each step.'
 gpus: '0'
 vram_gib: 10.0                    # the blocks that fit beside 3.5 GiB of activations (NC_Q2512_RESERVE_GIB); the rest stream from host RAM
 defaults:

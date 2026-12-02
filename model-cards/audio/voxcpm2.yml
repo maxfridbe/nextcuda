@@ -7,6 +7,7 @@ license: apache-2.0
 commercial: true
 title: 'VoxCPM2 (speech in 30 languages at 48 kHz: voices designed from a description or cloned from a recording)'
 about: 'VoxCPM2: MiniCPM4 base (28 layers) and residual (8) language models, a local encoder and a local flow-matching DiT (12 layers each), AudioVAE V2 (16 kHz in, 48 kHz out) - OpenBMB''s checkpoint'
+summary: 'OpenBMB''s VoxCPM2 speaks 30 languages at 48 kHz with voices designed from a description or cloned from a recording. A higher sample rate than most speech cards here; the int8 card is lighter and faster.'
 gpus: '0'
 vram_gib: 5.5                   # its memory on the card when it runs (measured on a B70)
 speech:

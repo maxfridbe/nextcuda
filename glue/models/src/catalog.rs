@@ -74,6 +74,7 @@ impl Catalog {
                 }
                 // the concurrency profile (crates/core profile.rs): bad values are refused here, with the card's name
                 backplane_scheduler::profile::Profile::from_card(&v).map_err(|e| format!("{}: {e}", p.display()))?;
+                summary_check(&v).map_err(|e| format!("{}: {e}", p.display()))?;
                 cards.push((p, v));
             }
         }
@@ -169,6 +170,16 @@ impl Catalog {
 
     pub fn model(&self, id: &str) -> Option<&Value> {
         self.models.iter().find(|m| m["id"] == id)
+    }
+
+    /// The summary of every entry that has none of its own, from the card its `catalog` names - read live, so a card's
+    /// new summary shows without pulling again. The registry's file is not rewritten.
+    pub fn fill_summary(&self, entries: &mut [Value]) {
+        for e in entries.iter_mut().filter(|e| e.get("summary").is_none()) {
+            if let Some(t) = self.model(&s(e, "catalog")).and_then(|c| c.get("summary")) {
+                e["summary"] = t.clone();
+            }
+        }
     }
 
     /// The licence of every entry that has none, from the card its `catalog` names (an entry registered before cards
@@ -273,7 +284,7 @@ pub fn search(cfg: &Config, installed: &[Value], text: Option<&str>, kind: Optio
             continue;
         }
         if let Some(w) = &want {
-            let hay = format!("{id} {} {}", s(m, "title"), s(m, "about")).to_lowercase();
+            let hay = format!("{id} {} {} {}", s(m, "title"), s(m, "summary"), s(m, "about")).to_lowercase();
             if !hay.contains(w.as_str()) {
                 continue;
             }
@@ -605,6 +616,17 @@ pub fn pull(cfg: &Config, installed: &[Value], ids: &[String], raw: &[String]) -
         out.push(entry(m, &paths, &local));
     }
     Ok(out)
+}
+
+
+/// A card's `summary` (the two sentences people choosing a model read: the front door's model rows carry it): text when
+/// given (cli/nextcuda/tests/architecture.rs holds every card of the repository to two sentences)
+fn summary_check(v: &Value) -> Result<(), String> {
+    match v.get("summary") {
+        None => Ok(()),
+        Some(Value::String(t)) if !t.trim().is_empty() => Ok(()),
+        Some(_) => Err("summary: two sentences of text".into()),
+    }
 }
 
 #[cfg(test)]

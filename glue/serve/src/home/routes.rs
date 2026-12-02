@@ -205,6 +205,10 @@ pub struct ModelView {
     pub id: String,
     pub kind: String,
     pub title: Option<String>,
+    /// two sentences for people choosing a model: what it is against its base model or siblings, and what that buys or
+    /// costs (its entry's, else its model card's summary; none: not stated)
+    #[serde(default)]
+    pub summary: Option<String>,
     pub arch: Option<String>,
     pub enabled: bool,
     /// pinned (system.pin): loaded and kept - no idle unload, never stopped for another model's room
@@ -416,6 +420,10 @@ pub struct Available {
     pub id: String,
     pub kind: String,
     pub title: Option<String>,
+    /// two sentences for people choosing a model: what it is against its base model or siblings, and what that buys or
+    /// costs (its entry's, else its model card's summary; none: not stated)
+    #[serde(default)]
+    pub summary: Option<String>,
     pub about: Option<String>,
     /// the cards it is made for, as its model card says
     pub gpus: Option<String>,

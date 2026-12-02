@@ -788,7 +788,7 @@ impl Home {
             // its licence: the entry's own, else its card's (an entry registered before cards carried it)
             let card = mc.iter().find(|c| [s(m, "catalog"), s(m, "id")].iter().any(|i| !i.is_empty() && c["id"] == i.as_str()));
             let licence = registry::licence(if m.get("license").is_some() { m } else { card.unwrap_or(m) });
-            let mut row = json!({"id": id, "kind": kind, "title": m["title"], "arch": m["arch"], "enabled": enabled, "pinned": enabled && registry::pinned(m), "held_s": self.held_s(&id).round(), "gpus": gpus, "state": state,
+            let mut row = json!({"id": id, "kind": kind, "title": m["title"], "summary": m.get("summary").or_else(|| card.and_then(|c| c.get("summary"))).cloned().unwrap_or(Value::Null), "arch": m["arch"], "enabled": enabled, "pinned": enabled && registry::pinned(m), "held_s": self.held_s(&id).round(), "gpus": gpus, "state": state,
                    "spans": spans_all(m, &mc),
                    "capabilities": caps, "methods": methods,
                    "lockstep": m["speech"].as_array().is_some_and(|a| a.iter().any(|x| x == "lockstep")),

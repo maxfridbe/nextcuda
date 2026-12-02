@@ -15,6 +15,12 @@ import type { Action, ActionDo } from "./gen/routes.js";
 const api = routes("/");
 
 /** Fold a model section shut or open again. */
+/** Show a model's summary under its name, or fold it away again (folded by default; not kept across reloads). */
+export function toggleSummary(id: string): void {
+  ui.summaryOpen[id] = !ui.summaryOpen[id];
+  render();
+}
+
 export function toggleKind(kind: string): void {
   ui.collapsed[kind] = !ui.collapsed[kind];
   try { localStorage.setItem("ns-collapsed", JSON.stringify(ui.collapsed)); } catch { /* a private window: it is only not kept */ }
@@ -29,6 +35,8 @@ export function toggleRsvp(): void {
 }
 
 export const ui = {
+  /** per model (registered or not downloaded): its summary shown under its name */
+  summaryOpen: {} as Record<string, boolean>,
   state: null as State | null,
   /** when the state came (ms): the ages it carries run on from then (ages.ts) */
   stateAt: 0,

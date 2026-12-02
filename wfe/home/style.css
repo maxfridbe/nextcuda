@@ -101,3 +101,7 @@
 .spin.small{padding:4px 0;font-size:12px}.spin.small::before{width:12px;height:12px}
 @keyframes nsspin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.spin::before{animation-duration:2.8s}}
+
+.summary{font-size:12px;margin:1px 0 0} .sumtog{color:#6b7280;cursor:pointer;user-select:none;display:inline-flex;align-items:center;gap:2px}
+.sumtog:hover,.sumtog:focus-visible{color:#93c5fd;outline:none} .sumtog .chev{width:1em;color:inherit}
+.sumtext{color:#cbd5e1;line-height:1.45;margin:3px 0 2px;padding:5px 9px;border-left:2px solid #2f3646;background:#161a22;border-radius:0 6px 6px 0;max-width:62ch}
