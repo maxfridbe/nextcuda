@@ -1,0 +1,54 @@
+# MiniMax H3 Singularity x 10Eros-Max PRISM with the MoE experts (Agnes shared expert + 1 of 8, blocks 15-34)
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets
+id: minimax-h3-moe-prism
+kind: video
+arch: minimax-h3
+license: minimax-h3-community
+commercial: true
+license_note: 'Not licensed in the European Union, the United Kingdom, South Korea or the United States; written authorization from MiniMax is needed above US$20 million yearly revenue; show MiniMax H3 on the interface of a commercial product; its Acceptable Use Policy applies; its outputs may not train another model.'
+title: 'MiniMax H3 PRISM + MoE experts (int8 ConvRot: shared + 1 of 8 experts in blocks 15-34, 9,216 of 14,336 FFN neurons a token)'
+about: 'the community Singularity x 10Eros-Max PRISM finetune (int8 ConvRot, 18.9 GiB) with Winnougan''s prebuilt MoE experts cut from it (Agnes-AI''s partition, router and rank-64 LoRA, Apache-2.0; 15.7 GiB int8): the FFN of blocks 15-34 runs a shared expert plus the router''s top-1 of eight. Same text encoder, VAEs and upscaler. The experts stay in pinned host RAM (up to 15.7 GiB) and stream to the cards block by block. Licences: MiniMax H3 community, the finetune''s and Agnes''s apply; the experts file is listed by its author as licence other. Speed and quality unmeasured (docs/h3-moe-experts.md); LoRAs on the FFN of blocks 15-34 do not apply.'
+gpus: '0,1'
+split: true
+# nextcuda: the dense part (15 GiB) over both 12 GB cards, the experts resident where there is room and streamed from pinned host RAM for the rest
+defaults:
+  steps: 8
+  seconds: 2.0
+  size: 384x288
+env: {}
+files:
+  denoiser:
+    key: h3-denoiser-prism-int8
+    url: https://huggingface.co/OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM/resolve/f35f94f7a09d48f637649f665a4d468784187468/Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors
+    size: 20285875632
+    sha256: a8023aa1770ffaf689e5141f655a0a4cd6688296f67fa01819d6f4b06a77f188
+    path: minimax-h3/diffusion_models/Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors
+  moe-experts:
+    key: h3-moe-experts-prism-int8
+    url: https://huggingface.co/Winnougan/MiniMax-H3-MoE-Experts/resolve/100a79f23acaa03c8a91a79fe90fae018bd249a6/h3_moe_Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors
+    size: 16861190240
+    sha256: ba1c7dcc2f6d4cce1390a676ce3a8b5e2930d3daf63a679e5515129fe5161780
+    path: minimax-h3/h3_moe/h3_moe_Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors
+  text-encoder: h3-te-32b-q4km
+  tokenizer: h3-tokenizer-vocab
+  tokenizer-merges: h3-tokenizer-merges
+  tokenizer-config: h3-tokenizer-config
+  vae: h3-vae
+  audio-vae: h3-audio-vae
+  upscaler: h3-upscaler
+  vision: h3-te-visual
+  embedding-art-is-explosion: h3-embedding-art-is-explosion
+  embedding-blooming-flowers: h3-embedding-blooming-flowers
+  embedding-bullet-time: h3-embedding-bullet-time
+  embedding-dark-magic: h3-embedding-dark-magic
+  embedding-fire-breath: h3-embedding-fire-breath
+  embedding-four-seasons: h3-embedding-four-seasons
+  embedding-kiss-camera: h3-embedding-kiss-camera
+  embedding-spiral-ascent: h3-embedding-spiral-ascent
+  embedding-storm-magic: h3-embedding-storm-magic
+  embedding-truman-show: h3-embedding-truman-show
+  te-standin: qwen35-9b-q80
+  te-key-ridge: h3-te-key-ridge-qwen35-9b
+  te-key-lora: h3-te-key-lora-qwen35-9b
+  te-sink: h3-te-token0-sink
+guide: guides/minimax-h3.md

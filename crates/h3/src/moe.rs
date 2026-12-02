@@ -1198,4 +1198,91 @@ mod tests {
         assert!(ef.check_base(&cfg(HIDDEN, FFN, 6), other, false).unwrap()[0].contains("no base"));
         let _ = std::fs::remove_file(&path);
     }
+
+    // ---- on the GPU (skipped where there is none or no kernel library) ----
+
+    fn bf16_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| crate::dtype::f32_to_bf16(*x).to_le_bytes()).collect()
+    }
+    fn bf16_round(v: &[f32]) -> Vec<f32> {
+        v.iter().map(|x| crate::dtype::bf16_to_f32(crate::dtype::f32_to_bf16(*x))).collect()
+    }
+
+    #[test]
+    fn the_kernels_and_the_device_forward_match_the_host() {
+        use crate::device::Device;
+        if Device::list().map_or(true, |g| g.is_empty()) {
+            eprintln!("no GPU (or no kernel library): skipped");
+            return;
+        }
+        let dev = Device::open_index(0).unwrap();
+        let api = dev.api.moe.expect("the kernel library has no nsd_moe_* kernels: rebuild it");
+        let f = fixture(8);
+        let m = 50usize;
+        let x = bf16_round(&tokens(11, m));
+        let h = Tensor::from_bytes(&dev, DType::BF16, &[m, HIDDEN], &bf16_bytes(&x)).unwrap();
+
+        // route: the first largest logit, as the host says (one near-tie may fall the other way: float sums in another order)
+        let router = Tensor::from_bytes(&dev, DType::F32, &[EXPERTS, HIDDEN], &f.router.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let idx = Tensor::new(&dev, DType::I32, &[m]).unwrap();
+        let rc = unsafe { (api.route)(dev.ctx, h.buf.ptr(), crate::sys::BF16, m as i64, HIDDEN as i64, router.buf.ptr().cast_const().cast(), EXPERTS as i64, idx.buf.ptr().cast()) };
+        dev.check(rc).unwrap();
+        let got: Vec<i32> = idx.to_bytes().unwrap().chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let want = route_host(&x, HIDDEN, &f.router);
+        assert!(got.iter().zip(&want).filter(|(a, b)| a != b).count() <= 1, "route: {got:?} against {want:?}");
+
+        // gather and scatter-add through a permutation
+        let mut rng = Rng::new(12);
+        let mut perm: Vec<i32> = (0..m as i32).collect();
+        for i in (1..m).rev() {
+            perm.swap(i, (rng.next_u64() % (i as u64 + 1)) as usize);
+        }
+        let pt = Tensor::from_bytes(&dev, DType::I32, &[m], &perm.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let g = Tensor::new(&dev, DType::BF16, &[m, HIDDEN]).unwrap();
+        let rc = unsafe { (api.gather_rows)(dev.ctx, h.buf.ptr().cast_const(), crate::sys::BF16, pt.buf.ptr().cast_const().cast(), m as i64, HIDDEN as i64, g.buf.ptr()) };
+        dev.check(rc).unwrap();
+        let want: Vec<f32> = perm.iter().flat_map(|p| x[*p as usize * HIDDEN..(*p as usize + 1) * HIDDEN].iter().copied()).collect();
+        assert_eq!(g.to_f32().unwrap(), want, "gather");
+        let base = bf16_round(&tokens(13, m));
+        let dst = Tensor::from_bytes(&dev, DType::BF16, &[m, HIDDEN], &bf16_bytes(&base)).unwrap();
+        let rc = unsafe { (api.scatter_add_rows)(dev.ctx, dst.buf.ptr(), crate::sys::BF16, g.buf.ptr().cast_const(), crate::sys::BF16, pt.buf.ptr().cast_const().cast(), m as i64, HIDDEN as i64) };
+        dev.check(rc).unwrap();
+        let mut want = base.clone();
+        for (i, p) in perm.iter().enumerate() {
+            for c in 0..HIDDEN {
+                let o = *p as usize * HIDDEN + c;
+                want[o] = crate::dtype::bf16_to_f32(crate::dtype::f32_to_bf16(base[o] + want_src(&x, &perm, i, c)));
+            }
+        }
+        assert_eq!(dst.to_f32().unwrap(), want, "scatter_add");
+
+        // the whole forward of blocks 3 and 4 from a file, resident and then streamed, against the host's int8 forward
+        let path = tmp("gpu.safetensors");
+        write_safetensors(&path, &cached(), &meta(None)).unwrap();
+        let file = ExpertsFile::open(&path).unwrap();
+        let (shared, experts) = f.experts();
+        let want = host_forward(&x, HIDDEN, &f.router, &shared, &experts, true).unwrap();
+        let block = file.layout.bytes as u64;
+        let c = cfg(HIDDEN, FFN, 6);
+        let scratch = Scratch::new(&dev, &c, m, DType::BF16).unwrap();
+        for (what, room, cap) in [("resident", 10 * block, None), ("streamed", 3 * block, Some(0))] {
+            let mut cache = HostCache::default();
+            let moe = Moe::load(&[dev.clone()], &|_| 0, &file, &[room], cap, 2, &mut cache, &mut |l| eprintln!("{l}")).unwrap();
+            assert_eq!(moe.streamed_blocks, if cap.is_some() { 2 } else { 0 }, "{what}");
+            for layer in [3usize, 4, 3, 4] {
+                moe.begin(layer, 0).unwrap();
+                let out = Tensor::new(&dev, DType::BF16, &[m, HIDDEN]).unwrap();
+                moe.mlp(layer, 0, &h, &out, &scratch).unwrap();
+                dev.wait().unwrap();
+                let (rel, cos) = reference::compare(&out.to_f32().unwrap(), &want);
+                assert!(rel < 0.08 && cos > 0.997, "{what}, block {layer}: rel {rel} cos {cos}");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// the value `scatter_add` adds at row `perm[i]`, column `c`: row `perm[i]` of x, grouped to position i (what gather made)
+    fn want_src(x: &[f32], perm: &[i32], i: usize, c: usize) -> f32 {
+        x[perm[i] as usize * HIDDEN + c]
+    }
 }
