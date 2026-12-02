@@ -1,4 +1,4 @@
-//! The catalog of supported filter(|m| s(m, "arch") == "qwen-image-2.1" && s(m, "id").ends_with("-fast"))odels: the model cards (`model-cards/<kind>/<id>.yml`, read when it is needed -
+//! The catalog of supported models: the model cards (`model-cards/<kind>/<id>.yml`, read when it is needed -
 //! `NS_MODEL_CARDS` names another directory; model-cards/README.md has the format). A card is one model: what it is,
 //! every file it needs as a direct link pinned to a revision with its size and SHA-256, the settings its registry
 //! entry gets, its prompt guide. `nextcuda models search` lists them; `nextcuda models pull <id>` downloads what is
@@ -99,7 +99,7 @@ impl Catalog {
                     } else if let Some(key) = f.as_str() {
                         named.push((p.clone(), role.clone(), key.to_string()));
                     } else {
-                        return Err(format!("{}: files.{role}: a file (key, url, size, sha256, path) or another card's file key", p.display()));
+                        return Err(format!("{}: files.{role}: a file (key, url or made, size, sha256, path) or another card's file key", p.display()));
                     }
                 }
             }
@@ -397,6 +397,11 @@ fn fetch(cat: &Catalog, root: &Path, key: &str, f: &Value, from: &[PathBuf], ver
         println!("  {key}: linked from {}", src.display());
         return Ok(real(&target));
     }
+    // a file made on the box from a release (`made`: the command; Nemotron-Labs-Image's language model, converted from
+    // 130 GB of float32 safetensors): not downloadable, so pull says how to make it; once made it is used as any other
+    if let Some(m) = f["made"].as_str() {
+        return Err(format!("{key}: made on this box, not downloaded - run: {m} (then pull again: it is checked by its size and SHA-256 and used)"));
+    }
     let part = target.with_file_name(format!("{name}.part"));
     let url = s(f, "url");
     println!("  {key}: downloading {:.2} GiB\n    {url}", gib(size));
@@ -655,7 +660,7 @@ mod tests {
     fn the_model_cards_are_whole() {
         let cat = repo_cards();
         for (k, f) in &cat.files {
-            assert!(s(f, "url").starts_with("https://"), "{k}: a direct link");
+            assert!(s(f, "url").starts_with("https://") || !s(f, "made").is_empty(), "{k}: a direct link, or the command that makes it (made)");
             assert_eq!(s(f, "sha256").len(), 64, "{k}: a SHA-256");
             assert!(f["size"].as_u64().unwrap_or(0) > 0, "{k}: a size");
             assert!(!s(f, "path").is_empty() && !s(f, "path").starts_with('/'), "{k}: a relative path");
