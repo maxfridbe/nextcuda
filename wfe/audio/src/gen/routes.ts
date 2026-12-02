@@ -28,7 +28,7 @@ export interface AudioEditBody {
 export interface AudioIsolateBody {
   /** the recording: WAV, MP3, FLAC, Ogg or M4A as base64, a data: URL, or upload:<name> (audio.upload); any rate, mixed to mono */
   audio: string;
-  /** the model's id (a voice isolator: voice-isolator); none: the loaded or first enabled one */
+  /** the model's id (a voice isolator: voice-isolator, offline; voice-isolator-realtime, causal); none: the loaded or first enabled one */
   model?: string | null;
   /**
    * samples a second of the answer; none: the recording's own
@@ -36,6 +36,26 @@ export interface AudioIsolateBody {
    * @maximum 192000
    */
   rate?: number | null;
+  /**
+   * voice-isolator-realtime: the look-ahead in ms, 0, 20 or 40 (default 20) - the stream it renders reads each frame's output this much later
+   * @minimum 0
+   * @maximum 40
+   */
+  lookahead_ms?: number | null;
+  /**
+   * voice-isolator: the render's chunk in seconds (default the checkpoint's 8)
+   * @minimum 0.05
+   * @maximum 8
+   */
+  chunk_seconds?: number | null;
+  /**
+   * voice-isolator: the chunks' crossfade in seconds (default 2; at most half a chunk)
+   * @minimum 0
+   * @maximum 4
+   */
+  overlap_seconds?: number | null;
+  /** false: the voice alone (no background file) */
+  background?: boolean | null;
   /** wav (the voice's file) or url (JSON with the voice's and the rest's links, the default) */
   response_format?: string | null;
   /** other keys */

@@ -272,7 +272,7 @@ export interface AudioIsolateReq {
   wait?: boolean | null;
   /** the recording: WAV, MP3, FLAC, Ogg or M4A as base64, a data: URL, or upload:<name> (audio.upload); any rate, mixed to mono */
   audio: string;
-  /** the model's id (a voice isolator: voice-isolator); none: the loaded or first enabled one */
+  /** the model's id (a voice isolator: voice-isolator, offline; voice-isolator-realtime, causal); none: the loaded or first enabled one */
   model?: string | null;
   /**
    * samples a second of the answer; none: the recording's own
@@ -280,6 +280,26 @@ export interface AudioIsolateReq {
    * @maximum 192000
    */
   rate?: number | null;
+  /**
+   * voice-isolator-realtime: the look-ahead in ms, 0, 20 or 40 (default 20) - the stream it renders reads each frame's output this much later
+   * @minimum 0
+   * @maximum 40
+   */
+  lookahead_ms?: number | null;
+  /**
+   * voice-isolator: the render's chunk in seconds (default the checkpoint's 8)
+   * @minimum 0.05
+   * @maximum 8
+   */
+  chunk_seconds?: number | null;
+  /**
+   * voice-isolator: the chunks' crossfade in seconds (default 2; at most half a chunk)
+   * @minimum 0
+   * @maximum 4
+   */
+  overlap_seconds?: number | null;
+  /** false: the voice alone (no background file) */
+  background?: boolean | null;
   /** wav (the voice's file) or url (JSON with the voice's and the rest's links, the default) */
   response_format?: string | null;
   /**
@@ -3274,7 +3294,7 @@ export interface Methods {
    */
   "audio.edit": { req: AudioEditReq; resp: any };
   /**
-   * A recording's voice isolated (a voice isolator: Inworld's Voice Isolator, voice-isolator): its foreground voice kept and noise, music and other sounds taken away. The answer is the voice and the rest (the recording less the voice: what was taken away), float32 WAVs at the recording's rate and length; long recordings go in 8 s windows. A job like audio.speak
+   * A recording's voice and background (a voice isolator: Inworld's Voice Isolator - voice-isolator, offline; or voice-isolator-realtime, causal, rendering it as its live stream would with lookahead_ms 0, 20 or 40): data holds the voice and the background (the recording less the voice; background: false leaves it out), each with its role, float32 WAVs at the recording's rate and length. The offline model goes in 8 s windows (chunk_seconds, overlap_seconds). A job like audio.speak
    * @tags audio
    * @example {"audio":"upload:up_1792400000_take2.wav"}
    */
@@ -3947,7 +3967,7 @@ export function client(post: Post, raw?: PostRaw) {
      */
     "audio.edit": (req: AudioEditReq): Promise<any> => post("audio.edit", req),
     /**
-     * A recording's voice isolated (a voice isolator: Inworld's Voice Isolator, voice-isolator): its foreground voice kept and noise, music and other sounds taken away. The answer is the voice and the rest (the recording less the voice: what was taken away), float32 WAVs at the recording's rate and length; long recordings go in 8 s windows. A job like audio.speak
+     * A recording's voice and background (a voice isolator: Inworld's Voice Isolator - voice-isolator, offline; or voice-isolator-realtime, causal, rendering it as its live stream would with lookahead_ms 0, 20 or 40): data holds the voice and the background (the recording less the voice; background: false leaves it out), each with its role, float32 WAVs at the recording's rate and length. The offline model goes in 8 s windows (chunk_seconds, overlap_seconds). A job like audio.speak
      * @tags audio
      * @example {"audio":"upload:up_1792400000_take2.wav"}
      */

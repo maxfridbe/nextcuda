@@ -409,7 +409,7 @@ components:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'the model''s id (a voice isolator: voice-isolator); none: the loaded or first enabled one'
+          description: 'the model''s id (a voice isolator: voice-isolator, offline; voice-isolator-realtime, causal); none: the loaded or first enabled one'
         rate:
           anyOf:
           - type: integer
@@ -417,6 +417,32 @@ components:
           minimum: 8000
           maximum: 192000
           description: 'samples a second of the answer; none: the recording''s own'
+        lookahead_ms:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          minimum: 0
+          maximum: 40
+          description: 'voice-isolator-realtime: the look-ahead in ms, 0, 20 or 40 (default 20) - the stream it renders reads each frame''s output this much later'
+        chunk_seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+          minimum: 0.05
+          maximum: 8
+          description: 'voice-isolator: the render''s chunk in seconds (default the checkpoint''s 8)'
+        overlap_seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+          minimum: 0
+          maximum: 4
+          description: 'voice-isolator: the chunks'' crossfade in seconds (default 2; at most half a chunk)'
+        background:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'false: the voice alone (no background file)'
         response_format:
           anyOf:
           - type: string
