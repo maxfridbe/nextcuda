@@ -21,6 +21,7 @@ pub mod layout;
 pub mod noise;
 pub mod load;
 pub mod lora;
+pub mod moe;
 pub mod ops;
 pub mod reference;
 pub mod rng;

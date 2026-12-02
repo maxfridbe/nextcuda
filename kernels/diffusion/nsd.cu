@@ -307,6 +307,39 @@ __global__ void gate_add_k(void* x, int xdt, int64_t C, const void* other, int o
     put(x, xdt, i, get(x, xdt, i) + get(other, odt, i) * g);
 }
 
+// ---- the routed experts of H3's MoE blocks (nsd.h: nsd_moe_*) ----------------------------------------------------
+
+// one block a token: the logits x . router[e] for each expert, in float32, and the first largest. (The reference
+// normalizes x first; a positive scale does not move the argmax.)
+__global__ void moe_route_k(const void* x, int dt, int64_t C, const float* router, int E, int32_t* out) {
+    const int64_t r = blockIdx.x;
+    int best = 0;
+    float best_v = -INFINITY;
+    for (int e = 0; e < E; ++e) {
+        float p = 0.0f;
+        for (int64_t c = threadIdx.x; c < C; c += blockDim.x) p += get(x, dt, r * C + c) * router[(int64_t) e * C + c];
+        const float v = block_sum(p);
+        if (v > best_v) { best_v = v; best = e; }
+    }
+    if (threadIdx.x == 0) out[r] = best;
+}
+
+__global__ void moe_gather_k(const void* src, int dt, const int32_t* idx, int64_t C, void* dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t r = i / C, c = i % C;
+    put(dst, dt, i, get(src, dt, (int64_t) idx[r] * C + c));
+}
+
+// idx holds each row once (a permutation's part), so no two threads meet in one element
+__global__ void moe_scatter_add_k(void* dst, int ddt, const void* src, int sdt, const int32_t* idx, int64_t C, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t r = i / C, c = i % C;
+    const int64_t o = (int64_t) idx[r] * C + c;
+    put(dst, ddt, o, get(dst, ddt, o) + get(src, sdt, i));
+}
+
 // softmax over rows of the score table [Hq, R, Skv] (float32, already scaled), with the causal limit: row (h, r) of the
 // chunk starting at query row q0 may read keys j <= row0 + q0 + r; probabilities in dt
 __global__ void softmax_k(const float* s, void* p, int dt, int64_t R, int64_t Skv, int64_t row0, int64_t q0, int causal) {
@@ -821,6 +854,34 @@ int nsd_gate_add(void* ctx, void* x, int x_dt, int64_t M, int64_t C, const void*
     CU(cudaSetDevice(c->dev));
     gate_add_k<<<nb(M * C), 256, 0, c->s>>>(x, x_dt, C, other, other_dt, rows, gate, M * C);
     LAUNCHED("gate_add");
+    return 0;
+}
+
+int nsd_moe_route(void* ctx, const void* x, int x_dt, int64_t M, int64_t C, const float* router, int64_t E, int32_t* out) {
+    auto* c = (Ctx*) ctx;
+    CU(cudaSetDevice(c->dev));
+    if (E < 1 || E > 64) return fail("nsd_moe_route: 1 to 64 experts");
+    if (M == 0) return 0;
+    moe_route_k<<<(unsigned) M, WG, 0, c->s>>>(x, x_dt, C, router, (int) E, out);
+    LAUNCHED("moe_route");
+    return 0;
+}
+
+int nsd_moe_gather_rows(void* ctx, const void* src, int dt, const int32_t* idx, int64_t M, int64_t C, void* dst) {
+    auto* c = (Ctx*) ctx;
+    CU(cudaSetDevice(c->dev));
+    if (M == 0) return 0;
+    moe_gather_k<<<nb(M * C), 256, 0, c->s>>>(src, dt, idx, C, dst, M * C);
+    LAUNCHED("moe_gather_rows");
+    return 0;
+}
+
+int nsd_moe_scatter_add_rows(void* ctx, void* dst, int dst_dt, const void* src, int src_dt, const int32_t* idx, int64_t M, int64_t C) {
+    auto* c = (Ctx*) ctx;
+    CU(cudaSetDevice(c->dev));
+    if (M == 0) return 0;
+    moe_scatter_add_k<<<nb(M * C), 256, 0, c->s>>>(dst, dst_dt, src, src_dt, idx, C, M * C);
+    LAUNCHED("moe_scatter_add_rows");
     return 0;
 }
 

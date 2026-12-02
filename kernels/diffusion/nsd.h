@@ -102,6 +102,13 @@ int nsd_swiglu(void* ctx, const void* x, int x_dt, int64_t M, int64_t C, void* o
 int nsd_gate_add(void* ctx, void* x, int x_dt, int64_t M, int64_t C, const void* other, int other_dt,
                  const int32_t* rows, const float* gate);
 
+/* The routed experts of H3's MoE blocks (the Agnes shared + 8 experts variant). route: out[r] = the first expert e with the
+ * largest x[r] . router[e] (x [M, C] in x_dt, router float32 [E, C], out int32 [M]). gather_rows: dst[i] = src[idx[i]]
+ * (rows of C; idx int32 [M]; dst [M, C] in dt). scatter_add_rows: dst[idx[i]] += src[i] (idx holds each row once). */
+int nsd_moe_route(void* ctx, const void* x, int x_dt, int64_t M, int64_t C, const float* router, int64_t E, int32_t* out);
+int nsd_moe_gather_rows(void* ctx, const void* src, int dt, const int32_t* idx, int64_t M, int64_t C, void* dst);
+int nsd_moe_scatter_add_rows(void* ctx, void* dst, int dst_dt, const void* src, int src_dt, const int32_t* idx, int64_t M, int64_t C);
+
 /* Attention, per head: out = softmax(q . k^T / sqrt(D)) . v, Hq query heads over Hkv key/value heads (head h reads kv
  * head h / (Hq / Hkv)); q rows of stride qs, k/v rows of stride kvs (elements), out [rows, Hq * D] in dt.
  * attention_causal: L rows over L keys, row i over keys [0, i]; attention_causal_rows: query rows [row0, row0 + rows)

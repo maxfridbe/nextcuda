@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::Ctx as _;
 use crate::device::{Device, Tensor};
 use crate::dtype::{f32_to_bf16, DType};
 use crate::rng::Rng;
@@ -45,6 +46,21 @@ pub struct Engine {
     /// bytes that ride beside each block on its card (a resident LoRA's matrices, `lora::block_bytes`), counted when the
     /// blocks are placed over the cards; empty: none
     pub side: Vec<u64>,
+    /// H3's MoE experts in blocks 15..34 in place of the dense FFN (`moe.rs`), when an experts file was named
+    moe: Option<(Arc<crate::moe::ExpertsFile>, MoeOptions)>,
+    /// the experts' pinned host copies, kept when the blocks are released and loaded again
+    moe_host: std::sync::Mutex<crate::moe::HostCache>,
+}
+
+/// How the experts are run (`Engine::load_cards_moe`).
+#[derive(Clone, Debug, Default)]
+pub struct MoeOptions {
+    /// the experts file (prebuilt, from the base this denoiser is)
+    pub file: std::path::PathBuf,
+    /// run them though the file's own base name differs from the denoiser's
+    pub force: bool,
+    /// at most this many blocks' experts resident on the cards (the rest streamed); `None`: as many as fit
+    pub resident: Option<usize>,
 }
 
 impl Engine {
@@ -60,6 +76,13 @@ impl Engine {
 
     /// On several cards: the blocks split over them, loaded when first needed (one card: loaded now, as before)
     pub fn load_cards(devs: Vec<Arc<Device>>, path: &Path, count: Option<usize>, threads: usize, log: &mut dyn FnMut(String)) -> Result<Engine> {
+        Engine::load_cards_moe(devs, path, count, threads, None, log)
+    }
+
+    /// The same with H3's MoE experts: the experts file is opened and checked against the denoiser first (a file for another
+    /// base is an error, here, before anything is loaded); blocks 15..34 then load without their dense FFN, and their
+    /// experts are placed beside them when the blocks load (`blocks`).
+    pub fn load_cards_moe(devs: Vec<Arc<Device>>, path: &Path, count: Option<usize>, threads: usize, moe: Option<MoeOptions>, log: &mut dyn FnMut(String)) -> Result<Engine> {
         let dev = devs.first().cloned().ok_or("no card for the engine")?;
         let ck = Checkpoint::open(path)?;
         log(format!("device : {}", devs.iter().map(|d| d.name()).collect::<Vec<_>>().join(" + ")));
@@ -67,7 +90,24 @@ impl Engine {
         let mut cfg = dit::Config::from_checkpoint(&ck)?;
         cfg.blocks = count.unwrap_or(cfg.blocks).min(cfg.blocks);
         denoiser::check_fits(&cfg, &outer)?;
-        let e = Engine { dev, devs, ck, cfg, model: std::sync::Mutex::new(None), count, outer, threads, reserve: 2u64 << 30, side: Vec::new() };
+        let moe = match moe {
+            None => None,
+            Some(o) => {
+                if count.is_some() {
+                    return Err(Error("the MoE experts need the whole denoiser (no block count)".into()));
+                }
+                let f = crate::moe::ExpertsFile::open(&o.file).ctx(format!("the MoE experts {}", o.file.display()))?;
+                for note in f.check_base(&cfg, path, o.force).ctx(format!("the MoE experts {}", o.file.display()))? {
+                    log(format!("moe    : {note}"));
+                }
+                log(format!("moe    : {} ({} blocks {}..{}: shared {} + 1 of {} x {} of the FFN's {} neurons a token)", o.file.display(), f.spec.layers().count(), f.spec.first,
+                            f.spec.last, f.spec.shared_w, f.spec.experts, f.spec.private_w, cfg.ffn));
+                cfg.moe = Some((f.spec.first, f.spec.last));
+                Some((Arc::new(f), o))
+            }
+        };
+        let e = Engine { dev, devs, ck, cfg, model: std::sync::Mutex::new(None), count, outer, threads, reserve: 2u64 << 30, side: Vec::new(), moe,
+                         moe_host: Default::default() };
         if e.devs.len() == 1 {
             let m = e.blocks()?;
             log(format!("blocks : {} loaded, {:.2} GiB in {:.1} s", m.blocks.len(), gib(m.load_bytes), m.load_seconds));
@@ -81,12 +121,25 @@ impl Engine {
         if let Some(b) = m.as_ref() {
             return Ok(b.clone());
         }
-        let b = if self.devs.len() > 1 {
-            let reserve: Vec<u64> = self.devs.iter().map(|_| self.reserve).collect();
-            dit::Blocks::load_split(&self.devs, &self.ck, &reserve, &self.side, self.threads)?
-        } else {
-            dit::Blocks::load(&self.dev, &self.ck, self.count, self.threads)?
+        let reserve: Vec<u64> = self.devs.iter().map(|_| self.reserve).collect();
+        let mut b = match (&self.moe, self.devs.len() > 1) {
+            (_, true) if self.moe.is_none() => dit::Blocks::load_split(&self.devs, &self.ck, &reserve, &self.side, self.threads)?,
+            (None, _) => dit::Blocks::load(&self.dev, &self.ck, self.count, self.threads)?,
+            (Some(_), true) => dit::Blocks::load_split_cfg(&self.devs, &self.ck, self.cfg, &reserve, &self.side, self.threads)?,
+            (Some(_), false) => dit::Blocks::load_from(&self.dev, &self.ck, "blocks", self.cfg, self.threads)?,
         };
+        if let Some((file, o)) = &self.moe {
+            // each card's room for the experts: what it has free beside the denoiser, less the buffers a run needs and
+            // the LoRAs' matrices that will ride beside the blocks
+            let room: Vec<u64> = b.devs.iter().enumerate()
+                .map(|(d, dev)| {
+                    let lora: u64 = self.side.iter().zip(&b.dev_of).filter(|(_, c)| **c == d).map(|(s, _)| *s).sum();
+                    dev.free_or_guess().saturating_sub(self.reserve).saturating_sub(lora)
+                })
+                .collect();
+            let mut host = self.moe_host.lock().unwrap_or_else(|e| e.into_inner());
+            b = b.with_moe(file, &room, o.resident, self.threads, &mut host, &mut |l| eprintln!("{l}"))?;
+        }
         let b = Arc::new(b);
         *m = Some(b.clone());
         Ok(b)
@@ -1525,6 +1578,13 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
             return Err(Error(format!("LoRA rank {} is over {}", l.max_rank, crate::dit::MAX_LORA_RANK)));
         }
         ctl.say(format!("lora   : {} @ {strength} ({} layers, rank {})", p.display(), l.layers, l.max_rank));
+        if let Some((a, z)) = model.cfg.moe {
+            // the dense FFN a LoRA patches is not run in the MoE blocks
+            let dead: usize = (a..=z).filter_map(|i| l.blocks.get(i)).map(|b| b[2].len() + b[3].len()).sum();
+            if dead > 0 {
+                ctl.say(format!("lora   : {dead} of its FFN layers are in blocks {a}..{z}, which run the MoE experts: they do not apply"));
+            }
+        }
         match lora.as_mut() {
             Some(set) => set.stack(l),
             None => lora = Some(l),
