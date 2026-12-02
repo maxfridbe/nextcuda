@@ -18,6 +18,9 @@ serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
 # the RPC methods are their handlers: vendor/rpcgen, from vibe-creative-platform (tooling/sync_rpcgen.sh)
 rpcgen = { path = "../../vendor/rpcgen", default-features = false }
+# a vectorizer's SVG drawn to a PNG preview on the CPU (svgrender.rs): resvg is pure Rust (tiny-skia) - no GPU runtime,
+# no C library
+resvg.workspace = true
 sha2 = "0.10"
 # the speech text pass keeps the spans a model reads itself (its card's annotations: `keep` patterns)
 fancy-regex = "0.14"

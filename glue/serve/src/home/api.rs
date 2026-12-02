@@ -1733,7 +1733,7 @@ pub(super) fn removes_background(m: &Value) -> bool {
 }
 
 pub(super) fn vectorizes(m: &Value) -> bool {
-    s(m, "arch") == "starvector"
+    matches!(s(m, "arch").as_str(), "starvector" | "unlimited-svg")
 }
 
 /// A registry entry that fits pictures with SVG paths (svgrender: image.svg_fit)

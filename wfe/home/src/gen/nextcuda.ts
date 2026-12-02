@@ -1684,12 +1684,26 @@ export interface ImageVectorizeReq {
   /** the picture: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload) */
   image: string;
   /**
-   * the sequence at most as the model counts it (the picture's 257 rows and the prompt first: 5000 leaves 4741 tokens of SVG)
+   * the sequence at most as the model counts it (StarVector: the picture's 257 rows and the prompt first, 5000 leaves 4741 tokens of SVG; Unlimited-SVG: up to 32768)
    * @minimum 260
-   * @maximum 8192
+   * @maximum 32768
    * @default 5000
    */
   max_length?: number | null;
+  /**
+   * the SVG's tokens at most (the picture and the prompt not counted); none: from max_length, else the model's default
+   * @minimum 1
+   * @maximum 32768
+   */
+  max_tokens?: number | null;
+  /** true: the SVG drawn here too (a PNG on white, its longer side render_size) */
+  render?: boolean | null;
+  /**
+   * the drawn PNG's longer side in pixels (default 1024)
+   * @minimum 16
+   * @maximum 4096
+   */
+  render_size?: number | null;
   /** the model's id; none: the loaded one, else the first enabled */
   model?: string | null;
   /**

@@ -428,12 +428,26 @@ export interface ImageVectorizeBody {
   /** the picture: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload) */
   image: string;
   /**
-   * the sequence at most as the model counts it (the picture's 257 rows and the prompt first: 5000 leaves 4741 tokens of SVG)
+   * the sequence at most as the model counts it (StarVector: the picture's 257 rows and the prompt first, 5000 leaves 4741 tokens of SVG; Unlimited-SVG: up to 32768)
    * @minimum 260
-   * @maximum 8192
+   * @maximum 32768
    * @default 5000
    */
   max_length?: number | null;
+  /**
+   * the SVG's tokens at most (the picture and the prompt not counted); none: from max_length, else the model's default
+   * @minimum 1
+   * @maximum 32768
+   */
+  max_tokens?: number | null;
+  /** true: the SVG drawn here too (a PNG on white, its longer side render_size) */
+  render?: boolean | null;
+  /**
+   * the drawn PNG's longer side in pixels (default 1024)
+   * @minimum 16
+   * @maximum 4096
+   */
+  render_size?: number | null;
   /** the model's id; none: the loaded one, else the first enabled */
   model?: string | null;
   /**
@@ -687,11 +701,25 @@ export interface SizesInfo {
 
 /** An SVG written */
 export interface Svg {
-  /** the SVG as the model wrote it (from <svg) */
+  /** the SVG: complete (a model the limit stopped short has what it wrote cut back and closed) */
   svg: string;
-  /** </svg> ended it (false: max_length stopped it, an element maybe half written) */
+  /** it is complete and parses */
   closed: boolean;
+  /** the length limit stopped the model before </svg> */
+  truncated?: boolean;
+  /** the engine changed the model's text (cut, closed, a namespace added) */
+  repaired?: boolean;
   tokens: number;
+  /** the sequence length it was held to */
+  max_length?: number;
+  /** the SVG parses as XML (checked here), else the parser's reason */
+  valid?: boolean;
+  parse_error?: string | null;
+  /** render: true - the SVG drawn here: a PNG (base64), its size; or why it could not be drawn */
+  png?: string | null;
+  png_width?: number | null;
+  png_height?: number | null;
+  render_error?: string | null;
 }
 
 /** A picture fitted with SVG paths (image.svg_fit's answer) */
@@ -778,14 +806,18 @@ export interface UpscaledItem {
 export interface VectorizeRun {
   seconds: number;
   prompt_seconds: number;
+  prompt_tokens?: number;
   tokens: number;
   tok_s: number;
+  /** prompt tokens (the picture's and the prompt's) read a second */
+  pp_tok_s?: number;
   wh?: number | null;
 }
 
 /** A picture written as SVG */
 export interface Vectorized {
   created: number;
+  model?: string;
   data: Svg[];
   nextsycl: VectorizeRun;
 }
@@ -987,8 +1019,9 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
      */
     edits: (body: ImageEditBody | FormData): Promise<Pictures> => r.either("POST", r.url("/v1/images/edits", {}, true), body, false),
     /**
-     * A picture written as SVG by a vectorizer (StarVector)
+     * A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written
      * @route POST /v1/images/vectorize
+     * @alias /v1/svg
      * @tags openai
      */
     vectorize: (req: ImageVectorizeBody): Promise<Vectorized> => r.json("POST", r.url("/v1/images/vectorize", req, false), JSON.stringify(req), "application/json", false),

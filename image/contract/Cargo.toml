@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 nextcuda-core.workspace = true
 nextcuda-diffusion.workspace = true
+roxmltree.workspace = true

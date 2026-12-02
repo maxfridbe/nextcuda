@@ -346,11 +346,34 @@ pub struct Pictures {
 /// An SVG written
 #[derive(Serialize, Deserialize, Rpc)]
 pub struct Svg {
-    /// the SVG as the model wrote it (from <svg)
+    /// the SVG: complete (a model the limit stopped short has what it wrote cut back and closed)
     pub svg: String,
-    /// </svg> ended it (false: max_length stopped it, an element maybe half written)
+    /// it is complete and parses
     pub closed: bool,
+    /// the length limit stopped the model before </svg>
+    #[serde(default)]
+    pub truncated: bool,
+    /// the engine changed the model's text (cut, closed, a namespace added)
+    #[serde(default)]
+    pub repaired: bool,
     pub tokens: i64,
+    /// the sequence length it was held to
+    #[serde(default)]
+    pub max_length: i64,
+    /// the SVG parses as XML (checked here), else the parser's reason
+    #[serde(default)]
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
+    /// render: true - the SVG drawn here: a PNG (base64), its size; or why it could not be drawn
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png_width: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png_height: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_error: Option<String>,
 }
 
 /// How an SVG was written
@@ -358,8 +381,13 @@ pub struct Svg {
 pub struct VectorizeRun {
     pub seconds: f64,
     pub prompt_seconds: f64,
+    #[serde(default)]
+    pub prompt_tokens: i64,
     pub tokens: i64,
     pub tok_s: f64,
+    /// prompt tokens (the picture's and the prompt's) read a second
+    #[serde(default)]
+    pub pp_tok_s: f64,
     pub wh: Option<f64>,
 }
 
@@ -367,6 +395,8 @@ pub struct VectorizeRun {
 #[derive(Serialize, Deserialize, Rpc)]
 pub struct Vectorized {
     pub created: i64,
+    #[serde(default)]
+    pub model: String,
     pub data: Vec<Svg>,
     pub nextsycl: VectorizeRun,
 }
@@ -591,8 +621,9 @@ fn edits(s: &ImageServer, cx: &mut Cx) -> Result<Checked<Pictures>, Fail> {
     s.generate(&body, &cx.base(), pics).map(Checked::new)
 }
 
-/// A picture written as SVG by a vectorizer (StarVector)
-#[route(post = "/v1/images/vectorize", tags = "openai")]
+/// A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid,
+/// parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written
+#[route(post = "/v1/images/vectorize", alias = "/v1/svg", tags = "openai")]
 fn vectorize(s: &ImageServer, _cx: &mut Cx, req: ImageVectorizeBody) -> Result<Checked<Vectorized>, Fail> {
     s.vectorize(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?).map(Checked::new)
 }

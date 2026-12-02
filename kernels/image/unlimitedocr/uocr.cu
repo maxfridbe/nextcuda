@@ -155,6 +155,83 @@ __global__ void scatter_add_k(float* dst, int64_t C, const float* src, const int
     if (i < n) dst[(int64_t) idx[i / C] * C + i % C] += w[i / C] * src[i];
 }
 
+
+// SAM's attention over a grid past 64 x 64 (Unlimited-SVG's 2048 view: 128 x 128 = 16384 positions, past shared
+// memory for a query's scores): a block of 256 a (picture, head, query); the keys in chunks of 256 (a thread a key)
+// with a running max and sum (online softmax); the chunk's values weighted in by 64 dims x 4 key groups, each
+// thread's partial sum kept. After nextsycl's uocr.cpp sam_attn_big.
+__device__ inline float block_reduce(float v, float* red, bool max_op) {
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    for (int o = 16; o > 0; o >>= 1) {
+        const float u = __shfl_xor_sync(0xffffffffu, v, o);
+        v = max_op ? fmaxf(v, u) : v + u;
+    }
+    __syncthreads();
+    if (lane == 0) red[w] = v;
+    __syncthreads();
+    float r = red[0];
+    for (int i = 1; i < (int) (blockDim.x >> 5); ++i) r = max_op ? fmaxf(r, red[i]) : r + red[i];
+    return r;
+}
+
+__global__ void sam_attn_big_k(const float* qkv, int64_t N, int64_t Gh, int64_t Gw, int64_t heads, int64_t D, const float* rh, const float* rw,
+                               float scale, float* out) {
+    constexpr int WG = 256, DD = 64, PARTS = WG / DD;
+    __shared__ float qv[DD];
+    __shared__ float rel[512];
+    __shared__ float pl[WG];
+    __shared__ float part[WG];
+    __shared__ float red[WG / 32];
+    const int t = threadIdx.x;
+    const int64_t gi = blockIdx.x;
+    const int64_t qi = gi % N, hd = (gi / N) % heads, b = gi / (N * heads);
+    const int64_t qy = qi / Gw, qx = qi % Gw;
+    const int64_t C = heads * D, row = 3 * C;
+    const float* base = qkv + b * N * row;
+    if (t < DD) qv[t] = base[qi * row + hd * D + t];
+    __syncthreads();
+    for (int64_t r = t; r < Gh + Gw; r += WG) {
+        const bool hgt = r < Gh;
+        const int64_t kk = hgt ? r : r - Gh;
+        const float* tab = hgt ? rh + (qy - kk + Gh - 1) * D : rw + (qx - kk + Gw - 1) * D;
+        float s = 0.0f;
+        for (int d = 0; d < DD; ++d) s += qv[d] * tab[d];
+        rel[r] = s;
+    }
+    __syncthreads();
+    const int d = t % DD, pt = t / DD;
+    float m = -INFINITY, sum = 0.0f, acc = 0.0f;
+    for (int64_t c0 = 0; c0 < N; c0 += WG) {
+        const int64_t j = c0 + t;
+        float s = -INFINITY;
+        if (j < N) {
+            const float* kr = base + j * row + C + hd * D;
+            float a = 0.0f;
+            for (int dd = 0; dd < DD; ++dd) a += qv[dd] * kr[dd];
+            s = a * scale + rel[j / Gw] + rel[Gh + j % Gw];
+        }
+        const float mc = block_reduce(s, red, true);
+        const float mn = fmaxf(m, mc);
+        const float corr = expf(m - mn);   // 0 on the first chunk (m = -inf)
+        const float p = j < N ? expf(s - mn) : 0.0f;
+        pl[t] = p;
+        sum = sum * corr + block_reduce(p, red, false);
+        acc *= corr;
+        m = mn;
+        __syncthreads();
+        const int64_t lim = (N - c0) < WG ? (N - c0) : WG;
+        for (int64_t jj = pt; jj < lim; jj += PARTS) acc += pl[jj] * base[(c0 + jj) * row + 2 * C + hd * D + d];
+        __syncthreads();
+    }
+    part[t] = acc;
+    __syncthreads();
+    if (t < DD) {
+        float v = 0.0f;
+        for (int p = 0; p < PARTS; ++p) v += part[p * DD + t];
+        out[(b * N + qi) * C + hd * D + t] = v / sum;
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -202,6 +279,15 @@ int ns_image_uocr_sam_attn(ns_gpu* g, const float* qkv, int64_t B, int64_t Gh, i
     if (N > 4096 || D != 64 || Gh > 64 || Gw > 64) return ns_fail("ns_image_uocr_sam_attn: at most 64 x 64 tokens, heads of 64");
     BEGIN(B * heads * N);
     sam_attn_k<<<(unsigned) (B * heads * N), WG, (size_t) N * sizeof(float), g->q>>>(qkv, N, Gh, Gw, heads, D, rh, rw, 1.0f / sqrtf((float) D), out);
+    END();
+}
+
+int ns_image_uocr_sam_attn_big(ns_gpu* g, const float* qkv, int64_t B, int64_t Gh, int64_t Gw, int64_t heads, int64_t D, const float* rh,
+                               const float* rw, float* out) {
+    if (D != 64 || Gh > 256 || Gw > 256 || Gh < 1 || Gw < 1) return ns_fail("ns_image_uocr_sam_attn_big: at most 256 x 256 tokens, heads of 64");
+    const int64_t N = Gh * Gw;
+    BEGIN(B * heads * N);
+    sam_attn_big_k<<<(unsigned) (B * heads * N), 256, 0, g->q>>>(qkv, N, Gh, Gw, heads, D, rh, rw, 1.0f / sqrtf((float) D), out);
     END();
 }
 

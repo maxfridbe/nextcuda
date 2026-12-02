@@ -4,6 +4,7 @@
 //! entry names (`ImageKind`). Samplers, schedules, LoRAs and pictures are `nextcuda_diffusion`'s.
 
 pub mod layout;
+pub mod svg;
 
 /// The picture so far of a request being made, for the page (`progress`: preview, preview_at): an engine that can show
 /// one (Nemotron-Labs-Image decodes the rows drawn so far) puts a PNG here every few steps; the image server passes the
@@ -179,14 +180,16 @@ pub struct UpscaleInfo {
     pub seconds: f64,
 }
 
-/// One vectorization (a picture-to-SVG model's request: StarVector). `None` fields take the model's own settings (its
-/// generate_im2svg's: 2 beams sampled, top_p 0.9, temperature 1)
+/// One vectorization (a picture-to-SVG model's request: StarVector, Unlimited-SVG). `None` fields take the model's own
+/// settings (StarVector's generate_im2svg: 2 beams sampled, top_p 0.9, temperature 1; Unlimited-SVG: greedy)
 #[derive(Clone, Debug)]
 pub struct VectorizeRequest {
     pub picture: Picture,
     /// the sequence's length at most, as the model's `max_length` counts it (the picture's embedding rows and the prompt
     /// included); 0: the engine's default
     pub max_length: u32,
+    /// the SVG's tokens at most (the picture and the prompt not counted); 0: from max_length, else the engine's default
+    pub max_tokens: u32,
     /// beams (1: no beam search)
     pub beams: Option<u32>,
     /// sample (true: the model's own setting) or take the most likely tokens
@@ -199,18 +202,26 @@ pub struct VectorizeRequest {
 
 impl Default for VectorizeRequest {
     fn default() -> Self {
-        VectorizeRequest { picture: Picture::new(1, 1, 3), max_length: 0, beams: None, sample: None, top_p: None, temperature: None, repetition_penalty: None, seed: 0 }
+        VectorizeRequest { picture: Picture::new(1, 1, 3), max_length: 0, max_tokens: 0, beams: None, sample: None, top_p: None, temperature: None, repetition_penalty: None, seed: 0 }
     }
 }
 
 /// What a vectorization made
 #[derive(Clone, Debug, Default)]
 pub struct VectorizeOutput {
-    /// the SVG as the model wrote it ("<svg" and the tokens after it, decoded as its tokenizer decodes): it may stop
-    /// short of "</svg>" at the length limit (the caller closes or cuts it)
+    /// the SVG: complete and well-formed XML ("<svg" to "</svg>"). A model that ended it itself is returned as it
+    /// wrote it; when the length limit stopped it short the engine closes what it had (see `truncated`)
     pub svg: String,
-    /// it ended with "</svg>" (else the length limit stopped it)
+    /// `svg` is complete: it ends with "</svg>" and parses (false only when even the closed text did not parse)
     pub closed: bool,
+    /// the length limit stopped the model before it wrote "</svg>": `svg` is what it had written, cut back to its
+    /// last whole piece and closed
+    pub truncated: bool,
+    /// the engine changed the model's text (cut a partial token, closed open elements, added a namespace)
+    pub repaired: bool,
+    /// the sequence length the request was held to (max_length as the model counts it: the picture's rows and the
+    /// prompt included)
+    pub max_length: u32,
     pub tokens: u32,
     pub prompt_tokens: u32,
     /// seconds to see the picture and read the prompt, then to write

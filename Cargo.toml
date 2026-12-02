@@ -19,6 +19,8 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+roxmltree = "0.20"
+resvg = "0.45"
 nextcuda-sys = { path = "crates/sys" }
 nextcuda-core = { path = "crates/core" }
 backplane-scheduler = { path = "crates/scheduler" }

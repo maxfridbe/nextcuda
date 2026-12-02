@@ -288,7 +288,7 @@ pub(crate) fn capabilities(m: &Value) -> (Vec<&'static str>, Vec<&'static str>) 
         "image" if arch == "realesrgan" || arch == "waifu2x" => (vec!["upscale", "upscale_video", "tiles"], vec!["image.upscale", "video.upscale"]),
         // video super-resolution: the clip as a whole (temporal), pictures as still clips
         "image" if arch == "flashvsr" || arch == "seedvr2" => (vec!["upscale", "upscale_video", "video_sr", "temporal"], vec!["image.upscale", "video.upscale"]),
-        "image" if arch == "starvector" => (vec!["vectorize", "svg"], vec!["image.vectorize"]),
+        "image" if arch == "starvector" || arch == "unlimited-svg" => (vec!["vectorize", "svg"], vec!["image.vectorize"]),
         "image" if arch == "svgrender" => (vec!["svg_fit", "svg", "svg_generate"], vec!["image.svg_fit", "image.svg_generate"]),
         "image" if arch == "birefnet" || arch == "isnet" => (vec!["remove_background", "mask", "rgba"], vec!["image.remove_background"]),
         // a depth estimator: video.control's depth control video

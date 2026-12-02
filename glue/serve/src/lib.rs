@@ -19,6 +19,7 @@ pub mod realtime;
 pub mod http;
 pub mod image;
 pub mod serve;
+pub mod svgrender;
 pub mod switch;
 pub mod telemetry;
 pub mod tls;

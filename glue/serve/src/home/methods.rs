@@ -948,10 +948,22 @@ pub struct ImageVectorizeBody {
     pub beams: Option<i64>,
     /// the picture: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload)
     pub image: String,
-    /// the sequence at most as the model counts it (the picture's 257 rows and the prompt first: 5000 leaves 4741 tokens of SVG)
+    /// the sequence at most as the model counts it (StarVector: the picture's 257 rows and the prompt first, 5000 leaves 4741
+    /// tokens of SVG; Unlimited-SVG: up to 32768)
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
-    #[schema(min = 260, max = 8192, default = 5000)]
+    #[schema(min = 260, max = 32768, default = 5000)]
     pub max_length: Option<i64>,
+    /// the SVG's tokens at most (the picture and the prompt not counted); none: from max_length, else the model's default
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 1, max = 32768)]
+    pub max_tokens: Option<i64>,
+    /// true: the SVG drawn here too (a PNG on white, its longer side render_size)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<bool>,
+    /// the drawn PNG's longer side in pixels (default 1024)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 16, max = 4096)]
+    pub render_size: Option<i64>,
     /// the model's id; none: the loaded one, else the first enabled
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,

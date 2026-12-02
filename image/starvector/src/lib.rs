@@ -178,10 +178,16 @@ impl ImageEngine for StarVector {
             shown = txt.len();
             text(&piece)
         })?;
-        let svg = vocab.decode(&[vocab.prompt.as_slice(), out.tokens.as_slice()].concat());
+        let wrote = vocab.decode(&[vocab.prompt.as_slice(), out.tokens.as_slice()].concat());
+        // what the limit cut short is closed; what the model closed itself is checked and kept (nextcuda_image::svg)
+        let fin = nextcuda_image::svg::finish(&wrote);
+        let max_length = if req.max_length == 0 { DEFAULT_MAX_LENGTH } else { req.max_length };
         Ok(VectorizeOutput {
-            svg,
-            closed: out.stopped,
+            svg: fin.svg,
+            closed: fin.valid,
+            truncated: !out.stopped,
+            repaired: fin.repaired,
+            max_length,
             tokens: out.tokens.len() as u32,
             prompt_tokens: len as u32,
             prompt_seconds,

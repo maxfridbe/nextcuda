@@ -346,7 +346,8 @@ impl ImageServer {
     fn page(&self, s: &mut Conn, cors: &str) {
         // a model that reads pictures gets the OCR page; Nemotron-Labs-Image its own (the picture drawn row by row)
         let (reads, arch) = self.engine.lock().map(|g| g.as_ref().map_or((false, ""), |(e, _)| (e.reads(), e.arch()))).unwrap_or((false, ""));
-        let app = if reads { "ocr" } else if arch == "nemotron-labs-image" { "nli" } else { "image" };
+        let vectorizes = self.engine.lock().map(|g| g.as_ref().is_some_and(|(e, _)| e.vectorizes())).unwrap_or(false);
+        let app = if reads { "ocr" } else if arch == "nemotron-labs-image" { "nli" } else if vectorizes { "svg" } else { "image" };
         let root = self.wfe.as_ref().expect("checked by the route");
         let dir = root.join(app);
         match (crate::wfe::text(root, &format!("{app}/index.html")), crate::wfe::text(root, &format!("{app}/style.css"))) {
@@ -582,7 +583,9 @@ impl ImageServer {
         };
         let req = nextcuda_image::VectorizeRequest {
             picture: pic,
-            max_length: int("max_length")?.map(|v| v.clamp(1, 8192) as u32).unwrap_or(0),
+            // the engine holds it to its model's positions (StarCoder 8192, Unlimited-SVG 32768)
+            max_length: int("max_length")?.map(|v| v.clamp(1, 32768) as u32).unwrap_or(0),
+            max_tokens: int("max_tokens")?.map(|v| v.clamp(1, 32768) as u32).unwrap_or(0),
             beams: int("beams")?.map(|v| v.clamp(1, 64) as u32),
             sample: b["sample"].as_bool(),
             top_p: num("top_p")?,
@@ -609,9 +612,18 @@ impl ImageServer {
         let p = &self.progress;
         let what = format!("vectorize {}x{}", req.picture.width, req.picture.height);
         let mut n = 0u32;
-        let out = engine.vectorize(&req, &mut |_piece| {
+        // the SVG so far, in the progress (as an OCR reading's text) at most ten times a second: a page draws it live
+        let mut text = String::new();
+        let mut shown = 0f64;
+        let of = if req.max_tokens > 0 { req.max_tokens } else { req.max_length };
+        let out = engine.vectorize(&req, &mut |piece| {
             n += 1;
-            *p.lock().unwrap() = json!({"busy": true, "prompt": what, "at": n, "of": req.max_length.max(n), "phase": "tokens", "seconds": t0.elapsed().as_secs_f64()});
+            text.push_str(piece);
+            let secs = t0.elapsed().as_secs_f64();
+            if secs - shown >= 0.1 || n == 1 {
+                shown = secs;
+                *p.lock().unwrap() = json!({"busy": true, "prompt": what, "at": n, "of": of.max(n), "phase": "tokens", "tokens": n, "text": text, "seconds": secs});
+            }
             if self.cancel.stopping() {
                 return Err(nextcuda_core::Error("cancelled".into()));
             }
@@ -630,8 +642,25 @@ impl ImageServer {
                                 "seconds": out.prompt_seconds + out.seconds, "wh": wh, "created": now()}));
             h.truncate(200);
         }
-        Ok(json!({"created": now(), "data": [{"svg": out.svg, "closed": out.closed, "tokens": out.tokens}],
-                  "nextsycl": {"seconds": out.prompt_seconds + out.seconds, "prompt_seconds": out.prompt_seconds, "tokens": out.tokens, "tok_s": tok_s, "wh": wh}}))
+        // the answer's SVG checked as XML here too (whatever the engine): valid, or the parser's reason
+        let parse_error = nextcuda_image::svg::parse_error(&out.svg);
+        let mut one = json!({"svg": out.svg, "closed": out.closed, "truncated": out.truncated, "repaired": out.repaired, "tokens": out.tokens,
+                             "max_length": out.max_length, "valid": parse_error.is_none(), "parse_error": parse_error});
+        // render: true - the SVG drawn here too (a PNG on white, its longer side render_size, default 1024)
+        if b["render"].as_bool() == Some(true) {
+            let side = b["render_size"].as_u64().unwrap_or(1024).clamp(16, crate::svgrender::MAX_SIDE as u64) as u32;
+            match crate::svgrender::png(&out.svg, side) {
+                Ok((png, w, h)) => {
+                    one["png"] = json!(http::base64(&png));
+                    one["png_width"] = json!(w);
+                    one["png_height"] = json!(h);
+                }
+                Err(e) => one["render_error"] = json!(e),
+            }
+        }
+        Ok(json!({"created": now(), "model": self.model, "data": [one],
+                  "nextsycl": {"seconds": out.prompt_seconds + out.seconds, "prompt_seconds": out.prompt_seconds, "prompt_tokens": out.prompt_tokens, "tokens": out.tokens,
+                               "tok_s": tok_s, "pp_tok_s": out.prompt_tokens as f64 / out.prompt_seconds.max(1e-9), "wh": wh}}))
     }
 
     /// POST /v1/images/svg-fit: {image (base64 / data URL), style, paths, schedule, iters, segments, size, stroke_width,
