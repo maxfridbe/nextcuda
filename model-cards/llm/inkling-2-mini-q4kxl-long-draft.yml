@@ -32,4 +32,5 @@ silo:
   required: true                 # the q8 cache is read by the silo's attention
 files:
   model: ink2-mini-q4kxl
+  draft: ink2-mini-dspark-q8     # the DSpark drafter (found beside the model): pulled with this card, not left to the 32K one
 guide: guides/inkling2.md
