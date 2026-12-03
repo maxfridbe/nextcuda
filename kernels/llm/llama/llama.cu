@@ -28,33 +28,46 @@ __global__ void rope_k(float* q, int64_t qs, int Hq, float* k, int64_t ks, int H
     }
 }
 
-constexpr int AD = 128, RUN = 256, WARPS = 4;
+constexpr int RUN = 256, WARPS = 4;
 
-// a block a (row t, query head h, run of RUN keys): each warp takes keys w, w + 4, ...; a lane holds features 4l..4l+3
-// of the query and of its running sum; the four warps' (max, sum, values) merged in shared memory -> part [T][Hq][runs][2 + 128]
+// a block a (row t, query head h, run of RUN keys): each warp takes keys w, w + 4, ...; a lane holds F = AD / 32
+// features (F*l..F*l+F-1) of the query and of its running sum; the four warps' (max, sum, values) merged in shared
+// memory -> part [T][Hq][runs][2 + AD]. AD: the head's features, 128 (Janus-Pro, DeepSeek-LLM) or 64 (SmolLM2)
+template <int AD>
 __global__ void __launch_bounds__(128) attn_dec_k(const float* q, int64_t qs, const __half* kc, const __half* vc, int Hq, int G, int64_t cap,
                                                   int64_t p0, int runs, float* part) {
+    constexpr int F = AD / 32;
     const int t = blockIdx.x / Hq, h = blockIdx.x % Hq, run = blockIdx.y;
     const int w = threadIdx.x / 32, l = threadIdx.x % 32;
     const int64_t nk = p0 + t + 1, k0 = (int64_t) run * RUN, k1 = min(nk, k0 + RUN);
     const float scale = rsqrtf((float) AD);
-    const float4 qv = *reinterpret_cast<const float4*>(q + t * qs + (int64_t) h * AD + 4 * l);
-    const int64_t base = ((int64_t) (h / G) * cap) * AD + 4 * l;
-    float m = -FLT_MAX, s = 0.f, a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    float qv[F], a[F];
+#pragma unroll
+    for (int f = 0; f < F; ++f) {
+        qv[f] = q[t * qs + (int64_t) h * AD + F * l + f];
+        a[f] = 0.f;
+    }
+    const int64_t base = ((int64_t) (h / G) * cap) * AD + F * l;
+    float m = -FLT_MAX, s = 0.f;
     for (int64_t j = k0 + w; j < k1; j += WARPS) {
-        const uint2 kr = *reinterpret_cast<const uint2*>(kc + base + j * AD);
-        const float2 k01 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x)), k23 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
-        float d = qv.x * k01.x + qv.y * k01.y + qv.z * k23.x + qv.w * k23.y;
+        const __half2* kr = reinterpret_cast<const __half2*>(kc + base + j * AD);
+        float d = 0.f;
+#pragma unroll
+        for (int f = 0; f < F / 2; ++f) {
+            const float2 k2 = __half22float2(kr[f]);
+            d += qv[2 * f] * k2.x + qv[2 * f + 1] * k2.y;
+        }
         for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
         d *= scale;
         const float mn = fmaxf(m, d), c = expf(m - mn), e = expf(d - mn);
-        const uint2 vr = *reinterpret_cast<const uint2*>(vc + base + j * AD);
-        const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&vr.x)), v23 = __half22float2(*reinterpret_cast<const __half2*>(&vr.y));
+        const __half2* vr = reinterpret_cast<const __half2*>(vc + base + j * AD);
         s = s * c + e;
-        a0 = a0 * c + e * v01.x;
-        a1 = a1 * c + e * v01.y;
-        a2 = a2 * c + e * v23.x;
-        a3 = a3 * c + e * v23.y;
+#pragma unroll
+        for (int f = 0; f < F / 2; ++f) {
+            const float2 v2 = __half22float2(vr[f]);
+            a[2 * f] = a[2 * f] * c + e * v2.x;
+            a[2 * f + 1] = a[2 * f + 1] * c + e * v2.y;
+        }
         m = mn;
     }
     __shared__ float sm[WARPS], ss[WARPS], sa[WARPS][AD];
@@ -62,15 +75,14 @@ __global__ void __launch_bounds__(128) attn_dec_k(const float* q, int64_t qs, co
         sm[w] = m;
         ss[w] = s;
     }
-    sa[w][4 * l] = a0;
-    sa[w][4 * l + 1] = a1;
-    sa[w][4 * l + 2] = a2;
-    sa[w][4 * l + 3] = a3;
+#pragma unroll
+    for (int f = 0; f < F; ++f) sa[w][F * l + f] = a[f];
     __syncthreads();
+    const int d = threadIdx.x;
+    if (d >= AD) return;
     float M = -FLT_MAX;
     for (int i = 0; i < WARPS; ++i) M = fmaxf(M, sm[i]);
     float* o = part + ((int64_t) blockIdx.x * runs + run) * (AD + 2);
-    const int d = threadIdx.x;
     float acc = 0.f, S = 0.f;
     for (int i = 0; i < WARPS; ++i) {
         if (ss[i] <= 0.f) continue;
@@ -86,6 +98,7 @@ __global__ void __launch_bounds__(128) attn_dec_k(const float* q, int64_t qs, co
 }
 
 // a block a (row, head), a thread a feature: the runs' parts merged
+template <int AD>
 __global__ void attn_dec_merge_k(const float* part, int runs, float* out) {
     const float* p = part + (int64_t) blockIdx.x * runs * (AD + 2);
     float M = -FLT_MAX;
@@ -118,23 +131,30 @@ int ns_llama_rope(ns_gpu* g, float* q, int64_t qs, int64_t Hq, float* k, int64_t
     NS_CATCH
 }
 
-int64_t ns_llama_attn_scratch(int64_t T, int64_t Hq, int64_t p0) {
+int64_t ns_llama_attn_scratch(int64_t T, int64_t Hq, int64_t p0, int64_t D) {
     const int64_t runs = (p0 + T + RUN - 1) / RUN;
-    return T * Hq * runs * (AD + 2);
+    return T * Hq * runs * (D + 2);
 }
 
 int ns_llama_attn_decode(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap,
-                         int64_t p0, float* out, float* scratch) {
+                         int64_t p0, int64_t D, float* out, float* scratch) {
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (T <= 0) return 0;
-    if (Hkv <= 0 || Hq % Hkv || p0 + T > cap || qs % 4) return ns_fail("ns_llama_attn_decode: query heads a multiple of the key heads, the keys within the cache");
+    if (Hkv <= 0 || Hq % Hkv || p0 + T > cap) return ns_fail("ns_llama_attn_decode: query heads a multiple of the key heads, the keys within the cache");
+    if (D != 128 && D != 64) return ns_fail("ns_llama_attn_decode: heads of 128 or 64");
     const int runs = (int) ((p0 + T + RUN - 1) / RUN);
+    const dim3 grid((unsigned) (T * Hq), (unsigned) runs);
     // (a row's runs past its own keys write empty parts: S = 0)
-    attn_dec_k<<<dim3((unsigned) (T * Hq), (unsigned) runs), 128, 0, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, (int) Hq, (int) (Hq / Hkv), cap, p0,
-                                                                            runs, scratch);
-    NS_LAUNCH_CHECK();
-    attn_dec_merge_k<<<(unsigned) (T * Hq), AD, 0, g->q>>>(scratch, runs, out);
+    if (D == 128) {
+        attn_dec_k<128><<<grid, 128, 0, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, (int) Hq, (int) (Hq / Hkv), cap, p0, runs, scratch);
+        NS_LAUNCH_CHECK();
+        attn_dec_merge_k<128><<<(unsigned) (T * Hq), 128, 0, g->q>>>(scratch, runs, out);
+    } else {
+        attn_dec_k<64><<<grid, 128, 0, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, (int) Hq, (int) (Hq / Hkv), cap, p0, runs, scratch);
+        NS_LAUNCH_CHECK();
+        attn_dec_merge_k<64><<<(unsigned) (T * Hq), 64, 0, g->q>>>(scratch, runs, out);
+    }
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

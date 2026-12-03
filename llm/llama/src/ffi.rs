@@ -16,8 +16,8 @@ type FM = *mut f32;
 pub struct Api {
     // llama.h
     pub rope: unsafe extern "C" fn(G, FM, i64, i64, FM, i64, i64, i64, i64, i64, f32, i64) -> c_int,
-    pub attn_dec_scratch: unsafe extern "C" fn(i64, i64, i64) -> i64,
-    pub attn_dec: unsafe extern "C" fn(G, F, i64, P, P, i64, i64, i64, i64, i64, FM, FM) -> c_int,
+    pub attn_dec_scratch: unsafe extern "C" fn(i64, i64, i64, i64) -> i64,
+    pub attn_dec: unsafe extern "C" fn(G, F, i64, P, P, i64, i64, i64, i64, i64, i64, FM, FM) -> c_int,
     // nh.h
     pub embed: unsafe extern "C" fn(G, c_int, P, i64, *const i32, i64, i64, FM) -> c_int,
     pub rms_norm: unsafe extern "C" fn(G, F, F, FM, i64, i64, f32) -> c_int,

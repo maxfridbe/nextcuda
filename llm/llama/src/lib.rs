@@ -11,6 +11,9 @@
 //! `kind()` is the registry entry. Image understanding and generation (Janus's SigLIP encoder and aligner, its VQ
 //! tokenizer, generation head and aligner) are not in the GGUF and not here: text in, text out.
 
+
+/// Heads of 64 (SmolLM2): a prompt's rows a call through the decode attention (its scratch grows with them)
+const PROMPT_ROWS_64: usize = 16;
 mod ffi;
 
 use std::any::Any;
@@ -79,8 +82,9 @@ impl Geometry {
             vocab: f.tensor("token_embd.weight").map(|t| t.shape[0] as usize).ok_or("token_embd.weight missing")?,
             ctx: u("context_length").unwrap_or(4096),
         };
-        if g.head != 128 || u("attention.value_length").is_some_and(|v| v != 128) {
-            return Err(format!("heads of {} (this engine's attention takes heads of 128)", g.head));
+        // heads of 128 (Janus-Pro, DeepSeek-LLM) or 64 (SmolLM2: its prompt goes through the decode attention too)
+        if !matches!(g.head, 128 | 64) || u("attention.value_length").is_some_and(|v| v != g.head) {
+            return Err(format!("heads of {} (this engine's attention takes heads of 128 or 64)", g.head));
         }
         if heads % heads_kv != 0 || heads / heads_kv > 32 {
             return Err(format!("{heads} query heads over {heads_kv} key heads"));
@@ -345,7 +349,12 @@ impl Llama {
         let xq = unsafe { (k.mmq_q8_bytes)(nf as i64, c as i64) }.max(unsafe { (k.q8_1_bytes)(nf as i64, c as i64) });
         let group = (32 / (g.heads / g.heads_kv)).max(1);
         // SAFETY: arithmetic only.
-        let scratch = unsafe { (k.attn_scratch)(group as i64, g.heads as i64, g.heads_kv as i64, g.ctx as i64) } as usize * 4;
+        let scratch = if g.head == 128 {
+            unsafe { (k.attn_scratch)(group as i64, g.heads as i64, g.heads_kv as i64, g.ctx as i64) as usize * 4 }
+        } else {
+            // heads of 64: a prompt's attention a few rows a call through the decode kernel
+            unsafe { (k.attn_dec_scratch)(PROMPT_ROWS_64 as i64, g.heads as i64, g.ctx as i64, g.head as i64) as usize * 4 }
+        };
         let arena_bytes = 4 * c * (3 * ne + 3 * nq + 2 * nf) + 3 * xq + 4 * 64 * g.vocab + scratch + (64 << 20);
         let arena = Arena::new(&gpu, arena_bytes)?;
         let reserve = env_usize("NS_LLAMA_RESERVE_MIB").unwrap_or(600) << 20;
@@ -493,11 +502,20 @@ impl Llama {
                 // SAFETY: those rows' keys and values into the session's cache [kv heads][max_ctx][head] at p0.
                 ffi::check(unsafe { (k.kv_store)(self.raw(), kk.fp().add(r0 * nkv), nkv as i64, vv.fp().add(r0 * nkv), nkv as i64, n as i64, g.heads_kv as i64,
                                                  hd as i64, s.max_ctx as i64, p0 as i64, kc.ptr(), vc.ptr()) }, "kv store")?;
-                if n <= 8 {
+                if n <= 8 || hd != 128 {
+                    // the decode kernel: few rows, or (heads of 64) a prompt a few rows a call
+                    let step = if n <= 8 { n } else { PROMPT_ROWS_64 };
                     // SAFETY: arithmetic only; then the rows' attention over the cache, the scratch sized for it.
-                    let sc = a.f32(unsafe { (k.attn_dec_scratch)(n as i64, g.heads as i64, p0 as i64) } as usize)?;
-                    ffi::check(unsafe { (k.attn_dec)(self.raw(), q.fp().add(r0 * nq), nq as i64, kc.ptr(), vc.ptr(), n as i64, g.heads as i64, g.heads_kv as i64,
-                                                     s.max_ctx as i64, p0 as i64, att.fp().add(r0 * nq), sc.fp()) }, "attention")?;
+                    let sc = a.f32(unsafe { (k.attn_dec_scratch)(step as i64, g.heads as i64, (p0 + n) as i64, hd as i64) } as usize)?;
+                    let mut c = 0;
+                    while c < n {
+                        let m = step.min(n - c);
+                        // SAFETY: rows c..c+m of the session's q and att, the cache's keys [0, p0 + c + m), the scratch sized for the most rows.
+                        ffi::check(unsafe { (k.attn_dec)(self.raw(), q.fp().add((r0 + c) * nq), nq as i64, kc.ptr(), vc.ptr(), m as i64, g.heads as i64,
+                                                         g.heads_kv as i64, s.max_ctx as i64, (p0 + c) as i64, hd as i64, att.fp().add((r0 + c) * nq), sc.fp()) },
+                                   "attention")?;
+                        c += m;
+                    }
                 } else {
                     // SAFETY: arithmetic only.
                     let sc = a.f32(unsafe { (k.attn_scratch)(group.min(n) as i64, g.heads as i64, g.heads_kv as i64, (p0 + n) as i64) } as usize)?;
