@@ -380,11 +380,25 @@ impl Llama {
         let k = self.k;
         let ty = w.ty.code() as c_int;
         let (n, kk) = (w.rows as i64, w.cols as i64);
+        // the prompt's tile products take whole chunks of K (256: SmolLM2's 576 is not); else the decode product, eight
+        // rows a call
         // SAFETY: arithmetic only.
-        if t <= 8 || unsafe { (k.mmq_supported)(ty) } == 0 {
-            if t > 8 {
-                return Err(e(format!("{} rows of a {} matrix (no prompt product for it)", t, w.ty.name())));
+        let tiles = unsafe { (k.mmq_supported)(ty) } != 0 && kk % 256 == 0;
+        if t > 8 && !tiles {
+            // SAFETY: arithmetic only; then x [t][cols] -> its Q8_1 rows, all of them once.
+            let qb = self.arena.bytes(unsafe { (k.q8_1_bytes)(kk, t as i64) })?;
+            ffi::check(unsafe { (k.quantize)(self.raw(), x.fp(), t as i64, kk, qb.ptr()) }, "quantize")?;
+            let row = unsafe { (k.q8_1_bytes)(kk, 1) };
+            let mut r = 0;
+            while r < t {
+                let m = 8.min(t - r);
+                // SAFETY: rows r..r+m of x's Q8_1 rows (row bytes apart) and of y [t][rows].
+                ffi::check(unsafe { (k.mmvq)(self.raw(), ty, w.buf.ptr(), qb.ptr().cast::<u8>().add(r * row).cast(), y.fp().add(r * n as usize), kk, n, m as i64) }, "mmvq")?;
+                r += m;
             }
+            return Ok(());
+        }
+        if t <= 8 || !tiles {
             let found = xq.iter().find(|(l, _)| *l == -1).map(|(_, b)| b.view(0, b.len)).transpose()?;
             let qb = match found {
                 Some(b) => b,
