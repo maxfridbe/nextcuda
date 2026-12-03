@@ -597,6 +597,31 @@ pub fn deepseek_chat(messages: &[Message], _effort: Effort, _tools: &[String]) -
     s
 }
 
+/// SmolLM2's default system prompt (its chat template's), used when a conversation does not open with one
+pub const SMOLLM_SYSTEM: &str = "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
+
+/// SmolLM2's chat template (ChatML as its file's template writes it): a conversation that does not open with a system
+/// message gets SmolLM's; each message `<|im_start|>ROLE\nTEXT<|im_end|>\n` (an assistant turn's thinking left out);
+/// then `<|im_start|>assistant\n` to generate. No BOS (the file adds none)
+pub fn smollm_chat(messages: &[Message], _effort: Effort, _tools: &[String]) -> String {
+    let mut s = String::new();
+    if messages.first().is_none_or(|m| m.role != "system") {
+        s += "<|im_start|>system\n";
+        s += SMOLLM_SYSTEM;
+        s += "<|im_end|>\n";
+    }
+    for m in messages {
+        let text = if m.role == "assistant" { m.content.rsplit("</think>").next().unwrap_or("").trim_start() } else { m.content };
+        s += "<|im_start|>";
+        s += if m.role == "developer" { "system" } else { m.role };
+        s += "\n";
+        s += text;
+        s += "<|im_end|>\n";
+    }
+    s += "<|im_start|>assistant\n";
+    s
+}
+
 /// Janus-Pro's default system prompt (its VLChatProcessor's), used when a conversation brings none
 pub const JANUS_SYSTEM: &str = "You are a helpful language and vision assistant. You are able to understand the visual content that the user provides, and assist the user with a variety of tasks using natural language.";
 
@@ -1681,5 +1706,23 @@ mod keep_gaps_tests {
         assert_eq!(t.encode_ordinary("12 ab"), vec![7, 6]);
         // the matches alone: what the plain constructor reads
         assert_eq!(Tokenizer::from_hf_json_text(j).unwrap().encode_ordinary("12 ab"), vec![7]);
+    }
+}
+
+#[cfg(test)]
+mod smollm_chat_tests {
+    use super::*;
+
+    fn msg<'a>(role: &'a str, content: &'a str) -> Message<'a> {
+        Message { role, content, ..Default::default() }
+    }
+
+    /// As SmolLM2-135M-Instruct's own template renders them (transformers' apply_chat_template, add_generation_prompt)
+    #[test]
+    fn smollm_chat_is_the_files_template() {
+        let a = smollm_chat(&[msg("system", "Be brief."), msg("user", "Hi")], Effort::Default, &[]);
+        assert_eq!(a, "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n");
+        let b = smollm_chat(&[msg("user", "Hi")], Effort::Default, &[]);
+        assert!(b.starts_with("<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHi"));
     }
 }

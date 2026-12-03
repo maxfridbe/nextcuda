@@ -36,7 +36,19 @@ pub const OPTIONS: &[EngineOption] = &[
 
 pub fn kind() -> EngineKind {
     EngineKind { archs: &[ARCH], name: "LLaMA-style dense decoder (RMS norm, rotary attention, SwiGLU: Janus-Pro-7B's language model, DeepSeek-LLM 7B ...)",
-                 load, info, kernels: None, chat: nextcuda_tok::janus_chat, options: OPTIONS, prepare: None }
+                 load, info, kernels: None, chat: llama_chat, options: OPTIONS, prepare: None }
+}
+
+/// The loaded file's chat template is ChatML (SmolLM2's): set at load - a chat server serves one model
+static CHATML: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A conversation as the loaded model was trained on it: SmolLM2's ChatML, else Janus-Pro's DeepSeek format
+fn llama_chat(messages: &[nextcuda_tok::Message], effort: nextcuda_tok::Effort, tools: &[String]) -> String {
+    if CHATML.load(std::sync::atomic::Ordering::Relaxed) {
+        nextcuda_tok::smollm_chat(messages, effort, tools)
+    } else {
+        nextcuda_tok::janus_chat(messages, effort, tools)
+    }
 }
 
 fn e(x: impl std::fmt::Display) -> Error {
@@ -264,6 +276,8 @@ fn env_usize(k: &str) -> Option<usize> {
 impl Llama {
     pub fn load(f: &Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Llama> {
         let t0 = Instant::now();
+        let chatml = f.meta("tokenizer.chat_template").and_then(|v| v.as_str()).is_some_and(|t| t.contains("<|im_start|>"));
+        CHATML.store(chatml, std::sync::atomic::Ordering::Relaxed);
         let g = Geometry::read(f).map_err(e)?;
         let k = ffi::api()?;
         let gpu = gpus.last().ok_or_else(|| e("no GPU"))?.clone();
