@@ -136,6 +136,30 @@ What the draft's 2.7 GiB on the 5070 cost, by context (7 drafts, code; the 5070'
 So the card gives up 32K of context (80K -> 48K) for +5% over DSpine at 80K and, more to the point, to keep the speech model
 beside it as the MTP card does; below 48K nothing more is won.
 
+## The draft's layers as Q4_K (2026-12-03, nextsycl docs/drafters.md "requantize the drafter smaller")
+
+`NS_Q35_DSPINE_Q4K=1` (on in the card): the matrices only the draft's own passes read - q, o, gate, up, down - are made
+Q4_K at load (`nextcuda_gguf::quant::q4_k`, llama.cpp's reference quantizer, deterministic) instead of Q8_0; fc, k and v,
+written for every committed position into the ring, stay Q8_0. The weights on the 5070 go 1.87 -> 1.15 GiB, and the plan
+(which counts the draft at its real size, `weight_bytes`) moves three target layers back from the 3060 (0-29 -> 0-26 there).
+Loading takes ~12 s longer (the Q4_K search on the host).
+
+The card's settings (48K, 7 drafts, MMQ / vq8 verify), greedy 256 tokens with --ignore-eos, two runs each (a fixed LRU-cache
+code task, 227 prompt tokens; a short story, 214):
+
+| | Q8_0 draft (0-29 on the 3060) | Q4_K draft (0-26) |
+|---|---:|---:|
+| code tg | 59.9 / 63.8 | 66.0 / 66.6 (+7%) |
+| prose tg | 46.7 / 48.4 | 52.7 / 53.0 (+11%) |
+| prompt tok/s | 425-525 | 507-537 |
+| drafts accepted (code / prose) | 198 of 248 / 177 of 249 | 198 of 248 / 179 of 247 |
+| peak 5070 / 3060 | 11,073 / 7,421 MB | 10,951 / 6,783 MB |
+
+Acceptance did not move: the gain is the cheaper passes (three layers on the faster card) and a cheaper draft pass - at
+the Q8_0 draft's own split (`NS_SPLIT=30`) the Q4_K draft still reads prose at 51.2. The text: code byte-identical across
+the two; prose departs at byte 492 at the different splits (the chunk / layout trap: another card's sums at a near-tie)
+and is byte-identical to the Q8_0 draft's at the same split.
+
 ## Not done
 
 15 drafts / a 16-row verify (the engine's verify pass is at most 8 rows: the products and the snapshots), a confidence cut of

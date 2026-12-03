@@ -1,7 +1,8 @@
 # Qwen3.8-27B GSQ-RCO IQ3_S with Tencent's DSpine draft in MTP's place (7 drafts a step) - for code; 48K context
 # model card (model-cards/README.md): the files of qwen3.8-27b-gsq-iq3s, plus the draft's two (docs/ports/dspine.md). The
-# draft's layers (1.9 GiB) and its ring cache go on the 5070 beside the head; the plan moves target layers to the 3060
-# for them (layers 0-28 there at 48K, 0-22 on the MTP card), so a round's verify pass costs more and the long drafts must
+# draft's layers (1.15 GiB: q / o / gate / up / down made Q4_K at load, NS_Q35_DSPINE_Q4K) and its ring cache go on the
+# 5070 beside the head; the plan moves target layers to the 3060 for them (layers 0-26 there at 48K, 0-29 with the
+# Q8_0 draft, 0-22 on the MTP card), so a round's verify pass costs more and the long drafts must
 # pay for it: they do on code (+18% tg against the MTP card, 67-75 against 57), not on prose or long documents (the MTP card
 # stays the default for those)
 id: qwen3.8-27b-gsq-iq3s-dspine
@@ -15,7 +16,7 @@ about: 'The qwen3.8-27b-gsq-iq3s files with Tencent''s DSpine-b16 draft (5 layer
 summary: 'Qwen3.8-27B at IQ3_S with Tencent''s DSpine draft in place of the MTP head, over both cards with 48K of context. Faster on code (about 75 tok/s against the MTP card''s 57), slower reading prompts; use it for code.'
 gpus: '1,0'                      # the order the engine takes them: the last (the 5070, with the head and the draft) is filled first
 split: true
-vram_gib: 10.8                   # measured at 48K, 7 drafts: 5070 11,073 MB, 3060 7,091 MB (the 3060 keeps ~5 GB for a speech model)
+vram_gib: 10.7                   # measured at 48K, 7 drafts, the Q4_K draft (2026-12-03): 5070 10,951 MB, 3060 6,783 MB (the 3060 keeps ~5 GB for a speech model)
 ctx: '49152'                     # 48K: the 5070 keeps 35 of the 64 layers (80K: 31 of them, 6-7% slower on code)
 tools: true
 tasks: true
@@ -23,6 +24,7 @@ env:
   NS_PARALLEL: '1'               # one session: all of the cache to it
   NS_Q35_KV: 'q8'                # the cache q8_0 on both cards, as the MTP card
   NS_Q35_DSPINE: auto            # the dspine/ folder beside the model (the two files below)
+  NS_Q35_DSPINE_Q4K: '1'         # its decode-only matrices Q4_K (1.87 -> 1.15 GiB): 3 target layers back on the 5070; code +7%, prose +11%, prompts +10-25%, the same drafts accepted and the same text at the same split (docs/ports/dspine.md)
   NS_Q35_DRAFTS: '7'             # drafts a step (at most 7: a verify pass is at most 8 rows)
   NS_Q35_VERIFY_MMQ: '6'         # verify passes of 6..8 rows: MMQ's products for the types vq8 does not take (faster than MMVQ there)
   NS_Q35_VQ8: '6'                # ... and q35_vq8's for IQ3_S / IQ3_XXS / IQ4_XS (8 rows: 61 ms a pass against MMQ's 63, MMVQ's 67)
