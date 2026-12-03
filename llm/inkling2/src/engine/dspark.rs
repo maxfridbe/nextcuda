@@ -63,11 +63,27 @@ pub struct DSpark {
 }
 
 /// A session's drafter state: each layer's cache (keys, values, slots), f_rnn of the last pass's rows (all of them for
-/// decode passes, the last otherwise)
+/// decode passes, the last otherwise), and the features of one-row passes not fed yet (the lazy feed)
 pub struct DsState {
     caches: Vec<(DevBuf, DevBuf, usize)>,
     frnn: DevBuf,
-    frnn_all: bool,
+    frnn_all: std::cell::Cell<bool>,
+    /// [PEND, FEATS, c] the waiting rows' features (empty with the lazy feed off)
+    pend: Option<DevBuf>,
+    /// how many wait, and the position of the first (they are consecutive)
+    pend_n: std::cell::Cell<usize>,
+    pend_p0: std::cell::Cell<usize>,
+}
+
+/// Rows the lazy feed holds before it feeds them anyway
+pub const PEND: usize = 64;
+
+/// NS_INK2_DRAFT_LAZY (default on; 0: off): a one-row pass's features wait, and the drafter's caches are fed them in one
+/// batch before its next draft (or once PEND wait, or before a save or a copy) - nextsycl docs/drafters.md "feed its
+/// caches lazily": while the drafter rests (text it cannot guess) its k / v products run once over up to 64 rows instead
+/// of once a token
+pub fn lazy_on() -> bool {
+    !std::env::var("NS_INK2_DRAFT_LAZY").is_ok_and(|v| v == "0")
 }
 
 impl DSpark {
@@ -75,6 +91,7 @@ impl DSpark {
     pub fn session_bytes(g: &Geometry, max_ctx: usize, chunk: usize, block: usize) -> usize {
         let row = g.heads_kv * g.head * 2 * 2;
         [g.window, 0, g.window].iter().map(|&w| row * cap(w, max_ctx, chunk, block)).sum::<usize>() + MAXV * g.n_embd * 4
+            + if lazy_on() { PEND * FEATS * g.n_embd * 4 } else { 0 }
     }
 }
 
@@ -278,13 +295,16 @@ impl Inkling2<'_> {
     /// One session's drafter state into another's (positions the drafter still reads up to `pos`; f_rnn's rows)
     pub(super) fn ds_copy(&self, dst: &mut DsState, src: &DsState, pos: usize, _last_rows: usize) -> Result<()> {
         let Some(dsp) = &self.ds else { return Ok(()) };
+        // what waits in the source fed first; the copy waits for nothing
+        self.ds_flush(src, pos)?;
+        dst.pend_n.set(0);
         for (dl, ((dk, dv, dc), (sk, sv, sc))) in dsp.layers.iter().zip(dst.caches.iter().zip(&src.caches)) {
             let from = Self::kept(dl.win, pos);
             self.copy_ring(dk, *dc, sk, *sc, dsp.heads_kv, from, pos, self.g.head * 2)?;
             self.copy_ring(dv, *dc, sv, *sc, dsp.heads_kv, from, pos, self.g.head * 2)?;
         }
         dst.frnn.copy_within(0, &src.frnn, 0, src.frnn.len)?;
-        dst.frnn_all = src.frnn_all;
+        dst.frnn_all.set(src.frnn_all.get());
         Ok(())
     }
 
@@ -292,6 +312,7 @@ impl Inkling2<'_> {
     /// committed row
     pub(super) fn ds_save(&self, st: &DsState, pos: usize, last_rows: usize) -> Result<Vec<Vec<u8>>> {
         let Some(dsp) = &self.ds else { return Ok(Vec::new()) };
+        self.ds_flush(st, pos)?;
         let row = self.g.head * 2;
         let mut bufs = Vec::new();
         for (dl, (kc, vc, cp)) in dsp.layers.iter().zip(&st.caches) {
@@ -313,7 +334,7 @@ impl Inkling2<'_> {
             }
         }
         let c = self.g.n_embd;
-        let r = if st.frnn_all { last_rows.saturating_sub(1) } else { 0 };
+        let r = if st.frnn_all.get() { last_rows.saturating_sub(1) } else { 0 };
         let mut fb = vec![0u8; c * 4];
         st.frnn.read(r * c * 4, &mut fb)?;
         bufs.push(fb);
@@ -349,7 +370,8 @@ impl Inkling2<'_> {
             return Err(e("a checkpoint of another shape"));
         }
         st.frnn.write(0, fb)?;
-        st.frnn_all = false;
+        st.frnn_all.set(false);
+        st.pend_n.set(0);
         Ok(())
     }
 
@@ -362,14 +384,52 @@ impl Inkling2<'_> {
             let cp = cap(dl.win, max_ctx, self.chunk, dsp.block);
             Ok((DevBuf::new(&self.hdev().gpu, row * cp)?, DevBuf::new(&self.hdev().gpu, row * cp)?, cp))
         }).collect::<Result<Vec<_>>>()?;
-        Ok(Some(DsState { caches, frnn: DevBuf::new(&self.hdev().gpu, MAXV * g.n_embd * 4)?, frnn_all: false }))
+        let pend = if lazy_on() { Some(DevBuf::new(&self.hdev().gpu, PEND * FEATS * g.n_embd * 4)?) } else { None };
+        Ok(Some(DsState { caches, frnn: DevBuf::new(&self.hdev().gpu, MAXV * g.n_embd * 4)?, frnn_all: false.into(), pend, pend_n: 0.into(), pend_p0: 0.into() }))
     }
 
-    /// After a pass of t rows at p0 (its features in self.feats): each drafter layer's context k / v into its cache, and
-    /// f_rnn of the rows (decode passes: each; else the last)
+    /// After a pass of t rows at p0 (its features in self.feats): a one-row pass's features wait (the lazy feed); else
+    /// what waits is fed, then these rows
     pub(super) fn ds_inject(&self, s: &mut Session, t: usize, p0: usize) -> Result<()> {
+        let (Some(_), Some(st), Some(feats)) = (&self.ds, s.ds.as_ref(), self.hdev().feats.as_ref()) else { return Ok(()) };
+        if let (1, Some(pend)) = (t, st.pend.as_ref()) {
+            // a row that does not follow those waiting (a rollback or a reused session moved the position back): the
+            // ones below it fed, the rest dropped
+            if st.pend_n.get() > 0 && st.pend_p0.get() + st.pend_n.get() != p0 {
+                self.ds_flush(st, p0)?;
+            }
+            if st.pend_n.get() == 0 {
+                st.pend_p0.set(p0);
+            }
+            let row = FEATS * self.g.n_embd * 4;
+            pend.copy_within(st.pend_n.get() * row, feats, 0, row)?;
+            st.pend_n.set(st.pend_n.get() + 1);
+            if st.pend_n.get() == PEND {
+                self.ds_flush(st, p0 + 1)?;
+            }
+            return Ok(());
+        }
+        self.ds_flush(st, p0)?;
+        self.ds_feed(st, feats, t, p0, false)
+    }
+
+    /// The waiting rows below position `upto` fed to the drafter's caches in one batch (f_rnn: the last of them); any
+    /// at or past it dropped (a rollback undid them)
+    pub(super) fn ds_flush(&self, st: &DsState, upto: usize) -> Result<()> {
+        let (n, p0) = (st.pend_n.get(), st.pend_p0.get());
+        st.pend_n.set(0);
+        let n = n.min(upto.saturating_sub(p0));
+        match (n, st.pend.as_ref()) {
+            (0, _) | (_, None) => Ok(()),
+            (n, Some(pend)) => self.ds_feed(st, pend, n, p0, true),
+        }
+    }
+
+    /// Features [t, FEATS, c] of positions p0.. into each drafter layer's context k / v, and f_rnn of the rows (decode
+    /// passes: each; else, or `last_only`, the last)
+    fn ds_feed(&self, st: &DsState, feats: &DevBuf, t: usize, p0: usize, last_only: bool) -> Result<()> {
         let d = self.hdev();
-        let (Some(dsp), Some(st), Some(feats), Some(sl)) = (&self.ds, s.ds.as_mut(), self.hdev().feats.as_ref(), self.hdev().silo) else { return Ok(()) };
+        let (Some(dsp), Some(sl)) = (&self.ds, self.hdev().silo) else { return Ok(()) };
         let (g, dk) = (&self.g, &sl.draft);
         let c = g.n_embd;
         let kd = dsp.heads_kv * g.head;
@@ -398,13 +458,14 @@ impl Inkling2<'_> {
             d.arena.rewind(mark);
         }
         // f_rnn: the rows' features by the fuse's last row, normed
-        let (from, n) = if t <= MAXV { (0, t) } else { (t - 1, 1) };
+        let all = t <= MAXV && !last_only;
+        let (from, n) = if all { (0, t) } else { (t - 1, 1) };
         let fv = feats.view(from * FEATS * c * 4, n * FEATS * c * 4)?;
         // SAFETY: the rows' features -> f_rnn [n, c].
         self.op(d, "draft f_rnn", || unsafe {
             (dk.feat_norm)(d.raw(), fv.fp(), FEATS as i64, dsp.alpha[dsp.layers.len()].fp(), dsp.frnn_norm.fp(), dsp.eps, st.frnn.fp(), std::ptr::null_mut(), n as i64, c as i64)
         })?;
-        st.frnn_all = t <= MAXV;
+        st.frnn_all.set(all);
         Ok(())
     }
 
@@ -413,6 +474,8 @@ impl Inkling2<'_> {
     pub(super) fn ds_draft(&self, s: &Session, tail: u32, last: usize, nd: usize) -> Result<Vec<u32>> {
         let d = self.hdev();
         let (Some(dsp), Some(st), Some(sl)) = (&self.ds, s.ds.as_ref(), self.hdev().silo) else { return Ok(Vec::new()) };
+        // the rows waiting fed first (the draft reads their caches and the last one's f_rnn)
+        self.ds_flush(st, s.pos)?;
         let nd = nd.min(dsp.block - 1).min(s.max_ctx.saturating_sub(s.pos + 1));
         if nd == 0 {
             return Ok(Vec::new());
@@ -489,7 +552,7 @@ impl Inkling2<'_> {
         let pmin = draft_pmin();
         let stop = self.ab(d, 4)?;
         stop.fill(0)?;
-        let fr = st.frnn.view(if st.frnn_all { last * c * 4 } else { 0 }, c * 4)?;
+        let fr = st.frnn.view(if st.frnn_all.get() { last * c * 4 } else { 0 }, c * 4)?;
         for j in 0..nd {
             let tj = toks.view(j * 4, 4)?;
             let hj = hid.view(j * c * 4, c * 4)?;

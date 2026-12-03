@@ -26,6 +26,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "draft", env: "NS_INK2_DRAFT", value: "FILE", help: "the DSpark drafter's GGUF (default: the smallest dspark-*.gguf beside the model)", at: At::Load },
     EngineOption { name: "drafts", env: "NS_INK2_DRAFTS", value: "N", help: "tokens drafted a step (default 5; at most 7; 0: none)", at: At::Load },
     EngineOption { name: "draft-pmin", env: "NS_INK2_DRAFT_PMIN", value: "P", help: "drop a draft (and those after it) the drafter gives less than this probability (default 0.8)", at: At::Load },
+    EngineOption { name: "draft-lazy", env: "NS_INK2_DRAFT_LAZY", value: "0|1", help: "feed the drafter's caches a batch of one-row passes before its next draft instead of after every pass (default on)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {

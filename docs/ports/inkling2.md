@@ -140,6 +140,23 @@ the drafter after one whose drafts bought nothing, then 2, 4 .. 8 while that goe
 one is accepted - keeps code's gain and most of prose's speed. A sweep of `drafts` / `p_min` (2..7, 0.8 / 0.9) moved
 code by a few percent and never made prose pay.
 
+**What the drafter costs when it does not draft** (2026-12-03, nextsycl docs/drafters.md's rule; greedy 256 tokens at
+32K, the drafter loaded with `NS_INK2_DRAFT_PMIN=2 NS_INK2_DRAFT_REST=100000` so it never drafts, against
+`NS_INK2_DRAFTS=0`): 80.1 against 77.5 tok/s on prose, ~0.42 ms a token. Two parts:
+
+- **Placement**: the drafter's 470 MB on the 3060 moves one target layer off the 5070 (38 of the 48 applications there
+  instead of 39). At the same split (`NS_INK2_SPLIT=6,19`) the gap is 79.0 against 76.9: 0.34 ms.
+- **Feeding its caches after every pass**: each pass's features into its three layers' k / v - one-row products. With
+  `NS_INK2_DRAFT_LAZY` (on by default) a one-row pass's features wait, and are fed in one batch before the next draft
+  (or once 64 wait, or before a checkpoint or a copy; a rewound position feeds those below it and drops the rest):
+  76.9 -> 77.4 at the same split, 77.6 -> 78.3 on the card's own, and drafted prose 82.2 -> 82.7, code 87.4 -> 87.7 -
+  the same drafts accepted and the same text, also through the server (a checkpoint saved and restored, a follow-up on
+  the live session: byte for byte with the feed on and off).
+
+What is left (~0.25 ms) is the features themselves: four copies a pass, and their crossing between the cards in each
+hop, a copy of its own through the staging buffer. The drafter no longer costs prose anything overall: drafted prose
+82.7 against 80.1 plain.
+
 ## Memory and context
 
 A token of context takes 32 KiB of attention cache in half (8 full-attention slots: the loop's 6 on the 5070, layers
