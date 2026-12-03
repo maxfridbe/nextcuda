@@ -153,6 +153,14 @@ code by a few percent and never made prose pay.
   the same drafts accepted and the same text, also through the server (a checkpoint saved and restored, a follow-up on
   the live session: byte for byte with the feed on and off).
 
+**Long context with the drafter** (2026-12-03): the drafter's middle layer attends to everything, its cache ~4 KiB a
+token in half, so with its weights it takes ~83K tokens of the target's room (the q8 cards hold 296,960 tokens without
+it, 214,016 with it). A window on that layer - its cache a ring, nextsycl's cut - would free most of it, but this drafter
+copies from far back: a 28K-token document summarized (greedy 256) at 63.0 tok/s plain, 70.1 with the drafter attending
+to all of it (158 of 170 drafts accepted), 58.1 at an 8K window (102 of 134) and 57.7 at 4K - slower than no drafter, the
+text the same throughout. So it keeps all of it, and the drafter's long setup is a card of its own beside the 256K one:
+`inkling-2-mini-q4kxl-long-draft` (214K, through the server 69.0 tok/s on that document against 57.9; 258 of 274 accepted).
+
 What is left (~0.25 ms) is the features themselves: four copies a pass, and their crossing between the cards in each
 hop, a copy of its own through the staging buffer. The drafter no longer costs prose anything overall: drafted prose
 82.7 against 80.1 plain.
@@ -172,6 +180,7 @@ have free after the weights and serves one session of the most a session's own c
 | (`--ctx max`) | two cards, drafter | half | 125K (128,000) | 11,559 / 11,465 MiB | - |
 | (`--ctx max`, q8) | two cards, drafter | q8 | 210K (215,040) | 11,123 / 11,665 MiB | - |
 | inkling-2-mini-q4kxl-long | two cards, no drafter | q8 | 256K (`max:262144`; they hold 296,960) | ~11,300 / ~11,300 MiB | 566 / 21.6 (a 250K prompt) |
+| inkling-2-mini-q4kxl-long-draft | two cards, drafter | q8 | 214K (`max:262144`; they hold 214,016) | 11,135 / 11,667 MiB | 1,230 / 69.0 (a 28K document; the -long card 57.9) |
 | inkling-2-mini-q4kxl-5070 | the 5070, experts streamed | half | 32K (the card) | 11,115 MiB | 1,112 / 36.9 (32K) |
 | (`--ctx max`) | the 5070 | half | 55K (56,320) | 11,593 MiB | - |
 | inkling-2-mini-q4kxl-5070-long | the 5070 | q8 | 110K (112,640) | 11,561 MiB | 660 / 30.7 (a 90K prompt) |
