@@ -46,6 +46,8 @@ struct State {
     /// the chat model, if loaded: (id, mb, gpu)
     chat: Option<(String, u64, usize)>,
     chat_idle: bool,
+    /// a GPU run holding the lock until a time on the clock: the cards it named (None: every card)
+    gpu_run: Option<(Option<Vec<usize>>, f64)>,
     locked: BTreeSet<String>,
     load_s: f64,
     /// servers started from now on do not show on their card (see FakeServer::unseen)
@@ -73,7 +75,7 @@ impl FakeHost {
         }
         FakeHost { st: Mutex::new(State {
             now: 1000.0, cards: cards_mb.to_vec(), servers: v, models: BTreeMap::new(), vram_mb: BTreeMap::new(), rest_mb: BTreeMap::new(), hidden: Vec::new(), pinned: BTreeSet::new(), holds: BTreeMap::new(),
-            cancelled: BTreeSet::new(), video_idle: true, chat: None, chat_idle: true, locked: BTreeSet::new(), load_s: 10.0, unseen: false, log: Vec::new(), notes: Vec::new(),
+            cancelled: BTreeSet::new(), video_idle: true, chat: None, chat_idle: true, gpu_run: None, locked: BTreeSet::new(), load_s: 10.0, unseen: false, log: Vec::new(), notes: Vec::new(),
         }) }
     }
 
@@ -161,6 +163,13 @@ impl FakeHost {
         let mut st = self.st.lock().unwrap();
         st.chat = Some((id.into(), mb, gpu));
         st.chat_idle = idle;
+    }
+
+    /// A GPU run (NS_GPU_LOCK) holding `gpus` (None: every card) for `secs` on the clock
+    pub fn gpu_run(&self, gpus: Option<&[usize]>, secs: f64) {
+        let mut st = self.st.lock().unwrap();
+        let until = st.now + secs;
+        st.gpu_run = Some((gpus.map(|g| g.to_vec()), until));
     }
 
     pub fn advance(&self, secs: f64) {
@@ -336,6 +345,17 @@ impl Host for FakeHost {
 
     fn cancelled(&self, job: &str) -> bool {
         self.st.lock().unwrap().cancelled.contains(job)
+    }
+
+    fn barred(&self) -> Option<String> {
+        let st = self.st.lock().unwrap();
+        st.gpu_run.as_ref().filter(|(g, until)| g.is_none() && st.now < *until).map(|_| "cards taken: a GPU run holds every card".to_string())
+    }
+
+    fn barred_on(&self, g: usize) -> Option<String> {
+        let st = self.st.lock().unwrap();
+        st.gpu_run.as_ref().filter(|(cards, until)| st.now < *until && cards.as_ref().is_none_or(|c| c.contains(&g)))
+            .map(|_| format!("cards taken: a GPU run holds GPU {g}"))
     }
 
     fn learn_ask(&self, id: &str, _err: &str, gpu: usize, _want: u64, rest: bool) -> bool {

@@ -48,4 +48,14 @@ pub trait Host: Idleness {
     /// A server refused to load for want of memory on `gpu` (the card its refusal names), planned for `want` MiB there:
     /// remembered - `rest`: for a split model's other cards, not the one it was started on; whether it is more than planned
     fn learn_ask(&self, id: &str, err: &str, gpu: usize, want: u64, rest: bool) -> bool;
+    /// Why nothing may load at all now (a GPU run holding every card, NS_GPU_LOCK): what is loaded still answers, a
+    /// request is refused with this, a job waits and its room wait starts over when it ends (nextsycl's hook)
+    fn barred(&self) -> Option<String> {
+        None
+    }
+    /// Why nothing may load on card `g` now (a GPU run that named its cards holds it): a model goes on another card of
+    /// its; one whose start on a card takes `g` too (a split model) does not go there
+    fn barred_on(&self, _g: usize) -> Option<String> {
+        None
+    }
 }

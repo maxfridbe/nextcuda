@@ -29,6 +29,9 @@ pub enum Outcome {
     Placed { slot: usize, port: u16 },
     /// not yet: why (no card of its has the room, even with the idle models there stopped; a server stopped for it ...)
     NotYet(String),
+    /// a GPU run holds the cards it needs (Host::barred, barred_on): a request is refused with this (503 cards_taken),
+    /// a job waits for the run to end
+    Barred(String),
 }
 
 /// Wait (30 s at most) until card `g` has `want` MiB free: a stopped process lets go of its memory in a moment. Whether
@@ -151,7 +154,11 @@ pub fn place(host: &dyn Host, req: &PlaceReq) -> Result<Outcome, Fail> {
         // copies per card: extra ones up to the profile's recommended count (the default 1: one a card), never past its max
         let per_card = m.profile.concurrency.recommended_copies.min(m.profile.concurrency.max_copies_per_card) as usize;
         let x = sv.iter().find(|x| x.model.is_none()).or_else(|| sv.iter().find(idle_other))?;
-        let (gpu, plan) = pick_card(gpus.iter().copied().filter(|g| allowed(*g) && extra_copy_allowed(&on, *g, per_card))
+        if host.barred().is_some() {
+            return None;
+        }
+        let free = |g: usize| m.cards_taken(g).into_iter().all(|c| host.barred_on(c).is_none());
+        let (gpu, plan) = pick_card(gpus.iter().copied().filter(|g| allowed(*g) && free(*g) && extra_copy_allowed(&on, *g, per_card))
             .map(|g| (g, card_free(cards, g), plan_on(g, true, &nothing))))?;
         // (a plan another request's lock stands in the way of: no copy now, the requests share the first)
         let started = free_plan(host, &plan, kind, id).and_then(|_| {
@@ -211,7 +218,18 @@ pub fn place(host: &dyn Host, req: &PlaceReq) -> Result<Outcome, Fail> {
     // models there go (picture and sound servers, an idle video worker, a chat model not kept); a slot no server holds,
     // else one an idle model holds, else one a busy model of the kind holds, after its requests. A split model's other
     // cards must have their room too, or the card is no choice.
-    let plan = pick_card(gpus.iter().map(|&g| (g, card_free(cards, g), plan_on(g, false, &nothing))));
+    // a GPU run holding every card: nothing loads; holding some: a card whose start takes one of them is no choice
+    if let Some(why) = host.barred() {
+        return Ok(Outcome::Barred(why));
+    }
+    let barred: Vec<(usize, String)> = gpus.iter().filter_map(|&g| m.cards_taken(g).into_iter().find_map(|c| host.barred_on(c)).map(|w| (g, w))).collect();
+    if barred.len() == gpus.len() {
+        if let Some((_, why)) = barred.first() {
+            return Ok(Outcome::Barred(why.clone()));
+        }
+    }
+    let open = |g: usize| !barred.iter().any(|(b, _)| *b == g);
+    let plan = pick_card(gpus.iter().copied().filter(|g| open(*g)).map(|g| (g, card_free(cards, g), plan_on(g, false, &nothing))));
     let empty = sv.iter().find(|x| x.model.is_none());
     let idle = sv.iter().filter(idle_other).min_by_key(|x| card_of(cards, x).is_none_or(|g| Some(g) != plan.as_ref().map(|p| p.0)));
     let on_mine = |x: &&Server| x.model.is_some() && !kept(x) && card_of(cards, x).is_some_and(|g| gpus.contains(&g));
@@ -324,7 +342,7 @@ pub fn short_of_room(host: &dyn Host, cards: &[Card], m: &ModelInfo, gpu: usize,
 /// a failure. Returns the (slot, port) to send the request to.
 pub fn ensure(host: &dyn Host, req: &PlaceReq, default_wait: std::time::Duration, max_wait: Option<f64>, eta: &serde_json::Value) -> Result<(usize, u16), Fail> {
     let limit = crate::rsvp::wait_limit(default_wait, max_wait);
-    let t0 = host.now();
+    let mut t0 = host.now();
     loop {
         if req.job.is_some_and(|j| host.cancelled(j)) {
             return Err((499, format!("cancelled while it waited for {}", req.model.id)));
@@ -332,6 +350,17 @@ pub fn ensure(host: &dyn Host, req: &PlaceReq, default_wait: std::time::Duration
         let why = match place(host, req)? {
             Outcome::Placed { slot, port } => return Ok((slot, port)),
             Outcome::NotYet(why) => why,
+            // a GPU run holds the cards: a request is refused now (retryable), a job waits for the run, its room wait
+            // starting over when the run ends
+            Outcome::Barred(why) => {
+                if req.job.is_none() {
+                    return Err((503, why));
+                }
+                host.note(req.job, "cards_taken", &why);
+                host.sleep(3.0);
+                t0 = host.now();
+                continue;
+            }
         };
         host.note(req.job, "waiting", &why);
         let waited = host.now() - t0;

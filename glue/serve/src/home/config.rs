@@ -75,6 +75,7 @@ pub const SETTINGS: &[Setting] = &[
     st("NS_VIDEO_GPUS", "video", "", "the video daemon's GPUs (serve: the enabled video models' GPUs)", &["video"]),
     st("NS_VIDEO_SHARED_GPUS", "video", "", "GPUs shared with the chat model: a clip there stops chat first", &["video"]),
     st("NS_VIDEO_IDLE", "video", "600", "seconds before an idle video worker lets its card go", &["video"]),
+    st("NS_GPU_LOCK", "front door", "/tmp/ds2run.lock", "the lock file GPU runs it does not manage hold (flock: tests, benchmarks, builds - tooling/gpu-run.sh): while held no model loads (cards_taken), on the cards a run names in <lock>.cards, else every card; what is loaded still answers, the video queue pauses. off: none", &["home", "switch"]),
     st("NS_VIDEO_GPU_LOCK", "video", "", "a lock file shared with the card's other users", &["video"]),
     st("NS_VIDEO_LLM_SWITCHER", "video", "", "the chat switch the daemon asks before taking a shared card", &["video"]),
     st("NS_VIDEO_OUT", "video", "", "clips", &["studio", "video"]),

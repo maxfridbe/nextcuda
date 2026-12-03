@@ -335,7 +335,8 @@ fn a_pinned_model_is_not_evicted_and_the_no_room_answer_names_the_pin() {
     let b = w.entry("b");
     let why = match w.home.place(&b, "b", "audio", None).unwrap() {
         Ok(_) => panic!("b took the pinned model's room"),
-        Err(why) => why,
+        Err(super::life::Wait::Room(why)) => why,
+        Err(super::life::Wait::Taken(why)) => panic!("no GPU run here: {why}"),
     };
     assert!(why.contains("pinned: a"), "{why}");
     assert!(why.contains("needs ~"), "{why}");
@@ -414,7 +415,7 @@ fn refused(w: &World, id: &str) -> Result<String, ()> {
     let m = w.entry(id);
     match w.home.place(&m, id, "audio", None).unwrap() {
         Ok(_) => Err(()),
-        Err(why) => Ok(why),
+        Err(super::life::Wait::Room(why) | super::life::Wait::Taken(why)) => Ok(why),
     }
 }
 

@@ -259,6 +259,8 @@ pub struct Home {
     /// lets a request through it (kept in the state file; empty: none)
     maint_file: PathBuf,
     maint_bypass: Mutex<String>,
+    /// the video queue as it was before a GPU run paused it (crate::gpulock): put back when the run ends
+    lock_paused: Mutex<Option<Value>>,
     /// the drives: their measured speeds (kept in the state file), a measurement and a move under way (disks.rs)
     disks: disks::Disks,
     /// models being downloaded, and the last ones (pulls.rs)
@@ -381,7 +383,7 @@ impl Home {
             cards: Mutex::new(json!([])), runs: Mutex::new(Vec::new()), next: Mutex::new(1), loading: Mutex::new(BTreeMap::new()),
             kind_lock: ["llm", "image", "audio", "model3d", "video"].into_iter().map(|k| (k, Mutex::new(()))).collect(),
             seen: Mutex::new(seen), asked: Mutex::new(BTreeMap::new()), inflight: Mutex::new(BTreeMap::new()), answers: Mutex::new(BTreeMap::new()), started_on: Mutex::new(BTreeMap::new()), describe_first: Mutex::new(BTreeMap::new()), stages: Mutex::new(BTreeMap::new()), chat_keep: Mutex::new(BTreeMap::new()),
-            maint_file, maint_bypass, disks: disks::Disks::new(&st), pulls: pulls::Pulls::default(),
+            maint_file, maint_bypass, lock_paused: Mutex::new(None), disks: disks::Disks::new(&st), pulls: pulls::Pulls::default(),
             holds: Mutex::new(BTreeMap::new()),
             history: backplane_scheduler::history::History::open(Box::new(backplane_scheduler::history::FileStorage::new(o_dir.with_file_name("history")))),
             me: std::sync::OnceLock::new(),
@@ -390,6 +392,25 @@ impl Home {
         });
         let _ = h.me.set(Arc::downgrade(&h));
         Ok(h)
+    }
+
+    /// The video queue while a GPU run holds a card: paused when the run starts, put back as it was when it ends - unless
+    /// maintenance is on by then (its own pause stays: the studio's pause does not say who asked for it)
+    fn video_hold(&self, taken: bool) {
+        let mut paused = self.lock_paused.lock().unwrap();
+        if taken && paused.is_none() {
+            eprintln!("{}: the video queue paused", self.cards_taken().unwrap_or_default());
+            *paused = Some(self.video_pause());
+        } else if !taken {
+            if let Some(r) = paused.take() {
+                if self.maintenance().is_some() {
+                    eprintln!("the GPU run ended: the video queue stays paused (maintenance)");
+                } else {
+                    eprintln!("the GPU run ended: the video queue as it was");
+                    self.video_restore(&r);
+                }
+            }
+        }
     }
 
     /// Every card every 2 s (busy % and power are deltas); what each model was seen to take, kept
@@ -409,6 +430,8 @@ impl Home {
                 r
             }).collect();
             *self.cards.lock().unwrap() = Value::from(v);
+            // a GPU run holding a card pauses the video queue until it ends (crate::gpulock)
+            self.video_hold(self.cards_taken().is_some());
             // the most each model took on each card, kept for the vouching estimates
             let named = self.named_cards(&self.models());
             let mut changed = false;

@@ -443,6 +443,33 @@ pub(crate) fn clean_title(m: &Value) -> Value {
 }
 
 impl Home {
+    /// A GPU run holding the lock (crate::gpulock, NS_GPU_LOCK): its sentence and the cards it takes
+    fn gpu_run(&self) -> Option<(String, crate::gpulock::Taken)> {
+        let f = crate::gpulock::path(self.o.cfg.get("NS_GPU_LOCK"))?;
+        crate::gpulock::taken(&f).map(|t| (crate::gpulock::message(&f, &t), t))
+    }
+
+    /// A GPU run holding any card (crate::gpulock): the sentence (the video queue pauses for it)
+    pub(crate) fn cards_taken(&self) -> Option<String> {
+        self.gpu_run().map(|(m, _)| m)
+    }
+
+    /// A GPU run holding every card: the sentence - nothing loads on this box (system.busy's `cards_taken`)
+    pub(crate) fn box_taken(&self) -> Option<String> {
+        let all: Vec<usize> = (0..self.ncards().max(1)).collect();
+        self.gpu_run().filter(|(_, t)| t.among(&all).len() == all.len()).map(|(m, _)| m)
+    }
+
+    /// The cards a GPU run holds (system.busy's `cards_taken_gpus`; every card when it named none)
+    pub(crate) fn taken_gpus(&self) -> Vec<usize> {
+        self.gpu_run().map(|(_, t)| t.among(&(0..self.ncards().max(1)).collect::<Vec<_>>())).unwrap_or_default()
+    }
+
+    /// A GPU run holding card `g`: the sentence
+    pub(crate) fn card_taken(&self, g: usize) -> Option<String> {
+        self.gpu_run().filter(|(_, t)| t.takes(g)).map(|(m, _)| m)
+    }
+
     pub(crate) fn ncards(&self) -> usize {
         self.cards.lock().unwrap().as_array().map_or(0, Vec::len).max(1)
     }
@@ -1141,7 +1168,7 @@ impl Home {
         // the caller's max_willing_to_wait_s bounds the wait for the request to start (and never lengthens the default)
         let max_wait = super::rsvp::max_wait();
         let limit = sr::wait_limit(default, max_wait);
-        let t0 = Instant::now();
+        let mut t0 = Instant::now();
         loop {
             if job.is_some_and(|j| self.job_cancelled(j)) {
                 return Err((499, format!("cancelled while it waited for {id}")));
@@ -1160,7 +1187,14 @@ impl Home {
                     super::rsvp::note_start(id, t0.elapsed().as_secs_f64());
                     return Ok(lease);
                 }
-                Err(why) => why,
+                Err(Wait::Room(why)) => why,
+                // a GPU run holds the cards: the job waits for it, its room wait starting over when it ends
+                Err(Wait::Taken(why)) => {
+                    self.note(job, "cards_taken", &why);
+                    std::thread::sleep(Duration::from_secs(3));
+                    t0 = Instant::now();
+                    continue;
+                }
             };
             self.note(job, "waiting", &why);
             if max_wait.is_some_and(|mw| t0.elapsed().as_secs_f64() > mw) {
@@ -1176,7 +1210,7 @@ impl Home {
 
     /// One try at a server for `id` (the kind's lock held while it lasts): a lease, or why there is none yet (no card
     /// of its has the room, even with the idle models there stopped). The decision is the scheduler crate's.
-    pub(crate) fn place(&self, m: &Value, id: &str, kind: &str, job: Option<&str>) -> Result<Result<Lease<'_>, String>, (u16, String)> {
+    pub(crate) fn place(&self, m: &Value, id: &str, kind: &str, job: Option<&str>) -> Result<Result<Lease<'_>, Wait>, (u16, String)> {
         let info = self.model_info(m);
         let _g = self.kind_lock[kind].lock().unwrap();
         let totals = totals_of(&self.cards.lock().unwrap());
@@ -1189,7 +1223,10 @@ impl Home {
         let req = PlaceReq { model: &info, job, need_mb: &need, rest_mb: &rest, asked_mb: asked, asked_rest_mb: asked_rest };
         Ok(match splace::place(&Sched(self), &req)? {
             Outcome::Placed { port, .. } => Ok(self.lease(port)),
-            Outcome::NotYet(why) => Err(why),
+            Outcome::NotYet(why) => Err(Wait::Room(why)),
+            // a GPU run holds its cards: a request is refused now (503 cards_taken, retryable), a job waits for the run
+            Outcome::Barred(why) if job.is_none() => return Err((503, why)),
+            Outcome::Barred(why) => Err(Wait::Taken(why)),
         })
     }
 
@@ -1924,6 +1961,12 @@ impl Host for Sched<'_> {
     fn learn_ask(&self, id: &str, err: &str, gpu: usize, want: u64, rest: bool) -> bool {
         self.0.learn_ask(id, err, gpu, want, rest)
     }
+    fn barred(&self) -> Option<String> {
+        self.0.box_taken()
+    }
+    fn barred_on(&self, g: usize) -> Option<String> {
+        self.0.card_taken(g)
+    }
 }
 
 
@@ -2206,4 +2249,11 @@ mod tests {
         assert_eq!(video_engines(&[]), (String::new(), vec![]));
     }
 
+}
+
+/// Why a model is not placed yet: no room (waited for up to the room wait), or a GPU run holding its cards (a job
+/// waits for it as long as it lasts)
+pub(crate) enum Wait {
+    Room(String),
+    Taken(String),
 }

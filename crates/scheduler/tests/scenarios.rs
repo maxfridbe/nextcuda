@@ -589,3 +589,43 @@ fn s34_a_saturated_card_still_serves_when_the_quiet_card_has_no_room_for_a_copy(
     ask(&h, &y, 4000, 90).unwrap();
     assert_eq!((h.count("start audio"), h.count("stop")), (1, 0), "{:?}", h.log());
 }
+
+#[test]
+fn s90_a_gpu_run_on_every_card_refuses_a_cold_request_and_spares_a_loaded_one() {
+    let h = FakeHost::new(&[CARD, CARD], &[("audio", 2)]);
+    let a = h.add("a", "audio", 7000, &[0, 1], plain());
+    let b = h.add("b", "audio", 3000, &[0, 1], plain());
+    ask(&h, &a, 7000, 90).unwrap();
+    h.gpu_run(None, 600.0);
+    // what is loaded still answers
+    ask(&h, &a, 7000, 90).unwrap();
+    // a request for a model not loaded is refused at once, retryable (503), naming the run
+    let e = ask(&h, &b, 3000, 90).unwrap_err();
+    assert_eq!(e.0, 503);
+    assert!(e.1.starts_with("cards taken"), "{}", e.1);
+    assert_eq!(h.count("start audio b"), 0);
+}
+
+#[test]
+fn s91_a_gpu_run_on_one_card_sends_the_load_to_the_other() {
+    let h = FakeHost::new(&[CARD, CARD], &[("audio", 2)]);
+    let a = h.add("a", "audio", 7000, &[0, 1], plain());
+    h.gpu_run(Some(&[0]), 600.0);
+    ask(&h, &a, 7000, 90).unwrap();
+    assert_eq!(h.log(), vec!["start audio a slot 0 gpu 1"]);
+    // a model only allowed on the taken card is refused
+    let c = h.add("c", "audio", 2000, &[0], plain());
+    assert!(ask(&h, &c, 2000, 90).unwrap_err().1.starts_with("cards taken"));
+}
+
+#[test]
+fn s92_a_job_waits_for_the_gpu_run_then_loads() {
+    let h = box1(1);
+    let a = h.add("a", "audio", 7000, &[0], plain());
+    h.gpu_run(None, 30.0);
+    let n = needs(&a, 7000);
+    let r = PlaceReq { model: &a, job: Some("j1"), need_mb: &n, rest_mb: &NONE, asked_mb: 0, asked_rest_mb: 0 };
+    ensure(&h, &r, Duration::from_secs(90), None, &json!({})).unwrap();
+    assert!(h.notes().iter().any(|(st, _)| st == "j1:cards_taken"), "{:?}", h.notes());
+    assert_eq!(h.log(), vec!["start audio a slot 0 gpu 0"]);
+}

@@ -376,6 +376,7 @@ image engine shares).
 | `NS_VIDEO_ENGINES` | none | the video daemon's other models, space-separated registry ids (serve: the enabled video models decide) | cli (video start), serve |
 | `NS_VIDEO_GPUS` | all | the video daemon's GPUs, e.g. "0 1" (serve: the enabled video models' GPUs) | cli (video start) |
 | `NS_VIDEO_GPUSTAT` | /run/gpustat.json | the GPU telemetry file the studio reads | cli (video serve), studio |
+| `NS_GPU_LOCK` | /tmp/ds2run.lock | the lock file (flock) GPU work the front door does not manage holds while it runs - tests, benchmarks, builds (tooling/gpu-run.sh): while it is held no model loads (requests get the retryable 503 cards_taken, jobs wait, the video queue pauses; what is loaded still answers) - on the cards a run names in `<lock>.cards` or holds their own `<stem>.gpuN.lock`, else every card. off: none | serve, switch |
 | `NS_VIDEO_GPU_LOCK` | none | a lock file shared with the card's other users (mounted, passed as --gpu-lock) | cli (video start) |
 | `NS_VIDEO_IDLE` | 600 | seconds without a job before a video worker unloads and lets its card go (0: never) | cli (video start) |
 | `NS_VIDEO_LISTEN` | 127.0.0.1 | the studio's address | cli (video serve) |

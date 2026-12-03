@@ -97,7 +97,7 @@ pub(crate) fn code_of(status: u16) -> &'static str {
 /// Whether the same call may succeed later unchanged: the box was busy or a server did not answer (not a bad value,
 /// a missing or disabled model, a cancel)
 pub(crate) fn retryable(status: u16, code: &str) -> bool {
-    matches!(status, 502..=504) || code == "busy" || code == "maintenance"
+    matches!(status, 502..=504) || code == "busy" || code == "maintenance" || code == "cards_taken"
 }
 
 /// An error's body: code, message, whether to retry, and the status as a number (the same as the HTTP one, so a
@@ -135,10 +135,15 @@ pub(crate) fn rpc_error(method: &str, status: u16, code: Option<&str>, m: &str) 
     }
     let mut e = error_of(status, m);
     // a job refused with queue: false says "busy: ..." (as video's busy)
-    let code = code.or_else(|| (status == 409 && m.starts_with("busy:")).then_some("busy"));
+    let code = code.or_else(|| (status == 409 && m.starts_with("busy:")).then_some("busy"))
+        .or_else(|| m.starts_with("cards taken:").then_some("cards_taken"));
     if let Some(c) = code {
         e["code"] = json!(c);
         e["retryable"] = json!(retryable(status, c));
+    }
+    // a GPU run holds the cards (crate::gpulock): when to try again
+    if e["code"] == "cards_taken" {
+        e["retry_after_s"] = json!(crate::gpulock::RETRY_AFTER_S);
     }
     e["method"] = if method.is_empty() { Value::Null } else { json!(method) };
     e["field"] = field_of(method, m).map_or(Value::Null, |f| json!(f));
@@ -532,6 +537,9 @@ impl Home {
         let loading: Vec<Value> = with("loading").iter().map(|m| m["id"].clone()).collect();
         let working: Vec<Value> = with("busy").iter().map(|m| json!({"id": m["id"], "kind": m["kind"]})).collect();
         let mut reasons: Vec<String> = loading.iter().map(|m| format!("{} loading", m.as_str().unwrap_or(""))).collect();
+        if let Some(run) = self.cards_taken() {
+            reasons.push(run);
+        }
         reasons.extend(working.iter().map(|m| format!("{} answering", m["id"].as_str().unwrap_or(""))));
         let active = if self.kinds_on(all).contains(&"llm") {
             let dir = self.o.cfg.get("NS_SOCKET_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| {
@@ -598,6 +606,7 @@ impl Home {
             let here: Vec<&Value> = slots.iter().filter(|x| x["gpu"] == g || x["gpus"].as_array().is_some_and(|a| a.contains(&g))).collect();
             let models: Vec<Value> = c["procs"].as_array().into_iter().flatten().filter_map(|p| p["model_id"].as_str().map(|m| json!(m))).collect();
             json!({"gpu": g, "name": c["name"], "vram_total_mb": c["vram_total_mb"], "vram_used_mb": c["vram_used_mb"], "busy_pct": c["busy_pct"],
+                   "taken": g.as_u64().and_then(|g| self.card_taken(g as usize)),
                    "power_w": c["power_w"], "models": models, "busy": here.iter().any(|x| x["busy"] == true),
                    "work": here.iter().filter(|x| x["busy"] == true).map(|x| {
                        let mut w = json!({"kind": x["kind"], "model": x["model"]});
@@ -609,7 +618,7 @@ impl Home {
         }).collect();
         let maintenance = self.maintenance().map(|n| super::maint::public(&n));
         json!({"busy": !reasons.is_empty(), "reasons": reasons, "loading": loading, "working": working, "llm": {"active": active},
-               "maintenance": maintenance,
+               "maintenance": maintenance, "cards_taken": self.box_taken(), "cards_taken_gpus": self.taken_gpus(),
                "jobs": jobs, "video": video, "cards": per_card, "slots": slots, "parallel": self.parallel(all), "engines": engines})
     }
 
