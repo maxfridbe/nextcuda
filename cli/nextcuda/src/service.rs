@@ -83,6 +83,9 @@ fn run(cfg: &Config, raw: &[String], foreground: bool) -> Result<(), String> {
     if crate::native::native(cfg) {
         return run_native(cfg, raw, &entry_env, foreground);
     }
+    if raw.iter().any(|a| a == "--instance") {
+        return Err("--instance (a second chat server beside the first) runs natively only (NS_CONTAINER_ENGINE unset)".into());
+    }
     let ce = Ce::new(cfg)?;
     if ce.running(SERVER) {
         println!("the server is already running");
@@ -218,9 +221,14 @@ fn run(cfg: &Config, raw: &[String], foreground: bool) -> Result<(), String> {
 /// serve FILE ...` detached, its log in the socket directory, ready when its control socket answers. The entry's own
 /// settings are this process's environment, which the server inherits (and the flags below read).
 fn run_native(cfg: &Config, raw: &[String], entry_env: &[(String, String)], foreground: bool) -> Result<(), String> {
-    if crate::native::running(cfg, SERVER) {
-        println!("the server is already running");
-        return client::status(&["--no-stream".into()]);
+    // `--instance NAME`: a second chat server beside the first (a resident small model: its own process name, control
+    // socket and port; no prompt cache on disk - it starts in a second)
+    let inst = instance_of(raw)?;
+    let name = server_name(inst.as_deref());
+    let socket = socket_of(cfg, inst.as_deref());
+    if crate::native::running(cfg, &name) {
+        println!("{name} is already running");
+        return if inst.is_some() { Ok(()) } else { client::status(&["--no-stream".into()]) };
     }
     for (k, v) in entry_env {
         std::env::set_var(k, v);
@@ -242,7 +250,7 @@ fn run_native(cfg: &Config, raw: &[String], entry_env: &[(String, String)], fore
     }
     let sock_dir = cfg.socket_dir();
     std::fs::create_dir_all(&sock_dir).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(cfg.socket());
+    let _ = std::fs::remove_file(&socket);
     let mut args: Vec<String> = vec!["llm".into(), "serve".into(), model, "--gpu".into(), if gpus.is_empty() { "0".into() } else { gpus.join(",") }];
     for (flag, setting, default) in [("--host", "NS_HOST", "127.0.0.1"), ("--port", "NS_PORT", "8085"), ("--ctx", "NS_CTX", "8192"),
                                      ("--name", "NS_NAME", "model"), ("--effort", "NS_EFFORT", "low"),
@@ -257,30 +265,74 @@ fn run_native(cfg: &Config, raw: &[String], entry_env: &[(String, String)], fore
         args.extend(["--cors".into(), c]);
     }
     // the prompt cache's disk tier, as in the container
-    let disk_gib = cfg.or("NS_CACHE_DISK_GIB", "32");
+    let disk_gib = if inst.is_some() { "0".to_string() } else { cfg.or("NS_CACHE_DISK_GIB", "32") };
     if disk_gib.trim() != "0" {
         let d = PathBuf::from(cfg.get("NS_CACHE_DIR").unwrap_or_else(|| format!("{}/.cache/nextcuda/prompts", std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))));
         std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
         args.extend(["--cache-dir".into(), d.to_string_lossy().into_owned(), "--cache-disk-gib".into(), disk_gib, "--cache-ttl-hours".into(), cfg.or("NS_CACHE_TTL_HOURS", "24")]);
     }
-    args.extend(["--socket".into(), cfg.socket().to_string_lossy().into_owned()]);
+    args.extend(["--socket".into(), socket.to_string_lossy().into_owned()]);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let port = arg(raw, "--port", cfg, "NS_PORT", "8085");
-    crate::native::launch(cfg, SERVER, &port, &exe, &args, foreground)?;
+    crate::native::launch(cfg, &name, &port, &exe, &args, foreground)?;
     if foreground {
         return Ok(());
     }
     let t0 = Instant::now();
-    while !socket_ready(cfg) {
-        if !crate::native::running(cfg, SERVER) {
-            return Err(format!("the server ended while loading ({})", crate::native::log_path(cfg, SERVER).display()));
+    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        if !crate::native::running(cfg, &name) {
+            return Err(format!("the server ended while loading ({})", crate::native::log_path(cfg, &name).display()));
         }
         if t0.elapsed() > Duration::from_secs(900) {
             return Err("the server did not come up in 900 s".into());
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+    if inst.is_some() {
+        println!("{name}: up on port {port}");
+        return Ok(());
+    }
     client::status(&["--no-stream".into()])
+}
+
+/// `--instance NAME` (letters, digits, dashes)
+fn instance_of(raw: &[String]) -> Result<Option<String>, String> {
+    let Some(i) = raw.iter().position(|a| a == "--instance") else { return Ok(None) };
+    let v = raw.get(i + 1).ok_or("--instance NAME")?;
+    if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(format!("--instance {v:?}: letters, digits and dashes"));
+    }
+    Ok(Some(v.clone()))
+}
+
+/// The chat server's process name: the first's, or a second one's (`--instance`)
+pub(crate) fn server_name(inst: Option<&str>) -> String {
+    match inst {
+        Some(i) => format!("{SERVER}-{i}"),
+        None => SERVER.to_string(),
+    }
+}
+
+/// Its control socket: the first's, or `<instance>.sock` beside it
+fn socket_of(cfg: &Config, inst: Option<&str>) -> PathBuf {
+    match inst {
+        Some(i) => cfg.socket_dir().join(format!("{i}.sock")),
+        None => cfg.socket(),
+    }
+}
+
+/// `nextcuda llm stop --instance NAME`: a second chat server stopped (it is asked to end once idle, then signalled)
+pub fn stop_args(cfg: &Config, raw: &[String]) -> Result<(), String> {
+    let Some(inst) = instance_of(raw)? else { return stop(cfg) };
+    let name = server_name(Some(&inst));
+    if !crate::native::running(cfg, &name) {
+        println!("{name}: not running");
+        return Ok(());
+    }
+    crate::native::stop(cfg, &name, 30);
+    let _ = std::fs::remove_file(socket_of(cfg, Some(&inst)));
+    println!("{name}: stopped");
+    Ok(())
 }
 
 /// `nextcuda stop`: the server ends once no request runs (never inside a GPU kernel); SIGTERM after 300 s means the

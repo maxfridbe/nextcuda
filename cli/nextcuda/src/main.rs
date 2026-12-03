@@ -971,7 +971,7 @@ fn llm(cfg: &nextcuda_models::Config, args: &[String]) -> Result<(), String> {
     let rest = args.get(1..).unwrap_or(&[]);
     match args.first().map(String::as_str) {
         Some("start") => service::start(cfg, rest),
-        Some("stop") => service::stop(cfg),
+        Some("stop") => service::stop_args(cfg, rest),
         Some("logs") => service::logs(cfg, rest),
         Some("status") => client::status(rest),
         Some("ps") => client::ps(rest),

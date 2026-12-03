@@ -1,0 +1,29 @@
+# Hugging Face's SmolLM2-135M-Instruct (bartowski's Q8_0 GGUF): a tiny chat model kept resident beside the chat model
+# model card (model-cards/README.md): `resident: true` - the front door runs it in a server of its own (llm start
+# --instance, the chat port + 10) the first time it is asked for, and keeps it: never swapped for the chat model,
+# never unloaded for idleness. For short, constrained text as you type (the platform's song titles, QC 15).
+id: smollm2-135m
+kind: llm
+arch: llama
+license: apache-2.0
+commercial: true
+license_note: 'Hugging Face SmolLM2 (Apache-2.0); bartowski''s GGUF under the same terms.'
+title: SmolLM2-135M-Instruct Q8_0 (a tiny resident model beside the chat model)
+about: 'Hugging Face''s SmolLM2-135M-Instruct (30 layers of 576, 9 heads over 3 key-value heads, 49,152 tokens, ChatML) as bartowski''s Q8_0 GGUF (145 MB) on the llama engine. Resident: its own small server beside the chat model, started on first use and kept, so a short answer (a title, a tag) comes back in well under a second without touching the chat model.'
+summary: 'A tiny 135M-parameter chat model that stays loaded beside the main chat model, for short text in a fraction of a second. Good at constrained answers like a song title; not for real writing.'
+gpus: '1'
+vram_gib: 0.6                    # 145 MB of weights, a 4K session's cache (23 KiB a token), the arena
+ctx: '4096'
+tools: false
+tasks: false
+resident: true
+env:
+  NS_PARALLEL: '2'
+files:
+  model:
+    key: smollm2-135m-instruct-q8
+    url: https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q8_0.gguf
+    size: 144811360
+    sha256: 5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83
+    path: smollm2-135m/SmolLM2-135M-Instruct-Q8_0.gguf
+guide: guides/chat.md

@@ -235,6 +235,8 @@ pub struct Home {
     loading: Mutex<BTreeMap<String, f64>>,
     /// one load or swap at a time per kind
     kind_lock: BTreeMap<&'static str, Mutex<()>>,
+    /// held while a resident chat model's server is started (life.rs resident_target)
+    resident_lock: Mutex<()>,
     /// model id -> card -> MiB, the most seen while it ran
     seen: Mutex<BTreeMap<String, BTreeMap<usize, u64>>>,
     /// model id -> MiB a card must have free (as the front door counts it) for its server to start: learned when the
@@ -382,6 +384,7 @@ impl Home {
             o, token, state_file, jobs,
             cards: Mutex::new(json!([])), runs: Mutex::new(Vec::new()), next: Mutex::new(1), loading: Mutex::new(BTreeMap::new()),
             kind_lock: ["llm", "image", "audio", "model3d", "video"].into_iter().map(|k| (k, Mutex::new(()))).collect(),
+            resident_lock: Mutex::new(()),
             seen: Mutex::new(seen), asked: Mutex::new(BTreeMap::new()), inflight: Mutex::new(BTreeMap::new()), answers: Mutex::new(BTreeMap::new()), started_on: Mutex::new(BTreeMap::new()), describe_first: Mutex::new(BTreeMap::new()), stages: Mutex::new(BTreeMap::new()), chat_keep: Mutex::new(BTreeMap::new()),
             maint_file, maint_bypass, lock_paused: Mutex::new(None), disks: disks::Disks::new(&st), pulls: pulls::Pulls::default(),
             holds: Mutex::new(BTreeMap::new()),

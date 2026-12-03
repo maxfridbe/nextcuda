@@ -505,26 +505,64 @@ impl Home {
         // a card's chat model not downloaded: refused (409 model_not_downloaded), or with NS_AUTO_PULL fetched first
         if let Some(id) = model {
             self.need_downloaded(id, None, true)?;
+            // a resident chat model (small and quick: SmolLM2 for a song's title as you type) has its own server
+            // beside the chat model, never swapped for it
+            if let Some(i) = self.resident_index(id) {
+                return self.resident_target(id, i);
+            }
         }
         if listening(self.o.ports.switch) {
             // the switcher loads the model named: the room for it first, as any load
             // (no model named: the one the switcher would load - the one loaded, else the first enabled)
             let all = self.models();
             let id = model.map(str::to_string).or_else(|| self.chat_loaded(&all))
-                .or_else(|| all.iter().find(|m| registry::kind_of(m) == "llm" && m["enabled"] != false).map(|m| s(m, "id")));
+                .or_else(|| all.iter().find(|m| registry::kind_of(m) == "llm" && m["enabled"] != false && m["resident"] != true).map(|m| s(m, "id")));
             if let Some(id) = id {
                 self.chat_room(&id)?;
             }
             return Ok(self.target("llm"));
         }
         let all = self.models();
-        let chat = |m: &&Value| registry::kind_of(m) == "llm" && m["enabled"] != false;
+        let chat = |m: &&Value| registry::kind_of(m) == "llm" && m["enabled"] != false && m["resident"] != true;
         let id = model.filter(|id| all.iter().filter(chat).any(|m| m["id"] == *id)).map(str::to_string)
             .or_else(|| self.chat_loaded(&all))
             .or_else(|| all.iter().find(chat).map(|m| s(m, "id")))
             .ok_or((409, "no chat model is enabled (system.enable)".to_string()))?;
         self.load(&id)?;
         Ok(Target::Tcp(format!("127.0.0.1:{}", self.o.ports.llm)))
+    }
+
+    /// Which resident chat model `id` is (its place among the enabled ones: its server's port and name); None when it
+    /// is not one
+    fn resident_index(&self, id: &str) -> Option<usize> {
+        self.models().iter().filter(|m| registry::kind_of(m) == "llm" && m["resident"] == true && m["enabled"] != false)
+            .position(|m| m["id"] == id)
+    }
+
+    /// A resident chat model's server (`llm start ID --instance rN` on the chat port + 10 + N): up already and serving
+    /// it, else started now (a second or two for a small model) and kept - never unloaded for idleness, never the
+    /// switch's
+    fn resident_target(&self, id: &str, i: usize) -> Result<Target, (u16, String)> {
+        let port = self.o.ports.llm + 10 + i as u16;
+        let t = Target::Tcp(format!("127.0.0.1:{port}"));
+        let serving = |t: &Target| call_for(t, "GET", "/v1/models", None, 5).ok()
+            .is_some_and(|v| v["data"].as_array().is_some_and(|a| a.iter().any(|m| m["id"] == id)));
+        if serving(&t) {
+            return Ok(t);
+        }
+        let _g = self.resident_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if serving(&t) {
+            return Ok(t);
+        }
+        let inst = format!("r{i}");
+        if listening(port) {
+            // another model's (the list of resident models changed): stopped first
+            let _ = self.exec(format!("llm stop --instance {inst}"), &["llm".into(), "stop".into(), "--instance".into(), inst.clone()]);
+        }
+        self.exec(format!("llm start {id} (resident)"),
+                  &["llm".into(), "start".into(), id.into(), "--port".into(), port.to_string(), "--instance".into(), inst, "--prompt-cache-mib".into(), "64".into()])
+            .map_err(|e| (503, format!("{id}: its server did not start: {e}")))?;
+        if serving(&t) { Ok(t) } else { Err((503, format!("{id}: its server started but does not answer on port {port}"))) }
     }
 
     /// The chat server for `id` started by this page (no studio to ask): the one running stopped first

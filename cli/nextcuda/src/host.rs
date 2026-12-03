@@ -29,7 +29,8 @@ pub fn switch(args: &[String]) -> Result<(), String> {
             Vec::new()
         });
         // the chat models (entries of other kinds - image, video, audio, lora - are not chat models)
-        all.iter().filter(|m| m["enabled"] != false && models::kind_of(m) == "llm").filter_map(|m| {
+        // (a resident chat model - a card's `resident: true`, a small one - has its own server beside, never the switch's)
+        all.iter().filter(|m| m["enabled"] != false && models::kind_of(m) == "llm" && m["resident"] != true).filter_map(|m| {
             let id = m["id"].as_str()?.to_string();
             Some(Model { title: m["title"].as_str().unwrap_or(&id).to_string(), tools: m["tools"] != false, tasks: m["tasks"] != false, pinned: m["pinned"] == true || m["hold_until"].as_f64().is_some_and(|u| u > std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())), id })
         }).collect()
