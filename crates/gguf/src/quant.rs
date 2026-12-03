@@ -1,7 +1,7 @@
-//! The text side's weights made small once, on the host: Gemma-4's and the connectors' bfloat16 matrices into GGUF
-//! blocks the shared kernels multiply in place (`nsd_linear_q`) - Q4_K (llama.cpp's `quantize_row_q4_K_ref`, its
-//! weighted min / scale search, without an importance matrix) and Q8_0 (a scale a block of 32). The DiT's GGUF comes
-//! quantized; these are what the text stage needs to sit beside it on two 12 GB cards (see `cache`).
+//! bfloat16 / float32 matrices made small on the host, into GGUF blocks the kernels multiply in place - Q4_K
+//! (llama.cpp's `quantize_row_q4_K_ref`, its weighted min / scale search, without an importance matrix) and Q8_0 (a
+//! scale a block of 32). Deterministic: the same bytes on every machine. Used by LTX-2's text side (Gemma-4 and the
+//! connectors) and the qwen35 engine's DSpine drafter (its decode-only layers as Q4_K, `NS_Q35_DSPINE_Q4K`).
 
 /// float32 -> IEEE half bits, rounded to nearest even
 pub fn f16_bits(f: f32) -> u16 {
@@ -39,7 +39,7 @@ pub fn f16_bits(f: f32) -> u16 {
 }
 
 pub fn f16_val(h: u16) -> f32 {
-    nextcuda_gguf::safetensors::f16_to_f32(h)
+    crate::safetensors::f16_to_f32(h)
 }
 
 pub fn bf16_val(b: u16) -> f32 {
@@ -220,8 +220,8 @@ pub fn q8_0(x: &[f32], out: &mut Vec<u8>) {
 
 /// `rows` rows of `k` values (bfloat16 bytes, row-major) quantized row by row on `threads` threads, `f` applied to
 /// each row's values first (a scale folded in, a permutation)
-pub fn quantize_rows(src: &[u8], rows: usize, k: usize, ty: nextcuda_gguf::GType, threads: usize, f: &(dyn Fn(usize, &mut Vec<f32>) + Sync)) -> Vec<u8> {
-    use nextcuda_gguf::GType;
+pub fn quantize_rows(src: &[u8], rows: usize, k: usize, ty: crate::GType, threads: usize, f: &(dyn Fn(usize, &mut Vec<f32>) + Sync)) -> Vec<u8> {
+    use crate::GType;
     let per = ty.bytes(k as u64).expect("whole blocks") as usize;
     let mut out = vec![0u8; per * rows];
     let chunk = rows.div_ceil(threads.max(1));
@@ -335,7 +335,7 @@ mod tests {
         let src: Vec<u8> = (0..64).flat_map(|i| bf(if i < 32 { 1.0 } else { 0.5 })).collect();
         let f = |r: usize, row: &mut Vec<f32>| row.iter_mut().for_each(|v| *v *= if r == 0 { -1.0 } else { 2.0 });
         for threads in [1, 2, 5] {
-            let q = quantize_rows(&src, 2, 32, nextcuda_gguf::GType::Q8_0, threads, &f);
+            let q = quantize_rows(&src, 2, 32, crate::GType::Q8_0, threads, &f);
             assert_eq!(q.len(), 68);
             assert_eq!(q[2] as i8, -127, "row 0 negated, {threads} threads");
             assert_eq!(q[36] as i8, 127, "row 1 doubled to 1.0, {threads} threads");

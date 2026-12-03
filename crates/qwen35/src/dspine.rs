@@ -306,18 +306,37 @@ fn quant_q8_0(x: &[f32], out: &mut [u8]) {
     }
 }
 
+/// NS_Q35_DSPINE_Q4K: the draft's decode-only matrices (q, o, gate, up, down) made Q4_K at load instead of Q8_0 -
+/// nextsycl's docs/drafters.md "requantize the drafter smaller": they are read only by the draft's own passes, while fc,
+/// k and v (written for every committed position, the ring's) stay Q8_0. 1.87 -> ~1.0 GiB on the head's card, room
+/// the plan gives back to the target's layers.
+pub fn q4k_on() -> bool {
+    std::env::var("NS_Q35_DSPINE_Q4K").is_ok_and(|v| v == "1")
+}
+
+/// The matrices made Q4_K under NS_Q35_DSPINE_Q4K (by their names in the checkpoint)
+fn decode_only(name: &str) -> bool {
+    ["self_attn.q_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"].iter().any(|m| name.ends_with(&format!("{m}.weight")))
+}
+
 /// Columns [c0, c0 + n) of a bfloat16 matrix [rows, cols] as a Q8_0 Mat [rows, n] on `gpu`
 fn q8_columns(st: &SafeTensors, name: &str, c0: usize, n: usize, gpu: &Arc<Gpu>) -> Result<Mat> {
+    quant_columns(st, name, c0, n, gpu, GType::Q8_0)
+}
+
+/// Columns [c0, c0 + n) of a bfloat16 matrix [rows, cols] as a Mat [rows, n] in `ty`'s blocks (Q8_0 or Q4_K) on `gpu`
+fn quant_columns(st: &SafeTensors, name: &str, c0: usize, n: usize, gpu: &Arc<Gpu>, ty: GType) -> Result<Mat> {
     let t = st.need(name).map_err(st_err)?;
     if t.dtype != "BF16" || t.shape.len() != 2 {
         return Err(e(format!("{name}: {} {:?}, not a bfloat16 matrix", t.dtype, t.shape)));
     }
     let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
-    if !n.is_multiple_of(32) || c0 + n > cols {
-        return Err(e(format!("{name}: columns {c0}..{} of a matrix of {cols}", c0 + n)));
+    let block = if ty == GType::Q4K { 256 } else { 32 };
+    if !n.is_multiple_of(block) || c0 + n > cols {
+        return Err(e(format!("{name}: columns {c0}..{} of a matrix of {cols} ({ty:?} takes blocks of {block})", c0 + n)));
     }
     let raw = st.read(t).map_err(st_err)?;
-    let rb = n / 32 * 34;
+    let rb = if ty == GType::Q4K { n / 256 * 144 } else { n / 32 * 34 };
     let mut out = vec![0u8; rows * rb];
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
     let per = rows.div_ceil(threads);
@@ -325,19 +344,26 @@ fn q8_columns(st: &SafeTensors, name: &str, c0: usize, n: usize, gpu: &Arc<Gpu>)
         for (oc, ic) in out.chunks_mut(per * rb).zip(raw.chunks(per * cols * 2)) {
             s.spawn(move || {
                 let mut row = vec![0f32; n];
+                let mut q = Vec::with_capacity(rb);
                 for (o, i) in oc.chunks_exact_mut(rb).zip(ic.chunks_exact(cols * 2)) {
                     for (j, v) in row.iter_mut().enumerate() {
                         let c = c0 + j;
                         *v = f32::from_bits((u16::from_le_bytes([i[2 * c], i[2 * c + 1]]) as u32) << 16);
                     }
-                    quant_q8_0(&row, o);
+                    if ty == GType::Q4K {
+                        q.clear();
+                        nextcuda_gguf::quant::q4_k(&row, &mut q);
+                        o.copy_from_slice(&q);
+                    } else {
+                        quant_q8_0(&row, o);
+                    }
                 }
             });
         }
     });
     let buf = DevBuf::new(gpu, out.len())?;
     buf.write(0, &out)?;
-    Ok(Mat { buf, ty: GType::Q8_0, rows, cols: n })
+    Ok(Mat { buf, ty, rows, cols: n })
 }
 
 /// One decoder layer's weights
@@ -381,7 +407,9 @@ pub struct Dspine {
 pub fn weight_bytes(dir: &Path) -> Result<(u64, u64)> {
     let cfg = Cfg::parse(&std::fs::read(dir.join("config.json")).map_err(|x| e(format!("{}: {x}", dir.display())))?)?;
     let st = SafeTensors::open(&dir.join("model.safetensors")).map_err(st_err)?;
-    let q8: u64 = st.tensors.iter().filter(|t| !t.name.starts_with("selected_prefix_bridge") && t.shape.len() == 2).map(|t| t.elements() / 32 * 34).sum();
+    let q4k = q4k_on();
+    let q8: u64 = st.tensors.iter().filter(|t| !t.name.starts_with("selected_prefix_bridge") && t.shape.len() == 2)
+        .map(|t| if q4k && decode_only(&t.name) { t.elements() / 256 * 144 } else { t.elements() / 32 * 34 }).sum();
     let vecs: u64 = st.tensors.iter().filter(|t| !t.name.starts_with("selected_prefix_bridge") && t.shape.len() == 1).map(|t| t.elements() * 4).sum();
     let (h, c, r, l) = (cfg.hidden as u64, cfg.code as u64, cfg.rank as u64, cfg.layers as u64);
     let bridge = 4 * (l * c * h + 3 * r * c + r + l * h * r);
@@ -408,8 +436,9 @@ impl Dspine {
             *bytes += b.len as u64;
             Ok(b)
         };
+        let q4k = q4k_on();
         let q8 = |name: &str, n: usize, on: &Arc<Gpu>, c0: usize, bytes: &mut u64| -> Result<Mat> {
-            let m = q8_columns(&st, name, c0, n, on)?;
+            let m = if q4k && decode_only(name) { quant_columns(&st, name, c0, n, on, GType::Q4K)? } else { q8_columns(&st, name, c0, n, on)? };
             *bytes += m.buf.len as u64;
             Ok(m)
         };
@@ -437,7 +466,7 @@ impl Dspine {
                 up: q8(&w("mlp.up_proj"), h, gpu, 0, &mut bytes)?,
                 down: q8(&w("mlp.down_proj"), cfg.n_ff, gpu, 0, &mut bytes)?,
             });
-            log(format!("dspine: layer {} of {} ({:.2} GiB)", l + 1, cfg.layers, bytes as f64 / (1u64 << 30) as f64));
+            log(format!("dspine: layer {} of {} ({:.2} GiB{})", l + 1, cfg.layers, bytes as f64 / (1u64 << 30) as f64, if q4k { ", q / o / gate / up / down Q4_K" } else { "" }));
         }
         // the bridge, float32
         let f32mat = |v: &[f32], rows: usize, cols: usize, bytes: &mut u64| -> Result<Mat> {
@@ -680,6 +709,16 @@ mod tests {
     fn block_is_the_anchor_then_masks() {
         assert_eq!(block_tokens(7, 3, 99), vec![7, 99, 99, 99]);
         assert_eq!(block_tokens(7, 0, 99), vec![7]);
+    }
+
+    #[test]
+    fn only_the_decode_matrices_go_q4k() {
+        for n in ["layers.0.self_attn.q_proj.weight", "layers.4.self_attn.o_proj.weight", "layers.1.mlp.gate_proj.weight", "layers.2.mlp.up_proj.weight", "layers.3.mlp.down_proj.weight"] {
+            assert!(decode_only(n), "{n}");
+        }
+        for n in ["fc.weight", "layers.0.self_attn.k_proj.weight", "layers.0.self_attn.v_proj.weight", "layers.0.input_layernorm.weight", "selected_prefix_bridge.read.0.weight"] {
+            assert!(!decode_only(n), "{n}");
+        }
     }
 
     #[test]

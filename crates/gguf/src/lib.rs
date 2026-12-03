@@ -7,6 +7,7 @@
 
 pub mod pth;
 pub mod pthst;
+pub mod quant;
 pub mod safetensors;
 pub mod writer;
 

@@ -17,7 +17,8 @@ pub mod dit;
 pub mod ffi;
 pub mod gen;
 pub mod media;
-pub mod quant;
+// the quantizers moved to the gguf crate (DSpine's Q4_K layers use them too)
+pub use nextcuda_gguf::quant;
 pub mod rules;
 pub mod sample;
 pub mod te;

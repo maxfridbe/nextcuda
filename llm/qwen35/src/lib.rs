@@ -24,6 +24,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "mtp", env: "NS_Q35_MTP", value: "FILE", help: "the MTP draft block's GGUF (default: the one in an MTP/ folder beside the model)", at: At::Load },
     EngineOption { name: "drafts", env: "NS_Q35_DRAFTS", value: "N", help: "tokens drafted a step with MTP or DSpine (default 2, at most 7; 0: none)", at: At::Load },
     EngineOption { name: "dspine", env: "NS_Q35_DSPINE", value: "DIR", help: "Tencent's DSpine draft (config.json, model.safetensors) in MTP's place; auto: a dspine/ folder beside the model", at: At::Load },
+    EngineOption { name: "dspine-q4k", env: "NS_Q35_DSPINE_Q4K", value: "1", help: "the DSpine draft's q / o / gate / up / down made Q4_K at load (fc, k, v stay Q8_0): ~0.9 GiB less on the head's card", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
