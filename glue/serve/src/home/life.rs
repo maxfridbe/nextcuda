@@ -288,6 +288,8 @@ pub(crate) fn capabilities(m: &Value) -> (Vec<&'static str>, Vec<&'static str>) 
         "image" if arch == "realesrgan" || arch == "waifu2x" => (vec!["upscale", "upscale_video", "tiles"], vec!["image.upscale", "video.upscale"]),
         // video super-resolution: the clip as a whole (temporal), pictures as still clips
         "image" if arch == "flashvsr" || arch == "seedvr2" => (vec!["upscale", "upscale_video", "video_sr", "temporal"], vec!["image.upscale", "video.upscale"]),
+        // video inpainting: a clip and its masks, what they cover filled from the rest of the clip
+        "image" if arch == "propainter" => (vec!["inpaint_video", "temporal"], vec!["video.inpaint"]),
         "image" if arch == "unlimited-svg" => (vec!["vectorize", "svg"], vec!["image.vectorize", "image.svg"]),
         "image" if arch == "starvector" => (vec!["vectorize", "svg"], vec!["image.vectorize"]),
         "image" if arch == "svgrender" => (vec!["svg_fit", "svg", "svg_generate"], vec!["image.svg_fit", "image.svg_generate"]),

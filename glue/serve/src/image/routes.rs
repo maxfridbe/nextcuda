@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{edit_body, err, init_picture, ImageServer};
-use crate::home::methods::{ImageEditBody, ImageGenerateBody, ImageOcrReq, ImageRemoveBackgroundBody, ImageSvgFitBody, ImageUpscaleBody, ImageVectorizeBody, VideoUpscaleBody};
+use crate::home::methods::{ImageEditBody, ImageGenerateBody, ImageOcrReq, ImageRemoveBackgroundBody, ImageSvgFitBody, ImageUpscaleBody, ImageVectorizeBody, VideoInpaintBody, VideoUpscaleBody};
 use crate::page::{CancelReq, Cancelled, Cx, Fail, FileName, Gpu, Health, ModelList};
 
 /// The engine's own defaults (a request's absent fields)
@@ -241,6 +241,8 @@ pub enum HistoryKind {
     Upscale,
     #[serde(rename = "upscale-video")]
     UpscaleVideo,
+    #[serde(rename = "inpaint-video")]
+    InpaintVideo,
     #[serde(rename = "cutout")]
     Cutout,
 }
@@ -519,6 +521,43 @@ pub struct Upscaled {
     pub nextsycl: UpscaleRun,
 }
 
+/// An inpainted clip: the MP4 (a link or bytes), its size, frames, rate and the region that went through the model
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct InpaintedItem {
+    pub width: i64,
+    pub height: i64,
+    pub frames: i64,
+    /// as ffprobe gives it (24000/1001)
+    pub fps: String,
+    /// the region through the model, "X,Y,W,H"
+    pub crop: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b64_json: Option<String>,
+}
+
+/// How an inpainting went
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct InpaintRun {
+    pub seconds: f64,
+    pub frames: i64,
+    /// the frames the model made (as many as went in)
+    pub engine_frames: i64,
+    pub fps_done: f64,
+    /// the card's energy over the run, when the card reports it
+    pub wh: Option<f64>,
+}
+
+/// video.inpaint's answer
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct Inpainted {
+    pub created: i64,
+    pub data: Vec<InpaintedItem>,
+    pub nextsycl: InpaintRun,
+}
+
 /// A reading (OCR): the text and how it went
 #[derive(Serialize, Deserialize, Rpc)]
 pub struct Reading {
@@ -653,6 +692,13 @@ fn upscale_video(s: &ImageServer, cx: &mut Cx, req: VideoUpscaleBody) -> Result<
     s.upscale_video(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?, &cx.base()).map(Checked::new)
 }
 
+/// Internal (OpenAI has no inpaint route): a clip with what a mask covers removed (a video inpainting model), the MP4
+/// linked or as base64; the public call is video.inpaint on the front door, the page's is this
+#[route(post = "/internal_api/videos/inpaint", tags = "internal")]
+fn inpaint_video(s: &ImageServer, cx: &mut Cx, req: VideoInpaintBody) -> Result<Checked<Inpainted>, Fail> {
+    s.inpaint_video(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?, &cx.base()).map(Checked::new)
+}
+
 /// What /v1/videos/depth takes: a clip on this machine and the depth control video to make of it beside it (the front
 /// door's video.control with control depth sends it)
 #[derive(Serialize, Deserialize, Rpc)]
@@ -784,7 +830,7 @@ fn ocr(s: &ImageServer, _cx: &mut Cx, req: ImageOcrReq) -> Result<Checked<Readin
     s.ocr(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?).map(Checked::new)
 }
 
-routes![sync ImageServer, Cx, Fail; gpu, health, models, info, progress, history, cancel, file, generations, edits, vectorize, svg_fit, upscale, remove_background, upscale_video, depth_video, ocr, describe];
+routes![sync ImageServer, Cx, Fail; gpu, health, models, info, progress, history, cancel, file, generations, edits, vectorize, svg_fit, upscale, remove_background, upscale_video, inpaint_video, depth_video, ocr, describe];
 
 /// The table, made once
 pub fn table() -> &'static [rpcgen::SyncRoute<ImageServer, Cx, Fail>] {

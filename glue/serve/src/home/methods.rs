@@ -1157,6 +1157,72 @@ pub struct ImageSvgGenerateBody {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What video.inpaint takes.
+#[derive(Deserialize, Serialize, Rpc)]
+pub struct VideoInpaintReq {
+    #[serde(flatten)]
+    pub job: JobOpts,
+    #[serde(flatten)]
+    pub body: VideoInpaintBody,
+}
+
+/// What video.inpaint makes from: the body its kind's server takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct VideoInpaintBody {
+    /// the clip: MP4 / WebM / MOV ... as base64 or a data: URL
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<String>,
+    /// or a clip made here (a video.generate clip's name, h3_..., with or without .mp4)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// what to remove on every frame: a picture (PNG / JPEG / WebP, base64 or a data: URL; white = remove), scaled to
+    /// the clip's size
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<String>,
+    /// or a mask clip, frame for frame with the clip (grey: non-zero = remove), base64 or a data: URL
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_video: Option<String>,
+    /// the region put through the model, "X,Y,W,H" in the clip's pixels (sides rounded down to multiples of 8); default:
+    /// the mask picture's bounds with 64 pixels round them, or the whole frame for a mask clip. The rest of each frame is
+    /// the source's
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<String>,
+    /// the model's id; none: the loaded one, else the first enabled model that inpaints clips
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// ProPainter's --subvideo_length (default 80): the flow completion's sub-videos and how far references reach
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 2, max = 400)]
+    pub subvideo_length: Option<i64>,
+    /// ProPainter's --neighbor_length (default 10): a window's local frames
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 2, max = 40)]
+    pub neighbor_length: Option<i64>,
+    /// ProPainter's --ref_stride (default 10)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 1, max = 100)]
+    pub ref_stride: Option<i64>,
+    /// RAFT's iterations (default 20)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 1, max = 40)]
+    pub raft_iter: Option<i64>,
+    /// the mask grown by this many pixels first (default 4)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 0, max = 64)]
+    pub mask_dilation: Option<i64>,
+    /// the H.264 encode's quality (lower: better, bigger)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 0, max = 40, default = 16)]
+    pub crf: Option<i64>,
+    /// url (default): the server keeps the MP4 and links it
+    #[serde(rename = "response_format", default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
 /// What video.upscale takes.
 #[derive(Deserialize, Serialize, Rpc)]
 pub struct VideoUpscaleReq {
@@ -3050,6 +3116,12 @@ fn image_describe(h: &Arc<Home>, req: ImageDescribeReq) -> Answer {
     h.legacy("image.describe", req)
 }
 
+/// A clip with what a mask covers removed and filled from the rest of the clip (a video inpainting model: ProPainter) - a job of the image queue: the mask a picture for every frame or a mask clip, only the region round it through the model, the MP4 linked (the audio copied)
+#[rpc(name = "video.inpaint", tags = "video", example = r#"{"file": "h3_20261019_121939", "mask": "data:image/png;base64,iVBORw0...", "model": "propainter"}"#)]
+fn video_inpaint(h: &Arc<Home>, req: VideoInpaintReq) -> Answer {
+    h.legacy("video.inpaint", req)
+}
+
 /// A clip made bigger frame by frame by an upscaler (as image.upscale: the variant, scale, noise, tile), its sound copied as it was; an MP4 back. A job in the image queue (image.status, image.cancel)
 #[rpc(name = "video.upscale", tags = "video", example = r#"{"file": "h3_20261019_121939", "model": "real-esrgan", "scale": 2, "variant": "realesr-animevideov3"}"#)]
 fn video_upscale(h: &Arc<Home>, req: VideoUpscaleReq) -> Answer {
@@ -3505,7 +3577,7 @@ rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
     system_gpus, system_disable, system_load, system_unload, system_unload_idle, system_pin, system_unpin, system_eta, system_config, system_config_set,
     system_restart, system_maintenance, system_drives, system_drive_measure, system_move, system_move_cancel,
     llm_chat, llm_requests, llm_models, llm_describe_prompt_guide_md, image_generate, image_edit,
-    image_upscale, image_vectorize, image_svg, image_svg_fit, image_svg_generate, image_remove_background, image_describe, image_describers, video_upscale, image_ocr, image_info, image_status,
+    image_upscale, image_vectorize, image_svg, image_svg_fit, image_svg_generate, image_remove_background, image_describe, image_describers, video_upscale, video_inpaint, image_ocr, image_info, image_status,
     image_jobs, image_queue_list, image_queue_move, image_queue_pause, image_queue_resume, image_upload,
     image_cancel, image_canvases_list, image_progress, image_history, image_describe_prompt_guide_md, audio_generate,
     audio_speak, audio_transcribe, audio_edit, audio_isolate, audio_voices_list, audio_voices_add, audio_voices_design, audio_voices_remove,

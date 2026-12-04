@@ -302,6 +302,28 @@ paths:
                 $ref: '#/components/schemas/Upscaled'
         default:
           description: 'an error: the body''s `error` says what'
+  /internal_api/videos/inpaint:
+    post:
+      operationId: inpaintVideo
+      summary: 'Internal (OpenAI has no inpaint route): a clip with what a mask covers removed (a video inpainting model), the MP4'
+      tags:
+      - internal
+      description: 'Internal (OpenAI has no inpaint route): a clip with what a mask covers removed (a video inpainting model), the MP4 linked or as base64; the public call is video.inpaint on the front door, the page''s is this'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VideoInpaintBody'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Inpainted'
+        default:
+          description: 'an error: the body''s `error` says what'
   /v1/videos/depth:
     post:
       operationId: depthVideo
@@ -665,6 +687,7 @@ components:
       - svg-fit
       - upscale
       - upscale-video
+      - inpaint-video
       - cutout
       description: 'What a history entry was: a picture made (none), or another kind of work'
     ImageDescribeNativeBody:
@@ -1409,6 +1432,78 @@ components:
       required:
       - model
       description: The model and what it takes; while it loads, the model and `loading` only
+    InpaintRun:
+      type: object
+      properties:
+        seconds:
+          type: number
+        frames:
+          type: integer
+        engine_frames:
+          type: integer
+          description: the frames the model made (as many as went in)
+        fps_done:
+          type: number
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the card's energy over the run, when the card reports it
+      required:
+      - seconds
+      - frames
+      - engine_frames
+      - fps_done
+      description: How an inpainting went
+    Inpainted:
+      type: object
+      properties:
+        created:
+          type: integer
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/InpaintedItem'
+        nextsycl:
+          $ref: '#/components/schemas/InpaintRun'
+      required:
+      - created
+      - data
+      - nextsycl
+      description: video.inpaint's answer
+    InpaintedItem:
+      type: object
+      properties:
+        width:
+          type: integer
+        height:
+          type: integer
+        frames:
+          type: integer
+        fps:
+          type: string
+          description: as ffprobe gives it (24000/1001)
+        crop:
+          type: string
+          description: the region through the model, "X,Y,W,H"
+        name:
+          type: string
+        url:
+          anyOf:
+          - type: string
+          - type: 'null'
+        b64_json:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - width
+      - height
+      - frames
+      - fps
+      - crop
+      - name
+      description: 'An inpainted clip: the MP4 (a link or bytes), its size, frames, rate and the region that went through the model'
     LoraInfo:
       type: object
       properties:
@@ -2126,6 +2221,89 @@ components:
       - height
       - frames
       description: 'What /v1/videos/depth takes: a clip on this machine and the depth control video to make of it beside it (the front door''s video.control with control depth sends it)'
+    VideoInpaintBody:
+      type: object
+      properties:
+        video:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the clip: MP4 / WebM / MOV ... as base64 or a data: URL'
+        file:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: or a clip made here (a video.generate clip's name, h3_..., with or without .mp4)
+        mask:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'what to remove on every frame: a picture (PNG / JPEG / WebP, base64 or a data: URL; white = remove), scaled to the clip''s size'
+        mask_video:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'or a mask clip, frame for frame with the clip (grey: non-zero = remove), base64 or a data: URL'
+        crop:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the region put through the model, "X,Y,W,H" in the clip''s pixels (sides rounded down to multiples of 8); default: the mask picture''s bounds with 64 pixels round them, or the whole frame for a mask clip. The rest of each frame is the source''s'
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id; none: the loaded one, else the first enabled model that inpaints clips'
+        subvideo_length:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          minimum: 2
+          maximum: 400
+          description: 'ProPainter''s --subvideo_length (default 80): the flow completion''s sub-videos and how far references reach'
+        neighbor_length:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          minimum: 2
+          maximum: 40
+          description: 'ProPainter''s --neighbor_length (default 10): a window''s local frames'
+        ref_stride:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          minimum: 1
+          maximum: 100
+          description: ProPainter's --ref_stride (default 10)
+        raft_iter:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          minimum: 1
+          maximum: 40
+          description: RAFT's iterations (default 20)
+        mask_dilation:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          minimum: 0
+          maximum: 64
+          description: the mask grown by this many pixels first (default 4)
+        crf:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          minimum: 0
+          maximum: 40
+          default: 16
+          description: 'the H.264 encode''s quality (lower: better, bigger)'
+        response_format:
+          anyOf:
+          - $ref: '#/components/schemas/ResponseFormat'
+          - type: 'null'
+          description: 'url (default): the server keeps the MP4 and links it'
+      additionalProperties: true
+      description: 'What video.inpaint makes from: the body its kind''s server takes.'
     VideoUpscaleBody:
       type: object
       properties:

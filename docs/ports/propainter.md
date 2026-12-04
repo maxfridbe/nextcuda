@@ -73,6 +73,20 @@ sub-video's first layers are 2.4 GB each in float32).
 What is left: RAFT's 20 iterations are 0.15 s a flow (68 GFLOP an iteration, far below the tensor cores' rate: the
 unfolded columns and ~40 launches an iteration), and a window's soft split, feed-forward and decoder at full size.
 
+## Serving it
+
+- **The page:** a server running propainter serves `wfe/inpaint` (the box's home page: the model's "open", `/open/propainter`).
+  Drop a clip, paint over what to remove on its first frame (or give a mask picture, or a mask clip frame for frame),
+  "Remove it": the frames done as it goes, then the source and the result side by side and a download.
+- **The API:** `video.inpaint` on the front door - a job of the image queue (`image.status`, `image.cancel`), the clip
+  as base64 or `file` (a clip made here), `mask` (a picture for every frame) or `mask_video`, `crop`, the engine's
+  options; the image server's `/internal_api/videos/inpaint` does the work. Only the region round the mask (the mask
+  picture's bounds plus 64 pixels, or `crop`) goes through the model; the rest of each frame is the source's, the audio
+  copied. `nextcuda rpc video.inpaint @body.json` calls it from the box.
+- **Demos** (the official repository's inputs): `running_car.mp4` with `mask_square.png` (video completion: 292 frames
+  at 972 x 540, a 760 x 504 region, 125 s on the 5070; a painted stroke's 392 x 192 region, 26 s), and `bmx-trees`
+  with its masks as a mask clip (object removal: the rider gone, 80 frames at 432 x 240 in 9.3 s).
+
 ## Quality on footage it does not suit
 
 ProPainter fills a hole from the frames where it is uncovered. A person sitting still for the whole clip leaves a

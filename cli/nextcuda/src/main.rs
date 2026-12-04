@@ -59,6 +59,10 @@ every kind:
   nextcuda models move <id> --to <drive | mount> [--yes]   its files to another drive: copied, read back (SHA-256),
                                 the registry repointed, the old files removed (those another model names stay);
                                 the front door's job when it is up; --cancel stops the move under way
+  nextcuda models unload-idle [--gpu N] [--serve-dir DIR]   the front door's idle models unloaded when the box has no
+                                job open (system.unloadIdle): the cards free for a run on the host
+  nextcuda rpc METHOD [JSON | @FILE] [--serve-dir DIR] [--timeout S]   one method of this host's front door, with its
+                                own token; the result as JSON (video.inpaint, system.load ...)
   nextcuda drives [--json]      the drives the models are on: device, PCIe link, mount, size, free, models, read speed
   nextcuda drives measure <drive>   its read speed: 4 GiB of model files past the page cache (O_DIRECT), kept
   nextcuda gpus                 each GPU in its own context: memory, copy rates, GPU to GPU, host RAM unaffected
@@ -1099,6 +1103,7 @@ fn main() -> ExitCode {
         Some("models") if rest.first().is_some_and(|a| a == "move") => drives::move_cmd(&cfg, rest),
         Some("models") if rest.first().is_some_and(|a| a == "bench") => modelbench::cmd(&cfg, rest),
         Some("models") if rest.first().is_some_and(|a| a == "unload-idle") => image::unload_idle_cmd(&cfg, rest),
+        Some("rpc") => image::rpc_cmd(&cfg, rest),
         Some("drives") => drives::cmd(&cfg, rest),
         Some("models") => models::cmd(&cfg, rest, &|g: &Gguf| {
             let all = engines();

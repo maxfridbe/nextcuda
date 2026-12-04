@@ -2916,6 +2916,120 @@ export interface VideoGenerateReq {
   [key: string]: unknown;
 }
 
+/** What video.inpaint takes. */
+export interface VideoInpaintReq {
+  /**
+   * a group inside the project
+   * @maxLength 60
+   */
+  batch?: string | null;
+  /**
+   * queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
+   * @default false
+   */
+  held?: boolean | null;
+  /**
+   * names the job for <kind>.status and <kind>.cancel (default: its id)
+   * @maxLength 120
+   */
+  label?: string | null;
+  /**
+   * what people call this job: free text, 120 characters, never matched on
+   * @maxLength 120
+   */
+  title?: string | null;
+  /**
+   * a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
+   * @minimum -9
+   * @maximum 9
+   * @default 0
+   */
+  priority?: number | null;
+  /**
+   * a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+   * @maxLength 60
+   */
+  project?: string | null;
+  /**
+   * false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
+   * @default true
+   */
+  queue?: boolean | null;
+  /**
+   * idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)
+   * @maxLength 200
+   */
+  reentrant_id?: string | null;
+  /**
+   * true: answer when it ends (the job goes on if the call drops); false: answer at once with the job
+   * @default true
+   */
+  wait?: boolean | null;
+  /** the clip: MP4 / WebM / MOV ... as base64 or a data: URL */
+  video?: string | null;
+  /** or a clip made here (a video.generate clip's name, h3_..., with or without .mp4) */
+  file?: string | null;
+  /** what to remove on every frame: a picture (PNG / JPEG / WebP, base64 or a data: URL; white = remove), scaled to the clip's size */
+  mask?: string | null;
+  /** or a mask clip, frame for frame with the clip (grey: non-zero = remove), base64 or a data: URL */
+  mask_video?: string | null;
+  /** the region put through the model, "X,Y,W,H" in the clip's pixels (sides rounded down to multiples of 8); default: the mask picture's bounds with 64 pixels round them, or the whole frame for a mask clip. The rest of each frame is the source's */
+  crop?: string | null;
+  /** the model's id; none: the loaded one, else the first enabled model that inpaints clips */
+  model?: string | null;
+  /**
+   * ProPainter's --subvideo_length (default 80): the flow completion's sub-videos and how far references reach
+   * @minimum 2
+   * @maximum 400
+   */
+  subvideo_length?: number | null;
+  /**
+   * ProPainter's --neighbor_length (default 10): a window's local frames
+   * @minimum 2
+   * @maximum 40
+   */
+  neighbor_length?: number | null;
+  /**
+   * ProPainter's --ref_stride (default 10)
+   * @minimum 1
+   * @maximum 100
+   */
+  ref_stride?: number | null;
+  /**
+   * RAFT's iterations (default 20)
+   * @minimum 1
+   * @maximum 40
+   */
+  raft_iter?: number | null;
+  /**
+   * the mask grown by this many pixels first (default 4)
+   * @minimum 0
+   * @maximum 64
+   */
+  mask_dilation?: number | null;
+  /**
+   * the H.264 encode's quality (lower: better, bigger)
+   * @minimum 0
+   * @maximum 40
+   * @default 16
+   */
+  crf?: number | null;
+  /** url (default): the server keeps the MP4 and links it */
+  response_format?: ResponseFormat | null;
+  /**
+   * the longest, in seconds, you will wait for this request to START (queue, making room, loading the model; its run time is not counted). If the ETA's wait_s (system.eta) is known and longer, the answer is at once error.code wait_too_long (eta, max_willing_to_wait_s) and nothing is queued, loaded or evicted - send it to another machine. If the ETA is unknown the request goes on but is withdrawn, with the same code (waited_s), when it has not started in time. Absent: the server's own waits
+   * @minimum 0
+   */
+  max_willing_to_wait_s?: number;
+  /**
+   * keep-alive: how many seconds after this request the model that serves it stays loaded (not unloaded when idle, not stopped for another model's room). Clamped to the server's NS_MAX_RSVP_S (default 24 h) - the answer's rsvp_granted_s says what was granted; a later, shorter value never shortens a hold. 0: release - the model goes as soon as it is idle. Absent: the model's normal idle time
+   * @minimum 0
+   */
+  rsvp_s?: number;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** What video.jobs.get takes. */
 export interface VideoJobsGetReq {
   /** h3_YYYYMMDD_HHMMSS */
@@ -3382,6 +3496,12 @@ export interface Methods {
    * @example {"file":"h3_20261019_121939","model":"real-esrgan","scale":2,"variant":"realesr-animevideov3"}
    */
   "video.upscale": { req: VideoUpscaleReq; resp: any };
+  /**
+   * A clip with what a mask covers removed and filled from the rest of the clip (a video inpainting model: ProPainter) - a job of the image queue: the mask a picture for every frame or a mask clip, only the region round it through the model, the MP4 linked (the audio copied)
+   * @tags video
+   * @example {"file":"h3_20261019_121939","mask":"data:image/png;base64,iVBORw0...","model":"propainter"}
+   */
+  "video.inpaint": { req: VideoInpaintReq; resp: any };
   /**
    * Read pages (an OCR model: Unlimited-OCR): their text as Markdown, tables as HTML, boxes with <|grounding|>
    * @tags image
@@ -4073,6 +4193,12 @@ export function client(post: Post, raw?: PostRaw) {
      * @example {"file":"h3_20261019_121939","model":"real-esrgan","scale":2,"variant":"realesr-animevideov3"}
      */
     "video.upscale": (req: VideoUpscaleReq): Promise<any> => post("video.upscale", req),
+    /**
+     * A clip with what a mask covers removed and filled from the rest of the clip (a video inpainting model: ProPainter) - a job of the image queue: the mask a picture for every frame or a mask clip, only the region round it through the model, the MP4 linked (the audio copied)
+     * @tags video
+     * @example {"file":"h3_20261019_121939","mask":"data:image/png;base64,iVBORw0...","model":"propainter"}
+     */
+    "video.inpaint": (req: VideoInpaintReq): Promise<any> => post("video.inpaint", req),
     /**
      * Read pages (an OCR model: Unlimited-OCR): their text as Markdown, tables as HTML, boxes with <|grounding|>
      * @tags image

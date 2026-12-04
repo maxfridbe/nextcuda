@@ -27,13 +27,14 @@ use super::{now, Home};
 use crate::http::{call_for, Target};
 
 /// The methods that run as jobs
-pub const METHODS: [&str; 16] = ["image.generate", "image.edit", "image.upscale", "image.vectorize", "image.svg_fit", "image.svg_generate", "image.remove_background", "image.describe", "video.upscale", "audio.generate", "audio.speak",
+pub const METHODS: [&str; 17] = ["image.generate", "image.edit", "image.upscale", "image.vectorize", "image.svg_fit", "image.svg_generate", "image.remove_background", "image.describe", "video.upscale", "video.inpaint", "audio.generate", "audio.speak",
     "audio.transcribe", "audio.edit", "audio.isolate", "model3d.generate", "model3d.rig"];
 
-/// The queue a method's jobs wait in: its prefix, but video.upscale runs on the image servers (an upscaler there) and
-/// so waits with the image jobs (image.status / image.cancel read it), as does video.control's depth (a depth model's)
+/// The queue a method's jobs wait in: its prefix, but video.upscale and video.inpaint run on the image servers (an
+/// upscaler, an inpainting model there) and so wait with the image jobs (image.status / image.cancel read them), as does
+/// video.control's depth (a depth model's)
 pub fn kind_of_method(name: &str) -> &str {
-    if name == "video.upscale" || name == "video.control" {
+    if name == "video.upscale" || name == "video.inpaint" || name == "video.control" {
         return "image";
     }
     name.split_once('.').map(|(k, _)| k).unwrap_or(name)

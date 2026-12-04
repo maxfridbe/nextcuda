@@ -575,7 +575,10 @@ impl<'a> Stream<'a> {
             out(f, img)?;
             self.out_next += 1;
         }
-        if !self.keep {
+        // a clip no longer than a sub-video takes every ref_stride-th frame of the whole clip as its references: nothing
+        // is dropped (it is short); before its end is known no window runs (try_window waits for it)
+        let short = self.n <= self.set.subvideo + 1;
+        if !self.keep && !short {
             // the oldest anything still reads: a window's references reach back ref_stride * (ref_num / 2), a
             // propagation block 10 frames, a completion block 5 flows
             let back = self.set.ref_stride * (self.set.subvideo / self.set.ref_stride / 2) + self.set.neighbor;

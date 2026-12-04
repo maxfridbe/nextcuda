@@ -461,8 +461,9 @@ impl Home {
     /// A studio method (video.*, but upload and the guide): the studio's answer as it gave it - its status and error
     /// code (busy, not_running ...) - with the files it names as URLs through here
     fn studio_rpc(&self, name: &str, b: &Value, host: &str) -> Option<(u16, Value)> {
-        // video.upscale is the image servers' (an upscaler's job), not the studio's; so is video.control's depth
-        let method = name.strip_prefix("video.").filter(|m| !matches!(*m, "upload" | "describePromptGuideMD" | "upscale"))?;
+        // video.upscale and video.inpaint are the image servers' (an upscaler's, an inpainting model's job), not the studio's;
+        // so is video.control's depth
+        let method = name.strip_prefix("video.").filter(|m| !matches!(*m, "upload" | "describePromptGuideMD" | "upscale" | "inpaint"))?;
         if super::control::by_model(name, b) {
             return None;
         }
@@ -1038,6 +1039,39 @@ impl Home {
                     let t = self.ensure_for(&id, job)?;
                     self.sent(job);
                     relay(&t, "POST", "/v1/videos/upscale", Some(&body), 86400)
+                })
+            }
+            ("video", "inpaint") => {
+                // the model named (it must inpaint clips), else the loaded or first enabled one that does
+                let inpaints = |m: &Value| s(m, "arch") == "propainter";
+                let id = if b["model"].as_str().is_some_and(|x| !x.is_empty()) {
+                    let id = self.pick("image", b, &all)?;
+                    if all.iter().any(|m| m["id"] == id.as_str() && !inpaints(m)) {
+                        return Err((400, format!("{id} does not inpaint clips (propainter does)")));
+                    }
+                    id
+                } else {
+                    let on: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "image" && m["enabled"] != false && inpaints(m)).collect();
+                    self.loaded_of("image").into_iter().find(|l| on.iter().any(|m| m["id"] == l.as_str())).or_else(|| on.first().map(|m| s(m, "id")))
+                        .ok_or_else(|| (409, "no video inpainting model is enabled (system.models.pull propainter, system.enable propainter)".to_string()))?
+                };
+                let job = b["request_id"].as_str();
+                let mut body = b.clone();
+                body["model"] = json!(id);
+                // a clip made here: its path (the same machine), not its bytes
+                if let Some(f) = b["file"].as_str().filter(|f| !f.is_empty()) {
+                    let plain = crate::files::plain(f.rsplit('/').next().unwrap_or(f)).ok_or_else(|| (400, format!("file {f}: a clip's name")))?;
+                    let name = if plain.ends_with(".mp4") { plain.to_string() } else { format!("{plain}.mp4") };
+                    let path = self.clips_dir().join(&name);
+                    if !path.is_file() {
+                        return Err((404, format!("file {f}: no clip {name} here (video.list)")));
+                    }
+                    body["path"] = json!(path.to_string_lossy());
+                }
+                self.relay_with_room(&id, &|| {
+                    let t = self.ensure_for(&id, job)?;
+                    self.sent(job);
+                    relay(&t, "POST", "/internal_api/videos/inpaint", Some(&body), 86400)
                 })
             }
             ("audio", "transcribe") => {

@@ -134,7 +134,7 @@ export interface HistoryEntry {
 }
 
 /** What a history entry was: a picture made (none), or another kind of work */
-export type HistoryKind = "ocr" | "vectorize" | "svg-fit" | "upscale" | "upscale-video" | "cutout";
+export type HistoryKind = "ocr" | "vectorize" | "svg-fit" | "upscale" | "upscale-video" | "inpaint-video" | "cutout";
 
 /** What /v1/images/describe takes: the picture and the instruction (the front door's image.describe writes it) */
 export interface ImageDescribeNativeBody {
@@ -545,6 +545,38 @@ export interface Info {
   upscale?: UpscaleInfo[] | null;
 }
 
+/** How an inpainting went */
+export interface InpaintRun {
+  seconds: number;
+  frames: number;
+  /** the frames the model made (as many as went in) */
+  engine_frames: number;
+  fps_done: number;
+  /** the card's energy over the run, when the card reports it */
+  wh?: number | null;
+}
+
+/** video.inpaint's answer */
+export interface Inpainted {
+  created: number;
+  data: InpaintedItem[];
+  nextsycl: InpaintRun;
+}
+
+/** An inpainted clip: the MP4 (a link or bytes), its size, frames, rate and the region that went through the model */
+export interface InpaintedItem {
+  width: number;
+  height: number;
+  frames: number;
+  /** as ffprobe gives it (24000/1001) */
+  fps: string;
+  /** the region through the model, "X,Y,W,H" */
+  crop: string;
+  name: string;
+  url?: string | null;
+  b64_json?: string | null;
+}
+
 /** A LoRA registered for the model */
 export interface LoraInfo {
   id: string;
@@ -866,6 +898,63 @@ export interface VideoDepthBody {
   request_id?: string | null;
 }
 
+/** What video.inpaint makes from: the body its kind's server takes. */
+export interface VideoInpaintBody {
+  /** the clip: MP4 / WebM / MOV ... as base64 or a data: URL */
+  video?: string | null;
+  /** or a clip made here (a video.generate clip's name, h3_..., with or without .mp4) */
+  file?: string | null;
+  /** what to remove on every frame: a picture (PNG / JPEG / WebP, base64 or a data: URL; white = remove), scaled to the clip's size */
+  mask?: string | null;
+  /** or a mask clip, frame for frame with the clip (grey: non-zero = remove), base64 or a data: URL */
+  mask_video?: string | null;
+  /** the region put through the model, "X,Y,W,H" in the clip's pixels (sides rounded down to multiples of 8); default: the mask picture's bounds with 64 pixels round them, or the whole frame for a mask clip. The rest of each frame is the source's */
+  crop?: string | null;
+  /** the model's id; none: the loaded one, else the first enabled model that inpaints clips */
+  model?: string | null;
+  /**
+   * ProPainter's --subvideo_length (default 80): the flow completion's sub-videos and how far references reach
+   * @minimum 2
+   * @maximum 400
+   */
+  subvideo_length?: number | null;
+  /**
+   * ProPainter's --neighbor_length (default 10): a window's local frames
+   * @minimum 2
+   * @maximum 40
+   */
+  neighbor_length?: number | null;
+  /**
+   * ProPainter's --ref_stride (default 10)
+   * @minimum 1
+   * @maximum 100
+   */
+  ref_stride?: number | null;
+  /**
+   * RAFT's iterations (default 20)
+   * @minimum 1
+   * @maximum 40
+   */
+  raft_iter?: number | null;
+  /**
+   * the mask grown by this many pixels first (default 4)
+   * @minimum 0
+   * @maximum 64
+   */
+  mask_dilation?: number | null;
+  /**
+   * the H.264 encode's quality (lower: better, bigger)
+   * @minimum 0
+   * @maximum 40
+   * @default 16
+   */
+  crf?: number | null;
+  /** url (default): the server keeps the MP4 and links it */
+  response_format?: ResponseFormat | null;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** What video.upscale makes from: the body its kind's server takes. */
 export interface VideoUpscaleBody {
   /**
@@ -1056,6 +1145,12 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
      * @tags openai
      */
     upscaleVideo: (req: VideoUpscaleBody = {}): Promise<Upscaled> => r.json("POST", r.url("/v1/videos/upscale", req, false), JSON.stringify(req), "application/json", false),
+    /**
+     * Internal (OpenAI has no inpaint route): a clip with what a mask covers removed (a video inpainting model), the MP4 linked or as base64; the public call is video.inpaint on the front door, the page's is this
+     * @route POST /internal_api/videos/inpaint
+     * @tags internal
+     */
+    inpaintVideo: (req: VideoInpaintBody = {}): Promise<Inpainted> => r.json("POST", r.url("/internal_api/videos/inpaint", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A clip made a depth control video beside it (a depth model: Depth Anything V2) - every frame's depth, the clip scaled by one range, near bright
      * @route POST /v1/videos/depth

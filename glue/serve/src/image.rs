@@ -347,7 +347,9 @@ impl ImageServer {
         // a model that reads pictures gets the OCR page; Nemotron-Labs-Image its own (the picture drawn row by row)
         let (reads, arch) = self.engine.lock().map(|g| g.as_ref().map_or((false, ""), |(e, _)| (e.reads(), e.arch()))).unwrap_or((false, ""));
         let vectorizes = self.engine.lock().map(|g| g.as_ref().is_some_and(|(e, _)| e.vectorizes())).unwrap_or(false);
-        let app = if reads { "ocr" } else if arch == "nemotron-labs-image" { "nli" } else if vectorizes { "svg" } else { "image" };
+        // a video inpainting model gets its own page: a clip, the mask painted on its first frame, the result beside it
+        let inpaints = self.engine.lock().map(|g| g.as_ref().is_some_and(|(e, _)| e.inpaints_clips())).unwrap_or(false);
+        let app = if reads { "ocr" } else if arch == "nemotron-labs-image" { "nli" } else if vectorizes { "svg" } else if inpaints { "inpaint" } else { "image" };
         let root = self.wfe.as_ref().expect("checked by the route");
         let dir = root.join(app);
         match (crate::wfe::text(root, &format!("{app}/index.html")), crate::wfe::text(root, &format!("{app}/style.css"))) {
@@ -407,12 +409,12 @@ impl ImageServer {
             None => return self.info_cache.lock().unwrap().clone().unwrap_or_else(|| json!({"model": self.model})),
         };
         let max_pixels = g.as_ref().ok().and_then(|g| g.as_ref().map(|(e, _)| e.max_pixels())).flatten();
-        let able = g.as_ref().ok().and_then(|g| g.as_ref().map(|(e, _)| (e.vectorizes(), e.fits_svg(), e.upscale_variants())));
+        let able = g.as_ref().ok().and_then(|g| g.as_ref().map(|(e, _)| (e.vectorizes(), e.fits_svg(), e.upscale_variants(), e.inpaints_clips())));
         drop(g);
-        let (vectorizes, fits_svg, upscale_variants) = able.unwrap_or((false, false, Vec::new()));
+        let (vectorizes, fits_svg, upscale_variants, inpaints) = able.unwrap_or((false, false, Vec::new(), false));
         let (grid, transparent, shift_on, sizes, negative, steps_free, takes_loras, sides, ocr_takes) = caps;
         let v = json!({
-            "model": self.model, "arch": arch, "edits": edits, "reads": reads, "guidance": guidance, "grid": grid, "transparent": transparent, "shift": !shift_on.is_empty(),
+            "model": self.model, "arch": arch, "edits": edits, "reads": reads, "inpaints_clips": inpaints, "guidance": guidance, "grid": grid, "transparent": transparent, "shift": !shift_on.is_empty(),
             "shift_schedules": shift_on.iter().map(|s| s.name()).collect::<Vec<_>>(),
             "sizes": sizes.map(|s| json!({"ratios": s.ratios, "pixels": s.pixels})), "negative": negative, "steps_free": steps_free, "takes_loras": takes_loras,
             "ocr_takes": ocr_takes, "min_side": sides.0, "max_side": sides.1, "max_pixels": max_pixels, "max_pictures": MAX_PICTURES,
@@ -1200,6 +1202,252 @@ impl ImageServer {
                                "width": out_size.0, "height": out_size.1, "seconds": seconds, "wh": wh, "created": now()}));
         hist.truncate(200);
         Ok(json!({"created": now(), "data": [item], "nextsycl": {"seconds": seconds, "frames": n, "fps_done": n as f64 / seconds.max(1e-9), "wh": wh}}))
+    }
+
+    /// POST /internal_api/videos/inpaint (the page's and the front door's video.inpaint): {video (base64 / data URL) | path (a clip on this machine), mask (a picture: the same
+    /// mask on every frame) | mask_video (base64 / data URL) | mask_path, crop "X,Y,W,H", the engine's options
+    /// (subvideo_length, neighbor_length, ref_stride, raft_iter, mask_dilation), crf} - what the mask covers (non-zero,
+    /// any channel's brightness) taken out of the clip by a video inpainting model (ProPainter) and filled from the rest
+    /// of it. Only the crop goes through the model (default: the mask's bounds with 64 pixels round them, or the whole
+    /// frame for a mask video; sides rounded down to multiples of 8): the rest of each frame is the source's. An MP4
+    /// back (H.264, the audio copied), linked or as base64
+    fn inpaint_video(&self, b: &Value, base: &str) -> Result<Value, (u16, String)> {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        let bad = |m: String| (400u16, m);
+        let dir = self.out_dir.clone().ok_or_else(|| bad("video.inpaint needs a server that keeps files (start it with an output directory)".into()))?;
+        // inline inputs: temporary files of this request's own, removed whatever happens (the guards)
+        let mut _guards: Vec<Owned> = vec![];
+        let mut input = |data: Option<&str>, path: Option<&str>, what: &str, tag: &str| -> Result<Option<PathBuf>, (u16, String)> {
+            match (data.filter(|v| !v.is_empty()), path.filter(|v| !v.is_empty())) {
+                (Some(v), _) => {
+                    let bytes = http::unbase64(v).map_err(|e| bad(format!("{what}: {e}")))?;
+                    let f = owned_file(&std::env::temp_dir(), |u| format!("nc-inpaint-{u}.{tag}"), &bytes)?;
+                    let p = f.path.clone();
+                    _guards.push(f);
+                    Ok(Some(p))
+                }
+                (None, Some(p)) if std::path::Path::new(p).is_file() => Ok(Some(PathBuf::from(p))),
+                (None, Some(p)) => Err((404, format!("{what} {p}: no such file"))),
+                _ => Ok(None),
+            }
+        };
+        let src = input(b["video"].as_str(), b["path"].as_str(), "video", "in")?
+            .ok_or_else(|| bad("video: the clip (base64 or a data: URL), or file (a clip made here), is required".into()))?;
+        let mask_pic = input(b["mask"].as_str(), None, "mask", "mask")?;
+        let mask_vid = input(b["mask_video"].as_str(), b["mask_path"].as_str(), "mask_video", "maskv")?;
+        let (mask_src, still) = match (mask_pic, mask_vid) {
+            (Some(p), None) => (p, true),
+            (None, Some(p)) => (p, false),
+            (Some(_), Some(_)) => return Err(bad("mask (a picture) or mask_video, not both".into())),
+            (None, None) => return Err(bad("mask: what to remove - a picture (white = remove) for every frame, or mask_video, frame for frame".into())),
+        };
+        let probe = Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries",
+                                                 "stream=width,height,avg_frame_rate,nb_read_packets", "-of", "json"]).arg(&src).output();
+        let info: Value = probe.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or(Value::Null);
+        let st = &info["streams"][0];
+        let (w, h) = (st["width"].as_u64().unwrap_or(0) as usize, st["height"].as_u64().unwrap_or(0) as usize);
+        if w == 0 || h == 0 {
+            return Err(bad("video: not a clip ffprobe reads (no video stream)".into()));
+        }
+        let fps = st["avg_frame_rate"].as_str().unwrap_or("24/1").to_string();
+        let frames: u32 = st["nb_read_packets"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
+        // a mask picture: read once, at the clip's size
+        let gray = |path: &PathBuf, extra: &[&str]| -> Result<std::process::Child, (u16, String)> {
+            Command::new("ffmpeg").args(["-v", "error"]).args(extra).arg("-i").arg(path)
+                .args(["-vf", &format!("scale={w}:{h}:flags=neighbor,format=gray"), "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+                .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| (500u16, format!("ffmpeg: {e}")))
+        };
+        let still_mask = if still {
+            let mut c = gray(&mask_src, &[])?;
+            let mut m = vec![0u8; w * h];
+            c.stdout.take().ok_or((500u16, "ffmpeg's output".to_string()))?.read_exact(&mut m).map_err(|_| bad("mask: not a picture ffmpeg reads".into()))?;
+            let _ = c.wait();
+            Some(m)
+        } else {
+            None
+        };
+        // the crop: given, else the still mask's bounds plus 64 pixels, else the whole frame; sides to multiples of 8
+        let (cx, cy, cw, ch) = match b["crop"].as_str().filter(|c| !c.is_empty()) {
+            Some(c) => {
+                let v: Vec<usize> = c.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if v.len() != 4 || v[0] + v[2] > w || v[1] + v[3] > h {
+                    return Err(bad(format!("crop: X,Y,W,H inside the clip's {w} x {h}")));
+                }
+                (v[0], v[1], v[2], v[3])
+            }
+            None => match &still_mask {
+                Some(m) => {
+                    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+                    for y in 0..h {
+                        for x in 0..w {
+                            if m[y * w + x] > 127 {
+                                x0 = x0.min(x);
+                                y0 = y0.min(y);
+                                x1 = x1.max(x + 1);
+                                y1 = y1.max(y + 1);
+                            }
+                        }
+                    }
+                    if x1 <= x0 {
+                        return Err(bad("mask: nothing is marked (white = remove)".into()));
+                    }
+                    let (x0, y0) = (x0.saturating_sub(64), y0.saturating_sub(64));
+                    let (x1, y1) = ((x1 + 64).min(w), (y1 + 64).min(h));
+                    (x0, y0, x1 - x0, y1 - y0)
+                }
+                None => (0, 0, w, h),
+            },
+        };
+        let (cw, ch) = (cw / 8 * 8, ch / 8 * 8);
+        if cw < 64 || ch < 64 {
+            return Err(bad(format!("the region inpainted is {cw} x {ch}: at least 64 x 64 (a larger crop, or a clip of that size)")));
+        }
+        let mut extra = nextcuda_image::Given::new();
+        for (k, v) in b["options"].as_object().into_iter().flatten().chain(b.as_object().into_iter().flatten()) {
+            if ["subvideo_length", "neighbor_length", "ref_stride", "raft_iter", "mask_dilation"].contains(&k.as_str()) {
+                extra.insert(k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_string));
+            }
+        }
+        if let Some(m) = b["model"].as_str().filter(|m| !m.is_empty() && *m != self.model) {
+            return Err((404, format!("model {m} is not served here (this server: {})", self.model)));
+        }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let g = self.locked();
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        let engine = match g.as_ref() {
+            None => return Err((503, "the engine is not loaded".into())),
+            Some((e, _)) if !e.inpaints_clips() => return Err((400, format!("{} does not inpaint clips (propainter does)", self.model))),
+            Some((e, _)) => e,
+        };
+        let Some(_running) = self.cancel.begin(b["request_id"].as_str()) else {
+            return Err((499, "cancelled".into()));
+        };
+        let t0 = Instant::now();
+        let j0 = self.tele.joules();
+        let model = self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+        let mut out_file = owned_file(&dir, |u| format!("{u}-{model}-inpainted.mp4"), &[])?;
+        let name = out_file.name();
+        let out_path = out_file.path.clone();
+        let crf = b["crf"].as_u64().unwrap_or(16).min(40).to_string();
+        let mut dec = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&src).args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| (500u16, format!("ffmpeg: {e}")))?;
+        let mut mdec = if still { None } else { Some(gray(&mask_src, &[])?) };
+        let mut enc = Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-r", &fps, "-i", "-", "-i"])
+            .arg(&src).args(["-map", "0:v:0", "-map", "1:a?", "-c:v", "libx264", "-preset", "medium", "-crf", &crf, "-pix_fmt", "yuv420p", "-c:a", "copy",
+                             "-movflags", "+faststart"]).arg(&out_path)
+            .stdin(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| (500u16, format!("ffmpeg: {e}")))?;
+        let p = &self.progress;
+        let mut n = 0u32;
+        let mut stopped = None;
+        let crop = move |full: &[u8], c: usize| -> Vec<u8> {
+            let mut o = Vec::with_capacity(cw * ch * c);
+            for y in cy..cy + ch {
+                o.extend_from_slice(&full[(y * w + cx) * c..(y * w + cx + cw) * c]);
+            }
+            o
+        };
+        let r: Result<nextcuda_image::InpaintInfo, (u16, String)> = std::thread::scope(|sc| {
+            let mut vout = dec.stdout.take().ok_or((500u16, "ffmpeg's output".to_string()))?;
+            let mut mout = match mdec.as_mut() {
+                Some(c) => Some(c.stdout.take().ok_or((500u16, "ffmpeg's output".to_string()))?),
+                None => None,
+            };
+            let (ftx, frx) = std::sync::mpsc::sync_channel::<(Vec<u8>, Vec<u8>)>(16);
+            let sm = still_mask.clone();
+            sc.spawn(move || {
+                let mut buf = vec![0u8; w * h * 3];
+                let mut mb = vec![0u8; w * h];
+                while vout.read_exact(&mut buf).is_ok() {
+                    let m = match (&mut mout, &sm) {
+                        (Some(o), _) => {
+                            if o.read_exact(&mut mb).is_err() {
+                                break;
+                            }
+                            mb.clone()
+                        }
+                        (None, Some(m)) => m.clone(),
+                        _ => break,
+                    };
+                    if ftx.send((buf.clone(), m)).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut stdin = enc.stdin.take().ok_or((500u16, "ffmpeg's input".to_string()))?;
+            let (wtx, wrx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+            sc.spawn(move || wrx.iter().all(|f| stdin.write_all(&f).is_ok()));
+            // the full frames in flight, for pasting the made crops back in order
+            let (qtx, qrx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let req = nextcuda_image::ClipInpaintRequest { width: cw as u32, height: ch as u32, frames: (frames > 0).then_some(frames), extra };
+            let mut next = || -> nextcuda_core::Result<Option<(Vec<u8>, Vec<u8>)>> {
+                if self.cancel.stopping() {
+                    return Err(nextcuda_core::Error("cancelled".into()));
+                }
+                let Ok((v, m)) = frx.recv() else { return Ok(None) };
+                let pair = (crop(&v, 3), crop(&m, 1));
+                qtx.send(v).map_err(|_| nextcuda_core::Error("frames in flight".into()))?;
+                Ok(Some(pair))
+            };
+            let mut emit = |pic: nextcuda_image::Picture| -> nextcuda_core::Result<()> {
+                let mut full = qrx.recv().map_err(|_| nextcuda_core::Error("a made frame with no frame in flight".into()))?;
+                for (r, y) in (cy..cy + ch).enumerate() {
+                    full[(y * w + cx) * 3..(y * w + cx + cw) * 3].copy_from_slice(&pic.data[r * cw * 3..(r + 1) * cw * 3]);
+                }
+                wtx.send(full).map_err(|_| nextcuda_core::Error("the encoder stopped".into()))?;
+                n += 1;
+                Ok(())
+            };
+            let r = engine.inpaint_clip(&req, &mut next, &mut emit, &mut |st| {
+                *p.lock().unwrap() = json!({"busy": true, "prompt": format!("inpaint a clip {w}x{h} ({cw}x{ch} at {cx},{cy})"), "at": st.at, "of": st.of.max(st.at),
+                                            "phase": "frames", "seconds": t0.elapsed().as_secs_f64()});
+                if self.cancel.stopping() {
+                    stopped = Some(());
+                    return Err(nextcuda_core::Error("cancelled".into()));
+                }
+                Ok(())
+            });
+            drop(frx);
+            drop(wtx);
+            r.map_err(|e| engine_fail(e, stopped.is_some()))
+        });
+        *p.lock().unwrap() = json!({"busy": false});
+        let _ = dec.kill();
+        let _ = dec.wait();
+        if let Some(mut m) = mdec {
+            let _ = m.kill();
+            let _ = m.wait();
+        }
+        let enc_ok = enc.wait().map(|s| s.success()).unwrap_or(false);
+        drop(g);
+        let info = match r {
+            Err(e) => {
+                let _ = std::fs::remove_file(&out_path);
+                return Err(e);
+            }
+            Ok(i) => i,
+        };
+        if n == 0 || !enc_ok {
+            let _ = std::fs::remove_file(&out_path);
+            return Err((500, if n == 0 { "the clip had no frames ffmpeg could decode".into() } else { "the encoder failed (ffmpeg)".into() }));
+        }
+        out_file.keep = true;
+        let seconds = t0.elapsed().as_secs_f64();
+        let wh = match (j0, self.tele.joules()) {
+            (Some(a), Some(b)) if b >= a => Some((b - a) / 3600.0),
+            _ => None,
+        };
+        let crop_s = format!("{cx},{cy},{cw},{ch}");
+        let mut item = json!({"width": w, "height": h, "frames": n, "fps": fps, "crop": crop_s, "name": name, "url": format!("{base}/v1/images/files/{name}")});
+        if b["response_format"].as_str() == Some("b64_json") {
+            let bytes = std::fs::read(&out_path).map_err(|e| (500u16, format!("{}: {e}", out_path.display())))?;
+            item["b64_json"] = json!(http::base64(&bytes));
+        }
+        let mut hist = self.history.lock().unwrap();
+        hist.push_front(json!({"kind": "inpaint-video", "url": format!("/v1/images/files/{name}"), "prompt": format!("inpainted {n} frames ({cw}x{ch} at {cx},{cy})"),
+                               "width": w, "height": h, "seconds": seconds, "wh": wh, "created": now()}));
+        hist.truncate(200);
+        Ok(json!({"created": now(), "data": [item], "nextsycl": {"seconds": seconds, "frames": n, "engine_frames": info.frames, "fps_done": n as f64 / seconds.max(1e-9), "wh": wh}}))
     }
 
     /// POST /v1/videos/depth: {path (a clip on this machine: the clips directory's), name (the control video's, written

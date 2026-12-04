@@ -1306,8 +1306,38 @@ pub fn unload_idle_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// system.unloadIdle on this host's front door (see unload_idle_cmd)
-pub fn unload_idle(cfg: &Config, gpu: Option<u64>, serve_dir: Option<&str>) -> Result<serde_json::Value, String> {
+/// `nextcuda rpc METHOD [JSON | @FILE] [--serve-dir DIR] [--timeout S]`: one method of this host's front door, with its
+/// own token (as unload-idle); the answer's result printed as JSON. A body too large for the command line (a clip as
+/// base64) is read from @FILE
+pub fn rpc_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
+    let pos: Vec<&String> = {
+        let mut v = Vec::new();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if a.starts_with("--") {
+                it.next();
+            } else {
+                v.push(a);
+            }
+        }
+        v
+    };
+    let method = pos.first().ok_or("nextcuda rpc METHOD [JSON | @FILE]")?;
+    let body: serde_json::Value = match pos.get(1) {
+        Some(b) if b.starts_with('@') => serde_json::from_str(&std::fs::read_to_string(&b[1..]).map_err(|e| format!("{}: {e}", &b[1..]))?)
+            .map_err(|e| format!("{}: {e}", &b[1..]))?,
+        Some(b) => serde_json::from_str(b).map_err(|e| format!("the body: {e}"))?,
+        None => serde_json::json!({}),
+    };
+    let secs = opt(args, "--timeout").and_then(|v| v.parse().ok()).unwrap_or(86400);
+    let (t, token) = front_door(cfg, opt(args, "--serve-dir"))?;
+    let r = nextcuda_serve::http::rpc(&t, &token, method, &body, secs)?;
+    println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+    Ok(())
+}
+
+/// This host's front door and its token (NS_API_TOKEN, else serve.json in `serve_dir` or beside the registry)
+fn front_door(cfg: &Config, serve_dir: Option<&str>) -> Result<(nextcuda_serve::http::Target, String), String> {
     let reg = models::registry(cfg);
     let state = match serve_dir {
         Some(d) => Path::new(d).join("serve.json"),
@@ -1317,10 +1347,16 @@ pub fn unload_idle(cfg: &Config, gpu: Option<u64>, serve_dir: Option<&str>) -> R
         std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["token"].as_str().map(str::to_string))
     }).ok_or(format!("the front door's token (NS_API_TOKEN, or {}): is nextcuda serve running?", state.display()))?;
     let port = cfg.get("NS_SERVE_PORT").unwrap_or_else(|| "8000".into());
-    let t = nextcuda_serve::http::Target::Tcp(format!("127.0.0.1:{port}"));
+    Ok((nextcuda_serve::http::Target::Tcp(format!("127.0.0.1:{port}")), token))
+}
+
+/// system.unloadIdle on this host's front door (see unload_idle_cmd)
+pub fn unload_idle(cfg: &Config, gpu: Option<u64>, serve_dir: Option<&str>) -> Result<serde_json::Value, String> {
+    let (t, token) = front_door(cfg, serve_dir)?;
     let body = match gpu {
         Some(g) => serde_json::json!({"gpu": g}),
         None => serde_json::json!({}),
     };
     nextcuda_serve::http::rpc(&t, &token, "system.unloadIdle", &body, 120)
 }
+
