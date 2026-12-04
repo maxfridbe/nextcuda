@@ -169,6 +169,26 @@ pub struct ClipUpscaleRequest {
     pub extra: Given,
 }
 
+/// One clip to inpaint (a video inpainting model: ProPainter): what each frame's mask covers taken out and filled from
+/// the rest of the clip. Frames come from the caller one at a time with their masks (RGB bytes [height, width, 3] and a
+/// byte a pixel, non-zero = remove); the made frames go back the same way, in order and as many
+#[derive(Clone, Debug, Default)]
+pub struct ClipInpaintRequest {
+    pub width: u32,
+    pub height: u32,
+    /// the clip's frame count when known (for progress only: the clip ends when the frames do)
+    pub frames: Option<u32>,
+    /// the engine's own options, by name
+    pub extra: Given,
+}
+
+/// What an inpainting was made with
+#[derive(Clone, Debug, Default)]
+pub struct InpaintInfo {
+    pub frames: u32,
+    pub seconds: f64,
+}
+
 /// What an upscale was made with
 #[derive(Clone, Debug, Default)]
 pub struct UpscaleInfo {
@@ -510,6 +530,17 @@ pub trait ImageEngine: Send + Sync {
     fn upscale_clip(&self, _req: &ClipUpscaleRequest, _next: &mut dyn FnMut() -> Result<Option<Vec<u8>>>, _emit: &mut dyn FnMut(Picture) -> Result<()>,
                     _progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<UpscaleInfo> {
         Err(Error(format!("{} does not upscale clips (a video super-resolution model: flashvsr)", self.arch())))
+    }
+    /// whether it inpaints whole clips (`inpaint_clip`: a video inpainting model)
+    fn inpaints_clips(&self) -> bool {
+        false
+    }
+    /// a clip with what its masks cover removed: frames and their masks from `next` (None: the clip's end) until it
+    /// ends, each made frame to `emit` in order, progress as frames done (`Step::at` of `of`, 0 when the count is not
+    /// known); an error from `emit` or `progress` stops it (a cancel)
+    fn inpaint_clip(&self, _req: &ClipInpaintRequest, _next: &mut dyn FnMut() -> Result<Option<(Vec<u8>, Vec<u8>)>>, _emit: &mut dyn FnMut(Picture) -> Result<()>,
+                    _progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<InpaintInfo> {
+        Err(Error(format!("{} does not inpaint clips (a video inpainting model: propainter)", self.arch())))
     }
     /// whether it fits pictures with vector paths (`svg_fit`: svgrender)
     fn fits_svg(&self) -> bool {

@@ -948,6 +948,7 @@ dependencies = [
  "nextcuda-image-olmocr2",
  "nextcuda-image-paddleocrvl",
  "nextcuda-image-ph3image",
+ "nextcuda-image-propainter",
  "nextcuda-image-qwenimage21",
  "nextcuda-image-rembg",
  "nextcuda-image-starvector",
@@ -1299,6 +1300,16 @@ dependencies = [
  "nextcuda-image",
  "nextcuda-qwen3vl",
  "nextcuda-tok",
+]
+
+[[package]]
+name = "nextcuda-image-propainter"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-image",
 ]
 
 [[package]]

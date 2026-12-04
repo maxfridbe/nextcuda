@@ -29,6 +29,7 @@ nextcuda-image-zimage.workspace = true
 nextcuda-image-svgrender.workspace = true
 nextcuda-image-upscale.workspace = true
 nextcuda-image-flashvsr.workspace = true
+nextcuda-image-propainter.workspace = true
 nextcuda-image-rembg.workspace = true
 nextcuda-image-starvector.workspace = true
 nextcuda-image-depthanything.workspace = true

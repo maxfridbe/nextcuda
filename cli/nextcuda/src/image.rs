@@ -23,6 +23,9 @@ nextcuda image upscale PICTURE [--model real-esrgan|waifu2x | --dir NCNN_DIR] [-
 nextcuda image upscale-check PICTURE REFERENCE.png [upscale's options]   (against realesrgan- / waifu2x-ncnn-vulkan's output: PSNR, worst pixel)
 nextcuda image upscale-clip IN.mp4 OUT.mp4 [--model flashvsr] [--variant V] [--scale 2] [--start SECONDS] [--frames N] [--seed N] [--set NAME=VALUE]... [--gpu 0,1]
                           (a video super-resolution model over a clip, in this process: the frames streamed, the sound copied)
+nextcuda image inpaint-clip IN.mp4 MASK.mkv OUT.mov [--model propainter] [--size WxH] [--crop X,Y,W,H] [--start SECONDS] [--mask-start SECONDS] [--frames N] [--set NAME=VALUE]... [--gpu N] [--free-cards [--serve-dir DIR]]
+                          (a video inpainting model over a clip, in this process: IN scaled to --size, MASK a grey video of that size (non-zero
+                           = remove), --crop the region inpainted (the rest of each frame as it was); ProRes 422 HQ out, IN's sound copied)
 nextcuda image vectorize PICTURE [--model starvector-1b-im2svg | --dir CHECKPOINT_DIR] [--max-length N] [--beams N] [--greedy] [--top-p P] [--seed S] [--out FILE.svg] [--gpu N]
 nextcuda image vectorize PICTURE --check REFERENCE_DIR [--stages pixels,encoder,prefill,logits,greedy] [--dir ...]   (against reference/starvector/ref.py's dumps)
 nextcuda image svg-fit PICTURE [--style iconography|pixelart|sketch|painting] [--paths N] [--schedule 4,4,8] [--iters N] [--segments N] [--size N]
@@ -42,7 +45,7 @@ nextcuda image engines | selftest [--gpu N]";
 /// The image engines this program has (image/<arch>)
 pub fn engines() -> Vec<nextcuda_image::ImageKind> {
     vec![nextcuda_image_qwenimage21::kind(), nextcuda_image_qwenimage21::kind_2512(), nextcuda_image_unlimitedocr::kind(), nextcuda_image_unlimitedocr::svg_kind(), nextcuda_image_paddleocrvl::kind(),
-         nextcuda_image_olmocr2::kind(), nextcuda_image_mingimage::kind(), nextcuda_image_upscale::kind(), nextcuda_image_flashvsr::kind(), nextcuda_image_rembg::kind(),
+         nextcuda_image_olmocr2::kind(), nextcuda_image_mingimage::kind(), nextcuda_image_upscale::kind(), nextcuda_image_flashvsr::kind(), nextcuda_image_propainter::kind(), nextcuda_image_rembg::kind(),
          nextcuda_image_starvector::kind(), nextcuda_image_mossimage::kind(), nextcuda_image_ph3image::kind(),
          nextcuda_image_zimage::kind(), nextcuda_image_svgrender::kind(), nextcuda_image_depthanything::kind(),
          nextcuda_image_jeveration::kind(), nextcuda_image_janus::kind(), nextcuda_image_nemotronimage::kind()]
@@ -519,6 +522,168 @@ fn upscale_clip_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `image inpaint-clip`: a video inpainting model over a clip in this process. The source scaled to --size (ffmpeg's
+/// default bicubic) and the mask video (the same size, frame for frame from the start) read on threads of their own;
+/// the --crop region of each frame and its mask go to the engine and its frames are pasted back into the scaled
+/// frames (outside the dilated mask the engine gives the crop's own pixels back, so the rest of each frame is the
+/// scaled source exactly). Out: ProRes 422 HQ at the source's rate, as many frames as went in, the sound copied.
+fn inpaint_clip_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let pos: Vec<&String> = {
+        let mut v = Vec::new();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if a.starts_with("--") {
+                it.next();
+            } else {
+                v.push(a);
+            }
+        }
+        v
+    };
+    let (input, mask, output) = (pos.first().ok_or(USAGE)?, pos.get(1).ok_or(USAGE)?, pos.get(2).ok_or(USAGE)?);
+    nextcuda_core::use_kind("image");
+    let (m, files) = model(cfg, Some(opt(args, "--model").unwrap_or("propainter")))?;
+    let kinds = engines();
+    let kind = nextcuda_image::kind_for(&kinds, m["arch"].as_str().unwrap_or(""))?;
+    let gs = gpus(args)?;
+    let mut lo = nextcuda_image::LoadOptions::default();
+    let mut extra = nextcuda_image::Given::new();
+    for (k, v) in args.iter().zip(args.iter().skip(1)).filter(|(k, _)| *k == "--set").filter_map(|(_, v)| v.split_once('=')) {
+        if k.starts_with("NC_") {
+            lo.settings.insert(k.to_string(), v.to_string());
+        } else {
+            extra.insert(k.to_string(), v.to_string());
+        }
+    }
+    // --free-cards: the front door's idle models off this run's cards first (system.unloadIdle; refused while a job is
+    // open on the box)
+    if args.iter().any(|a| a == "--free-cards") {
+        for g in &gs {
+            let r = unload_idle(cfg, Some(g.index as u64), opt(args, "--serve-dir")).map_err(|e| format!("--free-cards: {e}"))?;
+            eprintln!("--free-cards: card {}: unloaded {}", g.index, r["unloaded"]);
+        }
+    }
+    let mut log = |s: String| eprintln!("{s}");
+    let e = (kind.load)(&files, &gs, &lo, &mut log).map_err(|e| e.0)?;
+    if !e.inpaints_clips() {
+        return Err(format!("{} does not inpaint clips", m["id"]));
+    }
+    let probe = Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,avg_frame_rate", "-of", "csv=p=0"])
+        .arg(input.as_str()).output().map_err(|e| format!("ffprobe: {e}"))?;
+    let line = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+    let f: Vec<&str> = line.split(',').collect();
+    let num = |i: usize| -> Result<usize, String> { f.get(i).and_then(|v| v.parse().ok()).ok_or(format!("{input}: {line}")) };
+    let (sw, sh) = (num(0)?, num(1)?);
+    let fps = f.get(2).unwrap_or(&"24/1").to_string();
+    let (w, h) = match opt(args, "--size") {
+        Some(s) => {
+            let (a, b) = s.split_once('x').ok_or("--size WxH")?;
+            (a.parse::<usize>().map_err(|_| "--size WxH")?, b.parse::<usize>().map_err(|_| "--size WxH")?)
+        }
+        None => (sw, sh),
+    };
+    let (cx, cy, cw, ch) = match opt(args, "--crop") {
+        Some(s) => {
+            let v: Vec<usize> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if v.len() != 4 || v[0] + v[2] > w || v[1] + v[3] > h {
+                return Err(format!("--crop X,Y,W,H inside {w} x {h}"));
+            }
+            (v[0], v[1], v[2], v[3])
+        }
+        None => (0, 0, w, h),
+    };
+    let start = opt(args, "--start");
+    let limit: Option<u32> = opt(args, "--frames").and_then(|v| v.parse().ok());
+    // the mask video's own start (--mask-start; default --start: a mask video aligned with the source from 0)
+    let mask_start = opt(args, "--mask-start").or(start);
+    let spawn_reader = |file: &str, pix: &str, scale: Option<(usize, usize)>, bytes: usize, start: Option<&str>| -> Result<(std::process::Child, std::sync::mpsc::Receiver<Vec<u8>>), String> {
+        let mut c = Command::new("ffmpeg");
+        c.args(["-v", "error"]);
+        if let Some(s) = start.filter(|s| s.trim() != "0") {
+            c.args(["-ss", s]);
+        }
+        c.arg("-i").arg(file);
+        if let Some(n) = limit {
+            c.args(["-frames:v", &n.to_string()]);
+        }
+        if let Some((sw, sh)) = scale {
+            c.args(["-vf", &format!("scale={sw}:{sh}")]);
+        }
+        let mut child = c.args(["-fps_mode", "passthrough", "-an", "-f", "rawvideo", "-pix_fmt", pix, "-"]).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().map_err(|e| format!("ffmpeg: {e}"))?;
+        let mut out = child.stdout.take().ok_or("ffmpeg's output")?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; bytes];
+            while out.read_exact(&mut buf).is_ok() {
+                if tx.send(buf.clone()).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok((child, rx))
+    };
+    let (mut dv, vrx) = spawn_reader(input, "rgb24", Some((w, h)), w * h * 3, start)?;
+    let (mut dm, mrx) = spawn_reader(mask, "gray", None, w * h, mask_start)?;
+    // the full frames in flight, for pasting the engine's crops back in order
+    let (ftx, frx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let mut enc = Command::new("ffmpeg");
+    enc.args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-r", &fps, "-i", "-"]);
+    if let Some(s) = start {
+        enc.args(["-ss", s]);
+    }
+    enc.arg("-i").arg(input.as_str()).args(["-map", "0:v", "-map", "1:a?", "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le", "-vendor", "apl0",
+                                            "-c:a", "copy", "-shortest"]).arg(output.as_str());
+    let mut enc = enc.stdin(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
+    let mut stdin = enc.stdin.take().ok_or("ffmpeg's input")?;
+    let (wtx, wrx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+    let writer = std::thread::spawn(move || wrx.iter().all(|f| stdin.write_all(&f).is_ok()));
+    let crop = move |full: &[u8], c: usize| -> Vec<u8> {
+        let mut o = Vec::with_capacity(cw * ch * c);
+        for y in cy..cy + ch {
+            o.extend_from_slice(&full[(y * w + cx) * c..(y * w + cx + cw) * c]);
+        }
+        o
+    };
+    let t0 = std::time::Instant::now();
+    let mut n = 0u32;
+    let req = nextcuda_image::ClipInpaintRequest { width: cw as u32, height: ch as u32, frames: limit, extra };
+    let info = e.inpaint_clip(&req, &mut || {
+        let Ok(v) = vrx.recv() else { return Ok(None) };
+        let mk = mrx.recv().map_err(|_| nextcuda_core::Error("the mask video ended before the video".into()))?;
+        let pair = (crop(&v, 3), crop(&mk, 1));
+        ftx.send(v).map_err(|_| nextcuda_core::Error("frames in flight".into()))?;
+        Ok(Some(pair))
+    }, &mut |pic| {
+        let mut full = frx.recv().map_err(|_| nextcuda_core::Error("a made frame with no frame in flight".into()))?;
+        for (r, y) in (cy..cy + ch).enumerate() {
+            full[(y * w + cx) * 3..(y * w + cx + cw) * 3].copy_from_slice(&pic.data[r * cw * 3..(r + 1) * cw * 3]);
+        }
+        wtx.send(full).map_err(|_| nextcuda_core::Error("the encoder stopped".into()))?;
+        n += 1;
+        Ok(())
+    }, &mut |st| {
+        if st.at % 50 == 0 {
+            let s = t0.elapsed().as_secs_f64();
+            eprintln!("{} frames in {s:.1} s ({:.3} s a frame)", st.at, s / st.at.max(1) as f64);
+        }
+        Ok(())
+    }).map_err(|e| e.0)?;
+    let _ = dv.kill();
+    let _ = dm.kill();
+    drop(wtx);
+    let ok = writer.join().unwrap_or(false);
+    let st = enc.wait().map_err(|e| format!("ffmpeg: {e}"))?;
+    if !ok || !st.success() {
+        return Err(format!("the encoder failed writing {output}"));
+    }
+    let s = t0.elapsed().as_secs_f64();
+    eprintln!("propainter: {n} frames ({} made), crop {cw}x{ch} at {cx},{cy} of {w}x{h}, in {s:.1} s ({:.3} s a frame) -> {output}", info.frames, s / n.max(1) as f64);
+    Ok(())
+}
+
 /// `image upscale` and `image upscale-check`: the engine in this process
 fn upscale_cmd(cfg: &Config, args: &[String], check: bool) -> Result<(), String> {
     let pos: Vec<&String> = {
@@ -902,6 +1067,20 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         println!("worst relative error of the prediction {worst:.2e}");
         return Ok(());
     }
+    if m["arch"].as_str() == Some(nextcuda_image_propainter::ARCH) {
+        let gs = gpus(args)?;
+        let mut log = |s: String| eprintln!("{s}");
+        let half = args.iter().zip(args.iter().skip(1)).any(|(k, v)| k == "--set" && v == "NC_PROPAINTER_PRECISION=half");
+        let e = nextcuda_image_propainter::ProPainter::load(&files, &gs, None, half, &mut log).map_err(|e| e.0)?;
+        let mut extra = nextcuda_image::Given::new();
+        for (k, v) in args.iter().zip(args.iter().skip(1)).filter(|(k, _)| *k == "--set").filter_map(|(_, v)| v.split_once('=')).filter(|(k, _)| !k.starts_with("NC_")) {
+            extra.insert(k.to_string(), v.to_string());
+        }
+        let set = nextcuda_image_propainter::ProPainter::settings(&extra).map_err(|e| e.0)?;
+        let worst = nextcuda_image_propainter::check::run(&e, dir, set, &mut log).map_err(|e| e.0)?;
+        println!("worst relative error {worst:.2e}");
+        return Ok(());
+    }
     if m["arch"].as_str() == Some(nextcuda_image_flashvsr::ARCH) {
         let gs = gpus(args)?;
         let mut log = |s: String| eprintln!("{s}");
@@ -1094,6 +1273,7 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
         Some("vae-roundtrip") => vae_roundtrip_cmd(rest),
         Some("deblock") => deblock_cmd(rest),
         Some("upscale-clip") => upscale_clip_cmd(cfg, rest),
+        Some("inpaint-clip") => inpaint_clip_cmd(cfg, rest),
         Some("vectorize") => vectorize_cmd(cfg, rest),
         Some("describe") => describe_cmd(cfg, rest),
         Some("svg-fit") => svg_fit_cmd(rest),
@@ -1111,4 +1291,36 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
         Some("logs") => SERVED.logs(cfg, rest),
         _ => Err(USAGE.into()),
     }
+}
+
+/// `nextcuda models unload-idle [--gpu N] [--serve-dir DIR]`: the front door's system.unloadIdle - every idle model
+/// unloaded when the box has no job open (else it says busy and nothing is unloaded), so a tool run on the host has the
+/// cards. The token is the front door's own (NS_API_TOKEN, else serve.json in --serve-dir or beside the registry).
+pub fn unload_idle_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
+    let r = unload_idle(cfg, opt(args, "--gpu").and_then(|g| g.parse().ok()), opt(args, "--serve-dir"))?;
+    let un: Vec<&str> = r["unloaded"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+    println!("unloaded: {}", if un.is_empty() { "nothing (no idle model loaded)".to_string() } else { un.join(", ") });
+    for l in r["left"].as_array().into_iter().flatten() {
+        println!("left {}: {}", l["model"].as_str().unwrap_or("?"), l["why"].as_str().unwrap_or(""));
+    }
+    Ok(())
+}
+
+/// system.unloadIdle on this host's front door (see unload_idle_cmd)
+pub fn unload_idle(cfg: &Config, gpu: Option<u64>, serve_dir: Option<&str>) -> Result<serde_json::Value, String> {
+    let reg = models::registry(cfg);
+    let state = match serve_dir {
+        Some(d) => Path::new(d).join("serve.json"),
+        None => reg.with_file_name("serve.json"),
+    };
+    let token = cfg.get("NS_API_TOKEN").or_else(|| {
+        std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["token"].as_str().map(str::to_string))
+    }).ok_or(format!("the front door's token (NS_API_TOKEN, or {}): is nextcuda serve running?", state.display()))?;
+    let port = cfg.get("NS_SERVE_PORT").unwrap_or_else(|| "8000".into());
+    let t = nextcuda_serve::http::Target::Tcp(format!("127.0.0.1:{port}"));
+    let body = match gpu {
+        Some(g) => serde_json::json!({"gpu": g}),
+        None => serde_json::json!({}),
+    };
+    nextcuda_serve::http::rpc(&t, &token, "system.unloadIdle", &body, 120)
 }

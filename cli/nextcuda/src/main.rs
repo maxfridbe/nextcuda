@@ -1098,6 +1098,7 @@ fn main() -> ExitCode {
         Some("start") => service::start(&cfg, rest),
         Some("models") if rest.first().is_some_and(|a| a == "move") => drives::move_cmd(&cfg, rest),
         Some("models") if rest.first().is_some_and(|a| a == "bench") => modelbench::cmd(&cfg, rest),
+        Some("models") if rest.first().is_some_and(|a| a == "unload-idle") => image::unload_idle_cmd(&cfg, rest),
         Some("drives") => drives::cmd(&cfg, rest),
         Some("models") => models::cmd(&cfg, rest, &|g: &Gguf| {
             let all = engines();
@@ -1182,3 +1183,4 @@ mod ctx_max_tests {
         assert_eq!(super::ctx_max_capped(215_040, None), 215_040);
     }
 }
+

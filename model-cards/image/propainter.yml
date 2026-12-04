@@ -1,0 +1,36 @@
+# ProPainter (sczhou/ProPainter, ICCV 2023): video inpainting - what each frame's mask covers taken out of a clip and
+# filled from the rest of it (Rust + CUDA, image/propainter). video inpainting by `nextcuda image inpaint-clip` (the
+# engine's ImageEngine::inpaint_clip). The three files are the official v0.1.0 release's: RAFT (the "things" checkpoint),
+# the recurrent flow completion network and the generator. S-Lab License 1.0: non-commercial use only.
+id: propainter
+kind: image
+arch: propainter
+license: s-lab-1.0
+commercial: false
+license_note: 'S-Lab License 1.0 (the code and the weights): redistribution and use for non-commercial purposes; commercial use needs the authors'' permission'
+title: 'ProPainter video inpainting (remove what a mask covers from a clip: flow-guided propagation + sparse video transformer)'
+about: 'S-Lab''s ProPainter: RAFT optical flow both ways between neighbouring frames, a recurrent network completing the flow under the masks, the masked pixels propagated along it, then a generator - flow-guided feature propagation with deformable alignment and a temporal sparse window transformer over 10 local and up to 7 far reference frames - fills what is left. A clip of any length runs as a stream with the official sub-video schedule (the same frames as the whole-clip script), float32 on the card'
+summary: 'ProPainter removes an object or person from a video: give it the clip and a mask video, and what the mask covers is filled from what the rest of the clip shows, steady from frame to frame. Non-commercial licence.'
+gpus: '0'
+vram_gib: 10.5                  # the arena takes what the card has free less 1.5 GiB (NC_PROPAINTER_ARENA sets it)
+defaults: {}
+env: {}
+files:
+  raft:
+    key: propainter-raft-things
+    url: https://github.com/sczhou/ProPainter/releases/download/v0.1.0/raft-things.pth
+    size: 21108000
+    sha256: fcfa4125d6418f4de95d84aec20a3c5f4e205101715a79f193243c186ac9a7e1
+    path: propainter/raft-things.pth
+  flow-completion:
+    key: propainter-flow-completion
+    url: https://github.com/sczhou/ProPainter/releases/download/v0.1.0/recurrent_flow_completion.pth
+    size: 20348681
+    sha256: 22939a1a7900da878dbe1ccd011d646b1bfb30b8290039d8ff0e0c2fefbfd283
+    path: propainter/recurrent_flow_completion.pth
+  generator:
+    key: propainter-generator
+    url: https://github.com/sczhou/ProPainter/releases/download/v0.1.0/ProPainter.pth
+    size: 157780510
+    sha256: 12c070c4b48f374c91d8a2a17851140b85c159621080989f9e191bbc18bd6591
+    path: propainter/ProPainter.pth

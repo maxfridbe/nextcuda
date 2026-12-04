@@ -24,6 +24,9 @@ nextsycl's, kept until phase 2 replaces it.)
 |---|---|---|---|
 | `NC_Q2512_RESERVE_GIB` | 3.5 | card memory Qwen-Image 2512 keeps for its activations and VAE when its transformer's blocks are placed; the blocks past it stream from pinned host memory each step (`--opt-reserve`) | image qwenimage21 |
 | `NC_FLASHVSR_SPLIT` | 17,13 on two cards, 30 on one | the FlashVSR DiT's 30 blocks over the model's cards, in order (`--opt-split`); the first card also holds the LQ projection | image flashvsr |
+| `NC_PROPAINTER_ARENA` | 1 | ProPainter's arena on its card, in GiB (`--opt-arena_gib`): the small temporaries and the convolutions' columns; the large activations are allocations of their own | image propainter |
+| `NC_PROPAINTER_PRECISION` | half | ProPainter's matrix products: `half` (IEEE half inputs and weights accumulated in float32 on the tensor cores, as the script's --fp16) or `float` (float32 throughout: the script's default, what `image check` compares by default) | image propainter |
+| `NC_PROPAINTER_PROFILE` | 0 | 1: ProPainter logs where a clip's time went at its end (seconds a frame in RAFT, the flow completion, the propagation and the windows) | image propainter |
 | `NC_FLASHVSR_DECODER` | first | the card FlashVSR's decoder runs on: first or last of the model's cards (`--opt-decoder`) | image flashvsr |
 | `NC_FLASHVSR_PROFILE` | 0 | 1: FlashVSR waits for its cards at each stage and logs where a clip's time went | image flashvsr |
 | `NC_FLASHVSR_PIPELINE` | 1 | 0: FlashVSR's cards take turns instead of overlapping (the second card's blocks for a chunk beside the first card's decoding of the one before) | image flashvsr |
