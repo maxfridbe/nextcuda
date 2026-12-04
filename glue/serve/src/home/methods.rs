@@ -430,6 +430,16 @@ pub struct SystemUnloadReq {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What system.unloadIdle takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct SystemUnloadIdleReq {
+    /// only the copies on this card (system.cards' index); default every card
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 0, max = 15)]
+    pub gpu: Option<i64>,
+}
+
 /// What system.pin takes.
 #[derive(Deserialize, Serialize, Rpc)]
 #[allow(non_snake_case)]
@@ -2875,6 +2885,12 @@ fn system_unload(h: &Arc<Home>, req: SystemUnloadReq) -> Answer {
     h.legacy("system.unload", req)
 }
 
+/// Unload every idle model when the box has no job open (running or waiting): the cards free for work outside the front door without waiting NS_IDLE_MINUTES; with a job open, refused busy (retryable) and nothing unloaded. A model answering a request, loading or pinned is left and named; gpu: only the copies on that card
+#[rpc(name = "system.unloadIdle", tags = "system", example = r#"{"gpu": 0}"#)]
+fn system_unload_idle(h: &Arc<Home>, req: SystemUnloadIdleReq) -> Answer {
+    h.unload_idle(req.gpu.map(|g| g.max(0) as u64)).map(Untyped).map_err(RpcFail)
+}
+
 /// Pin an enabled model: it loads now (in the background) and stays: no idle unload, never stopped for another model's room (that one answers 503 no_room naming the pin). Kept across a restart of the front door; disabling the model unpins it
 #[rpc(name = "system.pin", tags = "system", example = r#"{"model": "minimax-music3"}"#)]
 fn system_pin(h: &Arc<Home>, req: SystemPinReq) -> Answer {
@@ -3486,7 +3502,7 @@ fn video_describe_prompt_guide_md(h: &Arc<Home>, req: VideoDescribePromptGuideMd
 rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
     system_state, system_busy, system_ping, system_version, system_files_stat, system_files_get, system_files_delete,
     system_models, system_models_pull, system_models_pulls, system_models_pull_cancel, system_cards, system_enable,
-    system_gpus, system_disable, system_load, system_unload, system_pin, system_unpin, system_eta, system_config, system_config_set,
+    system_gpus, system_disable, system_load, system_unload, system_unload_idle, system_pin, system_unpin, system_eta, system_config, system_config_set,
     system_restart, system_maintenance, system_drives, system_drive_measure, system_move, system_move_cancel,
     llm_chat, llm_requests, llm_models, llm_describe_prompt_guide_md, image_generate, image_edit,
     image_upscale, image_vectorize, image_svg, image_svg_fit, image_svg_generate, image_remove_background, image_describe, image_describers, video_upscale, image_ocr, image_info, image_status,

@@ -2476,6 +2476,16 @@ export interface SystemStateReq {
   [key: string]: unknown;
 }
 
+/** What system.unloadIdle takes. */
+export interface SystemUnloadIdleReq {
+  /**
+   * only the copies on this card (system.cards' index); default every card
+   * @minimum 0
+   * @maximum 15
+   */
+  gpu?: number | null;
+}
+
 /** What system.unload takes. */
 export interface SystemUnloadReq {
   /** true: unload now only if the model is idle - answering no request, running no job, not loading - else refused with 409 busy (retryable; nothing is stopped mid-work); idle, it goes at once, over its pin (unpinned: the answer says unpinned) and its hold (rsvp_s or keep: hold_ended). Default false: unloaded after the requests it is answering, a pin kept (it loads it again) */
@@ -3217,6 +3227,12 @@ export interface Methods {
    */
   "system.unload": { req: SystemUnloadReq; resp: any };
   /**
+   * Unload every idle model when the box has no job open (running or waiting): the cards free for work outside the front door without waiting NS_IDLE_MINUTES; with a job open, refused busy (retryable) and nothing unloaded. A model answering a request, loading or pinned is left and named; gpu: only the copies on that card
+   * @tags system
+   * @example {"gpu":0}
+   */
+  "system.unloadIdle": { req: SystemUnloadIdleReq; resp: any };
+  /**
    * Pin an enabled model: it loads now (in the background) and stays: no idle unload, never stopped for another model's room (that one answers 503 no_room naming the pin). Kept across a restart of the front door; disabling the model unpins it
    * @tags system
    * @example {"model":"minimax-music3"}
@@ -3901,6 +3917,12 @@ export function client(post: Post, raw?: PostRaw) {
      * @example {"model":"minimax-music3","force_when_idle":true}
      */
     "system.unload": (req: SystemUnloadReq): Promise<any> => post("system.unload", req),
+    /**
+     * Unload every idle model when the box has no job open (running or waiting): the cards free for work outside the front door without waiting NS_IDLE_MINUTES; with a job open, refused busy (retryable) and nothing unloaded. A model answering a request, loading or pinned is left and named; gpu: only the copies on that card
+     * @tags system
+     * @example {"gpu":0}
+     */
+    "system.unloadIdle": (req: SystemUnloadIdleReq): Promise<any> => post("system.unloadIdle", req),
     /**
      * Pin an enabled model: it loads now (in the background) and stays: no idle unload, never stopped for another model's room (that one answers 503 no_room naming the pin). Kept across a restart of the front door; disabling the model unpins it
      * @tags system

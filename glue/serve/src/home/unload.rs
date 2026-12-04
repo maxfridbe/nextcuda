@@ -80,6 +80,40 @@ impl Home {
     }
 }
 
+impl Home {
+    /// `system.unloadIdle {gpu}`: with no job open on the box (running or waiting; a held one waits for a release, not
+    /// for a model), every loaded model `decide` finds idle unloaded now (only its copy on `gpu` when given); a model
+    /// answering a request or loading is left and named; a pinned one is left too (a pin is a keep-loaded the person
+    /// set: system.unload with force_when_idle takes it). With a job open, refused busy and nothing unloaded - the box's
+    /// cards free for work outside the front door (a tool run on the host) without waiting for the idle minutes
+    pub(crate) fn unload_idle(&self, gpu: Option<u64>) -> Result<Value, Fail> {
+        let jobs = self.jobs_open();
+        let open = jobs.iter().filter(|j| j["held"] != true).count();
+        if open > 0 {
+            return Err((409, format!("busy: {open} job(s) open on this box - try when idle (nothing is stopped mid-work)")));
+        }
+        let all = self.models();
+        let cards = self.named_cards(&all);
+        let (mut unloaded, mut left) = (vec![], vec![]);
+        for row in self.model_states(&all, &cards) {
+            let id = row["id"].as_str().unwrap_or("").to_string();
+            match decide(&row, gpu, &jobs) {
+                Verdict::NotLoaded => {}
+                Verdict::Busy(why) => left.push(json!({"model": id, "why": why})),
+                Verdict::Unload { unpin: true, .. } => left.push(json!({"model": id, "why": "pinned (system.unpin, or system.unload with force_when_idle)"})),
+                Verdict::Unload { .. } => {
+                    let ports: Vec<u16> = row["instances"].as_array().into_iter().flatten()
+                        .filter(|i| gpu.is_some_and(|g| on_card(i, g))).filter_map(|i| i["port"].as_u64().map(|p| p as u16)).collect();
+                    let only = gpu.map(|g| (g as usize, ports.as_slice()));
+                    self.unload_on(&id, only)?;
+                    unloaded.push(id);
+                }
+            }
+        }
+        Ok(json!({"unloaded": unloaded, "left": left, "gpu": gpu}))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
