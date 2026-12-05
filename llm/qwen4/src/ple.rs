@@ -78,8 +78,8 @@ pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize) -> Result<Vec<f32>,
     if let Some(bad) = ids.iter().find(|r| **r >= rows) {
         return Err(format!("n-gram row {bad} past the table's {rows}"));
     }
-    if !matches!(t.ty, GType::Q8_0 | GType::F32 | GType::F16) {
-        return Err(format!("the n-gram table is {} (Q8_0, F16 or F32 here)", t.ty.name()));
+    if !matches!(t.ty, GType::Q8_0 | GType::IQ4NL | GType::F32 | GType::F16) {
+        return Err(format!("the n-gram table is {} (Q8_0, IQ4_NL, F16 or F32 here)", t.ty.name()));
     }
     let mut out = vec![0f32; ids.len() * dim];
     let one = |id: u64, dst: &mut [f32]| -> Result<(), String> {
@@ -91,6 +91,17 @@ pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize) -> Result<Vec<f32>,
                     let d = f16(u16::from_le_bytes([chunk[0], chunk[1]]));
                     for i in 0..32 {
                         dst[b * 32 + i] = d * chunk[2 + i] as i8 as f32;
+                    }
+                }
+            }
+            GType::IQ4NL => {
+                // a half d, then 16 bytes: value j in the low nibble of byte j, j + 16 in its high one
+                const KV: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+                for (b, chunk) in raw.chunks(18).enumerate() {
+                    let d = f16(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    for j in 0..16 {
+                        dst[b * 32 + j] = d * KV[(chunk[2 + j] & 15) as usize] as f32;
+                        dst[b * 32 + j + 16] = d * KV[(chunk[2 + j] >> 4) as usize] as f32;
                     }
                 }
             }

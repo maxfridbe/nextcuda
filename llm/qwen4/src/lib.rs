@@ -97,15 +97,17 @@ impl Geometry {
         let u = |k: &str| f.arch_meta(k).and_then(|v| v.as_u64()).map(|v| v as usize);
         let fl = |k: &str| f.arch_meta(k).and_then(|v| v.as_f64()).map(|v| v as f32);
         let need = |k: &str| u(k).ok_or_else(|| format!("{ARCH}.{k} missing"));
-        let layers = need("block_count")?;
-        let recurrent: Vec<bool> = f
+        // llama.cpp's GGUFs count the MTP layer as the last block (nextn_predict_layers)
+        let layers = need("block_count")? - u("nextn_predict_layers").unwrap_or(0);
+        let mut recurrent: Vec<bool> = f
             .arch_meta("attention.recurrent_layers")
             .and_then(|v| v.as_array())
             .map(|a| a.iter().map(|x| x.as_u64() == Some(1)).collect())
             .ok_or("qwen4exp.attention.recurrent_layers missing")?;
-        if recurrent.len() != layers {
+        if recurrent.len() < layers {
             return Err(format!("{} recurrent flags for {layers} layers", recurrent.len()));
         }
+        recurrent.truncate(layers);
         let ple_layers: Vec<usize> = f.arch_meta("ple.layers").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect()).unwrap_or_default();
         if ple_layers.len() > 1 {
             return Err(format!("{} PLE layers (this engine takes one)", ple_layers.len()));
@@ -265,6 +267,7 @@ struct Layer {
 /// cache over them, filled at load by the expert profile and adapted as decode routes (`adapt`). Per layer a device
 /// table holds every expert's address (its slot's, else its host copy's), which the kernels read.
 struct Experts {
+    fmt: ExpertFmt,
     blob: usize,
     up_off: usize,
     down_off: usize,
@@ -282,6 +285,14 @@ struct Experts {
     /// decode passes' routing counts on the GPU, i32 [layers][experts], since the last `adapt`
     counts: DevBuf,
     cache: Mutex<Cache>,
+}
+
+/// How an expert's blob is stored: a Basalt pack's NVFP4 (this engine's kernels), or a GGUF's k-quant / i-quant
+/// matrices (nemotronh's decode products on Q8_1 rows)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ExpertFmt {
+    Nvfp4,
+    Quant { gate: GType, up: GType, down: GType },
 }
 
 /// Where each expert is and how often it was asked for
@@ -495,6 +506,32 @@ fn sess_mut(s: &mut Session) -> Result<&mut QSession> {
     s.get_mut::<QSession>().ok_or_else(|| e("a session of another engine"))
 }
 
+/// The tensor a weight is stored in and its rows (first, count): the weight itself, or - llama.cpp's converter writes the
+/// products that read one input as one weight, [a rows | b rows] - its rows of `attn_qkv_gate` (the DeltaNet's qkv,
+/// then z), `ssm_beta_alpha` (beta, then alpha) or `hc_*_down_inject` (the gate's rank rows, then the injection's)
+fn resolve<'f>(f: &'f Gguf, g: &Geometry, name: &str) -> Option<(&'f Tensor, usize, usize)> {
+    if let Some(t) = f.tensor(name) {
+        let rows = if t.shape.len() >= 2 { t.shape[0] as usize } else { 1 };
+        return Some((t, 0, rows));
+    }
+    let (blk, rest) = name.rsplit_once('.').map(|(a, _)| a).and_then(|a| a.rsplit_once('.'))?;
+    let kd = g.gdn_k_heads * g.gdn_dim;
+    let vd = g.gdn_v_heads * g.gdn_dim;
+    let (merged, r0, rows) = match rest {
+        "attn_qkv" => ("attn_qkv_gate", 0, 2 * kd + vd),
+        "attn_gate" => ("attn_qkv_gate", 2 * kd + vd, vd),
+        "ssm_beta" => ("ssm_beta_alpha", 0, g.gdn_v_heads),
+        "ssm_alpha" => ("ssm_beta_alpha", g.gdn_v_heads, g.gdn_v_heads),
+        "hc_attn_down" => ("hc_attn_down_inject", 0, g.hc_rank),
+        "hc_attn_inject" => ("hc_attn_down_inject", g.hc_rank, g.hc),
+        "hc_ffn_down" => ("hc_ffn_down_inject", 0, g.hc_rank),
+        "hc_ffn_inject" => ("hc_ffn_down_inject", g.hc_rank, g.hc),
+        _ => return None,
+    };
+    let t = f.tensor(&format!("{blk}.{merged}.weight"))?;
+    (t.shape.len() == 2 && r0 + rows <= t.shape[0] as usize).then_some((t, r0, rows))
+}
+
 /// The expert profile (Basalt's format): `1, layers, experts, n, n` (u32), then n (layer, expert) pairs (u16) hottest
 /// first
 fn read_profile(p: &std::path::Path, layers: usize, experts: usize) -> std::result::Result<Vec<(usize, usize)>, String> {
@@ -574,9 +611,18 @@ impl<'g> Qwen4<'g> {
             }
         }
         let widen = |t: &Tensor| t.ty == GType::F16 && t.shape.len() <= 2 && t.name.contains("conv1d");
-        let mut at = Vec::with_capacity(names.len());
-        let mut total = 0usize;
+        // each name to the tensor that stores it and its rows: itself, or (llama.cpp's GGUFs) rows of a merged weight
+        let src = |name: &str| -> Result<(&Tensor, usize, usize)> { resolve(f, &g, name).ok_or_else(|| e(format!("{name} missing"))) };
+        let mut stored: Vec<String> = Vec::new();
         for n in &names {
+            let s = src(n)?.0.name.clone();
+            if !stored.contains(&s) {
+                stored.push(s);
+            }
+        }
+        let mut at = Vec::with_capacity(stored.len());
+        let mut total = 0usize;
+        for n in &stored {
             let t = get(n)?;
             total = total.next_multiple_of(256);
             at.push(total);
@@ -584,7 +630,7 @@ impl<'g> Qwen4<'g> {
         }
         let slab = DevBuf::new(&gpu, total)?;
         let mut buf = Vec::new();
-        for (n, off) in names.iter().zip(&at) {
+        for (n, off) in stored.iter().zip(&at) {
             let t = get(n)?;
             buf.resize(t.bytes as usize, 0);
             f.read_into(t, 0, &mut buf).map_err(|x| e(x.0))?;
@@ -595,31 +641,33 @@ impl<'g> Qwen4<'g> {
                 slab.write(*off, &buf)?;
             }
         }
-        let view = |name: &str| -> Result<DevBuf> {
-            let i = names.iter().position(|n| n == name).ok_or_else(|| e(format!("{name} not loaded")))?;
-            let t = get(name)?;
-            slab.view(at[i], if widen(t) { t.elements() as usize * 4 } else { t.bytes as usize })
+        // a name's rows in the slab: [rows][cols]
+        let place = |name: &str| -> Result<(DevBuf, GType, usize, usize)> {
+            let (t, r0, rows) = src(name)?;
+            let i = stored.iter().position(|n| *n == t.name).ok_or_else(|| e(format!("{name} not loaded")))?;
+            let all_rows = if t.shape.len() >= 2 { t.shape[0] as usize } else { 1 };
+            let cols = *t.shape.last().unwrap_or(&1) as usize;
+            let bytes = if widen(t) { t.elements() as usize * 4 } else { t.bytes as usize };
+            let rb = bytes / all_rows;
+            Ok((slab.view(at[i] + r0 * rb, rows * rb)?, if widen(t) { GType::F32 } else { t.ty }, rows, cols))
         };
+        let view = |name: &str| -> Result<DevBuf> { Ok(place(name)?.0) };
         let mat = |name: &str| -> Result<Mat> {
-            let t = get(name)?;
-            let (rows, cols) = match t.shape.len() {
-                2 => (t.shape[0] as usize, t.shape[1] as usize),
-                1 => (1, t.shape[0] as usize),
-                _ => return Err(e(format!("{name}: not a matrix"))),
-            };
-            Ok(Mat { buf: view(name)?, ty: t.ty, rows, cols })
+            let (buf, ty, rows, cols) = place(name)?;
+            Ok(Mat { buf, ty, rows, cols })
         };
         let floats = |name: &str| -> Result<DevBuf> {
-            let t = get(name)?;
-            if t.ty != GType::F32 && !widen(t) {
-                return Err(e(format!("{name}: {} (float32 expected)", t.ty.name())));
+            let (buf, ty, _, _) = place(name)?;
+            if ty != GType::F32 {
+                return Err(e(format!("{name}: {} (float32 expected)", ty.name())));
             }
-            view(name)
+            Ok(buf)
         };
         let hc = |p: &str, inject: bool| -> Result<Hc> {
             Ok(Hc { norm: floats(&format!("{p}_norm.weight"))?, down: mat(&format!("{p}_down.weight"))?, up: mat(&format!("{p}_up.weight"))?,
                     inject: if inject { Some(mat(&format!("{p}_inject.weight"))?) } else { None } })
         };
+        let _ = &view;
         let mut layers = Vec::with_capacity(g.layers);
         for l in 0..g.layers {
             let n = |p: &str| format!("blk.{l}.{p}.weight");
@@ -716,15 +764,35 @@ impl<'g> Qwen4<'g> {
     /// The experts: the profile's hottest in a VRAM slab up to `budget` bytes, the rest in page-locked host memory
     fn load_experts(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, budget: usize, log: &mut dyn FnMut(String)) -> Result<Experts> {
         let (layers, ne) = (g.layers, g.experts);
-        let blob = f.meta("basalt.experts.blob_bytes").and_then(|v| v.as_u64()).ok_or_else(|| e("not a Basalt pack's experts (basalt.experts.blob_bytes)"))? as usize;
-        if f.meta("basalt.experts.gate_type").and_then(|v| v.as_u64()) != Some(40) || f.meta("basalt.experts.down_type").and_then(|v| v.as_u64()) != Some(40) {
-            return Err(e("the pack's experts are not NVFP4 (experts.layout v6)"));
-        }
-        let gu = g.ff * g.n_embd / 64 * 36;
-        let (up_off, down_off, scale_off) = (gu, 2 * gu, 3 * gu);
-        if scale_off + 16 != blob {
-            return Err(e(format!("an expert blob of {blob} bytes; {} expected for experts of {} x {}", scale_off + 16, g.ff, g.n_embd)));
-        }
+        // the blob of an expert: a Basalt pack's as it is (NVFP4 gate, up, down rows, then the FP32 scales); a GGUF's made
+        // here from its three tensors' slices (gate rows, up rows, down rows in their own types)
+        let fmt = if f.tensor("blk.0.ffn_exps.basalt").is_some() {
+            if f.meta("basalt.experts.gate_type").and_then(|v| v.as_u64()) != Some(40) || f.meta("basalt.experts.down_type").and_then(|v| v.as_u64()) != Some(40) {
+                return Err(e("the pack's experts are not NVFP4 (experts.layout v6)"));
+            }
+            ExpertFmt::Nvfp4
+        } else {
+            let ty = |r: &str| f.tensor(&format!("blk.0.ffn_{r}_exps.weight")).map(|t| t.ty).ok_or_else(|| e(format!("blk.0.ffn_{r}_exps.weight missing")));
+            ExpertFmt::Quant { gate: ty("gate")?, up: ty("up")?, down: ty("down")? }
+        };
+        let (blob, up_off, down_off, scale_off) = match fmt {
+            ExpertFmt::Nvfp4 => {
+                let blob = f.meta("basalt.experts.blob_bytes").and_then(|v| v.as_u64()).ok_or_else(|| e("basalt.experts.blob_bytes missing"))? as usize;
+                let gu = g.ff * g.n_embd / 64 * 36;
+                if 3 * gu + 16 != blob {
+                    return Err(e(format!("an expert blob of {blob} bytes; {} expected for experts of {} x {}", 3 * gu + 16, g.ff, g.n_embd)));
+                }
+                (blob, gu, 2 * gu, 3 * gu)
+            }
+            ExpertFmt::Quant { gate, up, down } => {
+                let mb = |t: GType, rows: usize, cols: usize| t.bytes((rows * cols) as u64).map(|b| b as usize).ok_or_else(|| e(format!("{}: not whole blocks", t.name())));
+                let (gb, ub, db) = (mb(gate, g.ff, g.n_embd)?, mb(up, g.ff, g.n_embd)?, mb(down, g.n_embd, g.ff)?);
+                if (gb | ub) % 16 != 0 {
+                    return Err(e("an expert matrix of a size not 16-byte aligned"));
+                }
+                (gb + ub + db, gb, gb + ub, gb + ub + db)
+            }
+        };
         // the ranking: our own profile, else the pack's beside the model, else every layer's experts in turn
         let dir = f.paths[0].parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let mut ranked: Vec<(usize, usize)> = Vec::new();
@@ -771,9 +839,29 @@ impl<'g> Qwen4<'g> {
         let mut host = Vec::with_capacity(layers);
         let mut table_host = vec![vec![0u64; ne]; layers];
         for (l, row) in table_host.iter_mut().enumerate() {
-            let t = f.tensor(&format!("blk.{l}.ffn_exps.basalt")).ok_or_else(|| e(format!("blk.{l}.ffn_exps.basalt missing")))?;
             let mut hb = HostBuf::new(gpu, ne * blob)?;
-            f.read_into(t, 0, hb.as_mut_slice()).map_err(|y| e(y.0))?;
+            match fmt {
+                ExpertFmt::Nvfp4 => {
+                    let t = f.tensor(&format!("blk.{l}.ffn_exps.basalt")).ok_or_else(|| e(format!("blk.{l}.ffn_exps.basalt missing")))?;
+                    f.read_into(t, 0, hb.as_mut_slice()).map_err(|y| e(y.0))?;
+                }
+                ExpertFmt::Quant { .. } => {
+                    // a tensor [experts][rows][cols]: expert x's matrix is its x-th slice
+                    for (r, off, len) in [("gate", 0, up_off), ("up", up_off, down_off - up_off), ("down", down_off, blob - down_off)] {
+                        let name = format!("blk.{l}.ffn_{r}_exps.weight");
+                        let t = f.tensor(&name).ok_or_else(|| e(format!("{name} missing")))?;
+                        if t.bytes as usize != ne * len {
+                            return Err(e(format!("{name}: {} bytes, {} expected", t.bytes, ne * len)));
+                        }
+                        let mut m = vec![0u8; t.bytes as usize];
+                        f.read_into(t, 0, &mut m).map_err(|y| e(y.0))?;
+                        let dst = hb.as_mut_slice();
+                        for x in 0..ne {
+                            dst[x * blob + off..x * blob + off + len].copy_from_slice(&m[x * len..(x + 1) * len]);
+                        }
+                    }
+                }
+            }
             let base = hb.device_view(0, hb.len)?.ptr() as u64;
             for (x, a) in row.iter_mut().enumerate() {
                 *a = base + (x * blob) as u64;
@@ -809,7 +897,7 @@ impl<'g> Qwen4<'g> {
         let cache = Cache { owner, slot_of, table_host, total: vec![0; layers * ne], score, hits: 0, misses: 0, swaps: 0, passes: 0 };
         let stage_n = env_usize("NS_QW4_STAGE").unwrap_or(64);
         let stage = if stage_n > 0 { Some(DevBuf::new(gpu, stage_n * blob)?) } else { None };
-        Ok(Experts { blob, up_off, down_off, scale_off, vram, host, table, n_vram, stage, stage_n, stage_done: Mutex::new(None), counts,
+        Ok(Experts { fmt, blob, up_off, down_off, scale_off, vram, host, table, n_vram, stage, stage_n, stage_done: Mutex::new(None), counts,
                      cache: Mutex::new(cache) })
     }
 
@@ -1106,8 +1194,11 @@ impl<'g> Qwen4<'g> {
         self.mm(&ly.sh_down, sg.fp(), t, sh.fp())?;
         self.mm(&ly.sh_inp, x.fp(), t, shg.fp())?;
         self.time.mark(&self.gpu, "moe shared");
-        // the routed experts' entries: a pair each for a few rows (made on the GPU), grouped by expert for a prompt
         let pairs = t * kk;
+        if let ExpertFmt::Quant { gate, up, down } = ex.fmt {
+            return self.moe_quant(l, x, inj, xs, t, &ids, &wts, &sh, &shg, (gate, up, down));
+        }
+        // the routed experts' entries: a pair each for a few rows (made on the GPU), grouped by expert for a prompt
         let (ptrs, beg, cnt, tok, slot);
         let n_entries;
         if t <= MV_ROWS {
@@ -1199,6 +1290,39 @@ impl<'g> Qwen4<'g> {
         if t > MV_ROWS && ex.stage.is_some() {
             // the staging slots are free once these kernels are done
             *ex.stage_done.lock().unwrap() = self.gpu.ticket()?;
+        }
+        self.time.mark(&self.gpu, "moe experts");
+        Ok(())
+    }
+
+    /// A GGUF's experts (k-quant / i-quant matrices in each blob): a pair an entry, made on the GPU, through nemotronh's
+    /// products on Q8_1 rows - gate and up from x's rows, SwiGLU, down from the activations' rows
+    #[allow(clippy::too_many_arguments)]
+    fn moe_quant(&self, l: usize, x: &DevBuf, inj: &DevBuf, xs: &DevBuf, t: usize, ids: &DevBuf, wts: &DevBuf, sh: &DevBuf, shg: &DevBuf,
+                 types: (GType, GType, GType)) -> Result<()> {
+        let (g, k, a, ex) = (&self.g, self.k, &self.arena, &self.experts);
+        let (d, kk, ff) = (g.n_embd, g.used, g.ff);
+        let pairs = t * kk;
+        let raw = self.raw();
+        let (pg, pu, pd) = (a.bytes(pairs * 8)?, a.bytes(pairs * 8)?, a.bytes(pairs * 8)?);
+        let (beg, cnt, tok, slot) = (a.bytes(pairs * 4)?, a.bytes(pairs * 4)?, a.bytes(pairs * 4)?, a.bytes(pairs * 4)?);
+        // SAFETY: arithmetic only.
+        let (xq, aq) = (a.bytes(unsafe { (k.q8_1_bytes)(d as i64, t as i64) })?, a.bytes(unsafe { (k.q8_1_bytes)(ff as i64, pairs as i64) })?);
+        let (yg, yu, eo) = (a.f32(pairs * ff)?, a.f32(pairs * ff)?, a.f32(pairs * d)?);
+        self.time.mark(&self.gpu, "moe entries");
+        // SAFETY: the arrays sized above; the layer's table [E]; the blobs' layout from the load.
+        unsafe {
+            ffi::check((k.moe_pairs)(raw, ids.ptr().cast(), ex.table[l].ptr().cast(), pg.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), tok.ptr().cast(),
+                                     slot.ptr().cast(), t as i64, kk as i64, ex.counts.ptr().cast::<i32>().add(l * g.experts)), "pairs")?;
+            ffi::check((k.ptr_offset)(raw, pg.ptr().cast(), pu.ptr().cast(), pairs as i64, ex.up_off as i64), "up table")?;
+            ffi::check((k.ptr_offset)(raw, pg.ptr().cast(), pd.ptr().cast(), pairs as i64, ex.down_off as i64), "down table")?;
+            ffi::check((k.quantize)(raw, x.fp(), t as i64, d as i64, xq.ptr()), "quantize")?;
+            ffi::check((k.mmvq_ptrs)(raw, types.0.code() as c_int, pg.ptr(), tok.ptr().cast(), xq.ptr(), yg.fp(), d as i64, ff as i64, pairs as i64), "experts gate")?;
+            ffi::check((k.mmvq_ptrs)(raw, types.1.code() as c_int, pu.ptr(), tok.ptr().cast(), xq.ptr(), yu.fp(), d as i64, ff as i64, pairs as i64), "experts up")?;
+            ffi::check((k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (pairs * ff) as i64, f32::INFINITY), "experts swiglu")?;
+            ffi::check((k.quantize)(raw, yg.fp(), pairs as i64, ff as i64, aq.ptr()), "quantize act")?;
+            ffi::check((k.mmvq_ptrs)(raw, types.2.code() as c_int, pd.ptr(), slot.ptr().cast(), aq.ptr(), eo.fp(), ff as i64, d as i64, pairs as i64), "experts down")?;
+            ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), t as i64, kk as i64, g.hc as i64, d as i64), "moe finish")?;
         }
         self.time.mark(&self.gpu, "moe experts");
         Ok(())

@@ -344,6 +344,11 @@ __global__ void moe_pairs_k(const int32_t* ids, const uint64_t* table, const voi
     if (counts) atomicAdd(counts + e, 1);
 }
 
+__global__ void ptr_offset_k(const uint64_t* src, uint64_t* dst, int64_t n, int64_t off) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i] + (uint64_t) off;
+}
+
 // expert_output + sigmoid(shared_expert_gate(x)) * shared_expert(x), then into the streams with the injection weights
 __global__ void moe_finish_k(float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, int64_t T, int64_t K,
                              int64_t G, int64_t C) {
@@ -816,6 +821,14 @@ int ns_qw4_moe_pairs(ns_gpu* g, const int32_t* ids, const uint64_t* table, const
     if (T <= 0) return 0;
     SETDEV(g);
     moe_pairs_k<<<blocks(T * K, 128), 128, 0, Q(g)>>>(ids, table, ptrs, beg, cnt, tok, slot, T * K, K, counts);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+int ns_qw4_ptr_offset(ns_gpu* g, const uint64_t* src, uint64_t* dst, int64_t n, int64_t off) {
+    if (n <= 0) return 0;
+    SETDEV(g);
+    ptr_offset_k<<<blocks(n, 128), 128, 0, Q(g)>>>(src, dst, n, off);
     NS_LAUNCH_CHECK();
     return 0;
 }
