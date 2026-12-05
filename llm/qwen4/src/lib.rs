@@ -1,0 +1,1556 @@
+//! Qwen4-35B-A3B (Qwen's first Qwen4: transformers' `qwen4_moe`, the Qwen4-Exp architecture; llama.cpp / Basalt call it
+//! `qwen4exp`) from a Basalt NVFP4 pack (`.basalt`, opened as a GGUF by `nextcuda-gguf`). The model, from
+//! `modeling_qwen4_moe.py`:
+//!
+//! - the residual is four streams of 2,048 (hyper-connections): before each mixer and each MoE a gated read mixes the
+//!   streams into one input (grouped RMS norm, a rank-256 gate, the mean), and the block's output is added back to each
+//!   stream with its own weight (2 sigmoid);
+//! - 40 layers: three gated DeltaNet (32 value / 16 key heads of 128, a sigmoid output gate) then one QSA attention
+//!   (16 query / 2 KV heads of 256, rotary on 64, a sigmoid gate; an indexer picks 512 groups of 4 tokens a query once
+//!   the context is past 2,048 - before that it sees every token, and the attention is plain causal), ten times;
+//! - each layer's MoE: 256 experts of 512 (softmax top-8, renormalized) + one shared expert behind a sigmoid gate;
+//! - the second layer adds the per-layer n-gram embedding (PLE, `ple.rs`): hashed bigram and trigram rows of a 160M-row
+//!   table, gated by each stream and run through a dilated causal convolution;
+//! - the head reads the streams' final mix.
+//!
+//! The memory plan is one card's (the last of the GPUs given): every dense weight, the head, the caches and as many
+//! experts as fit stay in VRAM (the hottest first, by the expert profile beside the model); the other experts sit in
+//! page-locked host memory, which the expert kernels read in place over PCIe; the token rows are in host memory too,
+//! and the n-gram table is read from the file a row at a time. The kernels: `kernels/llm/qwen4/qw4.cu` and the
+//! qwen35, nemotronh and inkling2 engines' (ffi.rs).
+
+mod ffi;
+pub mod ple;
+
+use std::any::Any;
+use std::ffi::{c_int, c_void};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use nextcuda_core::{Arena, DevBuf, Error, Gpu, HostBuf};
+use nextcuda_gguf::{GType, Gguf, Tensor};
+use nextcuda_llm::{At, EngineOption};
+use nextcuda_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, EngineKind, ExpertStats, GpuInfo, LoadOptions, Result, Sampler, Session,
+                   SessionState, Tap};
+
+pub const ARCH: &str = "qwen4exp";
+
+pub const OPTIONS: &[EngineOption] = &[
+    EngineOption { name: "chunk", env: "NS_QW4_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 512)", at: At::Load },
+    EngineOption { name: "reserve-mib", env: "NS_QW4_RESERVE_MIB", value: "MIB", help: "VRAM left free after the experts are placed (default 600)", at: At::Load },
+    EngineOption { name: "experts-vram", env: "NS_QW4_EXPERTS_VRAM", value: "N", help: "experts in VRAM at most (default: as many as fit)", at: At::Load },
+    EngineOption { name: "profile", env: "NS_QW4_PROFILE", value: "PATH", help: "the expert profile that decides which experts go to VRAM (default: expert-profile.qw4, else qwen4exp-*.prof beside the model)", at: At::Load },
+];
+
+pub fn kind() -> EngineKind {
+    EngineKind { archs: &[ARCH], name: "Qwen4-35B-A3B (gated DeltaNet + QSA sparse attention, hyper-connections, n-gram embedding, 256 NVFP4 experts: a Basalt pack)",
+                 load, info, kernels: None, chat: nextcuda_tok::qwen4_chat, options: OPTIONS, prepare: None }
+}
+
+fn e(x: impl std::fmt::Display) -> Error {
+    Error(x.to_string())
+}
+
+fn env_usize(k: &str) -> Option<usize> {
+    std::env::var(k).ok().and_then(|v| v.trim().parse().ok())
+}
+
+/// The model's shape from the file's metadata
+#[derive(Clone, Debug)]
+pub struct Geometry {
+    pub layers: usize,
+    pub n_embd: usize,
+    pub hc: usize,
+    pub hc_rank: usize,
+    pub heads: usize,
+    pub heads_kv: usize,
+    pub head: usize,
+    pub n_rot: usize,
+    pub theta: f32,
+    pub eps: f32,
+    pub recurrent: Vec<bool>,
+    pub gdn_k_heads: usize,
+    pub gdn_v_heads: usize,
+    pub gdn_dim: usize,
+    pub gdn_conv: usize,
+    /// the DeltaNet's output gate: sigmoid (Qwen4-35B-A3B) or silu
+    pub gdn_sigmoid: bool,
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub idx_budget: usize,
+    pub idx_group: usize,
+    pub experts: usize,
+    pub used: usize,
+    pub ff: usize,
+    pub shared_ff: usize,
+    pub norm_topk: bool,
+    pub ple_layer: Option<usize>,
+    pub ple_dim: usize,
+    pub ple_conv: usize,
+    pub ple_dil: usize,
+    pub vocab: usize,
+    pub ctx: usize,
+}
+
+impl Geometry {
+    pub fn read(f: &Gguf) -> std::result::Result<Geometry, String> {
+        let u = |k: &str| f.arch_meta(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+        let fl = |k: &str| f.arch_meta(k).and_then(|v| v.as_f64()).map(|v| v as f32);
+        let need = |k: &str| u(k).ok_or_else(|| format!("{ARCH}.{k} missing"));
+        let layers = need("block_count")?;
+        let recurrent: Vec<bool> = f
+            .arch_meta("attention.recurrent_layers")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().map(|x| x.as_u64() == Some(1)).collect())
+            .ok_or("qwen4exp.attention.recurrent_layers missing")?;
+        if recurrent.len() != layers {
+            return Err(format!("{} recurrent flags for {layers} layers", recurrent.len()));
+        }
+        let ple_layers: Vec<usize> = f.arch_meta("ple.layers").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect()).unwrap_or_default();
+        if ple_layers.len() > 1 {
+            return Err(format!("{} PLE layers (this engine takes one)", ple_layers.len()));
+        }
+        let ngram = u("ple.ngram_size").unwrap_or(3);
+        let g = Geometry {
+            layers,
+            n_embd: need("embedding_length")?,
+            hc: need("hyper_connection.count")?,
+            hc_rank: need("hyper_connection.low_rank")?,
+            heads: need("attention.head_count")?,
+            heads_kv: need("attention.head_count_kv")?,
+            head: need("attention.key_length")?,
+            n_rot: need("rope.dimension_count")?,
+            theta: fl("rope.freq_base").unwrap_or(1e7),
+            eps: fl("attention.layer_norm_rms_epsilon").unwrap_or(1e-6),
+            recurrent,
+            gdn_k_heads: need("ssm.group_count")?,
+            gdn_v_heads: need("ssm.time_step_rank")?,
+            gdn_dim: need("ssm.state_size")?,
+            gdn_conv: need("ssm.conv_kernel")?,
+            gdn_sigmoid: f.arch_meta("ssm.output_gate_activation").and_then(|v| v.as_str()) != Some("silu"),
+            idx_heads: need("attention.indexer.head_count")?,
+            idx_dim: need("attention.indexer.key_length")?,
+            idx_budget: need("attention.indexer.top_k")?,
+            idx_group: f
+                .arch_meta("attention.compress_ratios")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.iter().filter_map(|x| x.as_u64()).find(|x| *x > 0))
+                .unwrap_or(4) as usize,
+            experts: need("expert_count")?,
+            used: need("expert_used_count")?,
+            ff: need("expert_feed_forward_length")?,
+            shared_ff: u("expert_shared_feed_forward_length").unwrap_or(0),
+            norm_topk: f.arch_meta("expert_weights_norm").and_then(|v| v.as_u64()).unwrap_or(1) == 1,
+            ple_layer: ple_layers.first().copied(),
+            ple_dim: u("embedding_length_per_layer_input").unwrap_or(128),
+            ple_conv: u("ple.conv_kernel").unwrap_or(4),
+            ple_dil: ngram,
+            vocab: f.tensor("token_embd.weight").map(|t| t.shape[0] as usize).ok_or("token_embd.weight missing")?,
+            ctx: u("context_length").unwrap_or(1 << 20),
+        };
+        if g.head != 256 || !g.heads.is_multiple_of(g.heads_kv) || !matches!(g.heads / g.heads_kv, 1 | 2 | 4 | 6 | 8) {
+            return Err(format!("{} / {} attention heads of {} (heads of 256, 1-8 query heads a KV head here)", g.heads, g.heads_kv, g.head));
+        }
+        if g.gdn_dim != 128 || !g.gdn_v_heads.is_multiple_of(g.gdn_k_heads) {
+            return Err(format!("DeltaNet heads of {} ({} / {}): heads of 128 here", g.gdn_dim, g.gdn_v_heads, g.gdn_k_heads));
+        }
+        if g.used > 16 || g.experts > 1024 {
+            return Err(format!("{} experts, {} a token (at most 1024 and 16 here)", g.experts, g.used));
+        }
+        Ok(g)
+    }
+
+    fn qsa_layers(&self) -> usize {
+        self.recurrent.iter().filter(|r| !**r).count()
+    }
+    fn hc_dim(&self) -> usize {
+        self.hc * self.n_embd
+    }
+    /// half bytes of K and V a token, every QSA layer; and the indexer's float32 raw key
+    fn kv_per_token(&self) -> usize {
+        self.qsa_layers() * (2 * self.heads_kv * self.head * 2 + self.idx_dim * 4 + self.idx_dim * 4 / self.idx_group)
+    }
+    /// a session's fixed state: each DeltaNet's recurrent matrix and convolution rows, the PLE convolution's rows
+    fn fixed_state(&self) -> usize {
+        let conv_ch = 2 * self.gdn_k_heads * self.gdn_dim + self.gdn_v_heads * self.gdn_dim;
+        let gdn = self.recurrent.iter().filter(|r| **r).count() * (self.gdn_v_heads * self.gdn_dim * self.gdn_dim + (self.gdn_conv - 1) * conv_ch) * 4;
+        gdn + (self.ple_conv - 1) * self.ple_dil * self.hc_dim() * 4
+    }
+}
+
+fn info(f: &Gguf) -> std::result::Result<String, String> {
+    let g = Geometry::read(f)?;
+    Ok(format!(
+        "{ARCH}: {} layers of {} ({} streams, gate rank {}), {} DeltaNet + {} QSA ({} / {} heads of {}, indexer {} x {} picking {} tokens in groups of {}), \
+         {} experts of {} ({} a token) + a shared one of {}, PLE on layer {:?}, vocabulary {}, context {}",
+        g.layers, g.n_embd, g.hc, g.hc_rank, g.layers - g.qsa_layers(), g.qsa_layers(), g.heads, g.heads_kv, g.head, g.idx_heads, g.idx_dim, g.idx_budget,
+        g.idx_group, g.experts, g.ff, g.used, g.shared_ff, g.ple_layer, g.vocab, g.ctx
+    ))
+}
+
+fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>> {
+    Ok(Box::new(Qwen4::load(f, gpus, o, log)?))
+}
+
+/// A matrix in its stored blocks, [rows][cols], in VRAM
+struct Mat {
+    buf: DevBuf,
+    ty: GType,
+    rows: usize,
+    cols: usize,
+}
+
+/// A hyper-connection read: its grouped norm, the gate's two low-rank matrices, the injection weights (none: the final
+/// mix)
+struct Hc {
+    norm: DevBuf,
+    down: Mat,
+    up: Mat,
+    inject: Option<Mat>,
+}
+
+struct Gdn {
+    qkv: Mat,
+    z: Mat,
+    alpha: Mat,
+    beta: Mat,
+    a: DevBuf,
+    dt: DevBuf,
+    conv: DevBuf,
+    norm: DevBuf,
+    out: Mat,
+}
+
+struct Qsa {
+    q: Mat,
+    k: Mat,
+    v: Mat,
+    o: Mat,
+    q_norm: DevBuf,
+    k_norm: DevBuf,
+    idx_q: Mat,
+    idx_k: Mat,
+    idx_q_norm: DevBuf,
+    idx_k_norm: DevBuf,
+}
+
+enum Mixer {
+    Gdn(Gdn),
+    Qsa(Qsa),
+}
+
+struct Ple {
+    key: Mat,
+    value: Mat,
+    norm_key: DevBuf,
+    norm_query: DevBuf,
+    norm_conv: DevBuf,
+    conv: DevBuf,
+}
+
+struct Layer {
+    hc_attn: Hc,
+    hc_ffn: Hc,
+    mixer: Mixer,
+    router: Mat,
+    sh_gate: Mat,
+    sh_up: Mat,
+    sh_down: Mat,
+    sh_inp: Mat,
+    ple: Option<Ple>,
+}
+
+/// The routed experts: each layer's 256 blobs (gate, up, down rows in NVFP4, then the FP32 scales). Every expert has a
+/// copy in page-locked host memory, which the expert kernels can read in place over PCIe; a VRAM slab of slots is a
+/// cache over them, filled at load by the expert profile and adapted as decode routes (`adapt`). Per layer a device
+/// table holds every expert's address (its slot's, else its host copy's), which the kernels read.
+struct Experts {
+    blob: usize,
+    up_off: usize,
+    down_off: usize,
+    scale_off: usize,
+    vram: Option<DevBuf>,
+    host: Vec<HostBuf>,
+    /// [layer] the experts' device addresses (u64 [experts])
+    table: Vec<DevBuf>,
+    n_vram: usize,
+    /// a prompt pass's staging: the host experts a layer uses, copied in once (NS_QW4_STAGE blobs) instead of read in
+    /// place by every group of 16 rows; and the ticket of the last layer's expert kernels, which it waits for
+    stage: Option<DevBuf>,
+    stage_n: usize,
+    stage_done: Mutex<Option<i64>>,
+    /// decode passes' routing counts on the GPU, i32 [layers][experts], since the last `adapt`
+    counts: DevBuf,
+    cache: Mutex<Cache>,
+}
+
+/// Where each expert is and how often it was asked for
+struct Cache {
+    /// [slot] the (layer, expert) it holds
+    owner: Vec<(usize, usize)>,
+    /// [layer * experts + expert] its slot
+    slot_of: Vec<Option<usize>>,
+    /// [layer][expert] its address (the device tables' copy)
+    table_host: Vec<Vec<u64>>,
+    /// routings since the load, and a decaying score that decides the swaps
+    total: Vec<u64>,
+    score: Vec<f32>,
+    /// routed to VRAM / to host memory since the load, and the swaps made
+    hits: u64,
+    misses: u64,
+    swaps: u64,
+    passes: usize,
+}
+
+/// NS_QW4_TIME=1: the GPU synced between a pass's parts and each part's time summed (the report prints them)
+struct Timing {
+    on: bool,
+    last: Mutex<Instant>,
+    parts: Mutex<Vec<(&'static str, f64, u64)>>,
+}
+
+impl Timing {
+    fn new() -> Timing {
+        Timing { on: std::env::var("NS_QW4_TIME").is_ok_and(|v| v == "1"), last: Mutex::new(Instant::now()), parts: Mutex::new(Vec::new()) }
+    }
+    /// the time since the last mark, to `name` (after the GPU's work so far)
+    fn mark(&self, gpu: &Gpu, name: &'static str) {
+        if !self.on {
+            return;
+        }
+        let _ = gpu.sync();
+        let mut last = self.last.lock().unwrap();
+        let dt = last.elapsed().as_secs_f64();
+        *last = Instant::now();
+        let mut p = self.parts.lock().unwrap();
+        match p.iter_mut().find(|x| x.0 == name) {
+            Some(x) => {
+                x.1 += dt;
+                x.2 += 1;
+            }
+            None => p.push((name, dt, 1)),
+        }
+    }
+    fn lines(&self) -> Vec<String> {
+        let p = self.parts.lock().unwrap();
+        let total: f64 = p.iter().map(|x| x.1).sum();
+        p.iter().map(|(n, t, c)| format!("qwen4 time: {n:<14} {:9.1} ms {:5.1}% ({c} times)", t * 1e3, 100.0 * t / total.max(1e-12))).collect()
+    }
+}
+
+pub struct Qwen4<'g> {
+    g: Geometry,
+    file: &'g Gguf,
+    gpu: Arc<Gpu>,
+    k: &'static ffi::Api,
+    _slab: DevBuf,
+    _embd_host: HostBuf,
+    embd: DevBuf,
+    embd_ty: GType,
+    layers: Vec<Layer>,
+    out_hc: Hc,
+    head: Mat,
+    experts: Experts,
+    hash: Option<ple::Hash>,
+    ple_table: Option<Tensor>,
+    arena: Arena,
+    chunk: usize,
+    work: Mutex<()>,
+    load_s: f64,
+    load_bytes: u64,
+    fit: usize,
+    time: Timing,
+    exact: bool,
+    /// NS_QW4_INK_MV=1: the decode products of F32 / BF16 / Q8_0 through inkling2's kernel, not this engine's
+    ink_mv: bool,
+    /// NS_QW4_PROMPT_INT8=1: a prompt's products on the int8 tiles (qwen35's), the activations rounded to 8 bits
+    prompt_int8: bool,
+}
+
+/// A QSA layer's caches: K and V [kv heads][cap][head] half, the indexer's raw keys [cap][d] and its groups' compressed
+/// keys [cap / group][d], float32
+struct QsaCache {
+    k: DevBuf,
+    v: DevBuf,
+    iraw: DevBuf,
+    ick: DevBuf,
+}
+
+/// A conversation: per DeltaNet its recurrent matrices and convolution rows, per QSA layer its caches, the PLE
+/// convolution's rows and the tokens read (the n-gram hashes read the last ones)
+pub struct QSession {
+    pos: usize,
+    max_ctx: usize,
+    gdn: Vec<(DevBuf, DevBuf)>,
+    qsa: Vec<QsaCache>,
+    ple: DevBuf,
+    hist: Vec<u32>,
+    last_rows: usize,
+}
+
+impl SessionState for QSession {
+    fn pos(&self) -> usize {
+        self.pos
+    }
+    fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct QDecoder {
+    logits: Option<Vec<f32>>,
+    next: Option<u32>,
+}
+
+impl DecoderState for QDecoder {
+    fn drafts(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    fn pending(&mut self) -> Option<u32> {
+        self.next.take()
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// A conversation's whole state in host memory: the tokens read, then every buffer's live bytes in session order
+struct QCheckpoint {
+    pos: usize,
+    hist: Vec<u32>,
+    bufs: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+const MAGIC: &[u8; 8] = b"NSQWEN41";
+
+impl CheckpointState for QCheckpoint {
+    fn pos(&self) -> usize {
+        self.pos
+    }
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+    fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        w.write_all(MAGIC)?;
+        w.write_all(&(self.pos as u64).to_le_bytes())?;
+        w.write_all(&(self.hist.len() as u64).to_le_bytes())?;
+        for t in &self.hist {
+            w.write_all(&t.to_le_bytes())?;
+        }
+        w.write_all(&(self.bufs.len() as u64).to_le_bytes())?;
+        for b in &self.bufs {
+            w.write_all(&(b.len() as u64).to_le_bytes())?;
+            w.write_all(b)?;
+        }
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+fn read_checkpoint(r: &mut dyn std::io::Read) -> std::io::Result<QCheckpoint> {
+    let u = |r: &mut dyn std::io::Read| -> std::io::Result<usize> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b) as usize)
+    };
+    let mut m = [0u8; 8];
+    r.read_exact(&mut m)?;
+    if &m != MAGIC {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a qwen4 checkpoint"));
+    }
+    let pos = u(r)?;
+    let nh = u(r)?;
+    let mut hist = Vec::with_capacity(nh);
+    for _ in 0..nh {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b)?;
+        hist.push(u32::from_le_bytes(b));
+    }
+    let n = u(r)?;
+    let mut bufs = Vec::with_capacity(n);
+    let mut bytes = 0;
+    for _ in 0..n {
+        let len = u(r)?;
+        let mut v = vec![0u8; len];
+        r.read_exact(&mut v)?;
+        bytes += len;
+        bufs.push(v);
+    }
+    Ok(QCheckpoint { pos, hist, bufs, bytes })
+}
+
+fn sess(s: &Session) -> Result<&QSession> {
+    s.get::<QSession>().ok_or_else(|| e("a session of another engine"))
+}
+fn sess_mut(s: &mut Session) -> Result<&mut QSession> {
+    s.get_mut::<QSession>().ok_or_else(|| e("a session of another engine"))
+}
+
+/// The expert profile (Basalt's format): `1, layers, experts, n, n` (u32), then n (layer, expert) pairs (u16) hottest
+/// first
+fn read_profile(p: &std::path::Path, layers: usize, experts: usize) -> std::result::Result<Vec<(usize, usize)>, String> {
+    let b = std::fs::read(p).map_err(|x| format!("{}: {x}", p.display()))?;
+    if b.len() < 20 {
+        return Err(format!("{}: too short", p.display()));
+    }
+    let u = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
+    if u(0) != 1 || u(1) != layers || u(2) != experts {
+        return Err(format!("{}: a profile of {}x{} (this model is {layers}x{experts})", p.display(), u(1), u(2)));
+    }
+    let n = u(4);
+    if b.len() < 20 + 4 * n {
+        return Err(format!("{}: truncated", p.display()));
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let o = 20 + 4 * i;
+        let l = u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+        let x = u16::from_le_bytes([b[o + 2], b[o + 3]]) as usize;
+        if l < layers && x < experts {
+            out.push((l, x));
+        }
+    }
+    Ok(out)
+}
+
+fn write_profile(p: &std::path::Path, layers: usize, experts: usize, ranked: &[(usize, usize)]) -> std::io::Result<()> {
+    let mut b = Vec::with_capacity(20 + 4 * ranked.len() + 4 * layers * experts);
+    for v in [1u32, layers as u32, experts as u32, ranked.len() as u32, ranked.len() as u32] {
+        b.extend(v.to_le_bytes());
+    }
+    let mut rank = vec![-1i32; layers * experts];
+    for (i, (l, x)) in ranked.iter().enumerate() {
+        b.extend((*l as u16).to_le_bytes());
+        b.extend((*x as u16).to_le_bytes());
+        rank[l * experts + x] = i as i32;
+    }
+    for r in rank {
+        b.extend(r.to_le_bytes());
+    }
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, &b)?;
+    std::fs::rename(&tmp, p)
+}
+
+const MV_ROWS: usize = 16;
+
+impl<'g> Qwen4<'g> {
+    pub fn load(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Qwen4<'g>> {
+        let t0 = Instant::now();
+        let g = Geometry::read(f).map_err(e)?;
+        let k = ffi::api()?;
+        let gpu = gpus.last().ok_or_else(|| e("no GPU"))?.clone();
+        if gpus.len() > 1 {
+            log(format!("qwen4: one card - {} (the others unused)", gpu.name));
+        }
+        let get = |name: &str| f.tensor(name).ok_or_else(|| e(format!("{name} missing")));
+        // ---- the dense weights: one VRAM slab, each tensor at a 256-byte boundary (F16 convolution taps widened)
+        let mut names: Vec<String> = vec!["output.weight".into(), "output_hc_norm.weight".into(), "output_hc_down.weight".into(), "output_hc_up.weight".into()];
+        for l in 0..g.layers {
+            let mut p: Vec<&str> = vec!["hc_attn_norm", "hc_attn_down", "hc_attn_up", "hc_attn_inject", "hc_ffn_norm", "hc_ffn_down", "hc_ffn_up", "hc_ffn_inject",
+                                        "ffn_gate_inp", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ffn_gate_inp_shexp"];
+            if g.recurrent[l] {
+                p.extend(["attn_qkv", "attn_gate", "ssm_alpha", "ssm_beta", "ssm_conv1d", "ssm_norm", "ssm_out"]);
+            } else {
+                p.extend(["attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm", "attn_k_norm", "indexer.q_proj", "indexer.k_proj", "indexer.q_norm",
+                          "indexer.k_norm"]);
+            }
+            if g.ple_layer == Some(l) {
+                p.extend(["ple_key", "ple_value", "ple_norm_key", "ple_norm_query", "ple_norm_conv", "ple_conv1d"]);
+            }
+            names.extend(p.iter().map(|p| format!("blk.{l}.{p}.weight")));
+            if g.recurrent[l] {
+                names.push(format!("blk.{l}.ssm_a"));
+                names.push(format!("blk.{l}.ssm_dt.bias"));
+            }
+        }
+        let widen = |t: &Tensor| t.ty == GType::F16 && t.shape.len() <= 2 && t.name.contains("conv1d");
+        let mut at = Vec::with_capacity(names.len());
+        let mut total = 0usize;
+        for n in &names {
+            let t = get(n)?;
+            total = total.next_multiple_of(256);
+            at.push(total);
+            total += if widen(t) { t.elements() as usize * 4 } else { t.bytes as usize };
+        }
+        let slab = DevBuf::new(&gpu, total)?;
+        let mut buf = Vec::new();
+        for (n, off) in names.iter().zip(&at) {
+            let t = get(n)?;
+            buf.resize(t.bytes as usize, 0);
+            f.read_into(t, 0, &mut buf).map_err(|x| e(x.0))?;
+            if widen(t) {
+                let w: Vec<u8> = buf.chunks(2).flat_map(|c| ple::f16(u16::from_le_bytes([c[0], c[1]])).to_le_bytes()).collect();
+                slab.write(*off, &w)?;
+            } else {
+                slab.write(*off, &buf)?;
+            }
+        }
+        let view = |name: &str| -> Result<DevBuf> {
+            let i = names.iter().position(|n| n == name).ok_or_else(|| e(format!("{name} not loaded")))?;
+            let t = get(name)?;
+            slab.view(at[i], if widen(t) { t.elements() as usize * 4 } else { t.bytes as usize })
+        };
+        let mat = |name: &str| -> Result<Mat> {
+            let t = get(name)?;
+            let (rows, cols) = match t.shape.len() {
+                2 => (t.shape[0] as usize, t.shape[1] as usize),
+                1 => (1, t.shape[0] as usize),
+                _ => return Err(e(format!("{name}: not a matrix"))),
+            };
+            Ok(Mat { buf: view(name)?, ty: t.ty, rows, cols })
+        };
+        let floats = |name: &str| -> Result<DevBuf> {
+            let t = get(name)?;
+            if t.ty != GType::F32 && !widen(t) {
+                return Err(e(format!("{name}: {} (float32 expected)", t.ty.name())));
+            }
+            view(name)
+        };
+        let hc = |p: &str, inject: bool| -> Result<Hc> {
+            Ok(Hc { norm: floats(&format!("{p}_norm.weight"))?, down: mat(&format!("{p}_down.weight"))?, up: mat(&format!("{p}_up.weight"))?,
+                    inject: if inject { Some(mat(&format!("{p}_inject.weight"))?) } else { None } })
+        };
+        let mut layers = Vec::with_capacity(g.layers);
+        for l in 0..g.layers {
+            let n = |p: &str| format!("blk.{l}.{p}.weight");
+            let mixer = if g.recurrent[l] {
+                Mixer::Gdn(Gdn { qkv: mat(&n("attn_qkv"))?, z: mat(&n("attn_gate"))?, alpha: mat(&n("ssm_alpha"))?, beta: mat(&n("ssm_beta"))?,
+                                 a: floats(&format!("blk.{l}.ssm_a"))?, dt: floats(&format!("blk.{l}.ssm_dt.bias"))?, conv: floats(&n("ssm_conv1d"))?,
+                                 norm: floats(&n("ssm_norm"))?, out: mat(&n("ssm_out"))? })
+            } else {
+                Mixer::Qsa(Qsa { q: mat(&n("attn_q"))?, k: mat(&n("attn_k"))?, v: mat(&n("attn_v"))?, o: mat(&n("attn_output"))?, q_norm: floats(&n("attn_q_norm"))?,
+                                 k_norm: floats(&n("attn_k_norm"))?, idx_q: mat(&n("indexer.q_proj"))?, idx_k: mat(&n("indexer.k_proj"))?,
+                                 idx_q_norm: floats(&n("indexer.q_norm"))?, idx_k_norm: floats(&n("indexer.k_norm"))? })
+            };
+            let ple = if g.ple_layer == Some(l) {
+                Some(Ple { key: mat(&n("ple_key"))?, value: mat(&n("ple_value"))?, norm_key: floats(&n("ple_norm_key"))?, norm_query: floats(&n("ple_norm_query"))?,
+                           norm_conv: floats(&n("ple_norm_conv"))?, conv: floats(&n("ple_conv1d"))? })
+            } else {
+                None
+            };
+            layers.push(Layer { hc_attn: hc(&format!("blk.{l}.hc_attn"), true)?, hc_ffn: hc(&format!("blk.{l}.hc_ffn"), true)?, mixer, router: mat(&n("ffn_gate_inp"))?,
+                                sh_gate: mat(&n("ffn_gate_shexp"))?, sh_up: mat(&n("ffn_up_shexp"))?, sh_down: mat(&n("ffn_down_shexp"))?,
+                                sh_inp: mat(&n("ffn_gate_inp_shexp"))?, ple });
+        }
+        let out_hc = hc("output_hc", false)?;
+        let head = mat("output.weight")?;
+        // ---- the token rows: page-locked host memory the embedding kernel reads in place
+        let et = get("token_embd.weight")?;
+        let mut embd_host = HostBuf::new(&gpu, et.bytes as usize)?;
+        f.read_into(et, 0, embd_host.as_mut_slice()).map_err(|x| e(x.0))?;
+        let embd = embd_host.device_view(0, et.bytes as usize)?;
+        // ---- the n-gram table: its hashing constants; the table stays in the file
+        let (hash, ple_table) = match g.ple_layer {
+            Some(_) => {
+                let arr = |k: &str| -> Result<Vec<u64>> {
+                    f.arch_meta(k).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).ok_or_else(|| e(format!("{ARCH}.{k} missing")))
+                };
+                let h = ple::Hash {
+                    ngram: g.ple_dil,
+                    heads_per_ngram: f.arch_meta("ple.heads_per_ngram").and_then(|v| v.as_u64()).unwrap_or(8) as usize,
+                    multipliers: arr("ple.layer_multipliers")?,
+                    vocab: arr("ple.head_vocab_sizes")?,
+                    offsets: arr("ple.head_offsets")?,
+                    eos: f.arch_meta("ple.eos_token_id").and_then(|v| v.as_u64()).ok_or_else(|| e("qwen4exp.ple.eos_token_id missing"))? as u32,
+                };
+                if h.heads() * g.ple_dim != g.n_embd || h.vocab.len() != h.heads() || h.offsets.len() != h.heads() || h.multipliers.len() != h.ngram {
+                    return Err(e("the n-gram embedding's constants do not fit its width"));
+                }
+                (Some(h), Some(get("per_layer_token_embd.weight")?.clone()))
+            }
+            None => (None, None),
+        };
+        // ---- the prompt products' room, the arena
+        // SAFETY: the GPU's handle.
+        ffi::check(unsafe { (k.mmq_reserve)(gpu.raw()) }, "the prompt products' room")?;
+        let chunk = env_usize("NS_QW4_CHUNK").unwrap_or(512).clamp(32, 2048);
+        let arena_bytes = Self::arena_bytes(&g, chunk, g.ctx.min(o.kv.0.max(4096)));
+        let arena = Arena::new(&gpu, arena_bytes)?;
+        // ---- the sessions' room, then the experts in what is left
+        let free = gpu.free_or_guess()? as usize;
+        let reserve = env_usize("NS_QW4_RESERVE_MIB").unwrap_or(600) << 20;
+        let (want_tokens, sessions) = (o.kv.0, o.kv.1.max(1));
+        let want_tokens = if want_tokens == usize::MAX || want_tokens == 0 { 32768 } else { want_tokens };
+        let state = want_tokens * g.kv_per_token() + sessions * g.fixed_state();
+        let experts = Self::load_experts(f, &g, &gpu, free.saturating_sub(reserve + state), log)?;
+        let free_after = gpu.free_or_guess()? as usize;
+        let fit = free_after.saturating_sub(reserve + sessions * g.fixed_state()) / g.kv_per_token().max(1);
+        log(format!(
+            "qwen4: {:.2} GiB of dense weights on {}, {} of {} experts in VRAM ({:.2} GiB), {} in host memory ({:.2} GiB), arena {} MiB, room for {fit} tokens of context \
+             ({} KiB a token, {} MiB a session's state)",
+            total as f64 / (1u64 << 30) as f64, gpu.name, experts.n_vram, g.layers * g.experts, (experts.n_vram * experts.blob) as f64 / (1u64 << 30) as f64,
+            g.layers * g.experts - experts.n_vram, ((g.layers * g.experts - experts.n_vram) * experts.blob) as f64 / (1u64 << 30) as f64, arena_bytes >> 20,
+            g.kv_per_token() >> 10, g.fixed_state() >> 20
+        ));
+        Ok(Qwen4 { load_bytes: (total + experts.n_vram * experts.blob) as u64, g, file: f, gpu, k, _slab: slab, _embd_host: embd_host, embd, embd_ty: et.ty, layers,
+                   out_hc, head, experts, hash, ple_table, arena, chunk, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), fit, time: Timing::new(),
+                   exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
+                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1") })
+    }
+
+    /// The arena a pass of `chunk` rows needs at a context of `ctx` (the indexer's scores are [rows][ctx / group])
+    fn arena_bytes(g: &Geometry, chunk: usize, ctx: usize) -> usize {
+        let (c, d, hd) = (chunk, g.n_embd, g.hc_dim());
+        let conv_ch = 2 * g.gdn_k_heads * g.gdn_dim + g.gdn_v_heads * g.gdn_dim;
+        let vd = g.gdn_v_heads * g.gdn_dim;
+        let per_row = 4 * (hd * 4 // the streams, the norm, the gate's up rows, the PLE's
+            + conv_ch * 2 + vd * 6 // the DeltaNet's
+            + g.heads * g.head * 4 // the attention's
+            + g.used * (g.ff + d) + g.shared_ff * 2 + d * 4 + g.experts);
+        let idx = c * (ctx / g.idx_group + 1) * 4 + c * (g.idx_budget + g.idx_group) * 4;
+        // the largest matrix expanded for a prompt product, the products' quantized rows, a few rows' logits
+        let deq = 4 * (g.n_embd * g.hc_dim()).max(g.heads * g.head * 2 * g.n_embd);
+        per_row * c + idx + deq + 4 * c * hd + MV_ROWS * g.vocab * 4 + (64 << 20)
+    }
+
+    /// The experts: the profile's hottest in a VRAM slab up to `budget` bytes, the rest in page-locked host memory
+    fn load_experts(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, budget: usize, log: &mut dyn FnMut(String)) -> Result<Experts> {
+        let (layers, ne) = (g.layers, g.experts);
+        let blob = f.meta("basalt.experts.blob_bytes").and_then(|v| v.as_u64()).ok_or_else(|| e("not a Basalt pack's experts (basalt.experts.blob_bytes)"))? as usize;
+        if f.meta("basalt.experts.gate_type").and_then(|v| v.as_u64()) != Some(40) || f.meta("basalt.experts.down_type").and_then(|v| v.as_u64()) != Some(40) {
+            return Err(e("the pack's experts are not NVFP4 (experts.layout v6)"));
+        }
+        let gu = g.ff * g.n_embd / 64 * 36;
+        let (up_off, down_off, scale_off) = (gu, 2 * gu, 3 * gu);
+        if scale_off + 16 != blob {
+            return Err(e(format!("an expert blob of {blob} bytes; {} expected for experts of {} x {}", scale_off + 16, g.ff, g.n_embd)));
+        }
+        // the ranking: our own profile, else the pack's beside the model, else every layer's experts in turn
+        let dir = f.paths[0].parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let mut ranked: Vec<(usize, usize)> = Vec::new();
+        let candidates: Vec<std::path::PathBuf> = match std::env::var_os("NS_QW4_PROFILE") {
+            Some(p) => vec![p.into()],
+            None => {
+                // the server's own (it writes NS_EXPERT_PROFILE when it stops), the one beside the model, the pack's
+                let mut v: Vec<std::path::PathBuf> = std::env::var_os("NS_EXPERT_PROFILE").map(Into::into).into_iter().collect();
+                v.push(dir.join("expert-profile.qw4"));
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    let mut profs: Vec<_> = rd.filter_map(|d| d.ok()).map(|d| d.path()).filter(|p| p.extension().is_some_and(|x| x == "prof")).collect();
+                    profs.sort();
+                    v.extend(profs);
+                }
+                v
+            }
+        };
+        for p in &candidates {
+            if !p.exists() {
+                continue;
+            }
+            match read_profile(p, layers, ne) {
+                Ok(r) => {
+                    log(format!("qwen4: expert profile {} ({} ranked)", p.display(), r.len()));
+                    ranked = r;
+                    break;
+                }
+                Err(x) => log(format!("qwen4: {x}")),
+            }
+        }
+        let mut seen = vec![false; layers * ne];
+        ranked.retain(|(l, x)| !std::mem::replace(&mut seen[l * ne + x], true));
+        for x in 0..ne {
+            for l in 0..layers {
+                if !seen[l * ne + x] {
+                    ranked.push((l, x));
+                }
+            }
+        }
+        let cap = env_usize("NS_QW4_EXPERTS_VRAM").unwrap_or(usize::MAX);
+        let stage_bytes = env_usize("NS_QW4_STAGE").unwrap_or(64) * blob;
+        let n_vram = (budget.saturating_sub(stage_bytes) / blob).min(cap).min(layers * ne);
+        // every expert's host copy, a layer at a time (17 GiB: page-locked, the GPU reads it in place)
+        let mut host = Vec::with_capacity(layers);
+        let mut table_host = vec![vec![0u64; ne]; layers];
+        for (l, row) in table_host.iter_mut().enumerate() {
+            let t = f.tensor(&format!("blk.{l}.ffn_exps.basalt")).ok_or_else(|| e(format!("blk.{l}.ffn_exps.basalt missing")))?;
+            let mut hb = HostBuf::new(gpu, ne * blob)?;
+            f.read_into(t, 0, hb.as_mut_slice()).map_err(|y| e(y.0))?;
+            let base = hb.device_view(0, hb.len)?.ptr() as u64;
+            for (x, a) in row.iter_mut().enumerate() {
+                *a = base + (x * blob) as u64;
+            }
+            host.push(hb);
+        }
+        // the VRAM slots, the profile's hottest first
+        let vram = if n_vram > 0 { Some(DevBuf::new(gpu, n_vram * blob)?) } else { None };
+        let mut owner = Vec::with_capacity(n_vram);
+        let mut slot_of = vec![None; layers * ne];
+        if let Some(v) = &vram {
+            let base = v.ptr() as u64;
+            for (slot, (l, x)) in ranked[..n_vram].iter().enumerate() {
+                v.write(slot * blob, &host[*l].as_slice()[x * blob..(x + 1) * blob])?;
+                table_host[*l][*x] = base + (slot * blob) as u64;
+                owner.push((*l, *x));
+                slot_of[l * ne + x] = Some(slot);
+            }
+        }
+        let mut table = Vec::with_capacity(layers);
+        for t in &table_host {
+            let b = DevBuf::new(gpu, ne * 8)?;
+            b.write(0, &t.iter().flat_map(|a| a.to_le_bytes()).collect::<Vec<u8>>())?;
+            table.push(b);
+        }
+        let counts = DevBuf::new(gpu, layers * ne * 4)?;
+        counts.fill(0)?;
+        // the profile's order as the first scores: a small head start that decode's own routing soon outweighs
+        let mut score = vec![0f32; layers * ne];
+        for (i, (l, x)) in ranked.iter().enumerate() {
+            score[l * ne + x] = 0.5 * (1.0 - i as f32 / ranked.len() as f32);
+        }
+        let cache = Cache { owner, slot_of, table_host, total: vec![0; layers * ne], score, hits: 0, misses: 0, swaps: 0, passes: 0 };
+        let stage_n = env_usize("NS_QW4_STAGE").unwrap_or(64);
+        let stage = if stage_n > 0 { Some(DevBuf::new(gpu, stage_n * blob)?) } else { None };
+        Ok(Experts { blob, up_off, down_off, scale_off, vram, host, table, n_vram, stage, stage_n, stage_done: Mutex::new(None), counts,
+                     cache: Mutex::new(cache) })
+    }
+
+    /// After a decode pass: every few passes the routing counts are read, the scores decay and take them in, and host
+    /// experts asked for more than the coldest VRAM ones are copied into their slots (NS_QW4_ADAPT=0: never; the GPU
+    /// is idle here - the pass read its logits back)
+    fn adapt(&self, prompt: bool) -> Result<()> {
+        let g = &self.g;
+        let ex = &self.experts;
+        let ne = g.experts;
+        let mut c = ex.cache.lock().unwrap();
+        c.passes += 1;
+        let every = env_usize("NS_QW4_ADAPT_EVERY").unwrap_or(4).max(1);
+        if !prompt && !c.passes.is_multiple_of(every) {
+            return Ok(());
+        }
+        // the counts since the last time, as hits and misses against where the experts were
+        let mut raw = vec![0u8; g.layers * ne * 4];
+        ex.counts.read(0, &mut raw)?;
+        ex.counts.fill(0)?;
+        let decay = 0.9f32;
+        for i in 0..g.layers * ne {
+            let n = i32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]) as u64;
+            c.total[i] += n;
+            if c.slot_of[i].is_some() {
+                c.hits += n;
+            } else {
+                c.misses += n;
+            }
+            c.score[i] = c.score[i] * decay + n as f32;
+        }
+        let (Some(v), true) = (&ex.vram, std::env::var("NS_QW4_ADAPT").map_or(true, |x| x != "0")) else { return Ok(()) };
+        let max_swaps = env_usize("NS_QW4_SWAPS").unwrap_or(32);
+        // the hottest host experts against the coldest slots
+        let mut want: Vec<usize> = (0..g.layers * ne).filter(|i| c.slot_of[*i].is_none() && c.score[*i] > 0.5).collect();
+        want.sort_by(|a, b| c.score[*b].total_cmp(&c.score[*a]));
+        let mut cold: Vec<usize> = (0..c.owner.len()).collect();
+        cold.sort_by(|a, b| {
+            let (sa, sb) = (c.owner[*a], c.owner[*b]);
+            c.score[sa.0 * ne + sa.1].total_cmp(&c.score[sb.0 * ne + sb.1])
+        });
+        let base = v.ptr() as u64;
+        let mut changed = vec![false; g.layers];
+        for (w, slot) in want.into_iter().zip(cold).take(max_swaps) {
+            let (ol, ox) = c.owner[slot];
+            if c.score[w] <= 1.5 * c.score[ol * ne + ox] + 0.5 {
+                break;
+            }
+            let (nl, nx) = (w / ne, w % ne);
+            v.write(slot * ex.blob, &ex.host[nl].as_slice()[nx * ex.blob..(nx + 1) * ex.blob])?;
+            c.table_host[ol][ox] = ex.host[ol].as_slice().as_ptr() as u64 + (ox * ex.blob) as u64;
+            c.table_host[nl][nx] = base + (slot * ex.blob) as u64;
+            c.slot_of[ol * ne + ox] = None;
+            c.slot_of[w] = Some(slot);
+            c.owner[slot] = (nl, nx);
+            changed[ol] = true;
+            changed[nl] = true;
+            c.swaps += 1;
+        }
+        for (l, ch) in changed.iter().enumerate() {
+            if *ch {
+                ex.table[l].write(0, &c.table_host[l].iter().flat_map(|a| a.to_le_bytes()).collect::<Vec<u8>>())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn raw(&self) -> *mut c_void {
+        self.gpu.raw()
+    }
+
+    /// y [t][w.rows] = x [t][w.cols] . W^T: float32 rows through the inkling2 products where they take the type (F32, Q8_0,
+    /// BF16), else the k-quants' decode products on Q8_1 rows; a prompt's rows through the int8 tensor-core tiles, or
+    /// (F32 / F16 / BF16) the matrix expanded to float32 and cuBLAS
+    fn mm(&self, w: &Mat, x: *const f32, t: usize, y: *mut f32) -> Result<()> {
+        let (k, a) = (self.k, &self.arena);
+        let ty = w.ty.code() as c_int;
+        let (n, kk) = (w.rows as i64, w.cols as i64);
+        // SAFETY: arithmetic only.
+        let (mv, mmvq, mmq) = unsafe { ((k.mv_supported)(ty, kk) != 0, (k.mmvq_supported)(ty) != 0, (k.mmq_supported)(ty) != 0 && kk % 256 == 0) };
+        // SAFETY: arithmetic only.
+        if t <= MV_ROWS && !self.ink_mv && unsafe { (k.qmv_supported)(ty, kk) } != 0 {
+            // SAFETY: the matrix's rows, x [t][cols], y [t][rows].
+            return ffi::check(unsafe { (k.qmv)(self.raw(), ty, w.buf.ptr(), x, y, kk, n, t as i64) }, "mv");
+        }
+        // NS_QW4_EXACT=1 (a check): no rounding of the activations - the float32-row products where they take the type,
+        // else the matrix expanded to float32 (cuBLAS), never the Q8_1 / int8 rows
+        let (mmvq, mmq) = if self.exact { (false, false) } else { (mmvq, mmq) };
+        if self.exact && mv {
+            let mut r = 0;
+            while r < t {
+                let m = MV_ROWS.min(t - r);
+                // SAFETY: rows r..r+m of x [t][cols] and y [t][rows].
+                ffi::check(unsafe { (k.mv)(self.raw(), ty, w.buf.ptr(), x.add(r * kk as usize), y.add(r * n as usize), kk, n, m as i64) }, "mv")?;
+                r += m;
+            }
+            return Ok(());
+        }
+        if t <= MV_ROWS && mv {
+            // SAFETY: the matrix's blocks, x [t][cols], y [t][rows].
+            return ffi::check(unsafe { (k.mv)(self.raw(), ty, w.buf.ptr(), x, y, kk, n, t as i64) }, "mv");
+        }
+        if (t <= MV_ROWS || !mmq) && mmvq {
+            let mark = a.mark();
+            // SAFETY: arithmetic only; then x's Q8_1 rows, eight a product.
+            let qb = a.bytes(unsafe { (k.q8_1_bytes)(kk, t as i64) })?;
+            ffi::check(unsafe { (k.quantize)(self.raw(), x, t as i64, kk, qb.ptr()) }, "quantize")?;
+            let row = unsafe { (k.q8_1_bytes)(kk, 1) };
+            let mut r = 0;
+            while r < t {
+                let m = 8.min(t - r);
+                // SAFETY: rows r..r+m of x's Q8_1 rows and of y.
+                ffi::check(unsafe { (k.mmvq)(self.raw(), ty, w.buf.ptr(), qb.ptr().cast::<u8>().add(r * row).cast(), y.add(r * n as usize), kk, n, m as i64) },
+                           "mmvq")?;
+                r += m;
+            }
+            a.rewind(mark);
+            return Ok(());
+        }
+        let mark = a.mark();
+        // a prompt's rows: the matrix expanded to half, the rows to half, cuBLAS on the tensor cores with float32 sums -
+        // the int8 tiles (NS_QW4_PROMPT_INT8=1) rounded the activations to 8 bits, 6% of perplexity at 3K tokens
+        // SAFETY: arithmetic only.
+        let half = if unsafe { (k.mmvq_supported)(ty) } != 0 { Some(k.dequant_f16) } else if matches!(w.ty, GType::F32 | GType::BF16 | GType::Q8_0) { Some(k.ink_dequant_f16) } else { None };
+        if let (Some(deq), false, false) = (half, self.exact, self.prompt_int8 && mmq) {
+            let wh = a.bytes(w.rows * w.cols * 2)?;
+            let xh = a.bytes(t * w.cols * 2)?;
+            // SAFETY: the matrix [n][k] to half, x [t][k] to half, y [t][n] = x . W^T.
+            unsafe {
+                ffi::check(deq(self.raw(), ty, w.buf.ptr(), (w.rows * w.cols) as i64, wh.ptr()), "to half")?;
+                ffi::check((k.to_half)(self.raw(), x, xh.ptr(), (t * w.cols) as i64), "rows to half")?;
+                ffi::check((k.gemm_f16)(self.raw(), wh.ptr(), xh.ptr(), y, t as i64, n, kk), "gemm f16")?;
+            }
+            a.rewind(mark);
+            return Ok(());
+        }
+        if mmq && !self.exact {
+            // SAFETY: arithmetic only; then x in the tile products' layout and the product.
+            let qb = a.bytes(unsafe { (k.mmq_q8_bytes)(kk, t as i64) })?;
+            ffi::check(unsafe { (k.mmq_quantize)(self.raw(), ty, x, t as i64, kk, qb.ptr()) }, "mmq quantize")?;
+            ffi::check(unsafe { (k.mmq)(self.raw(), ty, w.buf.ptr(), n, kk, qb.ptr(), t as i64, y) }, "mmq")?;
+        } else {
+            let wf = a.f32(w.rows * w.cols)?;
+            // SAFETY: the matrix expanded to float32, then y [t][n] = x [t][k] . wf [n][k]^T.
+            ffi::check(unsafe { (k.dequant_f32)(self.raw(), ty, w.buf.ptr(), (w.rows * w.cols) as i64, wf.fp()) }, "dequant")?;
+            ffi::check(unsafe { (k.gemm)(self.raw(), t as i64, n, kk, x, kk, wf.fp(), y, n, 0) }, "gemm")?;
+        }
+        a.rewind(mark);
+        Ok(())
+    }
+
+    /// A hyper-connection read of the streams x [t][hc][n_embd]: the mixed input [t][n_embd] and (with the injection)
+    /// the streams' write weights [t][hc]
+    fn hc_read(&self, h: &Hc, x: &DevBuf, t: usize) -> Result<(DevBuf, Option<DevBuf>)> {
+        let (g, k, a) = (&self.g, self.k, &self.arena);
+        let (hd, d) = (g.hc_dim(), g.n_embd);
+        let nrm = a.f32(t * hd)?;
+        // SAFETY: x and nrm [t][hc][d], the norm's weight [hc][d].
+        ffi::check(unsafe { (k.rms_groups)(self.raw(), x.fp(), h.norm.fp(), nrm.fp(), t as i64, g.hc as i64, d as i64, g.eps) }, "hc norm")?;
+        let low = a.f32(t * g.hc_rank)?;
+        self.mm(&h.down, nrm.fp(), t, low.fp())?;
+        // SAFETY: t x rank floats: silu(x / hc).
+        ffi::check(unsafe { (k.act)(self.raw(), low.fp(), (t * g.hc_rank) as i64, 0, 1.0 / g.hc as f32) }, "hc gate")?;
+        let up = a.f32(t * hd)?;
+        self.mm(&h.up, low.fp(), t, up.fp())?;
+        let mixed = a.f32(t * d)?;
+        // SAFETY: up and nrm [t][hc][d], mixed [t][d].
+        ffi::check(unsafe { (k.hc_mix)(self.raw(), up.fp(), nrm.fp(), mixed.fp(), t as i64, g.hc as i64, d as i64) }, "hc mix")?;
+        let inj = match &h.inject {
+            Some(w) => {
+                let inj = a.f32(t * g.hc)?;
+                self.mm(w, nrm.fp(), t, inj.fp())?;
+                // SAFETY: t x hc floats: 2 sigmoid(x / hc).
+                ffi::check(unsafe { (k.act)(self.raw(), inj.fp(), (t * g.hc) as i64, 2, 1.0 / g.hc as f32) }, "hc inject")?;
+                Some(inj)
+            }
+            None => None,
+        };
+        Ok((mixed, inj))
+    }
+
+    /// The gated DeltaNet of rows x [t][n_embd] into out [t][n_embd], the layer's state advanced
+    fn gdn(&self, m: &Gdn, st: &mut (DevBuf, DevBuf), x: &DevBuf, t: usize, out: &DevBuf) -> Result<()> {
+        let (g, k, a) = (&self.g, self.k, &self.arena);
+        let (hk, hv, dd) = (g.gdn_k_heads, g.gdn_v_heads, g.gdn_dim);
+        let (kd, vd) = (hk * dd, hv * dd);
+        let ch = 2 * kd + vd;
+        let qkv = a.f32(t * ch)?;
+        self.mm(&m.qkv, x.fp(), t, qkv.fp())?;
+        let z = a.f32(t * vd)?;
+        self.mm(&m.z, x.fp(), t, z.fp())?;
+        let (al, be) = (a.f32(t * hv)?, a.f32(t * hv)?);
+        self.mm(&m.alpha, x.fp(), t, al.fp())?;
+        self.mm(&m.beta, x.fp(), t, be.fp())?;
+        let cv = a.f32(t * ch)?;
+        let (qx, kx, vx, eg, o) = (a.f32(t * vd)?, a.f32(t * vd)?, a.f32(t * vd)?, a.f32(t * vd)?, a.f32(t * vd)?);
+        let raw = self.raw();
+        // SAFETY: every buffer sized above for t rows; the state's convolution rows [k-1][ch] and matrices [hv][d][d].
+        unsafe {
+            ffi::check((k.conv_silu)(raw, qkv.fp(), st.1.fp(), m.conv.fp(), cv.fp(), t as i64, ch as i64, g.gdn_conv as c_int, std::ptr::null_mut()), "conv")?;
+            ffi::check((k.expand)(raw, cv.fp(), ch as i64, qx.fp(), t as i64, hk as i64, hv as i64, dd as i64), "expand q")?;
+            ffi::check((k.expand)(raw, cv.fp().add(kd), ch as i64, kx.fp(), t as i64, hk as i64, hv as i64, dd as i64), "expand k")?;
+            ffi::check((k.expand)(raw, cv.fp().add(2 * kd), ch as i64, vx.fp(), t as i64, hv as i64, hv as i64, dd as i64), "v rows")?;
+            ffi::check((k.l2_norm)(raw, qx.fp(), (t * hv) as i64, dd as i64, 1e-6), "l2 q")?;
+            ffi::check((k.l2_norm)(raw, kx.fp(), (t * hv) as i64, dd as i64, 1e-6), "l2 k")?;
+            ffi::check((k.gdn_gates)(raw, al.fp(), be.fp(), m.dt.fp(), m.a.fp(), eg.fp(), t as i64, hv as i64, dd as i64), "gates")?;
+            ffi::check((k.kda_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), be.fp(), st.0.fp(), o.fp(), t as i64, hv as i64, dd as i64, std::ptr::null_mut()),
+                       "scan")?;
+            ffi::check((k.gdn_out)(raw, o.fp(), z.fp(), vd as i64, m.norm.fp(), qx.fp(), t as i64, hv as i64, dd as i64, g.eps, g.gdn_sigmoid as c_int), "gdn out")?;
+        }
+        self.mm(&m.out, qx.fp(), t, out.fp())
+    }
+
+    /// The QSA attention of rows x [t][n_embd] at the session's position into out [t][n_embd]
+    #[allow(clippy::too_many_arguments)]
+    fn qsa(&self, m: &Qsa, c: &QsaCache, p0: usize, cap: usize, x: &DevBuf, t: usize, out: &DevBuf) -> Result<()> {
+        let (g, k, a) = (&self.g, self.k, &self.arena);
+        let (h, hk, hd) = (g.heads, g.heads_kv, g.head);
+        let (qw, kvw) = (h * hd * 2, hk * hd);
+        let qf = a.f32(t * qw)?;
+        self.mm(&m.q, x.fp(), t, qf.fp())?;
+        let (kf, vf) = (a.f32(t * kvw)?, a.f32(t * kvw)?);
+        self.mm(&m.k, x.fp(), t, kf.fp())?;
+        self.mm(&m.v, x.fp(), t, vf.fp())?;
+        let (qn, kn) = (a.f32(t * h * hd)?, a.f32(t * kvw)?);
+        let raw = self.raw();
+        // the indexer's keys: kept raw for every token, a group's compressed key made once it is complete
+        let (gs, id) = (g.idx_group, g.idx_dim);
+        let ik = a.f32(t * id)?;
+        self.mm(&m.idx_k, x.fp(), t, ik.fp())?;
+        c.iraw.copy_within(p0 * id * 4, &ik, 0, t * id * 4)?;
+        let (g0, g1) = (p0 / gs, (p0 + t) / gs);
+        // SAFETY: rows sized above; the caches hold cap positions.
+        unsafe {
+            ffi::check((k.qk_norm_rope)(raw, qf.fp(), qw as i64, (2 * hd) as i64, qn.fp(), (h * hd) as i64, t as i64, h as i64, hd as i64, m.q_norm.fp(), g.eps,
+                                        g.n_rot as i64, g.theta, p0 as i64), "q norm rope")?;
+            ffi::check((k.qk_norm_rope)(raw, kf.fp(), kvw as i64, hd as i64, kn.fp(), kvw as i64, t as i64, hk as i64, hd as i64, m.k_norm.fp(), g.eps,
+                                        g.n_rot as i64, g.theta, p0 as i64), "k norm rope")?;
+            ffi::check((k.kv_store)(raw, kn.fp(), kvw as i64, vf.fp(), kvw as i64, t as i64, hk as i64, hd as i64, cap as i64, p0 as i64, c.k.ptr(), c.v.ptr()),
+                       "kv store")?;
+            ffi::check((k.idx_compress)(raw, c.iraw.fp(), c.ick.fp(), m.idx_k_norm.fp(), g0 as i64, g1 as i64, gs as i64, id as i64, g.eps, g.n_rot as i64,
+                                        g.theta), "indexer keys")?;
+        }
+        let att = a.f32(t * h * hd)?;
+        let budget_groups = g.idx_budget / gs;
+        if (p0 + t) / gs <= budget_groups {
+            // every row sees all its complete groups and its own tail: plain causal attention
+            // SAFETY: arithmetic only; then the attention over the cache with its scratch.
+            let sc = a.f32(unsafe { (k.attn_scratch)(t as i64, h as i64, hk as i64, hd as i64, p0 as i64) }.max(1) as usize)?;
+            ffi::check(unsafe { (k.attn)(raw, qn.fp(), (h * hd) as i64, c.k.ptr(), c.v.ptr(), t as i64, h as i64, hk as i64, hd as i64, cap as i64, p0 as i64,
+                                         att.fp(), sc.fp()) }, "attention")?;
+        } else {
+            // the indexer: its queries' scores against the complete groups, each row's 512 best and its tail
+            let ih = g.idx_heads;
+            let (iq, iqn) = (a.f32(t * ih * id)?, a.f32(t * ih * id)?);
+            self.mm(&m.idx_q, x.fp(), t, iq.fp())?;
+            let ng = (p0 + t) / gs;
+            let cap_idx = budget_groups * gs + gs - 1;
+            let (sc, idx, nsel) = (a.f32(t * ng)?, a.bytes(t * cap_idx * 4)?, a.bytes(t * 4)?);
+            // SAFETY: rows sized above.
+            unsafe {
+                ffi::check((k.qk_norm_rope)(raw, iq.fp(), (ih * id) as i64, id as i64, iqn.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64,
+                                            m.idx_q_norm.fp(), g.eps, g.n_rot as i64, g.theta, p0 as i64), "indexer q")?;
+                ffi::check((k.idx_scores)(raw, iqn.fp(), (ih * id) as i64, c.ick.fp(), sc.fp(), t as i64, ih as i64, id as i64, ng as i64, p0 as i64, gs as i64),
+                           "indexer scores")?;
+                ffi::check((k.idx_select)(raw, sc.fp(), idx.ptr().cast(), nsel.ptr().cast(), t as i64, ng as i64, budget_groups as i64, p0 as i64, gs as i64,
+                                          cap_idx as i64, std::ptr::null_mut()), "indexer selection")?;
+                ffi::check((k.sparse_attn)(raw, qn.fp(), (h * hd) as i64, c.k.ptr(), c.v.ptr(), idx.ptr().cast(), nsel.ptr().cast(), cap_idx as i64, att.fp(),
+                                           t as i64, h as i64, hk as i64, hd as i64, cap as i64), "sparse attention")?;
+            }
+        }
+        // SAFETY: att [t][h][hd], the gates in qf's rows.
+        ffi::check(unsafe { (k.gate_mul)(raw, att.fp(), qf.fp(), qw as i64, t as i64, h as i64, hd as i64) }, "gate")?;
+        self.mm(&m.o, att.fp(), t, out.fp())
+    }
+
+    /// The MoE of the mixed rows x [t][n_embd] into the streams xs (with the write weights inj)
+    fn moe(&self, l: usize, ly: &Layer, x: &DevBuf, inj: &DevBuf, xs: &DevBuf, t: usize) -> Result<()> {
+        let (g, k, a, ex) = (&self.g, self.k, &self.arena, &self.experts);
+        let (d, kk) = (g.n_embd, g.used);
+        let raw = self.raw();
+        let logits = a.f32(t * g.experts)?;
+        self.mm(&ly.router, x.fp(), t, logits.fp())?;
+        let (ids, wts) = (a.bytes(t * kk * 4)?, a.f32(t * kk)?);
+        // SAFETY: logits [t][E], ids and weights [t][K].
+        ffi::check(unsafe { (k.route)(raw, logits.fp(), ids.ptr().cast(), wts.fp(), t as i64, g.experts as i64, kk as i64, g.norm_topk as c_int) }, "route")?;
+        // the shared expert
+        let sf = g.shared_ff;
+        let (sg, su, sh, shg) = (a.f32(t * sf)?, a.f32(t * sf)?, a.f32(t * d)?, a.f32(t)?);
+        self.mm(&ly.sh_gate, x.fp(), t, sg.fp())?;
+        self.mm(&ly.sh_up, x.fp(), t, su.fp())?;
+        // SAFETY: t x sf floats each.
+        ffi::check(unsafe { (k.swiglu)(raw, sg.fp(), su.fp(), sg.fp(), (t * sf) as i64, f32::INFINITY) }, "shared swiglu")?;
+        self.mm(&ly.sh_down, sg.fp(), t, sh.fp())?;
+        self.mm(&ly.sh_inp, x.fp(), t, shg.fp())?;
+        self.time.mark(&self.gpu, "moe shared");
+        // the routed experts' entries: a pair each for a few rows (made on the GPU), grouped by expert for a prompt
+        let pairs = t * kk;
+        let (ptrs, beg, cnt, tok, slot);
+        let n_entries;
+        if t <= MV_ROWS {
+            ptrs = a.bytes(pairs * 8)?;
+            beg = a.bytes(pairs * 4)?;
+            cnt = a.bytes(pairs * 4)?;
+            tok = a.bytes(pairs * 4)?;
+            slot = a.bytes(pairs * 4)?;
+            // SAFETY: ids [pairs], the layer's table [E], the entries' arrays [pairs], the counts [E].
+            ffi::check(unsafe { (k.moe_pairs)(raw, ids.ptr().cast(), ex.table[l].ptr().cast(), ptrs.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(),
+                                              tok.ptr().cast(), slot.ptr().cast(), t as i64, kk as i64, ex.counts.ptr().cast::<i32>().add(l * g.experts)) }, "pairs")?;
+            n_entries = pairs;
+        } else {
+            let mut hid = vec![0u8; pairs * 4];
+            ids.read(0, &mut hid)?;
+            let hid: Vec<usize> = hid.chunks(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize).collect();
+            let mut by: Vec<Vec<usize>> = vec![Vec::new(); g.experts];
+            for (p, x) in hid.iter().enumerate() {
+                by[*x].push(p);
+            }
+            let mut cache = ex.cache.lock().unwrap();
+            for (x, v) in by.iter().enumerate() {
+                let i = l * g.experts + x;
+                cache.total[i] += v.len() as u64;
+                cache.score[i] += v.len() as f32 / 16.0;
+                if cache.slot_of[i].is_some() {
+                    cache.hits += v.len() as u64;
+                } else {
+                    cache.misses += v.len() as u64;
+                }
+            }
+            // the host experts this pass uses, the most used first, into the staging slots: one DMA copy each (on the copy
+            // lane, after the last layer's expert kernels let go of the slots), the kernels then read VRAM
+            let mut addr: Vec<u64> = cache.table_host[l].clone();
+            if let Some(st) = &ex.stage {
+                let mut want: Vec<usize> = (0..g.experts).filter(|x| !by[*x].is_empty() && cache.slot_of[l * g.experts + x].is_none()).collect();
+                want.sort_by(|a, b| by[*b].len().cmp(&by[*a].len()));
+                let after: Vec<i64> = ex.stage_done.lock().unwrap().iter().copied().collect();
+                let mut last = None;
+                for (i, x) in want.iter().take(ex.stage_n).enumerate() {
+                    last = Some(st.copy_from_host_async(i * ex.blob, &ex.host[l], x * ex.blob, ex.blob, &after)?);
+                    addr[*x] = st.ptr() as u64 + (i * ex.blob) as u64;
+                }
+                if let Some(tk) = last {
+                    self.gpu.await_ticket(tk)?;
+                }
+            }
+            let (mut hp, mut hb, mut hc, mut ht, mut hs) = (Vec::new(), Vec::new(), Vec::new(), Vec::with_capacity(pairs), Vec::with_capacity(pairs));
+            for (x, v) in by.iter().enumerate() {
+                for c in v.chunks(16) {
+                    hp.extend(addr[x].to_le_bytes());
+                    hb.extend((ht.len() as i32).to_le_bytes());
+                    hc.extend((c.len() as i32).to_le_bytes());
+                    for p in c {
+                        ht.push((p / kk) as i32);
+                        hs.push(*p as i32);
+                    }
+                }
+            }
+            drop(cache);
+            n_entries = hb.len() / 4;
+            // the five arrays in one upload (each its own copy and wait cost ~0.6 ms a layer)
+            let mut all = hp;
+            let (o_beg, o_cnt) = (all.len(), all.len() + hb.len());
+            all.extend(hb);
+            all.extend(hc);
+            let o_tok = all.len();
+            all.extend(ht.iter().flat_map(|v| v.to_le_bytes()));
+            let o_slot = all.len();
+            all.extend(hs.iter().flat_map(|v| v.to_le_bytes()));
+            let up = a.bytes(all.len())?;
+            up.write(0, &all)?;
+            ptrs = up.view(0, o_beg)?;
+            beg = up.view(o_beg, o_cnt - o_beg)?;
+            cnt = up.view(o_cnt, o_tok - o_cnt)?;
+            tok = up.view(o_tok, o_slot - o_tok)?;
+            slot = up.view(o_slot, all.len() - o_slot)?;
+        }
+        self.time.mark(&self.gpu, "moe entries");
+        let (act, eo) = (a.f32(pairs * g.ff)?, a.f32(pairs * d)?);
+        // SAFETY: the entries made above; act [pairs][ff], eo [pairs][d]; the blobs' layout from the load.
+        unsafe {
+            ffi::check((k.moe_gate_up)(raw, ptrs.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), tok.ptr().cast(), slot.ptr().cast(), n_entries as i64, x.fp(),
+                                       act.fp(), d as i64, g.ff as i64, ex.up_off as i64, ex.scale_off as i64), "experts gate/up")?;
+            ffi::check((k.moe_down)(raw, ptrs.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), slot.ptr().cast(), n_entries as i64, act.fp(), eo.fp(), d as i64,
+                                    g.ff as i64, ex.down_off as i64, ex.scale_off as i64), "experts down")?;
+            ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), t as i64, kk as i64, g.hc as i64, d as i64), "moe finish")?;
+        }
+        if t > MV_ROWS && ex.stage.is_some() {
+            // the staging slots are free once these kernels are done
+            *ex.stage_done.lock().unwrap() = self.gpu.ticket()?;
+        }
+        self.time.mark(&self.gpu, "moe experts");
+        Ok(())
+    }
+
+    /// The n-gram embedding into the streams xs [t][hc][d] for `tokens` read after `prev`
+    fn ple(&self, p: &Ple, state: &DevBuf, prev: &[u32], tokens: &[u32], xs: &DevBuf) -> Result<()> {
+        let (g, k, a) = (&self.g, self.k, &self.arena);
+        let (hash, table) = (self.hash.as_ref().unwrap(), self.ple_table.as_ref().unwrap());
+        let t = tokens.len();
+        let (d, hd) = (g.n_embd, g.hc_dim());
+        let rows = hash.rows(prev, tokens);
+        let vals = ple::gather(self.file, table, &rows, g.ple_dim).map_err(e)?;
+        let emb = a.f32(t * d)?;
+        emb.write(0, &vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        let (kp, kn, v, qn, gv, gvn) = (a.f32(t * hd)?, a.f32(t * hd)?, a.f32(t * d)?, a.f32(t * hd)?, a.f32(t * hd)?, a.f32(t * hd)?);
+        self.mm(&p.key, emb.fp(), t, kp.fp())?;
+        self.mm(&p.value, emb.fp(), t, v.fp())?;
+        let lstate = (g.ple_conv - 1) * g.ple_dil;
+        let old = a.f32(lstate * hd)?;
+        let raw = self.raw();
+        let (tt, hc, dd) = (t as i64, g.hc as i64, d as i64);
+        // SAFETY: rows sized above; the state [lstate][hd].
+        unsafe {
+            ffi::check((k.rms_groups)(raw, kp.fp(), p.norm_key.fp(), kn.fp(), tt, hc, dd, g.eps), "ple key norm")?;
+            ffi::check((k.rms_groups)(raw, xs.fp(), p.norm_query.fp(), qn.fp(), tt, hc, dd, g.eps), "ple query norm")?;
+            ffi::check((k.ple_gate)(raw, kn.fp(), qn.fp(), v.fp(), gv.fp(), tt, hc, dd), "ple gate")?;
+            ffi::check((k.rms_groups)(raw, gv.fp(), p.norm_conv.fp(), gvn.fp(), tt, hc, dd, g.eps), "ple conv norm")?;
+            ffi::check((k.ple_conv)(raw, xs.fp(), gv.fp(), gvn.fp(), state.fp(), old.fp(), p.conv.fp(), tt, hd as i64, g.ple_conv as c_int, g.ple_dil as c_int),
+                       "ple conv")?;
+        }
+        Ok(())
+    }
+
+    /// One forward pass of `tokens` at the session's position: the last `n_out` rows' logits
+    fn pass(&self, s: &mut QSession, tokens: &[u32], n_out: usize) -> Result<Vec<Vec<f32>>> {
+        let _w = self.work.lock().unwrap();
+        let t = tokens.len();
+        if t == 0 {
+            return Ok(Vec::new());
+        }
+        if t > self.chunk.max(MV_ROWS) {
+            return Err(e(format!("a pass of {t} rows (at most {})", self.chunk)));
+        }
+        if s.pos + t > s.max_ctx {
+            return Err(e(format!("the session's context is full ({} + {t} tokens of {})", s.pos, s.max_ctx)));
+        }
+        let (g, k, a) = (&self.g, self.k, &self.arena);
+        if let Some(bad) = tokens.iter().find(|x| **x as usize >= g.vocab) {
+            return Err(e(format!("token {bad} past the vocabulary ({})", g.vocab)));
+        }
+        let n_out = n_out.clamp(1, t);
+        a.reset();
+        let (d, hd) = (g.n_embd, g.hc_dim());
+        let raw = self.raw();
+        // the token rows, into every stream
+        let ids = a.bytes(t * 4)?;
+        ids.write(0, &tokens.iter().flat_map(|x| (*x as i32).to_le_bytes()).collect::<Vec<u8>>())?;
+        let x0 = a.f32(t * d)?;
+        let row_bytes = self.embd_ty.bytes(d as u64).ok_or_else(|| e("the embedding's row size"))? as i64;
+        let xs = a.f32(t * hd)?;
+        // SAFETY: the table (mapped host memory) in its blocks, t ids, x0 [t][d], xs [t][hc][d].
+        unsafe {
+            ffi::check((k.embed)(raw, self.embd_ty.code() as c_int, self.embd.ptr(), row_bytes, ids.ptr().cast(), t as i64, d as i64, x0.fp()), "token rows")?;
+            ffi::check((k.repeat)(raw, x0.fp(), xs.fp(), t as i64, g.hc as i64, d as i64), "streams")?;
+        }
+        let p0 = s.pos;
+        let (mut gi, mut qi) = (0, 0);
+        let tm = &self.time;
+        tm.mark(&self.gpu, "embed");
+        for (l, ly) in self.layers.iter().enumerate() {
+            let mark = a.mark();
+            if let Some(p) = &ly.ple {
+                self.ple(p, &s.ple, &s.hist, tokens, &xs)?;
+                tm.mark(&self.gpu, "ple");
+            }
+            let (mixed, inj) = self.hc_read(&ly.hc_attn, &xs, t)?;
+            tm.mark(&self.gpu, "hc read");
+            let out = a.f32(t * d)?;
+            match &ly.mixer {
+                Mixer::Gdn(m) => {
+                    self.gdn(m, &mut s.gdn[gi], &mixed, t, &out)?;
+                    gi += 1;
+                    tm.mark(&self.gpu, "deltanet");
+                }
+                Mixer::Qsa(m) => {
+                    self.qsa(m, &s.qsa[qi], p0, s.max_ctx, &mixed, t, &out)?;
+                    qi += 1;
+                    tm.mark(&self.gpu, "qsa");
+                }
+            }
+            let inj = inj.unwrap();
+            // SAFETY: xs [t][hc][d], out [t][d], inj [t][hc].
+            ffi::check(unsafe { (k.hc_add)(raw, xs.fp(), out.fp(), inj.fp(), t as i64, g.hc as i64, d as i64) }, "hc write")?;
+            let (mixed, inj) = self.hc_read(&ly.hc_ffn, &xs, t)?;
+            tm.mark(&self.gpu, "hc read");
+            self.moe(l, ly, &mixed, &inj.unwrap(), &xs, t)?;
+            a.rewind(mark);
+        }
+        s.pos += t;
+        s.last_rows = t;
+        s.hist.extend_from_slice(tokens);
+        // the final mix and the head, a few rows at a time
+        let last = xs.view((t - n_out) * hd * 4, n_out * hd * 4)?;
+        let (mixed, _) = self.hc_read(&self.out_hc, &last, n_out)?;
+        let mut out = Vec::with_capacity(n_out);
+        let logits = a.f32(MV_ROWS.min(n_out) * g.vocab)?;
+        let mut r = 0;
+        while r < n_out {
+            let m = MV_ROWS.min(n_out - r);
+            // SAFETY: rows r..r+m of the mixed rows [n_out][d].
+            self.mm(&self.head, unsafe { mixed.fp().add(r * d) }, m, logits.fp())?;
+            let all = logits.view(0, m * g.vocab * 4)?.to_f32()?;
+            out.extend(all.chunks(g.vocab).map(|c| c.to_vec()));
+            r += m;
+        }
+        tm.mark(&self.gpu, "head");
+        self.adapt(t > MV_ROWS)?;
+        tm.mark(&self.gpu, "adapt");
+        Ok(out)
+    }
+
+    fn feed_until(&self, s: &mut QSession, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync)) -> Result<(usize, Vec<f32>)> {
+        let mut read = 0;
+        let mut last = Vec::new();
+        for c in tokens.chunks(self.chunk) {
+            if read > 0 && stop(read) {
+                break;
+            }
+            last = self.pass(s, c, 1)?.pop().unwrap_or_default();
+            read += c.len();
+        }
+        Ok((read, last))
+    }
+
+    fn new_session(&self, max_ctx: usize) -> Result<QSession> {
+        let g = &self.g;
+        let max_ctx = max_ctx.max(g.idx_group);
+        let conv_ch = 2 * g.gdn_k_heads * g.gdn_dim + g.gdn_v_heads * g.gdn_dim;
+        let mut gdn = Vec::new();
+        let mut qsa = Vec::new();
+        for l in 0..g.layers {
+            if g.recurrent[l] {
+                let s = DevBuf::new(&self.gpu, g.gdn_v_heads * g.gdn_dim * g.gdn_dim * 4)?;
+                let c = DevBuf::new(&self.gpu, (g.gdn_conv - 1) * conv_ch * 4)?;
+                s.fill(0)?;
+                c.fill(0)?;
+                gdn.push((s, c));
+            } else {
+                let kv = g.heads_kv * max_ctx * g.head * 2;
+                qsa.push(QsaCache { k: DevBuf::new(&self.gpu, kv)?, v: DevBuf::new(&self.gpu, kv)?, iraw: DevBuf::new(&self.gpu, max_ctx * g.idx_dim * 4)?,
+                                    ick: DevBuf::new(&self.gpu, (max_ctx / g.idx_group + 1) * g.idx_dim * 4)? });
+            }
+        }
+        let ple = DevBuf::new(&self.gpu, ((g.ple_conv - 1) * g.ple_dil * g.hc_dim() * 4).max(4))?;
+        ple.fill(0)?;
+        Ok(QSession { pos: 0, max_ctx, gdn, qsa, ple, hist: Vec::new(), last_rows: 0 })
+    }
+
+    /// Every buffer of a session with its live bytes (a checkpoint's order)
+    fn live(&self, s: &QSession, pos: usize) -> Vec<(DevBuf, usize)> {
+        let g = &self.g;
+        let mut v = Vec::new();
+        for (a, b) in &s.gdn {
+            v.push((a.view(0, a.len).unwrap(), a.len));
+            v.push((b.view(0, b.len).unwrap(), b.len));
+        }
+        for c in &s.qsa {
+            // K and V per KV head: the first pos rows of each head's block
+            for kv in [&c.k, &c.v] {
+                for h in 0..g.heads_kv {
+                    let row = g.head * 2;
+                    v.push((kv.view(h * s.max_ctx * row, pos * row).unwrap(), pos * row));
+                }
+            }
+            v.push((c.iraw.view(0, pos * g.idx_dim * 4).unwrap(), pos * g.idx_dim * 4));
+            let ng = pos / g.idx_group;
+            v.push((c.ick.view(0, ng * g.idx_dim * 4).unwrap(), ng * g.idx_dim * 4));
+        }
+        v.push((s.ple.view(0, s.ple.len).unwrap(), s.ple.len));
+        v
+    }
+
+    /// Experts routed since the load, (to VRAM, to host memory); and the counts [layer][expert] (as of the last `adapt`)
+    fn routed(&self) -> (u64, u64, Vec<u64>, u64) {
+        let _ = self.adapt(true);
+        let c = self.experts.cache.lock().unwrap();
+        (c.hits, c.misses, c.total.clone(), c.swaps)
+    }
+}
+
+impl Engine for Qwen4<'_> {
+    fn arch(&self) -> &'static str {
+        ARCH
+    }
+    fn load_seconds(&self) -> f64 {
+        self.load_s
+    }
+    fn load_bytes(&self) -> u64 {
+        self.load_bytes
+    }
+    fn has_draft(&self) -> bool {
+        false
+    }
+    fn prefill_chunk(&self) -> usize {
+        self.chunk
+    }
+    fn max_verify(&self) -> usize {
+        8
+    }
+    fn max_ctx(&self) -> Option<usize> {
+        Some(self.fit.min(self.g.ctx))
+    }
+    fn cache_fingerprint(&self) -> String {
+        "qwen4exp f16-kv nsqwen4-1".into()
+    }
+    fn session(&self, max_ctx: usize) -> Result<Session> {
+        Ok(Session::new(self.new_session(max_ctx)?))
+    }
+    fn reset_session(&self, s: &mut Session) -> Result<()> {
+        let s = sess_mut(s)?;
+        for (a, b) in &s.gdn {
+            a.fill(0)?;
+            b.fill(0)?;
+        }
+        s.ple.fill(0)?;
+        s.pos = 0;
+        s.last_rows = 0;
+        s.hist.clear();
+        Ok(())
+    }
+    fn copy_session(&self, dst: &mut Session, src: &Session) -> Result<()> {
+        let ck = self.save(src)?;
+        self.restore(dst, &ck)
+    }
+    fn feed(&self, s: &mut Session, tokens: &[u32], _tap: Tap) -> Result<Vec<f32>> {
+        Ok(self.feed_until(sess_mut(s)?, tokens, &|_| false)?.1)
+    }
+    fn feed_until(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync), _tap: Tap) -> Result<(usize, Vec<f32>)> {
+        Qwen4::feed_until(self, sess_mut(s)?, tokens, stop)
+    }
+    fn forward(&self, s: &mut Session, tokens: &[u32], _tap: Tap) -> Result<Vec<f32>> {
+        Ok(self.pass(sess_mut(s)?, tokens, 1)?.pop().unwrap_or_default())
+    }
+    fn forward_rows(&self, s: &mut Session, tokens: &[u32], n_out: usize, _tap: Tap) -> Result<Vec<Vec<f32>>> {
+        // NS_QW4_ROWS=N (a check): the rows in passes of at most N (1: the decode path's products for every row)
+        if let Some(n) = env_usize("NS_QW4_ROWS").filter(|n| *n > 0 && *n < tokens.len()) {
+            let s = sess_mut(s)?;
+            let mut out = Vec::new();
+            for c in tokens.chunks(n) {
+                out.extend(self.pass(s, c, c.len())?);
+            }
+            let keep = n_out.min(tokens.len());
+            return Ok(out.split_off(out.len() - keep));
+        }
+        self.pass(sess_mut(s)?, tokens, n_out)
+    }
+    fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
+        // the DeltaNet's states move with every row: only the whole pass can be kept (no drafts are verified here)
+        let s = sess_mut(s)?;
+        if keep != s.last_rows {
+            return Err(e(format!("keeping {keep} of a pass of {} rows (the recurrent states keep whole passes only)", s.last_rows)));
+        }
+        Ok(())
+    }
+    fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], _tap: Tap) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for (s, t) in sessions.iter_mut().zip(tokens) {
+            out.push(self.pass(sess_mut(s)?, &[*t], 1)?.pop().unwrap_or_default());
+        }
+        Ok(out)
+    }
+    fn decoder(&self, logits: Vec<f32>, _draft: bool) -> Decoder {
+        Decoder::new(QDecoder { logits: Some(logits), next: None })
+    }
+    fn decoder_after(&self, next: u32, _draft: bool) -> Decoder {
+        Decoder::new(QDecoder { logits: None, next: Some(next) })
+    }
+    fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, _tap: Tap) -> Result<Vec<u32>> {
+        let d = d.get_mut::<QDecoder>().ok_or_else(|| e("a decoder of another engine"))?;
+        let y = match (d.logits.take(), d.next.take()) {
+            (Some(l), _) => smp.sample(&l),
+            (None, Some(x)) => {
+                let l = self.pass(sess_mut(s)?, &[x], 1)?.pop().unwrap_or_default();
+                smp.sample(&l)
+            }
+            (None, None) => return Err(e("a decoder with nothing to draw from")),
+        };
+        d.next = Some(y);
+        Ok(vec![y])
+    }
+    fn save(&self, s: &Session) -> Result<Checkpoint> {
+        let s = sess(s)?;
+        let mut bufs = Vec::new();
+        for (b, n) in self.live(s, s.pos) {
+            let mut v = vec![0u8; n];
+            if n > 0 {
+                b.read(0, &mut v)?;
+            }
+            bufs.push(v);
+        }
+        let bytes = bufs.iter().map(|b| b.len()).sum::<usize>() + s.hist.len() * 4;
+        Ok(Checkpoint::new(QCheckpoint { pos: s.pos, hist: s.hist.clone(), bufs, bytes }))
+    }
+    fn restore(&self, s: &mut Session, ck: &Checkpoint) -> Result<()> {
+        let ck = ck.get::<QCheckpoint>().ok_or_else(|| e("a checkpoint of another engine"))?;
+        let s = sess_mut(s)?;
+        if ck.pos > s.max_ctx {
+            return Err(e(format!("a checkpoint of {} tokens into a session of {}", ck.pos, s.max_ctx)));
+        }
+        let live = self.live(s, ck.pos);
+        if live.len() != ck.bufs.len() || live.iter().zip(&ck.bufs).any(|((_, n), b)| *n != b.len()) {
+            return Err(e("a checkpoint of another shape"));
+        }
+        for ((b, n), v) in live.iter().zip(&ck.bufs) {
+            if *n > 0 {
+                b.write(0, v)?;
+            }
+        }
+        s.pos = ck.pos;
+        s.hist = ck.hist.clone();
+        s.last_rows = 0;
+        Ok(())
+    }
+    fn read_checkpoint(&self, r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
+        Ok(Checkpoint::new(read_checkpoint(r)?))
+    }
+    fn gpu_info(&self) -> Vec<GpuInfo> {
+        let (total, free) = self.gpu.memory().unwrap_or((0, None));
+        vec![GpuInfo { index: self.gpu.index, name: self.gpu.name.clone(), pci: self.gpu.pci.clone(), total, free, layers: (0, self.g.layers as u64),
+                       expert_slots: self.experts.n_vram, host_slots: self.g.layers * self.g.experts - self.experts.n_vram }]
+    }
+    fn expert_stats(&self) -> ExpertStats {
+        let (v, h, _, sw) = self.routed();
+        ExpertStats { vram_hits: v, read_direct: h, swapped_in: sw, from_host: sw, ..Default::default() }
+    }
+    fn save_profile(&self, path: &std::path::Path) -> std::io::Result<usize> {
+        let (_, _, all, _) = self.routed();
+        let ne = self.g.experts;
+        let mut idx: Vec<usize> = (0..all.len()).filter(|i| all[*i] > 0).collect();
+        idx.sort_by(|a, b| all[*b].cmp(&all[*a]).then(a.cmp(b)));
+        let ranked: Vec<(usize, usize)> = idx.iter().map(|i| (i / ne, i % ne)).collect();
+        // another engine's text profile (the container's shared /cache/expert-profile.txt) is not overwritten: ours beside it
+        let path = if path.extension().is_some_and(|x| x == "txt") { path.with_extension("qw4") } else { path.to_path_buf() };
+        write_profile(&path, self.g.layers, ne, &ranked)?;
+        Ok(ranked.len())
+    }
+    fn report(&self, _tokens: usize) -> Vec<String> {
+        let (v, h, _, sw) = self.routed();
+        let all = (v + h).max(1);
+        let mut v = vec![format!("qwen4: experts routed since the load: {v} from VRAM, {h} read from host memory ({:.1}%); {sw} copied into VRAM", 100.0 * h as f64 / all as f64)];
+        v.extend(self.time.lines());
+        v
+    }
+}

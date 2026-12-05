@@ -1,0 +1,36 @@
+# Qwen4-35B-A3B NVFP4 (a Basalt pack) on the RTX 5070 and host memory
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# The engine (llm/qwen4, docs/ports/qwen4.md) keeps the dense weights, the head, the caches and as many experts as fit in
+# VRAM; every expert has a page-locked copy in host memory (17 GiB) that the expert kernels read in place over PCIe when
+# it is not in a VRAM slot, and the slots follow what decode routes to. The n-gram table (21.8 GB) is read from the file.
+id: qwen4-35b-a3b-nvfp4
+kind: llm
+arch: qwen4exp
+license: apache-2.0
+commercial: true
+license_note: 'Qwen/Qwen4-35B-A3B and RadixArk''s NVFP4 checkpoint are Apache-2.0; the pack (kaushikvira/Qwen4-35B-A3B-nvfp4-basalt) is too, though its embedded meta carries the Basalt converter''s default licence text.'
+title: Qwen4-35B-A3B NVFP4 (one 12 GB card + host memory; 32K)
+about: 'Qwen''s first Qwen4 (2026-12): a 35B mixture of experts with 3B active - 40 layers of gated DeltaNet and QSA sparse attention (an indexer picks 2,048 tokens of context a query), four hyper-connection streams, a 20B-parameter n-gram embedding, 256 experts of 512 (8 a token) and a shared one. RadixArk''s NVFP4 experts with calibrated scales, Q6_K dense, in a Basalt pack. On the RTX 5070: dense weights and about 4,700 of the 10,240 experts in VRAM, every expert also in page-locked host memory (read over PCIe when routed there; the VRAM slots follow what decode asks for), the n-gram table read from the file. Thinks before it answers (reasoning effort off / low / high / max). Text only here (no vision tower, no drafter yet). 32K of context. 45 GB on disk, 17 GiB of host memory.'
+summary: 'Qwen4-35B-A3B, a 35B mixture of experts with 3B active, in its NVFP4 Basalt pack on the RTX 5070 with the experts that do not fit VRAM in host memory. About 40 tok/s decode, thinking before it answers; text only.'
+gpus: '0'
+vram_gib: 11.3                   # the plan fills the card with experts after the context and its reserve (NS_QW4_RESERVE_MIB)
+ctx: '32768'
+tools: true
+tasks: true
+env:
+  NS_EXPERT_PROFILE: '{model}.experts'   # the experts decode asked for, written by the server when it stops; the next load fills VRAM by it
+  NS_PARALLEL: '1'                       # one session: the context's VRAM is planned for one
+files:
+  model:
+    key: qwen4-35b-a3b-nvfp4-basalt
+    url: https://huggingface.co/kaushikvira/Qwen4-35B-A3B-nvfp4-basalt/resolve/0bf95fddd22b69292b5b2e09e48e7dff52489c00/Qwen4-35B-A3B-NVFP4.basalt
+    size: 45371275429
+    sha256: 48b940416767872aa20e604afdbbb42eab41c8ad4381d96a36045d8ebc98410a
+    path: qwen4-35b-a3b/Qwen4-35B-A3B-NVFP4.basalt
+  profile:                         # the pack's cold-start expert ranking (the first load's VRAM fill, until the server's own)
+    key: qwen4-35b-a3b-nvfp4-prof
+    url: https://huggingface.co/kaushikvira/Qwen4-35B-A3B-nvfp4-basalt/resolve/0bf95fddd22b69292b5b2e09e48e7dff52489c00/qwen4exp-40x256.prof
+    size: 81940
+    sha256: 8fdf6b5f9abef3617e4fc77afd8b074a2aeb451b497605a1fe9a769e584bb8c8
+    path: qwen4-35b-a3b/qwen4exp-40x256.prof
+guide: guides/chat.md

@@ -4,7 +4,11 @@
 //!
 //! A model split over several files (`split.count` > 1, `<stem>-00001-of-00003.gguf`) opens as one: the
 //! metadata comes from the first shard, the tensors from all of them.
+//!
+//! A Basalt pack (`.basalt`, magic `BASALTMF`) opens as a GGUF too (`basalt.rs`): its metadata and tensor directory are
+//! the GGUF's it was made from, its experts a tensor a layer.
 
+pub mod basalt;
 pub mod pth;
 pub mod pthst;
 pub mod quant;
@@ -463,6 +467,13 @@ impl Gguf {
     /// A model with more files after its own shards (a sidecar of tensors the model's own files lack - e.g. a draft
     /// block converted on its own): their tensors join the index as further shards; the metadata is the model's.
     pub fn open_with(path: &Path, extra: &[PathBuf]) -> Result<Gguf> {
+        let mut magic = [0u8; 8];
+        if File::open(path).and_then(|f| f.read_exact_at(&mut magic, 0)).is_ok() && &magic == basalt::MAGIC {
+            if !extra.is_empty() {
+                return Err(Error(format!("{}: a .basalt pack takes no sidecar files", path.display())));
+            }
+            return basalt::open(path);
+        }
         let (version, metadata, mut tensors) = read_one(path)?;
         let count = metadata.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
         let mut paths = vec![path.to_path_buf()];
@@ -484,6 +495,17 @@ impl Gguf {
         for (i, t) in tensors.iter().enumerate() {
             if index.insert(t.name.clone(), i).is_some() {
                 return Err(Error(format!("{}: tensor {} appears twice", path.display(), t.name)));
+            }
+        }
+        Ok(Gguf { paths, version, metadata, tensors, index, files })
+    }
+
+    /// A model from a reader of another container (basalt.rs): its files, metadata and tensors (shard i in files[i])
+    pub(crate) fn from_parts(paths: Vec<PathBuf>, version: u32, metadata: BTreeMap<String, Value>, tensors: Vec<Tensor>, files: Vec<File>) -> Result<Gguf> {
+        let mut index = BTreeMap::new();
+        for (i, t) in tensors.iter().enumerate() {
+            if index.insert(t.name.clone(), i).is_some() {
+                return Err(Error(format!("tensor {} appears twice", t.name)));
             }
         }
         Ok(Gguf { paths, version, metadata, tensors, index, files })

@@ -107,6 +107,7 @@ language models (nextcuda llm ...; the names without `llm` still work):
                                 the server itself (what start runs in its container)
   nextcuda llm generate <model.gguf> --prompt TEXT | --prompt-file PATH | --ids FILE [--ignore-eos] [--ctx N]
                  [--effort low|high|max] [--max N] [--temp T] [--top-p P] [--seed S] [--gpu N[,M]] [--no-mtp] [--top N] [--rows-bench] [--ids-out FILE]
+                 [--score TEXT_FILE | --score-ids IDS_FILE [--score-max N] [--dump OUT] [--ref OUT]]
   nextcuda llm info <model.gguf>      the architecture and geometry, every tensor checked by role, bytes by group
   nextcuda llm tokenize <model.gguf> <text>
   nextcuda llm check <model.gguf> <dump dir> [--gpu N[,M]]    the forward pass against a reference dump
@@ -171,7 +172,7 @@ fn gib(b: u64) -> f64 {
 /// The llm engines this program has, one a model architecture (llm/<arch>)
 pub(crate) fn engines() -> Vec<EngineKind> {
     vec![nextcuda_llm_nemotronh::engine::kind(), nextcuda_llm_qwen35::kind(), nextcuda_llm_qwen35loop::kind(), nextcuda_llm_inkling2::kind(),
-         nextcuda_llm_llama::kind()]
+         nextcuda_llm_llama::kind(), nextcuda_llm_qwen4::kind()]
 }
 
 /// The engine for `f`'s architecture, loaded on `gpus`
@@ -582,9 +583,16 @@ fn generate(args: &[String]) -> Result<(), String> {
     }
     // --score FILE: the text teacher-forced after the prompt, each next token's distribution kept: --dump OUT writes
     // them (float32 rows), --ref OUT compares with ones written before (a cache type against another: KL, top-1, perplexity)
-    if let Some(sf) = opt("--score") {
+    // (--score-ids FILE: the tokens as ids, comma-separated - a generation's --ids-out, with no re-tokenizing)
+    let score_ids = opt("--score-ids");
+    if let Some(sf) = opt("--score").or(score_ids.clone()) {
         let text = std::fs::read_to_string(&sf).map_err(|x| format!("{sf}: {x}"))?;
-        let sc = tok.encode(&text);
+        let sc: Vec<u32> = if score_ids.is_some() {
+            text.split([',', ' ', '\n']).filter(|v| !v.trim().is_empty()).map(|v| v.trim().parse::<u32>().map_err(|_| format!("{sf}: {v:?} is not a token id")))
+                .collect::<Result<_, _>>()?
+        } else {
+            tok.encode(&text)
+        };
         let n = sc.len().min(opt("--score-max").and_then(|v| v.parse().ok()).unwrap_or(256));
         let mut rows: Vec<Vec<f32>> = vec![logits];
         let mut at = 0;
@@ -668,6 +676,13 @@ fn generate(args: &[String]) -> Result<(), String> {
     }
     for line in eng.report(n) {
         eprintln!("{line}");
+    }
+    // the experts this run asked for, for the next load's VRAM fill (as the server writes it when it stops)
+    if let Ok(p) = std::env::var("NS_EXPERT_PROFILE") {
+        match eng.save_profile(Path::new(&p)) {
+            Ok(k) => eprintln!("[expert profile: {k} experts written to {p}]"),
+            Err(x) => eprintln!("[expert profile: writing {p} failed: {x}]"),
+        }
     }
     let x = eng.expert_stats();
     let (drafted, accepted) = dec.drafts();

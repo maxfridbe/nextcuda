@@ -1,0 +1,170 @@
+//! The per-layer n-gram embedding's rows (transformers' Qwen4MoeTextNGramEmbedding): for each token, the bigram and
+//! trigram ending at it are hashed into 8 heads each, every head its own prime-sized vocabulary in one shared table, and
+//! the 16 rows of 128 values are the token's 2,048-wide embedding. The table (160M rows, 21.8 GB as Q8_0) stays in the
+//! file: the rows a pass needs are read from it (the page cache keeps the frequent ones), dequantized here and
+//! uploaded.
+
+use nextcuda_gguf::{GType, Gguf, Tensor};
+
+/// The hashing constants of one table (the pack's `qwen4exp.ple.*`)
+#[derive(Clone, Debug)]
+pub struct Hash {
+    pub ngram: usize,
+    pub heads_per_ngram: usize,
+    pub multipliers: Vec<u64>,
+    pub vocab: Vec<u64>,
+    pub offsets: Vec<u64>,
+    pub eos: u32,
+}
+
+impl Hash {
+    /// heads in all: heads_per_ngram for each order above the unigram
+    pub fn heads(&self) -> usize {
+        (self.ngram - 1) * self.heads_per_ngram
+    }
+
+    /// The table rows of the tokens `new` read after `prev` (the conversation so far, at least its last ngram - 1
+    /// tokens; fewer at its start): [new.len()][heads]. `_shift_right_ignore_eos`: a token `s` back is taken when no
+    /// end-of-text lies between it and the row (itself included), else the end-of-text id stands in for it, as it does
+    /// before the start
+    pub fn rows(&self, prev: &[u32], new: &[u32]) -> Vec<u64> {
+        let ctx = self.ngram - 1;
+        let mut hist: Vec<u32> = vec![self.eos; ctx.saturating_sub(prev.len())];
+        hist.extend_from_slice(&prev[prev.len().saturating_sub(ctx)..]);
+        let base = hist.len();
+        hist.extend_from_slice(new);
+        let mut out = Vec::with_capacity(new.len() * self.heads());
+        for i in base..hist.len() {
+            // shifted[s]: the token s back, or eos
+            let mut shifted = vec![self.eos as u64; self.ngram];
+            shifted[0] = hist[i] as u64;
+            let mut blocked = false;
+            for s in 1..self.ngram {
+                blocked |= hist[i - s] == self.eos;
+                shifted[s] = if blocked { self.eos as u64 } else { hist[i - s] as u64 };
+            }
+            for n in 2..=self.ngram {
+                let mut mixed = shifted[0].wrapping_mul(self.multipliers[0]);
+                for (p, sh) in shifted.iter().enumerate().take(n).skip(1) {
+                    mixed ^= sh.wrapping_mul(self.multipliers[p]);
+                }
+                for j in 0..self.heads_per_ngram {
+                    let h = (n - 2) * self.heads_per_ngram + j;
+                    out.push(mixed % self.vocab[h] + self.offsets[h]);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// An IEEE half's value
+pub fn f16(h: u16) -> f32 {
+    let s = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+    let e = ((h >> 10) & 0x1F) as i32;
+    let m = (h & 0x3FF) as f32;
+    match e {
+        0 => s * m * (2.0f32).powi(-24),
+        31 => if m == 0.0 { s * f32::INFINITY } else { f32::NAN },
+        _ => s * (1.0 + m / 1024.0) * (2.0f32).powi(e - 15),
+    }
+}
+
+/// The rows `ids` of the table `t` (Q8_0 or F32 rows of `dim`) as float32, read from the file on as many threads as
+/// help: [ids.len()][dim]
+pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize) -> Result<Vec<f32>, String> {
+    let row_bytes = t.ty.bytes(dim as u64).ok_or("the n-gram table's row size")? as usize;
+    let rows = t.shape[0];
+    if let Some(bad) = ids.iter().find(|r| **r >= rows) {
+        return Err(format!("n-gram row {bad} past the table's {rows}"));
+    }
+    if !matches!(t.ty, GType::Q8_0 | GType::F32 | GType::F16) {
+        return Err(format!("the n-gram table is {} (Q8_0, F16 or F32 here)", t.ty.name()));
+    }
+    let mut out = vec![0f32; ids.len() * dim];
+    let one = |id: u64, dst: &mut [f32]| -> Result<(), String> {
+        let mut raw = vec![0u8; row_bytes];
+        f.read_into(t, id * row_bytes as u64, &mut raw).map_err(|e| e.0)?;
+        match t.ty {
+            GType::Q8_0 => {
+                for (b, chunk) in raw.chunks(34).enumerate() {
+                    let d = f16(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    for i in 0..32 {
+                        dst[b * 32 + i] = d * chunk[2 + i] as i8 as f32;
+                    }
+                }
+            }
+            GType::F16 => {
+                for (i, c) in raw.chunks(2).enumerate() {
+                    dst[i] = f16(u16::from_le_bytes([c[0], c[1]]));
+                }
+            }
+            _ => {
+                for (i, c) in raw.chunks(4).enumerate() {
+                    dst[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                }
+            }
+        }
+        Ok(())
+    };
+    // a few rows: here; more (a prompt's): spread over threads, the reads are the time when they miss the page cache
+    let threads = if ids.len() < 64 { 1 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16) };
+    if threads == 1 {
+        for (i, id) in ids.iter().enumerate() {
+            one(*id, &mut out[i * dim..(i + 1) * dim])?;
+        }
+        return Ok(out);
+    }
+    let per = ids.len().div_ceil(threads);
+    std::thread::scope(|s| -> Result<(), String> {
+        let mut hs = Vec::new();
+        for (ids_c, out_c) in ids.chunks(per).zip(out.chunks_mut(per * dim)) {
+            hs.push(s.spawn(move || -> Result<(), String> {
+                for (i, id) in ids_c.iter().enumerate() {
+                    one(*id, &mut out_c[i * dim..(i + 1) * dim])?;
+                }
+                Ok(())
+            }));
+        }
+        for h in hs {
+            h.join().map_err(|_| "an n-gram reader panicked".to_string())??;
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn small() -> Hash {
+        Hash { ngram: 3, heads_per_ngram: 2, multipliers: vec![3, 5, 7], vocab: vec![11, 13, 17, 19], offsets: vec![0, 11, 24, 41], eos: 9 }
+    }
+
+    /// transformers' formula written out for one row: bigram (a, b) and trigram (a, b, c) ids
+    fn expect(h: &Hash, t0: u64, t1: u64, t2: u64) -> Vec<u64> {
+        let bi = (t0 * 3) ^ (t1 * 5);
+        let tri = bi ^ (t2 * 7);
+        let _ = h;
+        vec![bi % 11, bi % 13 + 11, tri % 17 + 24, tri % 19 + 41]
+    }
+
+    #[test]
+    fn rows_at_the_start_and_after_end_of_text() {
+        let h = small();
+        // the start: the two tokens before are end-of-text
+        assert_eq!(h.rows(&[], &[4]), expect(&h, 4, 9, 9));
+        assert_eq!(h.rows(&[], &[4, 6])[4..], expect(&h, 6, 4, 9)[..]);
+        // a conversation continued: the same rows as read at once
+        let whole = h.rows(&[], &[4, 6, 2, 8]);
+        let split = [h.rows(&[], &[4, 6]), h.rows(&[4, 6], &[2, 8])].concat();
+        assert_eq!(whole, split);
+        assert_eq!(whole[12..], expect(&h, 8, 2, 6)[..]);
+        // an end-of-text blocks what is before it: after (5, eos), the row of 1 sees eos twice
+        let r = h.rows(&[5, 9], &[1]);
+        assert_eq!(r, expect(&h, 1, 9, 9));
+        // ... and the end-of-text row itself still sees the token before it
+        assert_eq!(h.rows(&[7, 5], &[9]), expect(&h, 9, 5, 7));
+    }
+}

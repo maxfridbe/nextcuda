@@ -962,6 +962,7 @@ dependencies = [
  "nextcuda-llm-nemotronh",
  "nextcuda-llm-qwen35",
  "nextcuda-llm-qwen35loop",
+ "nextcuda-llm-qwen4",
  "nextcuda-mesh",
  "nextcuda-model3d",
  "nextcuda-model3d-animateanymesh",
@@ -1450,6 +1451,16 @@ dependencies = [
  "nextcuda-qwen35",
  "nextcuda-tok",
  "serde_json",
+]
+
+[[package]]
+name = "nextcuda-llm-qwen4"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-gguf",
+ "nextcuda-llm",
+ "nextcuda-tok",
 ]
 
 [[package]]

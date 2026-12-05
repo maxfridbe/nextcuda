@@ -1,0 +1,12 @@
+[package]
+name = "nextcuda-llm-qwen4"
+description = "Qwen4-35B-A3B (transformers' qwen4_moe, the Qwen4-Exp architecture: gated DeltaNet and QSA sparse attention with its indexer, four hyper-connection streams, the n-gram embedding, 256 routed experts + a shared one) from a Basalt NVFP4 pack: one card, the hot experts in VRAM, the rest in page-locked host memory read in place, the n-gram table read from the file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-gguf.workspace = true
+nextcuda-llm.workspace = true
+nextcuda-tok.workspace = true

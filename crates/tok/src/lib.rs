@@ -263,7 +263,8 @@ impl Tokenizer {
         }
         let (split, pre_splits): (&str, &[&str]) = match pre {
             "glm4" | "glm5" | "chatglm-bpe" => (GLM4_SPLIT, &[]),
-            "qwen35" => (QWEN35_SPLIT, &[]),
+            // Qwen4 (its packs and GGUFs name it qwen4): llama.cpp's QWEN35 pattern, unchanged
+            "qwen35" | "qwen4" => (QWEN35_SPLIT, &[]),
             // llama.cpp's QWEN2: the contractions either case, letters, single digits
             "qwen2" => (QWEN2_SPLIT, &[]),
             "gpt-4o" | "llama4" | "inkling2" => (GPT4O_SPLIT, &[]),
@@ -1138,6 +1139,68 @@ pub fn qwen38_chat(messages: &[Message], effort: Effort, tools: &[String]) -> St
     s
 }
 
+/// Qwen4's chat format (Qwen/Qwen4-35B-A3B: its encoder, `encoding_qwen4.py`, and the compatibility template
+/// `tokenizer-compat/chat_template.jinja`): a system turn first that only sets the reasoning effort (`xhigh`, `high`,
+/// `low` or `off`; the default high) with the tools after it, then the conversation in ChatML - the request's own
+/// system and developer turns as system turns, an assistant turn as `<think>` its trimmed reasoning `</think>` its
+/// trimmed text and calls, a tool result in a `tool` turn - and `<|im_start|>assistant\n<think>` (closed at once when
+/// off). Medium is read as high and max as xhigh, as Basalt's server maps them.
+pub fn qwen4_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    let level = match effort {
+        Effort::Off => "off",
+        Effort::Low => "low",
+        Effort::Max => "xhigh",
+        Effort::Default | Effort::Medium | Effort::High => "high",
+    };
+    let mut s = format!("<|im_start|>system\nReasoning effort is set to {level}.");
+    if !tools.is_empty() {
+        s += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for t in tools {
+            s += t;
+            s += "\n";
+        }
+        s += "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+        s += "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+    }
+    s += "<|im_end|>\n";
+    for m in messages {
+        match m.role {
+            "system" | "developer" | "user" => {
+                let role = if m.role == "user" { "user" } else { "system" };
+                s += &format!("<|im_start|>{role}\n{}<|im_end|>\n", m.content);
+            }
+            "assistant" => {
+                let reasoning = m.reasoning.unwrap_or("").trim();
+                s += "<|im_start|>assistant\n<think>";
+                if level == "off" && reasoning.is_empty() {
+                    s += "</think>";
+                } else {
+                    s += reasoning;
+                    s += "</think>";
+                }
+                s += m.content.trim();
+                for call in m.calls {
+                    s += "<tool_call>\n<function=";
+                    s += &call.name;
+                    s += ">\n";
+                    for (k, v) in &call.args {
+                        s += &format!("<parameter={k}>\n{v}\n</parameter>\n");
+                    }
+                    s += "</function>\n</tool_call>";
+                }
+                s += "<|im_end|>\n";
+            }
+            "tool" => s += &format!("<|im_start|>tool\n{}\n<|im_end|>\n", m.content),
+            other => s += &format!("<|im_start|>user\n[{other}]: {}<|im_end|>\n", m.content),
+        }
+    }
+    s += "<|im_start|>assistant\n<think>";
+    if level == "off" {
+        s += "</think>";
+    }
+    s
+}
+
 /// Nemotron 3.5's chat template (`tokenizer.chat_template`, n5h): ChatML with a system turn always (empty without one),
 /// the tools in it after the system text, past assistant turns' thinking dropped (`<think></think>` kept in its place:
 /// truncate_history_thinking), tool results in one user turn, then `<|im_start|>assistant\n<think>\n`. Low effort is
@@ -1724,5 +1787,27 @@ mod smollm_chat_tests {
         assert_eq!(a, "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n");
         let b = smollm_chat(&[msg("user", "Hi")], Effort::Default, &[]);
         assert!(b.starts_with("<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHi"));
+    }
+}
+
+#[cfg(test)]
+mod qwen4_tests {
+    use super::*;
+
+    /// Qwen's compatibility template on the same conversations (rendered by hand from chat_template.jinja)
+    #[test]
+    fn qwen4_matches_its_template() {
+        let u = Message { role: "user", content: "Hello", ..Default::default() };
+        assert_eq!(qwen4_chat(&[u], Effort::Default, &[]),
+                   "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>");
+        let u = Message { role: "user", content: "Hello", ..Default::default() };
+        assert!(qwen4_chat(&[u], Effort::Off, &[]).ends_with("Reasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>"));
+        let calls = [ToolCall { name: "get_time".into(), args: vec![("tz".into(), "CET".into())] }];
+        let ms = [Message { role: "system", content: "Be brief.", ..Default::default() }, Message { role: "user", content: "a", ..Default::default() },
+                  Message { role: "assistant", content: " b \n", reasoning: Some("\n why \n"), calls: &calls }, Message { role: "tool", content: "noon", ..Default::default() }];
+        assert_eq!(qwen4_chat(&ms, Effort::Low, &[]),
+                   "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\na<|im_end|>\n\
+<|im_start|>assistant\n<think>why</think>b<tool_call>\n<function=get_time>\n<parameter=tz>\nCET\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
+<|im_start|>tool\nnoon\n<|im_end|>\n<|im_start|>assistant\n<think>");
     }
 }

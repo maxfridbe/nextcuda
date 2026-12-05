@@ -1,0 +1,99 @@
+/* qw4.h: the qwen4 engine's own kernels (qw4.cu), bound by name by llm/qwen4/src/ffi.rs - Qwen4-35B-A3B
+ * (transformers' qwen4_moe, the Qwen4-Exp architecture): the hyper-connections (four residual streams read through a
+ * low-rank gate and written back with per-stream weights), the per-layer n-gram embedding (PLE), the softmax router
+ * and its NVFP4 experts read through a table of addresses (VRAM or mapped host memory), the gated DeltaNet's sigmoid
+ * output gate and the QSA indexer's compressed keys and selection. The rest (the delta-rule scan, the attention, the
+ * products of the stored blocks) are the qwen35, nemotronh and inkling2 engines'. Float32 activations, row-major,
+ * every launch on the GPU's stream; 0, or -1 with the reason in ns_last_error. */
+#ifndef NS_QW4_H
+#define NS_QW4_H
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ns_gpu ns_gpu;
+
+/* ---- decode products ---- */
+/* y [T][n_out] = W [n_out][n_in] . x [T][n_in] for T at most 16 float32 rows (the inputs not rounded): F32 (0), BF16 (30)
+ * Q8_0 (8) or Q6_K (14); a warp a row, or a block a row for a short, wide matrix */
+int ns_qw4_mv_supported(int type, int64_t n_in);
+int ns_qw4_mv(ns_gpu* g, int type, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t T);
+
+/* ---- element-wise and norms ---- */
+/* y [rows][G][C] = x / rms(x over each group of C) * w[g * C + c] (w nullable: 1); y may be x */
+int ns_qw4_rms_groups(ns_gpu* g, const float* x, const float* w, float* y, int64_t rows, int64_t G, int64_t C, float eps);
+/* x [n] in place: mode 0 silu(s x), 1 sigmoid(s x), 2 2 sigmoid(s x) */
+int ns_qw4_act(ns_gpu* g, float* x, int64_t n, int mode, float s);
+/* dst [T][G][C] = src [T][C] repeated G times */
+int ns_qw4_repeat(ns_gpu* g, const float* src, float* dst, int64_t T, int64_t G, int64_t C);
+
+/* ---- hyper-connections ---- */
+/* the read: out [T][C] = mean over s of sigmoid(u[t][s][c]) x nrm[t][s][c] */
+int ns_qw4_hc_mix(ns_gpu* g, const float* u, const float* nrm, float* out, int64_t T, int64_t G, int64_t C);
+/* the write: x [T][G][C] += o [T][C] x inj [T][G] */
+int ns_qw4_hc_add(ns_gpu* g, float* x, const float* o, const float* inj, int64_t T, int64_t G, int64_t C);
+
+/* ---- gated DeltaNet ---- */
+/* y [T][H][d] = rms_norm(o) * w * act(z), per head (z rows zs floats apart); act sigmoid (mode 1) or silu (mode 0) */
+int ns_qw4_gdn_out(ns_gpu* g, const float* o, const float* z, int64_t zs, const float* w, float* y, int64_t T, int64_t H, int64_t d, float eps,
+                   int mode);
+
+/* ---- the MoE ---- */
+/* logits [T][E] -> each row's K largest (the lowest index on a tie): ids [T][K]; w [T][K] their softmax probabilities,
+ * divided by the K's sum when norm (E at most 1024) */
+int ns_qw4_route(ns_gpu* g, const float* logits, int32_t* ids, float* w, int64_t T, int64_t E, int64_t K, int norm);
+/* NVFP4 experts (ggml's NVFP4 blocks: 64 values, four UE4M3 scales then 32 bytes of E2M1 codes) through a table of
+ * addresses. Entry j: an expert's blob at ptrs[j] (device or mapped host memory) - its gate rows [F][H] at 0, up rows
+ * at up_off, down rows [H][F] at down_off, the FP32 matrix scales {gate, up, down} at scale_off - and its rows: cnt[j]
+ * (at most 16) of x's rows tok[beg[j] + i], written to slot[beg[j] + i].
+ * gate_up: act [slots][F] = silu(s_gate W_gate . x) * (s_up W_up . x)
+ * down:    y [slots][H] = s_down W_down . act[slot] */
+int ns_qw4_moe_gate_up(ns_gpu* g, const void* const* ptrs, const int32_t* beg, const int32_t* cnt, const int32_t* tok, const int32_t* slot,
+                       int64_t n_entries, const float* x, float* act, int64_t H, int64_t F, int64_t up_off, int64_t scale_off);
+int ns_qw4_moe_down(ns_gpu* g, const void* const* ptrs, const int32_t* beg, const int32_t* cnt, const int32_t* slot, int64_t n_entries,
+                    const float* act, float* y, int64_t H, int64_t F, int64_t down_off, int64_t scale_off);
+/* the entries of a few rows without the host: pair p = t K + k is entry p - expert ids[p]'s blob table[ids[p]] (table:
+ * E device addresses), row t, slot p; counts (nullable) [E] += 1 for each pair (the expert profile) */
+int ns_qw4_moe_pairs(ns_gpu* g, const int32_t* ids, const uint64_t* table, const void** ptrs, int32_t* beg, int32_t* cnt, int32_t* tok, int32_t* slot,
+                     int64_t T, int64_t K, int32_t* counts);
+/* the layer's output into the streams: v = sum_k w[t][k] e[t K + k] + sigmoid(shg[t]) sh[t] (sh nullable: no shared
+ * expert); x [T][G][C] += v x inj [T][G] */
+int ns_qw4_moe_finish(ns_gpu* g, float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, int64_t T,
+                      int64_t K, int64_t G, int64_t C);
+
+/* ---- the per-layer n-gram embedding ---- */
+/* gv [T][G][C] = sigmoid(sgn(a) sqrt(max(|a|, 1e-6))) v[t] with a = (kn[t][s] . qn[t][s]) / sqrt(C) */
+int ns_qw4_ple_gate(ns_gpu* g, const float* kn, const float* qn, const float* v, float* gv, int64_t T, int64_t G, int64_t C);
+/* the dilated causal short convolution: x [T][D] += gv + silu(sum_j w[c][j] in[t - (k - 1 - j) dil]) over in = gvn
+ * after the state (state [(k - 1) dil][D], oldest first, updated to the last rows; old: as many floats of scratch);
+ * w [D][k] */
+int ns_qw4_ple_conv(ns_gpu* g, float* x, const float* gv, const float* gvn, float* state, float* old, const float* w, int64_t T, int64_t D, int k,
+                    int dil);
+
+/* ---- the QSA indexer ---- */
+/* compressed keys of the groups [g0, g1): ck [g][d] = rope(rms_norm(mean of the group's raw keys) * w) at the group's
+ * first position; raw [pos][d] float32; rotate-half over the first n_rot features (theta) */
+int ns_qw4_idx_compress(ns_gpu* g, const float* raw, float* ck, const float* w, int64_t g0, int64_t g1, int64_t gsz, int64_t d, float eps,
+                        int64_t n_rot, float theta);
+/* the scores of rows q [T][Hi][d] (qs floats apart) against the compressed keys ck [ng][d]: s [T][ng] = sum over heads
+ * of relu(q . ck) / sqrt(d), the groups row t cannot see (complete groups only: g < (p0 + t + 1) / gsz) -inf */
+int ns_qw4_idx_scores(ns_gpu* g, const float* q, int64_t qs, const float* ck, float* s, int64_t T, int64_t Hi, int64_t d, int64_t ng, int64_t p0,
+                      int64_t gsz);
+/* each row's selection: the k largest finite scores of s [T][ng] (the lower index on a tie), expanded to their tokens,
+ * then the row's own unfinished group: idx [T][cap_idx] ascending token positions, n [T] how many (cap_idx at least
+ * k gsz + gsz - 1); scratch: ns_qw4_idx_select_scratch bytes */
+size_t ns_qw4_idx_select_scratch(int64_t T, int64_t ng);
+int ns_qw4_idx_select(ns_gpu* g, const float* s, int32_t* idx, int32_t* n, int64_t T, int64_t ng, int64_t k, int64_t p0, int64_t gsz, int64_t cap_idx,
+                      void* scratch);
+/* attention of rows q [T][Hq][D] (qs floats apart) over the keys each row selected (idx / n as ns_qw4_idx_select made
+ * them) of a half cache [Hkv][cap][D]: out [T][Hq][D], scale 1/sqrt(D) */
+int ns_qw4_sparse_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, const int32_t* idx, const int32_t* n, int64_t cap_idx,
+                       float* out, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
