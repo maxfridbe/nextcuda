@@ -652,8 +652,15 @@ __device__ __forceinline__ void mv_part(const uint8_t* row, const float* x, int6
     }
 }
 
+// a decode product's epilogue (split >= 0): rows below split silu(s v), the rest 2 sigmoid(s v) - the hyper-connection
+// gate's rank rows and its injection rows in one product
+__device__ __forceinline__ float mv_ep(float v, int64_t r, int64_t split, float s) {
+    if (split < 0) return v;
+    return r < split ? silu(s * v) : 2.0f * sigm(s * v);
+}
+
 template <int TY, int R>
-__global__ void mv_warp_k(const uint8_t* w, const float* x, float* y, int64_t n_in, int64_t n_out, int T) {
+__global__ void mv_warp_k(const uint8_t* w, const float* x, float* y, int64_t n_in, int64_t n_out, int T, int64_t split = -1, float es = 1.0f) {
     const int64_t r = (int64_t) blockIdx.x * (blockDim.x / WS) + threadIdx.x / WS;
     const int lane = threadIdx.x % WS;
     if (r >= n_out) return;
@@ -666,12 +673,12 @@ __global__ void mv_warp_k(const uint8_t* w, const float* x, float* y, int64_t n_
     for (int t = 0; t < R; ++t) {
         if (t >= T) break;
         const float v = warp_sum(acc[t]);
-        if (lane == 0) y[(int64_t) t * n_out + r] = v;
+        if (lane == 0) y[(int64_t) t * n_out + r] = mv_ep(v, r, split, es);
     }
 }
 
 template <int TY, int R>
-__global__ void mv_split_k(const uint8_t* w, const float* x, float* y, int64_t n_in, int64_t n_out, int T) {
+__global__ void mv_split_k(const uint8_t* w, const float* x, float* y, int64_t n_in, int64_t n_out, int T, int64_t split = -1, float es = 1.0f) {
     __shared__ float sh[R][32];
     const int64_t r = blockIdx.x;
     const int lane = threadIdx.x % WS, wp = threadIdx.x / WS, nw = blockDim.x / WS;
@@ -689,28 +696,75 @@ __global__ void mv_split_k(const uint8_t* w, const float* x, float* y, int64_t n
     if (threadIdx.x < (unsigned) T) {
         float v = 0.0f;
         for (int i = 0; i < nw; ++i) v += sh[threadIdx.x][i];
-        y[(int64_t) threadIdx.x * n_out + r] = v;
+        y[(int64_t) threadIdx.x * n_out + r] = mv_ep(v, r, split, es);
     }
 }
 
 template <int TY>
-int mv_launch(ns_gpu* g, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t T) {
+int mv_launch(ns_gpu* g, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t T, int64_t split = -1, float es = 1.0f) {
     const uint8_t* wb = (const uint8_t*) w;
     const int t = (int) T;
     // few rows, long ones: a block a row; else a warp a row
     if (n_out < 2048 && n_in >= 2048) {
-        if (T == 1) mv_split_k<TY, 1><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t);
-        else if (T <= 4) mv_split_k<TY, 4><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t);
-        else mv_split_k<TY, 16><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t);
+        if (T == 1) mv_split_k<TY, 1><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
+        else if (T <= 4) mv_split_k<TY, 4><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
+        else mv_split_k<TY, 16><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
     } else {
         const unsigned nb = blocks(n_out, 8);
-        if (T == 1) mv_warp_k<TY, 1><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t);
-        else if (T <= 4) mv_warp_k<TY, 4><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t);
-        else mv_warp_k<TY, 16><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t);
+        if (T == 1) mv_warp_k<TY, 1><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
+        else if (T <= 4) mv_warp_k<TY, 4><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
+        else mv_warp_k<TY, 16><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
     }
     NS_LAUNCH_CHECK();
     return 0;
 }
+
+// the hyper-connection read's second half for one row: mixed[c] = mean over s of sigmoid(U[s C + c] . low) x
+// nrm[s C + c], U the up matrix [G C][rank]; a block a column c, a warp a stream
+template <int TY>
+__global__ void hc_upmix_k(const uint8_t* w, const float* low, const float* nrm, float* out, int64_t C, int64_t rank, int G) {
+    __shared__ float part[8];
+    const int64_t c = blockIdx.x;
+    const int s = threadIdx.x / WS, lane = threadIdx.x % WS;
+    constexpr int S = TY == 8 ? 32 : 8;
+    float acc[1] = {0.0f};
+    if (s < G) {
+        const int64_t r = (int64_t) s * C + c;
+        mv_part<TY, 1>(w + r * mv_row_bytes<TY>(rank), low, rank, 1, (int64_t) lane * S, (int64_t) WS * S, acc);
+        const float v = warp_sum(acc[0]);
+        if (lane == 0) part[s] = sigm(v) * nrm[r];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = 0.0f;
+        for (int i = 0; i < G; ++i) m += part[i];
+        out[c] = m / (float) G;
+    }
+}
+
+// the DeltaNet's q, k, v for one pass: rows cv [T][2 kd + vd] (q heads, k heads, v heads), q and k L2-normalized per head
+// and expanded to the value heads (head h reads key head h % Hk), v copied: qx, kx, vx [T][Hv][d]; a block a (row, value
+// head), a thread a feature
+__global__ void gdn_prep_k(const float* cv, int64_t cs, float* qx, float* kx, float* vx, int64_t Hk, int64_t Hv, int64_t d, float eps) {
+    __shared__ float sh[32];
+    const int64_t t = blockIdx.x / Hv, h = blockIdx.x % Hv;
+    const float* row = cv + t * cs;
+    const int64_t kd = Hk * d, hk = h % Hk;
+    float sq = 0.0f, sk = 0.0f;
+    for (int64_t i = threadIdx.x; i < d; i += blockDim.x) {
+        const float a = row[hk * d + i], b = row[kd + hk * d + i];
+        sq += a * a;
+        sk += b * b;
+    }
+    const float iq = rsqrtf(block_sum(sq, sh) + eps), ik = rsqrtf(block_sum(sk, sh) + eps);
+    const int64_t o = (t * Hv + h) * d;
+    for (int64_t i = threadIdx.x; i < d; i += blockDim.x) {
+        qx[o + i] = row[hk * d + i] * iq;
+        kx[o + i] = row[kd + hk * d + i] * ik;
+        vx[o + i] = row[2 * kd + h * d + i];
+    }
+}
+
 
 }  // namespace
 
@@ -730,6 +784,41 @@ int ns_qw4_mv(ns_gpu* g, int type, const void* w, const float* x, float* y, int6
         case 14: return mv_launch<14>(g, w, x, y, n_in, n_out, T);
         default: return mv_launch<8>(g, w, x, y, n_in, n_out, T);
     }
+}
+
+int ns_qw4_mv_ep(ns_gpu* g, int type, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t T, int64_t split, float s) {
+    if (T <= 0 || n_out <= 0) return 0;
+    if (T > 16 || !ns_qw4_mv_supported(type, n_in)) return ns_fail("ns_qw4_mv_ep: F32 / BF16 / Q8_0 / Q6_K rows, at most 16 inputs");
+    SETDEV(g);
+    switch (type) {
+        case 0: return mv_launch<0>(g, w, x, y, n_in, n_out, T, split, s);
+        case 30: return mv_launch<30>(g, w, x, y, n_in, n_out, T, split, s);
+        case 14: return mv_launch<14>(g, w, x, y, n_in, n_out, T, split, s);
+        default: return mv_launch<8>(g, w, x, y, n_in, n_out, T, split, s);
+    }
+}
+
+int ns_qw4_hc_upmix(ns_gpu* g, int type, const void* w, const float* low, const float* nrm, float* out, int64_t C, int64_t rank, int64_t G) {
+    if (G > 8 || !ns_qw4_mv_supported(type, rank)) return ns_fail("ns_qw4_hc_upmix: at most 8 streams, rows the decode products take");
+    SETDEV(g);
+    const unsigned nb = (unsigned) C, nt = (unsigned) (G * WS);
+    const uint8_t* wb = (const uint8_t*) w;
+    switch (type) {
+        case 0: hc_upmix_k<0><<<nb, nt, 0, Q(g)>>>(wb, low, nrm, out, C, rank, (int) G); break;
+        case 30: hc_upmix_k<30><<<nb, nt, 0, Q(g)>>>(wb, low, nrm, out, C, rank, (int) G); break;
+        case 14: hc_upmix_k<14><<<nb, nt, 0, Q(g)>>>(wb, low, nrm, out, C, rank, (int) G); break;
+        default: hc_upmix_k<8><<<nb, nt, 0, Q(g)>>>(wb, low, nrm, out, C, rank, (int) G); break;
+    }
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+int ns_qw4_gdn_prep(ns_gpu* g, const float* cv, int64_t cs, float* qx, float* kx, float* vx, int64_t T, int64_t Hk, int64_t Hv, int64_t d, float eps) {
+    if (T <= 0) return 0;
+    SETDEV(g);
+    gdn_prep_k<<<(unsigned) (T * Hv), 128, 0, Q(g)>>>(cv, cs, qx, kx, vx, Hk, Hv, d, eps);
+    NS_LAUNCH_CHECK();
+    return 0;
 }
 
 int ns_qw4_rms_groups(ns_gpu* g, const float* x, const float* w, float* y, int64_t rows, int64_t G, int64_t C, float eps) {

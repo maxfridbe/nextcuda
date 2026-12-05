@@ -22,6 +22,9 @@ pub struct Api {
     // qw4.h
     pub qmv_supported: unsafe extern "C" fn(c_int, i64) -> c_int,
     pub qmv: unsafe extern "C" fn(G, c_int, P, F, FM, i64, i64, i64) -> c_int,
+    pub qmv_ep: unsafe extern "C" fn(G, c_int, P, F, FM, i64, i64, i64, i64, f32) -> c_int,
+    pub hc_upmix: unsafe extern "C" fn(G, c_int, P, F, F, FM, i64, i64, i64) -> c_int,
+    pub gdn_prep: unsafe extern "C" fn(G, F, i64, FM, FM, FM, i64, i64, i64, i64, f32) -> c_int,
     pub rms_groups: unsafe extern "C" fn(G, F, F, FM, i64, i64, i64, f32) -> c_int,
     pub act: unsafe extern "C" fn(G, FM, i64, c_int, f32) -> c_int,
     pub repeat: unsafe extern "C" fn(G, F, FM, i64, i64, i64) -> c_int,
@@ -99,6 +102,9 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
         Ok(Api {
             qmv_supported: sym!("ns_qw4_mv_supported"),
             qmv: sym!("ns_qw4_mv"),
+            qmv_ep: sym!("ns_qw4_mv_ep"),
+            hc_upmix: sym!("ns_qw4_hc_upmix"),
+            gdn_prep: sym!("ns_qw4_gdn_prep"),
             rms_groups: sym!("ns_qw4_rms_groups"),
             act: sym!("ns_qw4_act"),
             repeat: sym!("ns_qw4_repeat"),

@@ -20,6 +20,7 @@
 //! qwen35, nemotronh and inkling2 engines' (ffi.rs).
 
 mod ffi;
+pub mod cpu;
 pub mod ple;
 
 use std::any::Any;
@@ -209,9 +210,14 @@ struct Hc {
     down: Mat,
     up: Mat,
     inject: Option<Mat>,
+    /// down and inject as one product (one-row passes), when they sit together
+    down_inject: Option<Mat>,
 }
 
 struct Gdn {
+    /// qkv and z, beta and alpha as one product each (one-row passes), when they sit together
+    qkvz: Option<Mat>,
+    ba: Option<Mat>,
     qkv: Mat,
     z: Mat,
     alpha: Mat,
@@ -255,6 +261,8 @@ struct Layer {
     hc_ffn: Hc,
     mixer: Mixer,
     router: Mat,
+    /// the shared expert's gate and up as one product (one-row passes), when they sit together
+    sh_gu: Option<Mat>,
     sh_gate: Mat,
     sh_up: Mat,
     sh_down: Mat,
@@ -376,6 +384,8 @@ pub struct Qwen4<'g> {
     ink_mv: bool,
     /// NS_QW4_PROMPT_INT8=1: a prompt's products on the int8 tiles (qwen35's), the activations rounded to 8 bits
     prompt_int8: bool,
+    /// NS_QW4_FUSE=0: one-row passes through the separate launches, not the fused ones
+    fuse: bool,
 }
 
 /// A QSA layer's caches: K and V [kv heads][cap][head] half, the indexer's raw keys [cap][d] and its groups' compressed
@@ -593,10 +603,12 @@ impl<'g> Qwen4<'g> {
         // ---- the dense weights: one VRAM slab, each tensor at a 256-byte boundary (F16 convolution taps widened)
         let mut names: Vec<String> = vec!["output.weight".into(), "output_hc_norm.weight".into(), "output_hc_down.weight".into(), "output_hc_up.weight".into()];
         for l in 0..g.layers {
-            let mut p: Vec<&str> = vec!["hc_attn_norm", "hc_attn_down", "hc_attn_up", "hc_attn_inject", "hc_ffn_norm", "hc_ffn_down", "hc_ffn_up", "hc_ffn_inject",
+            // the weights one-row passes read as one product side by side in the slab (each a multiple of 256 bytes, so
+            // nothing pads between): down and inject, gate and up, qkv and z, beta and alpha - as llama.cpp merges them
+            let mut p: Vec<&str> = vec!["hc_attn_norm", "hc_attn_down", "hc_attn_inject", "hc_attn_up", "hc_ffn_norm", "hc_ffn_down", "hc_ffn_inject", "hc_ffn_up",
                                         "ffn_gate_inp", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ffn_gate_inp_shexp"];
             if g.recurrent[l] {
-                p.extend(["attn_qkv", "attn_gate", "ssm_alpha", "ssm_beta", "ssm_conv1d", "ssm_norm", "ssm_out"]);
+                p.extend(["attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha", "ssm_conv1d", "ssm_norm", "ssm_out"]);
             } else {
                 p.extend(["attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm", "attn_k_norm", "indexer.q_proj", "indexer.k_proj", "indexer.q_norm",
                           "indexer.k_norm"]);
@@ -656,6 +668,15 @@ impl<'g> Qwen4<'g> {
             let (buf, ty, rows, cols) = place(name)?;
             Ok(Mat { buf, ty, rows, cols })
         };
+        // two matrices that sit back to back in the slab, of one type and width, as one [a rows + b rows] (None: apart)
+        let joined = |a: &str, b: &str| -> Result<Option<Mat>> {
+            let (x, y) = (mat(a)?, mat(b)?);
+            let start = x.buf.ptr() as usize - slab.ptr() as usize;
+            if x.ty != y.ty || x.cols != y.cols || y.buf.ptr() as usize != x.buf.ptr() as usize + x.buf.len {
+                return Ok(None);
+            }
+            Ok(Some(Mat { buf: slab.view(start, x.buf.len + y.buf.len)?, ty: x.ty, rows: x.rows + y.rows, cols: x.cols }))
+        };
         let floats = |name: &str| -> Result<DevBuf> {
             let (buf, ty, _, _) = place(name)?;
             if ty != GType::F32 {
@@ -665,14 +686,16 @@ impl<'g> Qwen4<'g> {
         };
         let hc = |p: &str, inject: bool| -> Result<Hc> {
             Ok(Hc { norm: floats(&format!("{p}_norm.weight"))?, down: mat(&format!("{p}_down.weight"))?, up: mat(&format!("{p}_up.weight"))?,
-                    inject: if inject { Some(mat(&format!("{p}_inject.weight"))?) } else { None } })
+                    inject: if inject { Some(mat(&format!("{p}_inject.weight"))?) } else { None },
+                    down_inject: if inject { joined(&format!("{p}_down.weight"), &format!("{p}_inject.weight"))? } else { None } })
         };
         let _ = &view;
         let mut layers = Vec::with_capacity(g.layers);
         for l in 0..g.layers {
             let n = |p: &str| format!("blk.{l}.{p}.weight");
             let mixer = if g.recurrent[l] {
-                Mixer::Gdn(Gdn { qkv: mat(&n("attn_qkv"))?, z: mat(&n("attn_gate"))?, alpha: mat(&n("ssm_alpha"))?, beta: mat(&n("ssm_beta"))?,
+                Mixer::Gdn(Gdn { qkvz: joined(&n("attn_qkv"), &n("attn_gate"))?, ba: joined(&n("ssm_beta"), &n("ssm_alpha"))?,
+                                 qkv: mat(&n("attn_qkv"))?, z: mat(&n("attn_gate"))?, alpha: mat(&n("ssm_alpha"))?, beta: mat(&n("ssm_beta"))?,
                                  a: floats(&format!("blk.{l}.ssm_a"))?, dt: floats(&format!("blk.{l}.ssm_dt.bias"))?, conv: floats(&n("ssm_conv1d"))?,
                                  norm: floats(&n("ssm_norm"))?, out: mat(&n("ssm_out"))? })
             } else {
@@ -687,7 +710,7 @@ impl<'g> Qwen4<'g> {
                 None
             };
             layers.push(Layer { hc_attn: hc(&format!("blk.{l}.hc_attn"), true)?, hc_ffn: hc(&format!("blk.{l}.hc_ffn"), true)?, mixer, router: mat(&n("ffn_gate_inp"))?,
-                                sh_gate: mat(&n("ffn_gate_shexp"))?, sh_up: mat(&n("ffn_up_shexp"))?, sh_down: mat(&n("ffn_down_shexp"))?,
+                                sh_gu: joined(&n("ffn_gate_shexp"), &n("ffn_up_shexp"))?, sh_gate: mat(&n("ffn_gate_shexp"))?, sh_up: mat(&n("ffn_up_shexp"))?, sh_down: mat(&n("ffn_down_shexp"))?,
                                 sh_inp: mat(&n("ffn_gate_inp_shexp"))?, ple });
         }
         let out_hc = hc("output_hc", false)?;
@@ -743,7 +766,7 @@ impl<'g> Qwen4<'g> {
         Ok(Qwen4 { load_bytes: (total + experts.n_vram * experts.blob) as u64, g, file: f, gpu, k, _slab: slab, _embd_host: embd_host, embd, embd_ty: et.ty, layers,
                    out_hc, head, experts, hash, ple_table, arena, chunk, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), fit, time: Timing::new(),
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
-                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1") })
+                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0") })
     }
 
     /// The arena a pass of `chunk` rows needs at a context of `ctx` (the indexer's scores are [rows][ctx / group])
@@ -1051,12 +1074,35 @@ impl<'g> Qwen4<'g> {
 
     /// A hyper-connection read of the streams x [t][hc][n_embd]: the mixed input [t][n_embd] and (with the injection)
     /// the streams' write weights [t][hc]
+    /// Whether a one-row pass takes the fused launches for these matrices (NS_QW4_FUSE=0: never)
+    fn fusable(&self, t: usize, ms: &[&Mat]) -> bool {
+        // SAFETY: arithmetic only.
+        t == 1 && self.fuse && !self.exact && !self.ink_mv && ms.iter().all(|m| unsafe { (self.k.qmv_supported)(m.ty.code() as c_int, m.cols as i64) } != 0)
+    }
+
     fn hc_read(&self, h: &Hc, x: &DevBuf, t: usize) -> Result<(DevBuf, Option<DevBuf>)> {
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let (hd, d) = (g.hc_dim(), g.n_embd);
         let nrm = a.f32(t * hd)?;
         // SAFETY: x and nrm [t][hc][d], the norm's weight [hc][d].
         ffi::check(unsafe { (k.rms_groups)(self.raw(), x.fp(), h.norm.fp(), nrm.fp(), t as i64, g.hc as i64, d as i64, g.eps) }, "hc norm")?;
+        // one row: the gate's rank rows and the injection rows in one product with their activations, then the up rows,
+        // their sigmoid and the streams' mean in one more (3 launches, not 7)
+        let low_m = if h.inject.is_some() { h.down_inject.as_ref() } else { Some(&h.down) };
+        if let Some(lm) = low_m.filter(|lm| self.fusable(t, &[lm, &h.up])) {
+            let r = lm.rows;
+            let low = a.f32(r)?;
+            let mixed = a.f32(d)?;
+            // SAFETY: nrm [hc d], low [rank (+ hc)], mixed [d]; the matrices' rows.
+            unsafe {
+                ffi::check((k.qmv_ep)(self.raw(), lm.ty.code() as c_int, lm.buf.ptr(), nrm.fp(), low.fp(), lm.cols as i64, r as i64, 1, g.hc_rank as i64,
+                                      1.0 / g.hc as f32), "hc gate")?;
+                ffi::check((k.hc_upmix)(self.raw(), h.up.ty.code() as c_int, h.up.buf.ptr(), low.fp(), nrm.fp(), mixed.fp(), d as i64, g.hc_rank as i64,
+                                        g.hc as i64), "hc mix")?;
+            }
+            let inj = if h.inject.is_some() { Some(low.view(g.hc_rank * 4, g.hc * 4)?) } else { None };
+            return Ok((mixed, inj));
+        }
         let low = a.f32(t * g.hc_rank)?;
         self.mm(&h.down, nrm.fp(), t, low.fp())?;
         // SAFETY: t x rank floats: silu(x / hc).
@@ -1085,6 +1131,26 @@ impl<'g> Qwen4<'g> {
         let (hk, hv, dd) = (g.gdn_k_heads, g.gdn_v_heads, g.gdn_dim);
         let (kd, vd) = (hk * dd, hv * dd);
         let ch = 2 * kd + vd;
+        // one row: qkv + z and beta + alpha as one product each, the q / k / v expansion and norms in one kernel
+        if let (Some(qz), Some(ba)) = (m.qkvz.as_ref(), m.ba.as_ref()) {
+            if self.fusable(t, &[qz, ba, &m.out]) {
+                let (y, bab, cv) = (a.f32(qz.rows)?, a.f32(ba.rows)?, a.f32(ch)?);
+                let (qx, kx, vx, eg, o) = (a.f32(vd)?, a.f32(vd)?, a.f32(vd)?, a.f32(vd)?, a.f32(vd)?);
+                let raw = self.raw();
+                // SAFETY: one row of each buffer; y = [qkv | z], bab = [beta | alpha]; the state's convolution rows and matrices.
+                unsafe {
+                    ffi::check((k.qmv)(raw, qz.ty.code() as c_int, qz.buf.ptr(), x.fp(), y.fp(), qz.cols as i64, qz.rows as i64, 1), "qkvz")?;
+                    ffi::check((k.qmv)(raw, ba.ty.code() as c_int, ba.buf.ptr(), x.fp(), bab.fp(), ba.cols as i64, ba.rows as i64, 1), "beta alpha")?;
+                    ffi::check((k.conv_silu)(raw, y.fp(), st.1.fp(), m.conv.fp(), cv.fp(), 1, ch as i64, g.gdn_conv as c_int, std::ptr::null_mut()), "conv")?;
+                    ffi::check((k.gdn_prep)(raw, cv.fp(), ch as i64, qx.fp(), kx.fp(), vx.fp(), 1, hk as i64, hv as i64, dd as i64, 1e-6), "gdn prep")?;
+                    ffi::check((k.gdn_gates)(raw, bab.fp().add(hv), bab.fp(), m.dt.fp(), m.a.fp(), eg.fp(), 1, hv as i64, dd as i64), "gates")?;
+                    ffi::check((k.kda_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), bab.fp(), st.0.fp(), o.fp(), 1, hv as i64, dd as i64, std::ptr::null_mut()), "scan")?;
+                    ffi::check((k.gdn_out)(raw, o.fp(), y.fp().add(ch), qz.rows as i64, m.norm.fp(), qx.fp(), 1, hv as i64, dd as i64, g.eps, g.gdn_sigmoid as c_int),
+                               "gdn out")?;
+                }
+                return self.mm(&m.out, qx.fp(), t, out.fp());
+            }
+        }
         let qkv = a.f32(t * ch)?;
         self.mm(&m.qkv, x.fp(), t, qkv.fp())?;
         let z = a.f32(t * vd)?;
@@ -1187,10 +1253,22 @@ impl<'g> Qwen4<'g> {
         // the shared expert
         let sf = g.shared_ff;
         let (sg, su, sh, shg) = (a.f32(t * sf)?, a.f32(t * sf)?, a.f32(t * d)?, a.f32(t)?);
-        self.mm(&ly.sh_gate, x.fp(), t, sg.fp())?;
-        self.mm(&ly.sh_up, x.fp(), t, su.fp())?;
-        // SAFETY: t x sf floats each.
-        ffi::check(unsafe { (k.swiglu)(raw, sg.fp(), su.fp(), sg.fp(), (t * sf) as i64, f32::INFINITY) }, "shared swiglu")?;
+        match ly.sh_gu.as_ref().filter(|gu| self.fusable(t, &[gu])) {
+            Some(gu) => {
+                // one row: gate and up in one product; SAFETY: y [2 sf], the SwiGLU into sg.
+                let y = a.f32(2 * sf)?;
+                unsafe {
+                    ffi::check((k.qmv)(raw, gu.ty.code() as c_int, gu.buf.ptr(), x.fp(), y.fp(), gu.cols as i64, gu.rows as i64, 1), "shared gate up")?;
+                    ffi::check((k.swiglu)(raw, y.fp(), y.fp().add(sf), sg.fp(), sf as i64, f32::INFINITY), "shared swiglu")?;
+                }
+            }
+            None => {
+                self.mm(&ly.sh_gate, x.fp(), t, sg.fp())?;
+                self.mm(&ly.sh_up, x.fp(), t, su.fp())?;
+                // SAFETY: t x sf floats each.
+                ffi::check(unsafe { (k.swiglu)(raw, sg.fp(), su.fp(), sg.fp(), (t * sf) as i64, f32::INFINITY) }, "shared swiglu")?;
+            }
+        }
         self.mm(&ly.sh_down, sg.fp(), t, sh.fp())?;
         self.mm(&ly.sh_inp, x.fp(), t, shg.fp())?;
         self.time.mark(&self.gpu, "moe shared");

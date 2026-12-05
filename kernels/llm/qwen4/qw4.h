@@ -22,6 +22,14 @@ typedef struct ns_gpu ns_gpu;
 int ns_qw4_mv_supported(int type, int64_t n_in);
 int ns_qw4_mv(ns_gpu* g, int type, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t T);
 
+/* the same with an epilogue (split >= 0): rows below split silu(s v), the others 2 sigmoid(s v) */
+int ns_qw4_mv_ep(ns_gpu* g, int type, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t T, int64_t split, float s);
+/* a hyper-connection read's end for one row: out [C] = mean over s of sigmoid(W[s C + c] . low) x nrm[s C + c], W [G C][rank] */
+int ns_qw4_hc_upmix(ns_gpu* g, int type, const void* w, const float* low, const float* nrm, float* out, int64_t C, int64_t rank, int64_t G);
+/* the DeltaNet's q / k / v of rows cv [T][2 Hk d + Hv d] (cs floats apart): q, k L2-normalized (eps inside the root)
+ * and expanded to the value heads (h reads h % Hk), v copied - qx, kx, vx [T][Hv][d] */
+int ns_qw4_gdn_prep(ns_gpu* g, const float* cv, int64_t cs, float* qx, float* kx, float* vx, int64_t T, int64_t Hk, int64_t Hv, int64_t d, float eps);
+
 /* ---- element-wise and norms ---- */
 /* y [rows][G][C] = x / rms(x over each group of C) * w[g * C + c] (w nullable: 1); y may be x */
 int ns_qw4_rms_groups(ns_gpu* g, const float* x, const float* w, float* y, int64_t rows, int64_t G, int64_t C, float eps);
