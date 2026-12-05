@@ -56,7 +56,9 @@ echo "==> $HOST: service"
 "${SSH[@]}" 'systemctl --user daemon-reload && systemctl --user enable nextcuda.service >/dev/null 2>&1; systemctl --user restart nextcuda.service' 2>&1 | quiet
 # up when the front door answers (any HTTP status: the API wants a token)
 for _ in $(seq 1 30); do
-  code=$("${SSH[@]}" 'curl -s -o /dev/null -m 3 -w "%{http_code}" http://127.0.0.1:8000/ 2>/dev/null' 2>&1 | quiet | tail -1)
+  # (refused while it starts: curl's exit 7 is "not yet", not a failed deploy - under pipefail it ended the script
+  # with the service restarting fine, 2026-12-05)
+  code=$("${SSH[@]}" 'curl -s -o /dev/null -m 3 -w "%{http_code}" http://127.0.0.1:8000/ 2>/dev/null || true' 2>&1 | quiet | tail -1)
   case "$code" in 200|401|403|404) echo "==> :8000 answers ($code)"; break ;; esac
   sleep 1
 done
