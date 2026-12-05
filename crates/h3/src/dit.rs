@@ -294,6 +294,10 @@ pub struct Blocks {
     /// the cards the blocks are on (one, unless `load_split`), and each block's card (an index into `devs`)
     pub devs: Vec<Arc<Device>>,
     pub dev_of: Vec<usize>,
+    /// bytes each card (in `devs` order; the one card when not split) still held after this load's first clip had
+    /// freed its own buffers: the kernels CUDA loaded on their first launch, cuBLAS's workspaces - room the first
+    /// clip took out of its margin once and that stays taken (`Denoiser::new`'s room check). None until a clip ran
+    pub warm: std::sync::Mutex<Option<Vec<u64>>>,
 }
 
 impl Blocks {
@@ -326,7 +330,7 @@ impl Blocks {
             }
             None => None,
         };
-        Ok(Blocks { cfg, blocks, load_seconds: loaded.seconds, load_bytes: loaded.bytes, kquant, wbuf: vec![wbuf], devs: vec![dev.clone()], dev_of: vec![0; n] })
+        Ok(Blocks { cfg, blocks, load_seconds: loaded.seconds, load_bytes: loaded.bytes, kquant, wbuf: vec![wbuf], devs: vec![dev.clone()], dev_of: vec![0; n], warm: Default::default() })
     }
 
     /// The bytes of block `i`'s matrices in the checkpoint
@@ -419,7 +423,7 @@ impl Blocks {
                 _ => Ok(None),
             }
         }).collect::<Result<Vec<_>>>()?;
-        Ok(Blocks { cfg, blocks, load_seconds: seconds, load_bytes: bytes, kquant, wbuf, devs: devs.to_vec(), dev_of })
+        Ok(Blocks { cfg, blocks, load_seconds: seconds, load_bytes: bytes, kquant, wbuf, devs: devs.to_vec(), dev_of, warm: Default::default() })
     }
 
     /// Block `i`'s card (an index into `devs`)

@@ -91,6 +91,9 @@ pub struct Info {
     /// it reads pictures (an OCR model: the OCR page)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<bool>,
+    /// it inpaints a mask through a clip (a video inpainting model: video.inpaint)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inpaints_clips: Option<bool>,
     /// it takes guidance: cfg above 1 and a negative prompt
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidance: Option<bool>,

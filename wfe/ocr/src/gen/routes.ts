@@ -496,6 +496,8 @@ export interface Info {
   edits?: boolean | null;
   /** it reads pictures (an OCR model: the OCR page) */
   reads?: boolean | null;
+  /** it inpaints a mask through a clip (a video inpainting model: video.inpaint) */
+  inpaints_clips?: boolean | null;
   /** it takes guidance: cfg above 1 and a negative prompt */
   guidance?: boolean | null;
   /** the grid the picture's sides are multiples of */

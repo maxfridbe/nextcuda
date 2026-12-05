@@ -412,6 +412,33 @@ pub struct Denoiser<'a> {
     pub masks: Option<RowMasks>,
     /// a ControlNet and what it runs on (`set_control`)
     control: Option<ControlRun<'a>>,
+    /// this load's first clip: measures what it leaves on the cards (`Blocks::warm`). Last, so it drops after every
+    /// buffer above is freed
+    #[allow(dead_code)] // held for its drop
+    warm_probe: Option<WarmProbe<'a>>,
+}
+
+/// Each card's free bytes before the first clip of a load took its buffers; on drop (the clip's buffers freed), what
+/// is no longer free is what the clip left behind for good - the kernels loaded on first launch, cuBLAS's workspaces -
+/// kept in `Blocks::warm`, at most the margin it came out of. A later clip of the same size is the same work with that
+/// already paid: without it, the room check refused the second of four identical pictures that the first had fitted
+/// (a 2336x1760 edit on the 5070 + 3060 pair: 1.85 GiB free before the first, 1.5 after, the clip needs 0.9 + 0.75;
+/// the platform's tjktorop.j1, 2026-12-05). Measured once, right after the clip, so another process's memory does not
+/// pass for it
+struct WarmProbe<'a> {
+    blocks: &'a Blocks,
+    cards: Vec<Arc<Device>>,
+    before: Vec<u64>,
+    margin: u64,
+}
+
+impl Drop for WarmProbe<'_> {
+    fn drop(&mut self) {
+        let mut w = self.blocks.warm.lock().unwrap_or_else(|e| e.into_inner());
+        if w.is_none() {
+            *w = Some(self.cards.iter().zip(&self.before).map(|(d, b)| warm_left(*b, d.free_or_guess(), self.margin)).collect());
+        }
+    }
 }
 
 /// A ControlNet's per-clip state: its hint rows per video-like segment (on control block 0's card), the audio rows it
@@ -422,6 +449,48 @@ struct ControlRun<'a> {
     audio: Vec<(usize, usize)>,
     zeros: Vec<Option<Tensor>>,
     stream: Vec<Option<Tensor>>,
+}
+
+/// Room a clip keeps free on each card beyond its buffers: the attention workspace, the previous step's tables still
+/// alive while the next is made (and, on a load's first clip, the kernels and workspaces that then stay: `WarmProbe`)
+const MARGIN: u64 = 768 << 20;
+
+/// What a first clip left behind on a card: its free bytes before the clip took its buffers less what is free once
+/// they are freed, at most the margin it came out of (never below nothing: a card that has more free after is warm)
+fn warm_left(before: u64, after: u64, margin: u64) -> u64 {
+    before.saturating_sub(after).min(margin)
+}
+
+/// The margin a clip still needs on a card, the part an earlier clip left resident taken off
+fn margin_left(margin: u64, warm: Option<u64>) -> u64 {
+    margin - warm.unwrap_or(0).min(margin)
+}
+
+#[cfg(test)]
+mod warm_tests {
+    use super::{margin_left, warm_left, MARGIN};
+    const M: u64 = 1 << 20;
+
+    #[test]
+    fn a_second_clip_of_the_same_size_fits_where_the_first_did() {
+        // the 5070 on 2026-12-05: 1.85 GiB free before the first clip, 1.5 after; the clip's buffers 0.9 GiB
+        let (before, after, buffers) = (1894 * M, 1546 * M, 922 * M);
+        assert!(buffers + margin_left(MARGIN, None) <= before, "the first fits");
+        assert!(buffers + margin_left(MARGIN, None) > after, "without the warm figure the same clip is refused");
+        let w = warm_left(before, after, MARGIN);
+        assert_eq!(w, 348 * M);
+        assert!(buffers + margin_left(MARGIN, Some(w)) <= after, "with it, it fits");
+        // a larger clip is still refused: the warm figure is room once paid, not more room
+        assert!(1300 * M + margin_left(MARGIN, Some(w)) > after);
+    }
+
+    #[test]
+    fn the_warm_figure_never_passes_the_margin_nor_goes_below_nothing() {
+        assert_eq!(warm_left(4000 * M, 1000 * M, MARGIN), MARGIN, "another process's memory cannot pass for more than the margin");
+        assert_eq!(warm_left(1000 * M, 1200 * M, MARGIN), 0);
+        assert_eq!(margin_left(MARGIN, Some(2 * MARGIN)), 0);
+        assert_eq!(margin_left(MARGIN, None), MARGIN);
+    }
 }
 
 /// A tensor's bytes into another of the same size on another card (through host memory)
@@ -523,19 +592,25 @@ impl<'a> Denoiser<'a> {
             // bytes a token costs on a card: the stream and the scratch (bfloat16), the step's rotation table and rows
             let per_token = 2 * (cfg.hidden * 3 + 3 * w + w + 2 * cfg.ffn + cfg.ffn + crate::dit::MAX_LORA_RANK) as u64 + 2 * (cfg.rot_dim as u64 * 4 + 4);
             let cards: Vec<&Arc<Device>> = if blocks.devs.len() > 1 { blocks.devs.iter().collect() } else { vec![&dev] };
-            let margin = 768u64 << 20; // attention workspace, the previous step's tables still alive while the next is made
-            for d in &cards {
+            let margin = MARGIN;
+            // what an earlier clip of this load left resident came out of this margin, and is still there to use
+            let warm = blocks.warm.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for (i, d) in cards.iter().enumerate() {
                 // (what the device reports: its cap's rest, never past what the card has free with every process counted)
                 let free = d.free_or_guess();
-                let need = s as u64 * per_token + margin;
+                let left = margin_left(margin, warm.as_ref().and_then(|w| w.get(i).copied()));
+                let need = s as u64 * per_token + left;
                 if need > free {
-                    let fit = free.saturating_sub(margin) / per_token;
+                    let fit = free.saturating_sub(left) / per_token;
                     return Err(Error(format!(
                         "this clip has {s} tokens and its buffers need {:.1} GiB on each card; {} has {:.1} GiB free beside the denoiser: at most about {fit} tokens fit (a shorter clip or a smaller canvas)",
                         s as f64 * per_token as f64 / 1073741824.0, d.name(), free as f64 / 1073741824.0)));
                 }
             }
         }
+        let warm_cards: Vec<Arc<Device>> = if blocks.devs.len() > 1 { blocks.devs.clone() } else { vec![dev.clone()] };
+        let measure_warm = blocks.warm.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let warm_before: Vec<u64> = if measure_warm { warm_cards.iter().map(|d| d.free_or_guess()).collect() } else { Vec::new() };
         if blocks.devs.len() > 1 && !blocks.devs[0].same(&dev) {
             return Err(Error("the text tokens must be on the first card of the split denoiser".into()));
         }
@@ -558,6 +633,8 @@ impl<'a> Denoiser<'a> {
             cond_t: (cond.visual_aug as f64, cond.audio_aug as f64),
             masks: None,
             control: None,
+            // last: built only once every buffer above was allocated (a refused allocation measures nothing)
+            warm_probe: measure_warm.then(|| WarmProbe { blocks, cards: warm_cards, before: warm_before, margin: MARGIN }),
         })
     }
 

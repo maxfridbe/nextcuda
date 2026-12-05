@@ -1288,6 +1288,11 @@ components:
           - type: boolean
           - type: 'null'
           description: 'it reads pictures (an OCR model: the OCR page)'
+        inpaints_clips:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'it inpaints a mask through a clip (a video inpainting model: video.inpaint)'
         guidance:
           anyOf:
           - type: boolean
