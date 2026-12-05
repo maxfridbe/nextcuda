@@ -110,6 +110,21 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H "authorization: Bearer $TOK
      -d '{"model": "inkling-2-mini-q4kxl", "reasoning_effort": "low", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
+## Qwen4-35B-A3B on the 5070 and host memory
+
+**Qwen4-35B-A3B NVFP4** (`llm/qwen4`, arch `qwen4exp`; card `qwen4-35b-a3b-nvfp4`): Qwen's first Qwen4 - gated DeltaNet
+and QSA sparse attention (an indexer picks 2,048 tokens a query past that length), four hyper-connection streams, a
+20B-parameter n-gram embedding, 256 NVFP4 experts + a shared one - from kaushikvira's Basalt pack (`.basalt`, which
+`nextcuda-gguf` opens as a GGUF). On the RTX 5070 alone: dense weights and ~4,700 experts in VRAM, every expert in 17 GiB
+of page-locked host memory read over PCIe when routed there (the VRAM slots follow decode), the n-gram table read from
+the file. ~42 tok/s decode, ~480 tok/s prompts at 3K; checked against transformers' model. The port, its checks and
+numbers: [ports/qwen4.md](ports/qwen4.md).
+
+```sh
+curl -s http://127.0.0.1:8000/v1/chat/completions -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+     -d '{"model": "qwen4-35b-a3b-nvfp4", "reasoning_effort": "low", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
 ## Janus-Pro-7B (text)
 
 **Janus-Pro-7B's language model Q4_K_M** (`llm/llama`, arch `llama`: llama.cpp's plain LLaMA layout - RMS norm,
