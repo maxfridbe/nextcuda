@@ -117,7 +117,9 @@ and QSA sparse attention (an indexer picks 2,048 tokens a query past that length
 20B-parameter n-gram embedding, 256 NVFP4 experts + a shared one - from kaushikvira's Basalt pack (`.basalt`, which
 `nextcuda-gguf` opens as a GGUF). On the RTX 5070 alone: dense weights and ~4,700 experts in VRAM, every expert in 17 GiB
 of page-locked host memory read over PCIe when routed there (the VRAM slots follow decode), the n-gram table read from
-the file. ~42 tok/s decode, ~480 tok/s prompts at 3K; checked against transformers' model. The port, its checks and
+the file. ~53 tok/s decode, ~480 tok/s prompts at 3K; checked against transformers' model. unsloth's UD-IQ4_XS GGUF
+runs on the same engine (card `qwen4-35b-a3b-iq4xs`) on the RTX 3060: its x1 slot is too slow to read host memory, so
+the experts without a VRAM slot are computed on the CPU - ~36 tok/s decode, ~195 tok/s prompts. The port, its checks and
 numbers: [ports/qwen4.md](ports/qwen4.md).
 
 ```sh

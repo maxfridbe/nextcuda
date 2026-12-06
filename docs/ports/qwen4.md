@@ -1,9 +1,12 @@
 # Qwen4-35B-A3B on nextcuda
 
 Qwen's first Qwen4 (Qwen/Qwen4-35B-A3B, 2026-12, Apache-2.0): transformers' `qwen4_moe`, the Qwen4-Exp architecture
-(llama.cpp and Basalt call it `qwen4exp`). nextcuda runs kaushikvira's Basalt pack of RadixArk's NVFP4 checkpoint
-(`kaushikvira/Qwen4-35B-A3B-nvfp4-basalt`, one 45 GB `.basalt` file) as the `llm/qwen4` engine, card
-`qwen4-35b-a3b-nvfp4`, on the RTX 5070 of brainiac-nvidia with host memory - the RTX 3060 stays free.
+(llama.cpp and Basalt call it `qwen4exp`). One engine, `llm/qwen4`, two weight formats:
+
+- kaushikvira's Basalt pack of RadixArk's NVFP4 checkpoint (`kaushikvira/Qwen4-35B-A3B-nvfp4-basalt`, one 45 GB
+  `.basalt` file), card `qwen4-35b-a3b-nvfp4`, on the RTX 5070 of brainiac-nvidia with host memory;
+- unsloth's UD-IQ4_XS GGUF (`unsloth/Qwen4-35B-A3B-GGUF`, 20.5 GB + an 11.5 GB engram part), card `qwen4-35b-a3b-iq4xs`,
+  on the RTX 3060 with host memory and the CPU (and an RTX 3080 16 GB later: the plan follows the card's free memory).
 
 ## The model
 
@@ -65,7 +68,7 @@ The experts are 16.9 GiB, so they cannot all sit on the 5070. Layout, by what th
   heuristic; it put 54% of the routed experts in host memory.
 
 Share of routed experts read from host memory, and decode speed (the 256-token story, 4K session, 4,739 experts in
-VRAM):
+VRAM; before the fused launches):
 
 | slots | host share | decode |
 |---|---|---|
@@ -76,11 +79,11 @@ VRAM):
 A mixed 2,090-token run (code, maths, three languages, JSON, prose) ended at 21.4% host reads and 42.5 tok/s. Its
 profile is `expert-profile.qw4` on brainiac.
 
-**Host reads: copied or computed on the CPU?** On the 5070's PCIe 4.0 x16 link the GPU reading host experts in place
-(~15 GB/s) is what runs; DMA copies into VRAM are what the slot cache and the prompt staging use. A CPU path for the
-cold experts was not built for this card (see "Not done"). The 3060 sits on a PCIe x1 link (nvidia-smi: current width
-1x), so a 3060 layout must compute its cold experts on the CPU. A 3060 + 5070 split would hold every expert in the two
-cards' VRAM (16.9 GiB of experts + 2.3 GiB dense < 23 GiB), but it was not wanted here: the 3060 serves other models.
+**Host reads: in place, copied, or on the CPU?** On the 5070's PCIe 4.0 x16 link the GPU reads host experts in place
+(~15 GB/s); DMA copies into VRAM are what the slot cache and the prompt staging use. The CPU path (built for the
+3060's x1 link, below) measured slower for decode on this link with the GGUF (46 vs 66 tok/s). A 3060 + 5070 split
+would hold every expert in the two cards' VRAM (16.9 GiB of experts + 2.3 GiB dense < 23 GiB), but it was not wanted
+here: the 3060 serves other models.
 
 ## Checks
 
@@ -110,33 +113,101 @@ Through the front door (`nextcuda rpc llm.chat`, reasoning effort low): "What is
 was it chosen over Sydney and Melbourne?" gives Canberra, the 1908 compromise between Sydney and Melbourne, its
 thinking in `reasoning_content`; 44 prompt tokens, 149 generated at 41.2 tok/s.
 
-## Speed (brainiac-nvidia, RTX 5070, PCIe 4.0 x16)
+## The GGUF (unsloth's UD-IQ4_XS) and the RTX 3060
 
-`nextcuda llm generate`, greedy:
+The same forward pass. llama.cpp's converter writes the products that read one input as one weight (`attn_qkv_gate`:
+qkv then z; `ssm_beta_alpha`; `hc_*_down_inject`: the gate's 256 rank rows then the 4 injection rows); the engine reads
+them as row views (`resolve`). The MTP block is the last block (`nextn_predict_layers`) and is left out. The norms, A
+and the value-head order are stored as in the pack (checked value by value). Each expert's three matrices (IQ4_XS gate
+and up, Q4_K down) are copied into one blob at load, so the VRAM cache, the tables and the profile work as for the pack.
+The GPU's expert products are nemotronh's `mmvq_ptrs` (Q8_1 rows, an address an entry). A prompt pass groups by expert:
+an expert with 8 rows or more is expanded to half once and its rows go through cuBLAS (5070: a 2,900-token prompt
+109 -> 378 tok/s). The engram part (`per_layer_token_embd`, IQ4_NL [160M][128], 11.52 GB) is read from the file like the
+pack's Q8_0 table. The GGUF's part 2 is that table alone (its header: one tensor), the same 11.52 GB as the repository's
+`engram/...-IQ4_NL.gguf_file`.
 
-| run | prompt | decode |
+**The 3060 sits on a PCIe x1 slot.** Reading host memory in place there runs at ~1.6 GB/s (measured at load with a
+32 MiB copy): 5.3 tok/s decode, 4.3 tok/s prompts. So on a link under 4 GB/s the experts without a VRAM slot are
+computed on the CPU (`cpu.rs`). An expert's device table entry is then a blob of zeros, so the GPU's products give 0 for
+it and decode stays sync-free on the GPU side. Per layer, the host reads the routing and the mixed rows (one sync),
+queues the GPU's experts, computes its share meanwhile and uploads each token's weighted sum (8 KB). The CPU's products
+are int8 dots, AVX2: IQ4_XS nibbles through a `pshufb` table, Q4_K nibbles straight into `maddubs`, the input quantized
+per 32 values, eight threads. They agree with the GPU's to 1e-3 relative per expert (`NS_QW4_CPU_CHECK`). Swaps into
+VRAM cost ~1 ms each over x1, so the cache adapts less there (4 experts per 16 passes).
+
+| run (3060, UD-IQ4_XS) | prompt | decode | experts on the CPU |
+|---|---|---|---|
+| GPU reading host memory over x1 | 4.3 tok/s | 5.3 tok/s | (48% read over PCIe) |
+| CPU path, the natural-order profile, timing syncs on | 61 tok/s | 30.9 tok/s | 48.8% |
+| CPU path, the learned profile, a 38-token prompt + 256 | 74 tok/s | **36.2 tok/s** | 30.2% |
+| a 2,900-token prompt + 64 | **195 tok/s** | 32.8 tok/s | |
+| an 8,000-token prompt + 64 | 142 tok/s | 32.0 tok/s | |
+| a 16,000-token prompt + 64 | 195 tok/s | 25.6 tok/s | |
+| through the front door (`llm.chat`), 43 / 358 tokens | | 37.5 tok/s | |
+
+Memory serving on the 3060: 11.4 GiB VRAM (dense 1.97 GiB and ~5,200 experts at 4K, ~4,700 at 32K), 19 GB host. The
+GGUF's own perplexity on the 2,900-token doc is 4.04 on the 5070, against 4.22 for the NVFP4 pack's reference; it is
+another quantization, so this is a sanity check, not a parity check.
+
+**The RTX 3080 (16 GB), by calculation.** Nothing is sized by name: experts take what `free_or_guess` leaves after the
+dense weights (2.0 GiB), the arena (0.4), the reserve (0.6) and the session (0.9 GiB at 32K). On 16 GB that is ~11.6
+GiB, ~6,800 experts (66%, against the 3060's ~46% at 32K). From the 3060's timing (12 ms a token on the CPU, ~16 ms on
+the GPU at 360 GB/s), the CPU share halves and the GPU part scales with the 3080's 760 GB/s: about 14 ms a token,
+~70 tok/s. On a fast slot the link probe takes the GPU-reads-host path instead; the 5070 decodes this GGUF at 66 tok/s
+that way.
+
+**Reading host memory over PCIe or computing on the CPU** (the 5070, PCIe 4.0 x16, UD-IQ4_XS, `NS_QW4_HOST_EXPERTS`):
+
+| cold experts | decode (256 tokens) | prompt (2,900 tokens) |
 |---|---|---|
-| a 38-token prompt, 256 tokens | 61 tok/s | 42.5 tok/s |
-| a 285-token prompt, 1,805 tokens | 256 tok/s | 42.5 tok/s |
-| a 2,900-token prompt, 128 tokens | 480 tok/s | 40.3 tok/s |
-| through the front door, 44 / 149 tokens | | 41.2 tok/s |
+| read in place by the GPU (15 GB/s) | **66.4 tok/s** | 109 tok/s before grouping, 378 after |
+| computed on the CPU | 46.4 tok/s | 222 tok/s |
 
-Where a decode token's time goes (`NS_QW4_TIME=1`, GPU synced between parts, a cold start's 256 tokens): experts 43%
-(the host reads), hyper-connection reads 16%, DeltaNet 14%, the shared expert 8%, the head 5%, QSA 4%. The
-hyper-connections' gate matrices are short and wide (256 x 8,192, 4 x 8,192), and a warp a row gave the GPU too few
-warps. A block a row for such matrices (`ns_qw4_mv`) took their reads from 9.1 to 4.4 ms a token and the head from
-4.3 to 1.4 ms. Decode went 33.9 -> 42.5 tok/s.
+On x16 the GPU reading in place decodes faster, and it is the default there; on x1 only the CPU is usable. (The NVFP4
+pack has no CPU path: the 5070 does not need one.)
 
-The prompt path is bound by the experts. Its CUDA-core FP32 products decode NVFP4 for every group of 16 rows: 61% of
-a 2,900-token prompt's time, ~16 ms a layer for 512 rows (~0.8 TFLOP/s). Staging the host experts by DMA added 11%
-(431 -> 480 tok/s). A tensor-core grouped GEMM (the 5070's native FP4) is the next step there.
+## Speed (brainiac-nvidia)
+
+RTX 5070, PCIe 4.0 x16, `nextcuda llm generate`, greedy, the learned expert profile:
+
+| run | NVFP4 pack: prompt | decode | UD-IQ4_XS: prompt | decode |
+|---|---|---|---|---|
+| a 38-token prompt, 256 tokens | 80 tok/s | **52.7 tok/s** | 72 tok/s | **66.4 tok/s** |
+| a 2,900-token prompt, 64-128 tokens | 480 tok/s | 40.3 tok/s | 378 tok/s | 52.1 tok/s |
+| an 8,000-token prompt (16.5K session), 64 | 411 tok/s | 40.7 tok/s | | |
+| a 16,000-token prompt (16.5K session), 64 | 446 tok/s | 42.9 tok/s | | |
+| through the front door, 44 / 149 tokens (before fusion) | | 41.2 tok/s | | |
+
+The decode steps, in order of what they gave (each behind a switch, each checked against the reference):
+
+| step | NVFP4 decode |
+|---|---|
+| static profile (Basalt's) | 20.6 tok/s |
+| VRAM slots following decode (`NS_QW4_ADAPT`) | 33.9 |
+| a block a row for the short, wide hyper-connection matrices; the head through it | 42.5 |
+| staged 16-byte loads in the expert kernels (host reads 11 -> 15 GB/s) | (all-host 17 -> 22) |
+| fused one-row launches (`NS_QW4_FUSE`): hyper-connection read 7 -> 3, DeltaNet 14 -> 8, shared gate/up; ~540 fewer a token | **52.7** (KL to the reference unchanged) |
+
+nextsycl's notes for the same model (their B70: 75 tg) were read for this. Their biggest win, the router a warp a row,
+was already so here. Experts choosing on the card (no read-back in decode) was already so. Fusion paid as they said.
+Not done yet: CUDA graphs, a tensor-core grouped expert kernel for the NVFP4 prompt path (the GGUF's half-GEMM grouping
+is the first step), the tiled indexer (the indexer is not the cost below 32K), MTP.
+
+Where a decode token's time goes (NVFP4, before fusion, `NS_QW4_TIME=1`): experts 43% (the host reads), hyper-connection
+reads 16%, DeltaNet 14%, shared expert 8%, head 5%, QSA 4%. The GGUF decodes faster than the pack (66 vs 53) mostly
+because nemotronh's int8 expert products beat this engine's float NVFP4 kernel; an int8 NVFP4 kernel is the next step
+for the pack.
+
+**What did not pay:** staging the NVFP4 prompt pass's host experts by DMA (+11% only: the prompt path is bound by the
+expert kernels' arithmetic, ~0.8 TFLOP/s on CUDA cores); a spinning thread pool for the CPU's experts (the 8-vCPU VM's
+host thread lost its core: prompts 195 -> 130 tok/s, decode unchanged); the int8 tiles for the prompt's dense products
+(+6% perplexity at 3K).
 
 ## Not done
 
-- **The 3060 / 3080 layout** of unsloth's GGUF (UD-IQ4_XS: the same `qwen4exp` with llama.cpp's merged
-  `attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`, IQ4_XS / Q4_K experts and an IQ4_NL engram part of 11.5 GB).
-  It is in progress on this branch: the 3060's x1 link wants the cold experts on the CPU.
-- A tensor-core prompt path for the NVFP4 experts; CUDA graphs for decode (~1,300 launches a token).
+- The RTX 3080 itself: its numbers above are a calculation from the 3060's.
+- A tensor-core prompt path for the NVFP4 experts; an int8 NVFP4 decode kernel; CUDA graphs for decode (~800
+  launches a token after fusion). The CPU path's types beyond IQ4_XS / Q4_K (other unsloth quants: Q5_K, Q6_K experts).
 - The MTP drafter (`mtp/*` sections: a QSA layer with Q2_0 experts), the DFlash 2 drafter, the vision tower
   (`vision/mmproj`).
 - Contexts beyond the card's 32K: the indexer path is checked to 3K tokens. Its selection is a search per row over
