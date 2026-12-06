@@ -344,6 +344,23 @@ __global__ void moe_pairs_k(const int32_t* ids, const uint64_t* table, const voi
     if (counts) atomicAdd(counts + e, 1);
 }
 
+// a grouped expert's rows: y [n][2F] (gate | up) -> half silu(gate) x up [n][F]
+__global__ void swiglu_rows_half_k(const float* y, __half* out, int64_t n, int64_t F) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i >= n * F) return;
+    const int64_t r = i / F, j = i % F;
+    const float g = y[r * 2 * F + j], u = y[r * 2 * F + F + j];
+    out[i] = __float2half(silu(g) * u);
+}
+
+// rows src [n][C] to dst rows slot[i]
+__global__ void scatter_rows_k(const float* src, const int32_t* slot, float* dst, int64_t n, int64_t C) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i >= n * C) return;
+    const int64_t r = i / C, c = i % C;
+    dst[(int64_t) slot[r] * C + c] = src[i];
+}
+
 __global__ void ptr_offset_k(const uint64_t* src, uint64_t* dst, int64_t n, int64_t off) {
     const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i] + (uint64_t) off;
@@ -911,6 +928,22 @@ int ns_qw4_moe_pairs(ns_gpu* g, const int32_t* ids, const uint64_t* table, const
     if (T <= 0) return 0;
     SETDEV(g);
     moe_pairs_k<<<blocks(T * K, 128), 128, 0, Q(g)>>>(ids, table, ptrs, beg, cnt, tok, slot, T * K, K, counts);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+int ns_qw4_swiglu_rows_half(ns_gpu* g, const float* y, void* out, int64_t n, int64_t F) {
+    if (n <= 0) return 0;
+    SETDEV(g);
+    swiglu_rows_half_k<<<blocks(n * F, 256), 256, 0, Q(g)>>>(y, (__half*) out, n, F);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+int ns_qw4_scatter_rows(ns_gpu* g, const float* src, const int32_t* slot, float* dst, int64_t n, int64_t C) {
+    if (n <= 0) return 0;
+    SETDEV(g);
+    scatter_rows_k<<<blocks(n * C, 256), 256, 0, Q(g)>>>(src, slot, dst, n, C);
     NS_LAUNCH_CHECK();
     return 0;
 }

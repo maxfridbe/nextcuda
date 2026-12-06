@@ -1474,6 +1474,9 @@ impl<'g> Qwen4<'g> {
             let _ = pool;
         }
         self.time.mark(&self.gpu, "moe entries");
+        if t > MV_ROWS {
+            self.moe_grouped(l, x, ids, t, types, &eo)?;
+        } else {
         // SAFETY: the arrays sized above; the layer's table [E]; the blobs' layout from the load.
         unsafe {
             ffi::check((k.moe_pairs)(raw, ids.ptr().cast(), ex.table[l].ptr().cast(), pg.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), tok.ptr().cast(),
@@ -1486,6 +1489,7 @@ impl<'g> Qwen4<'g> {
             ffi::check((k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (pairs * ff) as i64, f32::INFINITY), "experts swiglu")?;
             ffi::check((k.quantize)(raw, yg.fp(), pairs as i64, ff as i64, aq.ptr()), "quantize act")?;
             ffi::check((k.mmvq_ptrs)(raw, types.2.code() as c_int, pd.ptr(), slot.ptr().cast(), aq.ptr(), eo.fp(), ff as i64, d as i64, pairs as i64), "experts down")?;
+        }
         }
         // NS_QW4_CPU_CHECK=1 (a check, the GPU computing every expert): the CPU's products for every pair against the GPU's
         if ex.pool.is_none() && std::env::var("NS_QW4_CPU_CHECK").is_ok_and(|v| v == "1") {
@@ -1530,6 +1534,113 @@ impl<'g> Qwen4<'g> {
             ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), extra, t as i64, kk as i64, g.hc as i64, d as i64), "moe finish")?;
         }
         self.time.mark(&self.gpu, "moe experts");
+        Ok(())
+    }
+
+    /// A prompt pass's GPU experts (a GGUF's), grouped: an expert with GROUP rows or more expanded to half once and its
+    /// rows through cuBLAS (gate and up, SwiGLU, down); the other pairs one entry each through the decode products. The
+    /// rows of eo [pairs][d] the CPU computes (no VRAM slot, a slow link) stay 0
+    fn moe_grouped(&self, l: usize, x: &DevBuf, ids: &DevBuf, t: usize, types: (GType, GType, GType), eo: &DevBuf) -> Result<()> {
+        const GROUP: usize = 8;
+        let (g, k, a, ex) = (&self.g, self.k, &self.arena, &self.experts);
+        let (d, kk, ff) = (g.n_embd, g.used, g.ff);
+        let pairs = t * kk;
+        let raw = self.raw();
+        let mut rid = vec![0u8; pairs * 4];
+        ids.read(0, &mut rid)?;
+        let mut by: Vec<Vec<usize>> = vec![Vec::new(); g.experts];
+        for p in 0..pairs {
+            by[i32::from_le_bytes(rid[4 * p..4 * p + 4].try_into().unwrap()) as usize].push(p);
+        }
+        let mut c = ex.cache.lock().unwrap();
+        let (mut small, mut big): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        for (xx, v) in by.iter().enumerate() {
+            let i = l * g.experts + xx;
+            c.total[i] += v.len() as u64;
+            c.score[i] += v.len() as f32 / 16.0;
+            let resident = c.slot_of[i].is_some();
+            if resident {
+                c.hits += v.len() as u64;
+            } else {
+                c.misses += v.len() as u64;
+            }
+            if v.is_empty() || (!resident && ex.pool.is_some()) {
+                continue;
+            }
+            if v.len() >= GROUP {
+                big.push(xx);
+            } else {
+                small.extend(v);
+            }
+        }
+        let addr = c.table_host[l].clone();
+        drop(c);
+        eo.fill(0)?;
+        // the few-row pairs: an entry each
+        if !small.is_empty() {
+            let n = small.len();
+            let mut up = Vec::with_capacity(n * 32);
+            for (off, _) in [(0usize, 0), (ex.up_off, 1), (ex.down_off, 2)] {
+                for p in &small {
+                    up.extend((addr[i32::from_le_bytes(rid[4 * p..4 * p + 4].try_into().unwrap()) as usize] + off as u64).to_le_bytes());
+                }
+            }
+            let o_tok = up.len();
+            up.extend(small.iter().flat_map(|p| ((p / kk) as i32).to_le_bytes()));
+            let o_id = up.len();
+            up.extend((0..n as i32).flat_map(|i| i.to_le_bytes()));
+            let o_slot = up.len();
+            up.extend(small.iter().flat_map(|p| (*p as i32).to_le_bytes()));
+            let ub = a.bytes(up.len())?;
+            ub.write(0, &up)?;
+            // SAFETY: arithmetic only.
+            let (xq, aq) = (a.bytes(unsafe { (k.q8_1_bytes)(d as i64, t as i64) })?, a.bytes(unsafe { (k.q8_1_bytes)(ff as i64, n as i64) })?);
+            let (yg, yu, yd) = (a.f32(n * ff)?, a.f32(n * ff)?, a.f32(n * d)?);
+            let b = ub.ptr().cast::<u8>();
+            // SAFETY: the uploaded tables (three of n addresses, then token, identity and slot rows) and the buffers above.
+            unsafe {
+                ffi::check((k.quantize)(raw, x.fp(), t as i64, d as i64, xq.ptr()), "quantize")?;
+                ffi::check((k.mmvq_ptrs)(raw, types.0.code() as c_int, b.cast(), b.add(o_tok).cast(), xq.ptr(), yg.fp(), d as i64, ff as i64, n as i64), "gate")?;
+                ffi::check((k.mmvq_ptrs)(raw, types.1.code() as c_int, b.add(n * 8).cast(), b.add(o_tok).cast(), xq.ptr(), yu.fp(), d as i64, ff as i64, n as i64), "up")?;
+                ffi::check((k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (n * ff) as i64, f32::INFINITY), "swiglu")?;
+                ffi::check((k.quantize)(raw, yg.fp(), n as i64, ff as i64, aq.ptr()), "quantize act")?;
+                ffi::check((k.mmvq_ptrs)(raw, types.2.code() as c_int, b.add(2 * n * 8).cast(), b.add(o_id).cast(), aq.ptr(), yd.fp(), ff as i64, d as i64, n as i64), "down")?;
+                ffi::check((k.scatter_rows)(raw, yd.fp(), b.add(o_slot).cast(), eo.fp(), n as i64, d as i64), "scatter")?;
+            }
+        }
+        // the experts with many rows: their matrices to half once, cuBLAS over the rows
+        if !big.is_empty() {
+            let mut up: Vec<u8> = Vec::new();
+            let mut at = Vec::with_capacity(big.len());
+            for xx in &big {
+                at.push(up.len());
+                up.extend(by[*xx].iter().flat_map(|p| ((p / kk) as i32).to_le_bytes()));
+                up.extend(by[*xx].iter().flat_map(|p| (*p as i32).to_le_bytes()));
+            }
+            let ub = a.bytes(up.len())?;
+            ub.write(0, &up)?;
+            let most = big.iter().map(|xx| by[*xx].len()).max().unwrap_or(0);
+            let (wh, wd) = (a.bytes(2 * ff * d * 2)?, a.bytes(d * ff * 2)?);
+            let (xh, y, ah, yo) = (a.bytes(most * d * 2)?, a.f32(most * 2 * ff)?, a.bytes(most * ff * 2)?, a.f32(most * d)?);
+            for (i, xx) in big.iter().enumerate() {
+                let n = by[*xx].len();
+                let blob = addr[*xx] as usize as *const u8;
+                // SAFETY: the expert's blob (VRAM or mapped host memory) in the load's layout; the rows uploaded above.
+                unsafe {
+                    let rows = ub.ptr().cast::<u8>().add(at[i]);
+                    let slots = rows.add(n * 4);
+                    ffi::check((k.gather_half)(raw, x.fp(), rows.cast(), xh.ptr(), d as i64, n as i64), "rows to half")?;
+                    ffi::check((k.dequant_f16)(raw, types.0.code() as c_int, blob.cast(), (ff * d) as i64, wh.ptr()), "gate to half")?;
+                    ffi::check((k.dequant_f16)(raw, types.1.code() as c_int, blob.add(ex.up_off).cast(), (ff * d) as i64, wh.ptr().cast::<u8>().add(ff * d * 2).cast()),
+                               "up to half")?;
+                    ffi::check((k.gemm_f16)(raw, wh.ptr(), xh.ptr(), y.fp(), n as i64, (2 * ff) as i64, d as i64), "gate up")?;
+                    ffi::check((k.swiglu_rows_half)(raw, y.fp(), ah.ptr(), n as i64, ff as i64), "swiglu")?;
+                    ffi::check((k.dequant_f16)(raw, types.2.code() as c_int, blob.add(ex.down_off).cast(), (d * ff) as i64, wd.ptr()), "down to half")?;
+                    ffi::check((k.gemm_f16)(raw, wd.ptr(), ah.ptr(), yo.fp(), n as i64, d as i64, ff as i64), "down")?;
+                    ffi::check((k.scatter_rows)(raw, yo.fp(), slots.cast(), eo.fp(), n as i64, d as i64), "scatter")?;
+                }
+            }
+        }
         Ok(())
     }
 

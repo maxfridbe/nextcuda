@@ -58,15 +58,27 @@ impl Hash {
     }
 }
 
-/// An IEEE half's value
+/// An IEEE half's value (by its bits: the CPU's expert products take one a block of every row)
+#[inline]
 pub fn f16(h: u16) -> f32 {
-    let s = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 };
-    let e = ((h >> 10) & 0x1F) as i32;
-    let m = (h & 0x3FF) as f32;
+    let sign = ((h as u32) & 0x8000) << 16;
+    let e = ((h >> 10) & 0x1F) as u32;
+    let m = (h & 0x3FF) as u32;
     match e {
-        0 => s * m * (2.0f32).powi(-24),
-        31 => if m == 0.0 { s * f32::INFINITY } else { f32::NAN },
-        _ => s * (1.0 + m / 1024.0) * (2.0f32).powi(e - 15),
+        0 => {
+            let v = m as f32 * (1.0 / 16_777_216.0);
+            if sign != 0 { -v } else { v }
+        }
+        31 => f32::from_bits(sign | 0x7F80_0000 | (m << 13)),
+        _ => f32::from_bits(sign | ((e + 112) << 23) | (m << 13)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn halves_by_their_bits() {
+    for (h, v) in [(0x3C00u16, 1.0f32), (0xC000, -2.0), (0x3555, 0.333_251_95), (0x0001, 5.960_464_5e-8), (0x7BFF, 65504.0), (0x0000, 0.0)] {
+        assert_eq!(f16(h), v, "{h:#x}");
     }
 }
 
