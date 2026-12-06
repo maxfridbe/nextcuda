@@ -233,18 +233,21 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
 | `NS_QW4_ADAPT` | 1 | 0: the experts' VRAM slots stay as the load filled them (by the profile) instead of following what decode routes to | llm qwen4 |
-| `NS_QW4_ADAPT_EVERY` | 4 | Decode passes between two reads of the routing counts (each may copy experts into VRAM) | llm qwen4 |
+| `NS_QW4_ADAPT_EVERY` | 4 (16 on a link under 4 GB/s) | Decode passes between two reads of the routing counts (each may copy experts into VRAM) | llm qwen4 |
 | `NS_QW4_CHUNK` | 512 | A prompt pass's rows (32..2048) (--opt-chunk) | llm qwen4 |
 | `NS_QW4_EXACT` | 0 | Check: 1 = no product rounds its activations (float32-row kernels, else the matrix expanded to float32 and cuBLAS): the engine against the reference without the Q8_1 / int8 rows | llm qwen4 |
 | `NS_QW4_EXPERTS_VRAM` | as many as fit | Experts in VRAM slots at most (0: every expert read from host memory: a measurement) (--opt-experts-vram) | llm qwen4 |
 | `NS_QW4_FUSE` | 1 | 0: one-row passes through the separate launches (7 a hyper-connection read, 14 a DeltaNet) instead of the fused ones (3, 8) | llm qwen4 |
+| `NS_QW4_HOST_EXPERTS` | by the link | Where the experts with no VRAM slot run: `gpu` (read in place from host memory) or `cpu` (computed from their host copy: IQ4_XS / Q4_K); default `cpu` when a 32 MiB copy to the card runs under 4 GB/s (the 3060's PCIe x1 slot) | llm qwen4 |
+| `NS_QW4_CPU_CHECK` | 0 | Check: 1 = with the GPU computing every expert, the CPU's products for every pair too, the largest difference printed a layer | llm qwen4 |
+| `NS_QW4_CPU_THREADS` | the CPU's threads | Threads for the CPU's experts | llm qwen4 |
 | `NS_QW4_INK_MV` | 0 | Experiment: 1 = the F32 / BF16 / Q8_0 decode products through inkling2's kernel instead of this engine's | llm qwen4 |
 | `NS_QW4_PROMPT_INT8` | 0 | Experiment: 1 = a prompt's dense products on qwen35's int8 tiles (activations rounded to 8 bits: +6% perplexity at 3K tokens) instead of half GEMMs | llm qwen4 |
 | `NS_QW4_PROFILE` | `NS_EXPERT_PROFILE`, else expert-profile.qw4, else the pack's `.prof` beside the model | The expert profile that decides which experts the load puts in VRAM (Basalt's format) (--opt-profile) | llm qwen4 |
 | `NS_QW4_RESERVE_MIB` | 600 | VRAM left free after the context and the experts are placed (--opt-reserve-mib) | llm qwen4 |
 | `NS_QW4_ROWS` | off | Check: N = forward_rows reads its rows in passes of at most N (1: the decode path for every row) | llm qwen4 |
 | `NS_QW4_STAGE` | 64 | Experts' room in VRAM for a prompt pass's host experts, copied in once a layer (0: read in place by every group of 16 rows) | llm qwen4 |
-| `NS_QW4_SWAPS` | 32 | Experts copied into VRAM at most each time the routing counts are read | llm qwen4 |
+| `NS_QW4_SWAPS` | 32 (4 on a link under 4 GB/s) | Experts copied into VRAM at most each time the routing counts are read | llm qwen4 |
 | `NS_QW4_TIME` | 0 | Debug: 1 syncs the GPU between a pass's parts and prints each part's time with the report | llm qwen4 |
 
 ### qwen35

@@ -70,8 +70,8 @@ int ns_qw4_moe_pairs(ns_gpu* g, const int32_t* ids, const uint64_t* table, const
 /* dst [n] = src [n] + off: a table of addresses moved to another matrix of the same blobs */
 int ns_qw4_ptr_offset(ns_gpu* g, const uint64_t* src, uint64_t* dst, int64_t n, int64_t off);
 /* the layer's output into the streams: v = sum_k w[t][k] e[t K + k] + sigmoid(shg[t]) sh[t] (sh nullable: no shared
- * expert); x [T][G][C] += v x inj [T][G] */
-int ns_qw4_moe_finish(ns_gpu* g, float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, int64_t T,
+ * expert) + extra[t] (nullable: the experts the CPU computed, weighted); x [T][G][C] += v x inj [T][G] */
+int ns_qw4_moe_finish(ns_gpu* g, float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, const float* extra, int64_t T,
                       int64_t K, int64_t G, int64_t C);
 
 /* ---- the per-layer n-gram embedding ---- */

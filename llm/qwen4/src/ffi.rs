@@ -36,7 +36,7 @@ pub struct Api {
     pub moe_gate_up: unsafe extern "C" fn(G, *const P, I, I, I, I, i64, F, FM, i64, i64, i64, i64) -> c_int,
     pub moe_down: unsafe extern "C" fn(G, *const P, I, I, I, i64, F, FM, i64, i64, i64, i64) -> c_int,
     pub ptr_offset: unsafe extern "C" fn(G, *const u64, *mut u64, i64, i64) -> c_int,
-    pub moe_finish: unsafe extern "C" fn(G, FM, F, F, F, F, F, i64, i64, i64, i64) -> c_int,
+    pub moe_finish: unsafe extern "C" fn(G, FM, F, F, F, F, F, F, i64, i64, i64, i64) -> c_int,
     pub ple_gate: unsafe extern "C" fn(G, F, F, F, FM, i64, i64, i64) -> c_int,
     pub ple_conv: unsafe extern "C" fn(G, FM, F, F, FM, FM, F, i64, i64, c_int, c_int) -> c_int,
     pub idx_compress: unsafe extern "C" fn(G, F, FM, F, i64, i64, i64, i64, f32, i64, f32) -> c_int,

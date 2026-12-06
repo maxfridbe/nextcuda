@@ -350,14 +350,15 @@ __global__ void ptr_offset_k(const uint64_t* src, uint64_t* dst, int64_t n, int6
 }
 
 // expert_output + sigmoid(shared_expert_gate(x)) * shared_expert(x), then into the streams with the injection weights
-__global__ void moe_finish_k(float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, int64_t T, int64_t K,
-                             int64_t G, int64_t C) {
+__global__ void moe_finish_k(float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, const float* extra,
+                             int64_t T, int64_t K, int64_t G, int64_t C) {
     const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
     if (i >= T * C) return;
     const int64_t t = i / C, c = i % C;
     float v = 0.0f;
     for (int64_t k = 0; k < K; ++k) v += w[t * K + k] * e[(t * K + k) * C + c];
     if (sh) v += sigm(shg[t]) * sh[t * C + c];
+    if (extra) v += extra[t * C + c];
     for (int64_t g = 0; g < G; ++g) x[(t * G + g) * C + c] += v * inj[t * G + g];
 }
 
@@ -922,11 +923,11 @@ int ns_qw4_ptr_offset(ns_gpu* g, const uint64_t* src, uint64_t* dst, int64_t n, 
     return 0;
 }
 
-int ns_qw4_moe_finish(ns_gpu* g, float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, int64_t T,
+int ns_qw4_moe_finish(ns_gpu* g, float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, const float* extra, int64_t T,
                       int64_t K, int64_t G, int64_t C) {
     if (T <= 0) return 0;
     SETDEV(g);
-    moe_finish_k<<<blocks(T * C, 256), 256, 0, Q(g)>>>(x, e, w, sh, shg, inj, T, K, G, C);
+    moe_finish_k<<<blocks(T * C, 256), 256, 0, Q(g)>>>(x, e, w, sh, shg, inj, extra, T, K, G, C);
     NS_LAUNCH_CHECK();
     return 0;
 }

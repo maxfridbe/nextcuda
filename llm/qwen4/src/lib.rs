@@ -276,6 +276,13 @@ struct Layer {
 /// table holds every expert's address (its slot's, else its host copy's), which the kernels read.
 struct Experts {
     fmt: ExpertFmt,
+    /// the experts with no VRAM slot computed on the CPU (a slow link to host memory): its threads, and the blob of
+    /// zeros the device tables give those experts
+    pool: Option<cpu::Pool>,
+    zero: Option<DevBuf>,
+    /// decode passes between two looks at the routing, and the most experts copied in at each
+    swap_every: usize,
+    swap_max: usize,
     blob: usize,
     up_off: usize,
     down_off: usize,
@@ -294,6 +301,9 @@ struct Experts {
     counts: DevBuf,
     cache: Mutex<Cache>,
 }
+
+/// A layer's share for the CPU: the rows read back, and each expert's (token, weight) pairs
+type CpuShare = (Vec<u8>, Vec<(usize, Vec<(usize, f32)>)>);
 
 /// How an expert's blob is stored: a Basalt pack's NVFP4 (this engine's kernels), or a GGUF's k-quant / i-quant
 /// matrices (nemotronh's decode products on Q8_1 rows)
@@ -856,7 +866,8 @@ impl<'g> Qwen4<'g> {
             }
         }
         let cap = env_usize("NS_QW4_EXPERTS_VRAM").unwrap_or(usize::MAX);
-        let stage_bytes = env_usize("NS_QW4_STAGE").unwrap_or(64) * blob;
+        let stage_n = if fmt == ExpertFmt::Nvfp4 { env_usize("NS_QW4_STAGE").unwrap_or(64) } else { 0 };
+        let stage_bytes = stage_n * blob;
         let n_vram = (budget.saturating_sub(stage_bytes) / blob).min(cap).min(layers * ne);
         // every expert's host copy, a layer at a time (17 GiB: page-locked, the GPU reads it in place)
         let mut host = Vec::with_capacity(layers);
@@ -904,12 +915,54 @@ impl<'g> Qwen4<'g> {
                 slot_of[l * ne + x] = Some(slot);
             }
         }
+        // where the experts with no slot are computed: on the GPU from their host copy, or - a link to host memory slower
+        // than 4 GB/s, measured here with a 32 MiB copy (the 3060 on a PCIe x1 slot: ~1 GB/s) - on the CPU
+        let cpu_ok = match fmt {
+            ExpertFmt::Quant { gate, up, down } => cpu::supported(gate) && cpu::supported(up) && cpu::supported(down),
+            ExpertFmt::Nvfp4 => false,
+        };
+        let probe = (32usize << 20).min(host[0].len);
+        let tmp = DevBuf::new(gpu, probe)?;
+        let t0 = Instant::now();
+        tmp.write(0, &host[0].as_slice()[..probe])?;
+        let gbs = probe as f64 / t0.elapsed().as_secs_f64() / 1e9;
+        drop(tmp);
+        let host_cpu = cpu_ok
+            && match std::env::var("NS_QW4_HOST_EXPERTS").as_deref() {
+                Ok("cpu") => true,
+                Ok("gpu") => false,
+                _ => gbs < 4.0,
+            };
+        let threads = env_usize("NS_QW4_CPU_THREADS").unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+        log(format!("qwen4: host memory to {} at {gbs:.1} GB/s: the experts without a VRAM slot {}", gpu.name,
+                    if host_cpu { format!("on the CPU ({threads} threads)") } else { "read in place by the GPU".into() }));
+        let zero = if host_cpu {
+            let z = DevBuf::new(gpu, blob)?;
+            z.fill(0)?;
+            Some(z)
+        } else {
+            None
+        };
+        let dev_row = |l: usize, row: &[u64], slot_of: &[Option<usize>]| -> Vec<u8> {
+            row.iter()
+                .enumerate()
+                .flat_map(|(x, a)| match (&zero, slot_of[l * ne + x]) {
+                    (Some(z), None) => (z.ptr() as u64).to_le_bytes(),
+                    _ => a.to_le_bytes(),
+                })
+                .collect()
+        };
         let mut table = Vec::with_capacity(layers);
-        for t in &table_host {
+        for (l, t) in table_host.iter().enumerate() {
             let b = DevBuf::new(gpu, ne * 8)?;
-            b.write(0, &t.iter().flat_map(|a| a.to_le_bytes()).collect::<Vec<u8>>())?;
+            b.write(0, &dev_row(l, t, &slot_of))?;
             table.push(b);
         }
+        // a slow link makes a copy into VRAM dear (1.7 MB: ~2 ms at 1 GB/s): fewer, rarer swaps
+        let (swap_every, swap_max) = if gbs < 4.0 { (16, 4) } else { (4, 32) };
+        let swap_every = env_usize("NS_QW4_ADAPT_EVERY").unwrap_or(swap_every).max(1);
+        let swap_max = env_usize("NS_QW4_SWAPS").unwrap_or(swap_max);
+        let pool = if host_cpu { Some(cpu::Pool::new(threads)) } else { None };
         let counts = DevBuf::new(gpu, layers * ne * 4)?;
         counts.fill(0)?;
         // the profile's order as the first scores: a small head start that decode's own routing soon outweighs
@@ -918,9 +971,8 @@ impl<'g> Qwen4<'g> {
             score[l * ne + x] = 0.5 * (1.0 - i as f32 / ranked.len() as f32);
         }
         let cache = Cache { owner, slot_of, table_host, total: vec![0; layers * ne], score, hits: 0, misses: 0, swaps: 0, passes: 0 };
-        let stage_n = env_usize("NS_QW4_STAGE").unwrap_or(64);
         let stage = if stage_n > 0 { Some(DevBuf::new(gpu, stage_n * blob)?) } else { None };
-        Ok(Experts { fmt, blob, up_off, down_off, scale_off, vram, host, table, n_vram, stage, stage_n, stage_done: Mutex::new(None), counts,
+        Ok(Experts { fmt, pool, zero, swap_every, swap_max, blob, up_off, down_off, scale_off, vram, host, table, n_vram, stage, stage_n, stage_done: Mutex::new(None), counts,
                      cache: Mutex::new(cache) })
     }
 
@@ -933,7 +985,7 @@ impl<'g> Qwen4<'g> {
         let ne = g.experts;
         let mut c = ex.cache.lock().unwrap();
         c.passes += 1;
-        let every = env_usize("NS_QW4_ADAPT_EVERY").unwrap_or(4).max(1);
+        let every = ex.swap_every;
         if !prompt && !c.passes.is_multiple_of(every) {
             return Ok(());
         }
@@ -953,7 +1005,7 @@ impl<'g> Qwen4<'g> {
             c.score[i] = c.score[i] * decay + n as f32;
         }
         let (Some(v), true) = (&ex.vram, std::env::var("NS_QW4_ADAPT").map_or(true, |x| x != "0")) else { return Ok(()) };
-        let max_swaps = env_usize("NS_QW4_SWAPS").unwrap_or(32);
+        let max_swaps = ex.swap_max;
         // the hottest host experts against the coldest slots
         let mut want: Vec<usize> = (0..g.layers * ne).filter(|i| c.slot_of[*i].is_none() && c.score[*i] > 0.5).collect();
         want.sort_by(|a, b| c.score[*b].total_cmp(&c.score[*a]));
@@ -982,7 +1034,16 @@ impl<'g> Qwen4<'g> {
         }
         for (l, ch) in changed.iter().enumerate() {
             if *ch {
-                ex.table[l].write(0, &c.table_host[l].iter().flat_map(|a| a.to_le_bytes()).collect::<Vec<u8>>())?;
+                // an expert with no slot: its host copy's address, or (the CPU computes it) the blob of zeros
+                let row: Vec<u8> = c.table_host[l]
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(x, a)| match (&ex.zero, c.slot_of[l * ne + x]) {
+                        (Some(z), None) => (z.ptr() as u64).to_le_bytes(),
+                        _ => a.to_le_bytes(),
+                    })
+                    .collect();
+                ex.table[l].write(0, &row)?;
             }
         }
         Ok(())
@@ -1363,7 +1424,8 @@ impl<'g> Qwen4<'g> {
                                        act.fp(), d as i64, g.ff as i64, ex.up_off as i64, ex.scale_off as i64), "experts gate/up")?;
             ffi::check((k.moe_down)(raw, ptrs.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), slot.ptr().cast(), n_entries as i64, act.fp(), eo.fp(), d as i64,
                                     g.ff as i64, ex.down_off as i64, ex.scale_off as i64), "experts down")?;
-            ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), t as i64, kk as i64, g.hc as i64, d as i64), "moe finish")?;
+            ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), std::ptr::null(), t as i64, kk as i64, g.hc as i64, d as i64),
+                       "moe finish")?;
         }
         if t > MV_ROWS && ex.stage.is_some() {
             // the staging slots are free once these kernels are done
@@ -1387,6 +1449,30 @@ impl<'g> Qwen4<'g> {
         // SAFETY: arithmetic only.
         let (xq, aq) = (a.bytes(unsafe { (k.q8_1_bytes)(d as i64, t as i64) })?, a.bytes(unsafe { (k.q8_1_bytes)(ff as i64, pairs as i64) })?);
         let (yg, yu, eo) = (a.f32(pairs * ff)?, a.f32(pairs * ff)?, a.f32(pairs * d)?);
+        // the experts the CPU computes (a slow link): the pairs routed to experts with no VRAM slot, from the routing and
+        // the rows read back; the GPU's products give 0 for them (their table entries are a blob of zeros)
+        let mut cpu_work: Option<CpuShare> = None;
+        if let Some(pool) = &ex.pool {
+            let mut raw_ids = vec![0u8; pairs * 4];
+            ids.read(0, &mut raw_ids)?;
+            let mut raw_w = vec![0u8; pairs * 4];
+            wts.read(0, &mut raw_w)?;
+            let c = ex.cache.lock().unwrap();
+            let mut by: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = std::collections::BTreeMap::new();
+            for p in 0..pairs {
+                let x = i32::from_le_bytes(raw_ids[4 * p..4 * p + 4].try_into().unwrap()) as usize;
+                if c.slot_of[l * g.experts + x].is_none() {
+                    by.entry(x).or_default().push((p / kk, f32::from_le_bytes(raw_w[4 * p..4 * p + 4].try_into().unwrap())));
+                }
+            }
+            drop(c);
+            if !by.is_empty() {
+                let mut hx = vec![0u8; t * d * 4];
+                x.read(0, &mut hx)?;
+                cpu_work = Some((hx, by.into_iter().collect()));
+            }
+            let _ = pool;
+        }
         self.time.mark(&self.gpu, "moe entries");
         // SAFETY: the arrays sized above; the layer's table [E]; the blobs' layout from the load.
         unsafe {
@@ -1400,7 +1486,48 @@ impl<'g> Qwen4<'g> {
             ffi::check((k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (pairs * ff) as i64, f32::INFINITY), "experts swiglu")?;
             ffi::check((k.quantize)(raw, yg.fp(), pairs as i64, ff as i64, aq.ptr()), "quantize act")?;
             ffi::check((k.mmvq_ptrs)(raw, types.2.code() as c_int, pd.ptr(), slot.ptr().cast(), aq.ptr(), eo.fp(), ff as i64, d as i64, pairs as i64), "experts down")?;
-            ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), t as i64, kk as i64, g.hc as i64, d as i64), "moe finish")?;
+        }
+        // NS_QW4_CPU_CHECK=1 (a check, the GPU computing every expert): the CPU's products for every pair against the GPU's
+        if ex.pool.is_none() && std::env::var("NS_QW4_CPU_CHECK").is_ok_and(|v| v == "1") {
+            let rd = |b: &DevBuf, n: usize| -> Result<Vec<f32>> {
+                let mut r = vec![0u8; n * 4];
+                b.read(0, &mut r)?;
+                Ok(r.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+            };
+            let (hi, hw, hx, he) = (rd(ids, pairs)?, rd(wts, pairs)?, rd(x, t * d)?, rd(&eo, pairs * d)?);
+            let hi: Vec<usize> = hi.iter().map(|v| v.to_bits() as usize).collect();
+            let host = ex.host[l].as_slice();
+            let pool = cpu::Pool::new(8);
+            let (mut worst, mut big) = (0f32, 0f32);
+            for p in 0..pairs {
+                let w = [cpu::Work { blob: &host[hi[p] * ex.blob..(hi[p] + 1) * ex.blob], pairs: vec![(p / kk, 1.0)] }];
+                let mut part = vec![0f32; t * d];
+                cpu::experts(&pool, &w, &hx, &mut part, d, ff, types, ex.up_off, ex.down_off);
+                let t0 = p / kk;
+                for c in 0..d {
+                    worst = worst.max((part[t0 * d + c] - he[p * d + c]).abs());
+                    big = big.max(he[p * d + c].abs());
+                }
+            }
+            let _ = hw;
+            eprintln!("[cpu check: layer {l}: {pairs} pairs, largest difference {worst:.3e} of outputs up to {big:.3e}]");
+        }
+        // meanwhile the CPU's share, its weighted sums uploaded for the finish
+        let mut extra: *const f32 = std::ptr::null();
+        if let (Some((hx, by)), Some(pool)) = (&cpu_work, &ex.pool) {
+            let xf: Vec<f32> = hx.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            let host = ex.host[l].as_slice();
+            let work: Vec<cpu::Work> = by.iter().map(|(x, ps)| cpu::Work { blob: &host[x * ex.blob..(x + 1) * ex.blob], pairs: ps.clone() }).collect();
+            let mut part = vec![0f32; t * d];
+            cpu::experts(pool, &work, &xf, &mut part, d, ff, types, ex.up_off, ex.down_off);
+            self.time.mark(&self.gpu, "moe cpu");
+            let eb = a.f32(t * d)?;
+            eb.write(0, &part.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+            extra = eb.fp();
+        }
+        // SAFETY: the buffers above; extra null or [t][d].
+        unsafe {
+            ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), extra, t as i64, kk as i64, g.hc as i64, d as i64), "moe finish")?;
         }
         self.time.mark(&self.gpu, "moe experts");
         Ok(())
