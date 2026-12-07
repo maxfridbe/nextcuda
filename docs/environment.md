@@ -241,6 +241,7 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_HOST_EXPERTS` | by the link | Where the experts with no VRAM slot run: `gpu` (read in place from host memory) or `cpu` (computed from their host copy: IQ4_XS / Q4_K); default `cpu` when a 32 MiB copy to the card runs under 4 GB/s (the 3060's PCIe x1 slot) | llm qwen4 |
 | `NS_QW4_CPU_CHECK` | 0 | Check: 1 = with the GPU computing every expert, the CPU's products for every pair too, the largest difference printed a layer | llm qwen4 |
 | `NS_QW4_CPU_THREADS` | half the CPU's threads | Threads for the CPU's experts (they spin through a decode layer: more than half starves the thread driving the GPU) | llm qwen4 |
+| `NS_QW4_IO_THREADS` | 16 | Threads reading a pass's n-gram rows from the file at once (a decode token's 16 rows mostly miss the page cache) | llm qwen4 |
 | `NS_QW4_INK_MV` | 0 | Experiment: 1 = the F32 / BF16 / Q8_0 decode products through inkling2's kernel instead of this engine's | llm qwen4 |
 | `NS_QW4_PROMPT_INT8` | 0 | Experiment: 1 = a prompt's dense products on qwen35's int8 tiles (activations rounded to 8 bits: +6% perplexity at 3K tokens) instead of half GEMMs | llm qwen4 |
 | `NS_QW4_PROFILE` | `NS_EXPERT_PROFILE`, else expert-profile.qw4, else the pack's `.prof` beside the model | The expert profile that decides which experts the load puts in VRAM (Basalt's format) (--opt-profile) | llm qwen4 |

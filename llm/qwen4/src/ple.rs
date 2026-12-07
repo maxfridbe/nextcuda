@@ -84,7 +84,7 @@ fn halves_by_their_bits() {
 
 /// The rows `ids` of the table `t` (Q8_0 or F32 rows of `dim`) as float32, read from the file on as many threads as
 /// help: [ids.len()][dim]
-pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize) -> Result<Vec<f32>, String> {
+pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize, io: Option<&crate::cpu::Pool>) -> Result<Vec<f32>, String> {
     let row_bytes = t.ty.bytes(dim as u64).ok_or("the n-gram table's row size")? as usize;
     let rows = t.shape[0];
     if let Some(bad) = ids.iter().find(|r| **r >= rows) {
@@ -130,6 +130,23 @@ pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize) -> Result<Vec<f32>,
         }
         Ok(())
     };
+    // a pool of reader threads (decode: a token's 16 rows mostly miss the page cache, ~0.2 ms a read: all at once, not
+    // one after another)
+    if let Some(io) = io.filter(|_| ids.len() > 1) {
+        let parts: Vec<std::sync::Mutex<&mut [f32]>> = out.chunks_mut(dim).map(std::sync::Mutex::new).collect();
+        let fail: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        io.run(ids.len(), &|i| {
+            let mut dst = parts[i].lock().unwrap();
+            if let Err(x) = one(ids[i], &mut dst) {
+                *fail.lock().unwrap() = Some(x);
+            }
+        });
+        drop(parts);
+        return match fail.into_inner().unwrap() {
+            Some(x) => Err(x),
+            None => Ok(out),
+        };
+    }
     // a few rows: here; more (a prompt's): spread over threads, the reads are the time when they miss the page cache
     let threads = if ids.len() < 64 { 1 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16) };
     if threads == 1 {

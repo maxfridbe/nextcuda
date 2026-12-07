@@ -385,8 +385,8 @@ pub struct Qwen4<'g> {
     gpu: Arc<Gpu>,
     k: &'static ffi::Api,
     _slab: DevBuf,
+    /// the token rows (page-locked host memory): a pass copies its tokens' rows out into the staging
     _embd_host: HostBuf,
-    embd: DevBuf,
     embd_ty: GType,
     layers: Vec<Layer>,
     out_hc: Hc,
@@ -408,6 +408,13 @@ pub struct Qwen4<'g> {
     prompt_int8: bool,
     /// NS_QW4_FUSE=0: one-row passes through the separate launches, not the fused ones
     fuse: bool,
+    /// the n-gram rows' reader threads (asleep between passes)
+    io: cpu::Pool,
+    /// pinned staging for a pass's uploads, its device address: the token rows (raw, `chunk` of them) then the n-gram
+    /// embedding [chunk][n_embd] f32; and the ids 0..chunk on the device (the token rows' kernel reads the staged rows)
+    stage: Mutex<(HostBuf, DevBuf)>,
+    stage_ple: usize,
+    local_ids: DevBuf,
 }
 
 /// A QSA layer's caches: K and V [kv heads][cap][head] half, the indexer's raw keys [cap][d] and its groups' compressed
@@ -737,11 +744,10 @@ impl<'g> Qwen4<'g> {
         }
         let out_hc = hc("output_hc", false)?;
         let head = mat("output.weight")?;
-        // ---- the token rows: page-locked host memory the embedding kernel reads in place
+        // ---- the token rows: page-locked host memory, a pass's rows copied out of it
         let et = get("token_embd.weight")?;
         let mut embd_host = HostBuf::new(&gpu, et.bytes as usize)?;
         f.read_into(et, 0, embd_host.as_mut_slice()).map_err(|x| e(x.0))?;
-        let embd = embd_host.device_view(0, et.bytes as usize)?;
         // ---- the n-gram table: its hashing constants; the table stays in the file
         let (hash, ple_table) = match g.ple_layer {
             Some(_) => {
@@ -785,10 +791,20 @@ impl<'g> Qwen4<'g> {
             g.layers * g.experts - experts.n_vram, ((g.layers * g.experts - experts.n_vram) * experts.blob) as f64 / (1u64 << 30) as f64, arena_bytes >> 20,
             g.kv_per_token() >> 10, g.fixed_state() >> 20
         ));
-        Ok(Qwen4 { load_bytes: (total + experts.n_vram * experts.blob) as u64, g, file: f, gpu, k, _slab: slab, _embd_host: embd_host, embd, embd_ty: et.ty, layers,
+        // the pass's staging (pinned) and the local ids
+        let erb = et.ty.bytes(g.n_embd as u64).ok_or_else(|| e("the embedding's row size"))? as usize;
+        let rows_max = chunk.max(MV_ROWS);
+        let stage_ple = (rows_max * erb).next_multiple_of(256);
+        let mut stage_host = HostBuf::new(&gpu, stage_ple + rows_max * g.n_embd * 4)?;
+        let stage_dev = stage_host.device_view(0, stage_host.len)?;
+        let local_ids = DevBuf::new(&gpu, rows_max * 4)?;
+        local_ids.write(0, &(0..rows_max as i32).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        let io = cpu::Pool::new(env_usize("NS_QW4_IO_THREADS").unwrap_or(16).max(1));
+        Ok(Qwen4 { load_bytes: (total + experts.n_vram * experts.blob) as u64, g, file: f, gpu, k, _slab: slab, _embd_host: embd_host, embd_ty: et.ty, layers,
                    out_hc, head, experts, hash, ple_table, arena, chunk, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), fit, time: Timing::new(),
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
-                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0") })
+                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
+                   io, stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids })
     }
 
     /// The arena a pass of `chunk` rows needs at a context of `ctx` (the indexer's scores are [rows][ctx / group])
@@ -1722,15 +1738,20 @@ impl<'g> Qwen4<'g> {
     }
 
     /// The n-gram embedding into the streams xs [t][hc][d] for `tokens` read after `prev`
-    fn ple(&self, p: &Ple, state: &DevBuf, prev: &[u32], tokens: &[u32], xs: &DevBuf) -> Result<()> {
+    /// The n-gram embedding's layer, its rows `vals` [t][n_embd] read already (pass: on the reader threads while the
+    /// first layer ran), uploaded through the pinned staging
+    fn ple(&self, p: &Ple, state: &DevBuf, vals: &[f32], t: usize, xs: &DevBuf) -> Result<()> {
         let (g, k, a) = (&self.g, self.k, &self.arena);
-        let (hash, table) = (self.hash.as_ref().unwrap(), self.ple_table.as_ref().unwrap());
-        let t = tokens.len();
         let (d, hd) = (g.n_embd, g.hc_dim());
-        let rows = hash.rows(prev, tokens);
-        let vals = ple::gather(self.file, table, &rows, g.ple_dim).map_err(e)?;
         let emb = a.f32(t * d)?;
-        emb.write(0, &vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        {
+            let mut st = self.stage.lock().unwrap();
+            let h = &mut st.0.as_mut_slice()[self.stage_ple..self.stage_ple + t * d * 4];
+            for (i, v) in vals.iter().enumerate() {
+                h[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            emb.copy_within(0, &st.1, self.stage_ple, t * d * 4)?;
+        }
         let (kp, kn, v, qn, gv, gvn) = (a.f32(t * hd)?, a.f32(t * hd)?, a.f32(t * d)?, a.f32(t * hd)?, a.f32(t * hd)?, a.f32(t * hd)?);
         self.mm(&p.key, emb.fp(), t, kp.fp())?;
         self.mm(&p.value, emb.fp(), t, v.fp())?;
@@ -1771,15 +1792,33 @@ impl<'g> Qwen4<'g> {
         a.reset();
         let (d, hd) = (g.n_embd, g.hc_dim());
         let raw = self.raw();
-        // the token rows, into every stream
-        let ids = a.bytes(t * 4)?;
-        ids.write(0, &tokens.iter().flat_map(|x| (*x as i32).to_le_bytes()).collect::<Vec<u8>>())?;
+        // the n-gram rows (the second layer's): read from the file on the reader threads from now, while the token rows
+        // and the first layer run
+        let ple_rows = self.hash.as_ref().map(|h| h.rows(&s.hist, tokens));
+        std::thread::scope(|sc| -> Result<Vec<Vec<f32>>> {
+        let mut ple_job = ple_rows.map(|rows| {
+            let (file, table, dim, io) = (self.file, self.ple_table.as_ref().unwrap(), g.ple_dim, &self.io);
+            sc.spawn(move || ple::gather(file, table, &rows, dim, Some(io)))
+        });
+        // the token rows, into every stream: the raw rows copied out of the pinned table into the staging, one copy up,
+        // the kernel reading them from VRAM (in place over a PCIe x1 link it took ~1 ms a token)
+        let row_bytes = self.embd_ty.bytes(d as u64).ok_or_else(|| e("the embedding's row size"))? as usize;
+        let rows = a.bytes(t * row_bytes)?;
+        {
+            let mut st = self.stage.lock().unwrap();
+            let src = self._embd_host.as_slice();
+            let h = st.0.as_mut_slice();
+            for (i, x) in tokens.iter().enumerate() {
+                let x = *x as usize;
+                h[i * row_bytes..(i + 1) * row_bytes].copy_from_slice(&src[x * row_bytes..(x + 1) * row_bytes]);
+            }
+            rows.copy_within(0, &st.1, 0, t * row_bytes)?;
+        }
         let x0 = a.f32(t * d)?;
-        let row_bytes = self.embd_ty.bytes(d as u64).ok_or_else(|| e("the embedding's row size"))? as i64;
         let xs = a.f32(t * hd)?;
-        // SAFETY: the table (mapped host memory) in its blocks, t ids, x0 [t][d], xs [t][hc][d].
+        // SAFETY: the staged rows in their blocks, ids 0..t, x0 [t][d], xs [t][hc][d].
         unsafe {
-            ffi::check((k.embed)(raw, self.embd_ty.code() as c_int, self.embd.ptr(), row_bytes, ids.ptr().cast(), t as i64, d as i64, x0.fp()), "token rows")?;
+            ffi::check((k.embed)(raw, self.embd_ty.code() as c_int, rows.ptr(), row_bytes as i64, self.local_ids.ptr().cast(), t as i64, d as i64, x0.fp()), "token rows")?;
             ffi::check((k.repeat)(raw, x0.fp(), xs.fp(), t as i64, g.hc as i64, d as i64), "streams")?;
         }
         let p0 = s.pos;
@@ -1789,7 +1828,8 @@ impl<'g> Qwen4<'g> {
         for (l, ly) in self.layers.iter().enumerate() {
             let mark = a.mark();
             if let Some(p) = &ly.ple {
-                self.ple(p, &s.ple, &s.hist, tokens, &xs)?;
+                let vals = ple_job.take().ok_or_else(|| e("a second n-gram layer"))?.join().map_err(|_| e("the n-gram reader panicked"))?.map_err(e)?;
+                self.ple(p, &s.ple, &vals, t, &xs)?;
                 tm.mark(&self.gpu, "ple");
             }
             let (mixed, inj) = self.hc_read(&ly.hc_attn, &xs, t)?;
@@ -1836,6 +1876,7 @@ impl<'g> Qwen4<'g> {
         self.adapt(t > MV_ROWS)?;
         tm.mark(&self.gpu, "adapt");
         Ok(out)
+        })
     }
 
     fn feed_until(&self, s: &mut QSession, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync)) -> Result<(usize, Vec<f32>)> {
