@@ -182,30 +182,37 @@ __global__ void route_k(const float* logits, int32_t* ids, float* w, int64_t T, 
 // ---- NVFP4 experts ----
 
 // E2M1 magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6 (bit 3 the sign)
-__device__ __forceinline__ float e2m1(uint32_t c) {
+__device__ __forceinline__ float e2m1_calc(uint32_t c) {
     const uint32_t m = c & 7u;
     const float v = m < 4u ? 0.5f * (float) m : m == 4u ? 2.0f : m == 5u ? 3.0f : m == 6u ? 4.0f : 6.0f;
     return (c & 8u) ? -v : v;
 }
 // UE4M3: (8 + m) 2^(e - 10), subnormal m 2^-9; 0x7F (NaN) as 0
-__device__ __forceinline__ float ue4m3(uint32_t x) {
+__device__ __forceinline__ float ue4m3_calc(uint32_t x) {
     if (x == 0u || x == 0x7Fu) return 0.0f;
     const int e = (int) ((x >> 3) & 0xFu), m = (int) (x & 7u);
     return e == 0 ? ldexpf((float) m, -9) : ldexpf((float) (8 + m), e - 10);
 }
+// both as a block's table in shared memory (16 E2M1 values, then the 256 scale bytes): the same numbers, a load each instead of
+// branches and ldexpf per value (the expert products were bound by that arithmetic, not by their reads)
+constexpr int FP4_LUT = 16 + 256;
+__device__ __forceinline__ void fp4_lut_fill(float* lut) {
+    for (int i = threadIdx.x; i < FP4_LUT; i += blockDim.x) lut[i] = i < 16 ? e2m1_calc((uint32_t) i) : ue4m3_calc((uint32_t) (i - 16));
+    __syncthreads();
+}
 
 // sub-block s (16 values) of the 64-value block at p: its scale and its 16 values (value j in the low nibble of byte
 // 8 s + j, j + 8 in the high one)
-__device__ __forceinline__ void fp4_sub(const uint8_t* p, int s, float* w) {
-    const float d = ue4m3(p[s]);
+__device__ __forceinline__ void fp4_sub(const uint8_t* p, int s, float* w, const float* lut) {
+    const float d = lut[16 + p[s]];
     const uint32_t a = *(const uint32_t*) (p + 4 + 8 * s), b = *(const uint32_t*) (p + 8 + 8 * s);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const uint32_t ca = (a >> (8 * j)) & 0xFFu, cb = (b >> (8 * j)) & 0xFFu;
-        w[j] = e2m1(ca & 15u) * d;
-        w[j + 8] = e2m1(ca >> 4) * d;
-        w[j + 4] = e2m1(cb & 15u) * d;
-        w[j + 12] = e2m1(cb >> 4) * d;
+        w[j] = lut[ca & 15u] * d;
+        w[j + 8] = lut[ca >> 4] * d;
+        w[j + 4] = lut[cb & 15u] * d;
+        w[j + 12] = lut[cb >> 4] * d;
     }
 }
 
@@ -225,7 +232,7 @@ __device__ __forceinline__ void stage(const uint8_t* src, uint8_t* dst, int64_t 
 // a warp an output row of the gate and the up matrices together, for the entry's rows; each lane takes sub-blocks of 16
 template <int R>
 __device__ void gate_up_rows(const uint8_t* blob, const int32_t* tok, const int32_t* slot, int n, const float* x, float* act, int64_t H,
-                             int64_t F, int64_t up_off, int64_t scale_off, int64_t r, uint8_t* sm) {
+                             int64_t F, int64_t up_off, int64_t scale_off, int64_t r, uint8_t* sm, const float* lut) {
     const int lane = threadIdx.x % WS;
     const int64_t row_bytes = H / 64 * 36;
     stage(blob + r * row_bytes, sm, row_bytes);
@@ -239,8 +246,8 @@ __device__ void gate_up_rows(const uint8_t* blob, const int32_t* tok, const int3
         const int64_t blk = sb / 4;
         const int s = (int) (sb % 4);
         float wg[16], wu[16];
-        fp4_sub(gr + blk * 36, s, wg);
-        fp4_sub(ur + blk * 36, s, wu);
+        fp4_sub(gr + blk * 36, s, wg, lut);
+        fp4_sub(ur + blk * 36, s, wu, lut);
 #pragma unroll
         for (int i = 0; i < R; ++i) {
             if (i >= n) break;
@@ -269,6 +276,8 @@ __device__ void gate_up_rows(const uint8_t* blob, const int32_t* tok, const int3
 __global__ void moe_gate_up_k(const void* const* ptrs, const int32_t* beg, const int32_t* cnt, const int32_t* tok, const int32_t* slot,
                               const float* x, float* act, int64_t H, int64_t F, int64_t up_off, int64_t scale_off) {
     extern __shared__ uint8_t smem[];
+    __shared__ float lut[FP4_LUT];
+    fp4_lut_fill(lut);
     const int64_t j = blockIdx.y;
     const int64_t r = (int64_t) blockIdx.x * MOE_W + threadIdx.x / WS;
     if (r >= F) return;
@@ -277,14 +286,14 @@ __global__ void moe_gate_up_k(const void* const* ptrs, const int32_t* beg, const
     const int n = cnt[j];
     const int32_t* tk = tok + beg[j];
     const int32_t* sl = slot + beg[j];
-    if (n <= 1) gate_up_rows<1>(blob, tk, sl, n, x, act, H, F, up_off, scale_off, r, sm);
-    else if (n <= 4) gate_up_rows<4>(blob, tk, sl, n, x, act, H, F, up_off, scale_off, r, sm);
-    else gate_up_rows<MAXR>(blob, tk, sl, n, x, act, H, F, up_off, scale_off, r, sm);
+    if (n <= 1) gate_up_rows<1>(blob, tk, sl, n, x, act, H, F, up_off, scale_off, r, sm, lut);
+    else if (n <= 4) gate_up_rows<4>(blob, tk, sl, n, x, act, H, F, up_off, scale_off, r, sm, lut);
+    else gate_up_rows<MAXR>(blob, tk, sl, n, x, act, H, F, up_off, scale_off, r, sm, lut);
 }
 
 template <int R>
 __device__ void down_rows(const uint8_t* blob, const int32_t* slot, int n, const float* act, float* y, int64_t H, int64_t F, int64_t down_off,
-                          int64_t scale_off, int64_t r, uint8_t* sm) {
+                          int64_t scale_off, int64_t r, uint8_t* sm, const float* lut) {
     const int lane = threadIdx.x % WS;
     const int64_t row_bytes = F / 64 * 36;
     stage(blob + down_off + r * row_bytes, sm, row_bytes);
@@ -293,7 +302,7 @@ __device__ void down_rows(const uint8_t* blob, const int32_t* slot, int n, const
     for (int i = 0; i < R; ++i) a[i] = 0.0f;
     for (int64_t sb = lane; sb < F / 16; sb += WS) {
         float w[16];
-        fp4_sub(sm + sb / 4 * 36, (int) (sb % 4), w);
+        fp4_sub(sm + sb / 4 * 36, (int) (sb % 4), w, lut);
 #pragma unroll
         for (int i = 0; i < R; ++i) {
             if (i >= n) break;
@@ -319,6 +328,8 @@ __device__ void down_rows(const uint8_t* blob, const int32_t* slot, int n, const
 __global__ void moe_down_k(const void* const* ptrs, const int32_t* beg, const int32_t* cnt, const int32_t* slot, const float* act, float* y,
                            int64_t H, int64_t F, int64_t down_off, int64_t scale_off) {
     extern __shared__ uint8_t smem[];
+    __shared__ float lut[FP4_LUT];
+    fp4_lut_fill(lut);
     const int64_t j = blockIdx.y;
     const int64_t r = (int64_t) blockIdx.x * MOE_W + threadIdx.x / WS;
     if (r >= H) return;
@@ -326,9 +337,9 @@ __global__ void moe_down_k(const void* const* ptrs, const int32_t* beg, const in
     const uint8_t* blob = (const uint8_t*) ptrs[j];
     const int n = cnt[j];
     const int32_t* sl = slot + beg[j];
-    if (n <= 1) down_rows<1>(blob, sl, n, act, y, H, F, down_off, scale_off, r, sm);
-    else if (n <= 4) down_rows<4>(blob, sl, n, act, y, H, F, down_off, scale_off, r, sm);
-    else down_rows<MAXR>(blob, sl, n, act, y, H, F, down_off, scale_off, r, sm);
+    if (n <= 1) down_rows<1>(blob, sl, n, act, y, H, F, down_off, scale_off, r, sm, lut);
+    else if (n <= 4) down_rows<4>(blob, sl, n, act, y, H, F, down_off, scale_off, r, sm, lut);
+    else down_rows<MAXR>(blob, sl, n, act, y, H, F, down_off, scale_off, r, sm, lut);
 }
 
 __global__ void moe_pairs_k(const int32_t* ids, const uint64_t* table, const void** ptrs, int32_t* beg, int32_t* cnt, int32_t* tok, int32_t* slot,
