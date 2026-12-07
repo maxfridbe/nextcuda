@@ -254,4 +254,47 @@ host thread lost its core: prompts 195 -> 130 tok/s, decode unchanged); the int8
   (`vision/mmproj`).
 - Contexts beyond the card's 32K: the indexer path is checked to 3K tokens. Its selection is a search per row over
   all complete groups (fine at 32K: 8,192 groups); KV is half (26 KiB a token).
-- Rollback of part of a pass (only verify passes need it, and nothing drafts).
+
+## Drafting with the GGUF's MTP layer (2026-12-07)
+
+The GGUF's last block (`blk.40`, `nextn_predict_layers`) is the MTP layer: the target's four final streams, one RMS norm
+over all of them (`nextn.hnorm`), through the hidden half of `eh_proj` per stream, plus the next token's row
+(`nextn.enorm`) through the embedding half added to every stream; then a QSA layer with its own cache, its 256 Q5_K
+experts (all in VRAM, 0.52 GiB) and a shared expert, and the head through its own mix (`nextn.hc_head_*`). llama.cpp's
+`eh_proj` is [embedding | hidden] (swapped, `NS_QW4_MTP_SWAP=1`: 0 of 127 drafts accepted). The layer runs behind every
+pass (its cache over the pass's rows); a step drafts `NS_QW4_DRAFTS` tokens (default 1) chained on its own streams,
+verifies [token, drafts] in one pass and keeps what the sampled tokens match. A rejected row is cut back: each DeltaNet's
+state and convolution rows from the scan's snapshots, the n-gram convolution's state remade from the one before the
+pass and the kept rows; the caches' later positions are written again. Exact: on the 5070 with the same products for
+one and two rows (`NS_QW4_FUSE=0`, `NS_QW4_ADAPT=0`) the drafted and plain greedy texts are the same 256 tokens through
+25 rollbacks. With the default launches they part where the products differ (below).
+
+What a pass of n rows costs (score.txt teacher-forced in passes of n, warm):
+
+| card, weights | 1 row | 2 rows | 3 rows |
+|---|---|---|---|
+| 5070, GGUF | 14.4 ms | 23.3 ms (1.6x) | 37.1 ms (2.6x) |
+| 5070, NVFP4 pack | 16.6 ms | 27.5 ms (1.66x) | 39.8 ms (2.4x) |
+| 3060, GGUF | 25.5 ms | 32.1 ms (1.26x) | 57.9 ms (2.3x) |
+
+Decode, 256 tokens, n-gram table cold, ~80% of drafts accepted:
+
+| card | prompt | no drafts | 1 draft | 2 drafts |
+|---|---|---|---|---|
+| 3060 | explanation | 55.6 | **63.5** | 47.1 |
+| 3060 | Python code | 42.1 | **48.1** | 45.7 |
+| 3060 | short story | 56.0 | **62.0** | 50.5 |
+| 5070 | explanation | 87.2 | **95.3** | |
+| 5070 | short story | 89.3 | **98.3** | |
+| 5070 | Python code | 74.8 | 69.8 | |
+
+The NVFP4 pack has no MTP block in this form (Basalt's `mtp/*` sections, Q2_0 experts): not drafted.
+
+**The GGUF's paths differ by more than the pack's.** Teacher-forced, 128 tokens of high-entropy text: the fused
+one-row launches, the unfused small-pass products, the prompt path and `NS_QW4_EXACT` each differ from one another by a
+mean KL of ~0.05-0.07 (median ~0.016, a few near-tie rows carrying half), while on the pack one row, two rows, fused and
+unfused are identical (KL 0) and the prompt path is 0.0099 off. No uninitialized reads (compute-sanitizer initcheck);
+no drift along the text. The GGUF's expert products round their inputs to Q8_1 (in every mode), which turns a 1e-6
+difference in summation order into whole rounding steps; the pack's take float inputs. So a verify pass gives the GGUF
+slightly different greedy text than plain decoding, as any change of batch would.
+

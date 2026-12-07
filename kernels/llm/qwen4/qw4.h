@@ -88,6 +88,9 @@ int ns_qw4_ple_gate(ns_gpu* g, const float* kn, const float* qn, const float* v,
 /* the dilated causal short convolution: x [T][D] += gv + silu(sum_j w[c][j] in[t - (k - 1 - j) dil]) over in = gvn
  * after the state (state [(k - 1) dil][D], oldest first, updated to the last rows; old: as many floats of scratch);
  * w [D][k] */
+int ns_qw4_ple_state(ns_gpu* g, const float* gvn, const float* old, float* state, int64_t T, int64_t D, int64_t L);
+int ns_qw4_add_bcast(ns_gpu* g, float* x, const float* e, int64_t T, int64_t G, int64_t C);
+int ns_qw4_argmax(ns_gpu* g, const float* x, int64_t T, int64_t n, int* out);
 int ns_qw4_ple_conv(ns_gpu* g, float* x, const float* gv, const float* gvn, float* state, float* old, const float* w, int64_t T, int64_t D, int k,
                     int dil);
 

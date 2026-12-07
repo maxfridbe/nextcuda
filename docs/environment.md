@@ -244,6 +244,7 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_IO_THREADS` | 16 | Threads reading a pass's n-gram rows from the file at once (a decode token's 16 rows mostly miss the page cache) | llm qwen4 |
 | `NS_QW4_INK_MV` | 0 | Experiment: 1 = the F32 / BF16 / Q8_0 decode products through inkling2's kernel instead of this engine's | llm qwen4 |
 | `NS_QW4_PROMPT_INT8` | 0 | Experiment: 1 = a prompt's dense products on qwen35's int8 tiles (activations rounded to 8 bits: +6% perplexity at 3K tokens) instead of half GEMMs | llm qwen4 |
+| `NS_QW4_DRAFTS` | qwen4 (GGUF): tokens the MTP layer drafts a step (default 1, at most 3; 0: none). `NS_QW4_MTP_SWAP=1` reads `eh_proj` the other way round (a check) |
 | `NS_QW4_RING` | 1 | A decode pass's CPU experts through a ring (Basalt's doorbell: the GPU posts each layer to pinned memory, a host thread answers, one GPU thread waits; the host launches the whole pass without stopping); 0: the oldest path, a blocking read and upload a layer. Exact; nsys: the GPU's idle 11.5 -> 3.8 ms a token, wall-clock within noise of the per-layer pinned wait it replaced (53.1 vs 54.2 tok/s, 4 prompts) | llm qwen4 |
 | `NS_QW4_PROFILE` | `NS_EXPERT_PROFILE`, else expert-profile.qw4, else the pack's `.prof` beside the model | The expert profile that decides which experts the load puts in VRAM (Basalt's format) (--opt-profile) | llm qwen4 |
 | `NS_QW4_RESERVE_MIB` | 600 | VRAM left free after the context and the experts are placed (--opt-reserve-mib) | llm qwen4 |

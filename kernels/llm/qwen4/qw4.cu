@@ -1058,6 +1058,62 @@ int ns_qw4_ple_conv(ns_gpu* g, float* x, const float* gv, const float* gvn, floa
     return 0;
 }
 
+// a rollback's n-gram convolution state: the last L rows of (the state before the pass, the pass's first T rows)
+int ns_qw4_ple_state(ns_gpu* g, const float* gvn, const float* old, float* state, int64_t T, int64_t D, int64_t L) {
+    SETDEV(g);
+    ple_state_k<<<blocks(L * D, 256), 256, 0, Q(g)>>>(gvn, old, state, T, D, L);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+// x [T][G][C] += e [T][C]: one row added to every stream (the draft layer's input: the token's part)
+__global__ void add_bcast_k(float* x, const float* e, int64_t T, int64_t G, int64_t C) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i >= T * G * C) return;
+    x[i] += e[(i / (G * C)) * C + i % C];
+}
+
+int ns_qw4_add_bcast(ns_gpu* g, float* x, const float* e, int64_t T, int64_t G, int64_t C) {
+    if (T <= 0) return 0;
+    SETDEV(g);
+    add_bcast_k<<<blocks(T * G * C, 256), 256, 0, Q(g)>>>(x, e, T, G, C);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+// the index of each row's largest value (the first of equals): a block a row
+__global__ void argmax_k(const float* x, int64_t n, int* out) {
+    __shared__ float bv[1024];
+    __shared__ int bi[1024];
+    const float* r = x + blockIdx.x * n;
+    float v = -INFINITY;
+    int b = 0x7fffffff;
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const float y = r[i];
+        if (y > v) { v = y; b = (int) i; }
+    }
+    bv[threadIdx.x] = v;
+    bi[threadIdx.x] = b;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            const float o = bv[threadIdx.x + s];
+            const int oi = bi[threadIdx.x + s];
+            if (o > bv[threadIdx.x] || (o == bv[threadIdx.x] && oi < bi[threadIdx.x])) { bv[threadIdx.x] = o; bi[threadIdx.x] = oi; }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[blockIdx.x] = bi[0];
+}
+
+int ns_qw4_argmax(ns_gpu* g, const float* x, int64_t T, int64_t n, int* out) {
+    if (T <= 0) return 0;
+    SETDEV(g);
+    argmax_k<<<(unsigned) T, 1024, 0, Q(g)>>>(x, n, out);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
 int ns_qw4_idx_compress(ns_gpu* g, const float* raw, float* ck, const float* w, int64_t g0, int64_t g1, int64_t gsz, int64_t d, float eps,
                         int64_t n_rot, float theta) {
     if (g1 <= g0) return 0;
