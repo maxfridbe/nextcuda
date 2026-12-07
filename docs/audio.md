@@ -126,7 +126,7 @@ nextcuda audio check <dump dir> --model zonos3-mini --stages prompt,lm,forced,de
 
 ## Voice isolation: Inworld's Voice Isolator
 
-`audio.isolate` (`/v1/audio/isolate` on the audio server, `nextcuda audio isolate FILE`): Inworld's Voice Isolator v1
+`audio.isolate` (`/internal_api/audio/isolate` on the audio server, `nextcuda audio isolate FILE`): Inworld's Voice Isolator v1
 (the offline checkpoint, Apache-2.0) in Rust and CUDA (`audio/voiceisolator`, `kernels/audio/voiceisolator/vi.cu`; the
 port's record and its API for other runtimes: [ports/voice-isolator.md](ports/voice-isolator.md)). A recording at any
 rate in; its foreground voice and the rest (the recording less the voice) out, float32 WAVs at its rate and length. A

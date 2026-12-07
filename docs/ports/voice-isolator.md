@@ -80,7 +80,7 @@ The model card `voice-isolator` (`model-cards/audio/voice-isolator.yml`): kind a
 `model` (denoiser.safetensors at Inworld's revision 9b0285b3, 256260128 bytes, SHA-256 6473...ae53; its architecture is
 the file's `config` metadata); `nextcuda models pull voice-isolator`. Capability `voice_isolation`, method `audio.isolate`.
 
-`audio.isolate` (a job like audio.speak; `/v1/audio/isolate` on the audio server):
+`audio.isolate` (a job like audio.speak; `/internal_api/audio/isolate` on the audio server):
 
 | field | meaning |
 |---|---|

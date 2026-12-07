@@ -46,10 +46,10 @@ same or close - check by grep):
 | --- | --- | --- |
 | `now`, `sleep` | the clock; a test fake advances on `sleep` | `home::now()`, `std::thread::sleep` |
 | `snapshot` | cards (`total/used`, processes with kind, model, port, MiB), servers by kind (`slot`, `port`, `model`, `loading`, `busy`, `inflight`), models (id, kind, enabled, cards, `Profile`), pinned, kept (pinned + holds), hold seconds left | `Home::snapshot` (from `named_cards`, `servers`, `models`, `pinned_ids`, `kept_ids`) |
-| `server(kind, port)` | one server read fresh (HTTP `/api/info`, `/api/progress`) | `Home::server_at` |
+| `server(kind, port)` | one server read fresh (HTTP `/internal_api/info`, `/internal_api/progress`) | `Home::server_at` |
 | `start(kind, id, slot, port, gpu)` | start the model on the card, **block until it answers**; a refusal for memory must contain `needs about X GiB ...; Y GiB are free` | `Home::start_at` (runs `<kind> start ID --gpu N --port P --slot S`, then `wait_up`) |
 | `stop(kind, slot, port, label)` | stop the server in the slot | `Home::exec([kind, stop, --slot, N])` |
-| `free_video`, `free_chat` | let the video daemon's idle worker on a card go; unload the idle chat model | `/engine/unload` on the studio; `Home::unload` |
+| `free_video`, `free_chat` | let the video daemon's idle worker on a card go; unload the idle chat model | `/internal_api/engine/unload` on the studio; `Home::unload` |
 | `video_idle`, `chat_idle` | the studio has nothing to make; the chat model, when it may be preempted (not answering, not kept) | `Home::video_idle`, `Home::chat_idle` |
 | `try_lock_kind` | the per-kind lock, `None` if taken (the guard is dropped to release it) | `Home::kind_lock[kind].try_lock()` |
 | `wait_loaded(port, id)` | wait until a loading server answers as `id` | `Home::wait_up` |
@@ -66,7 +66,7 @@ Also the host's own, outside the traits: the **history storage** (`history::File
 | --- | --- | --- |
 | `NS_MAX_RSVP_S` | settings/env (host reads it, passes the string to `rsvp::cap_of`) | the longest keep-alive granted, seconds; unset or 0: 86400 |
 | `NS_IDLE_MINUTES` | settings/env (host) | a server's idle time; the host passes `--idle-exit` unless the model is pinned (`idle_exit_args` in `life.rs`) |
-| `NS_VIDEO_IDLE` | settings/env (video daemon) | seconds a video worker idles before unloading; the host asks the daemon to keep workers while a video model is pinned/held (`POST /engine/keep`) |
+| `NS_VIDEO_IDLE` | settings/env (video daemon) | seconds a video worker idles before unloading; the host asks the daemon to keep workers while a video model is pinned/held (`POST /internal_api/engine/keep`) |
 | `NS_BENCH_LOCKED`, `~/.nextcuda-gpu.lock` | the bench tool | the flock every GPU run takes |
 
 Constants in `room.rs`: `MARGIN_MB` (1536: kept free beyond a model's memory), `ROOM_WAIT_S` (90), `JOB_ROOM_WAIT_S`

@@ -1,5 +1,5 @@
 //! The studio's RPC methods (`POST /rpc/<method>`, H3's names: `status`, `queue.pause` ...), each its #[rpc]
-//! handler (rpcgen): the table the studio dispatches by and the TypeScript it serves at /api/types.ts and wfe/video
+//! handler (rpcgen): the table the studio dispatches by and the TypeScript it serves at /internal_api/types.ts and wfe/video
 //! imports (src/gen/studio.ts), made by `nextcuda gen-api`. The work is still `Studio::rpc`'s; a handler checks its
 //! request against its type and holds the answer to its own (`Checked`). The envelope - `{"ok": true, "result"}` or
 //! `{"ok": false, "error": {"code", "message"}}` - and the error codes are the studio's as they were.
@@ -470,7 +470,7 @@ pub fn infos() -> Vec<rpcgen::MethodInfo> {
     rpc_methods().into_iter().map(|m| m.info).collect()
 }
 
-/// The TypeScript the studio serves at /api/types.ts and wfe/video imports: the methods' types and client, and the
+/// The TypeScript the studio serves at /internal_api/types.ts and wfe/video imports: the methods' types and client, and the
 /// envelope a call answers in
 pub fn typescript() -> String {
     let mut ts = rpcgen::typescript("nextcuda video studio (POST /rpc/<method>; the answer in {ok, result | error})", &infos())

@@ -601,7 +601,7 @@ Read by `build.sh`, `kernels/build.sh`, `wfe/build.sh` and the scripts beside th
 | `NS_SYCL_TLA` | /opt/sycl-tla | sycl-tla's headers for the flash-attention library | build (kernels/build.sh) |
 | `NS_VERSION` | ./version.sh (yy.mmdd.###); "dev" if cargo built without it | the version compiled in (read at compile time, option_env!) | build (build.sh), cli, serve |
 | `NS_WFE` | http://localhost:8086 | the running server `wfe/build.sh --check` smoke-tests (not checked: JavaScript) | build (wfe/check.mjs) |
-| `NS_STATE_SAMPLE` | - | a saved /api/state answer the ignored test `live_state_sample_is_a_state` checks against its type (`cargo test -p nextcuda-serve live_state -- --ignored`) | test (nextcuda-serve) |
+| `NS_STATE_SAMPLE` | - | a saved /internal_api/state answer the ignored test `live_state_sample_is_a_state` checks against its type (`cargo test -p nextcuda-serve live_state -- --ignored`) | test (nextcuda-serve) |
 | `ONLY` | every source | compile only these kernel sources, space-separated | build (kernels/build.sh) |
 
 ## System variables read

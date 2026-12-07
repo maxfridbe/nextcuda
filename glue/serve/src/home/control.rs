@@ -1,5 +1,5 @@
 //! video.control's controls that need a model: `depth`, an image-queue job like video.upscale - a depth estimator
-//! (Depth Anything V2: capability "depth") reads every frame on its image server (POST /v1/videos/depth), the result
+//! (Depth Anything V2: capability "depth") reads every frame on its image server (POST /internal_api/videos/depth), the result
 //! beside the clips as the studio's canny / gray are (video/studio/control.rs makes all of them alike). Canny and gray
 //! stay the studio's, on the CPU.
 
@@ -74,7 +74,7 @@ impl Home {
         let r = self.relay_with_room(&id, &|| {
             let t = self.ensure_for(&id, job)?;
             self.sent(job);
-            relay(&t, "POST", "/v1/videos/depth", Some(&body), 86400)
+            relay(&t, "POST", "/internal_api/videos/depth", Some(&body), 86400)
         })?;
         let made = r["frames"].as_u64().unwrap_or(0) as u32;
         let mut a = control::answer(&name, &st, made, seconds, t0.elapsed().as_secs_f64());

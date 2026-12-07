@@ -5,7 +5,7 @@
 //!   POST /v1/images/generations   OpenAI's body - prompt, n, size, response_format (b64_json | url), background
 //!                                 (transparent: RGBA) - and ours: steps, seed, sampler, schedule, shift, cfg,
 //!                                 negative_prompt, loras ["name:scale" | {name, scale}], options {NAME: value} (the
-//!                                 engine's own: /api/info lists them)
+//!                                 engine's own: /internal_api/info lists them)
 //!   POST /v1/images/edits         OpenAI's form (multipart: image / image[] files - the picture to change, then
 //!                                 references -, prompt, the fields above) or JSON with `images`: [base64 or data
 //!                                 URLs]; the instructions name the pictures ("the hat from picture 2"); the size
@@ -13,19 +13,19 @@
 //!                                 default 1): below 1 the picture starts from the first one, noised that far;
 //!                                 reference (default true; false: a plain img2img, the pictures do not condition)
 //!                                 generations take image (an init picture: a plain img2img, strength below 1)
-//!   POST /v1/ocr                  an OCR model's reading: images [base64 or data URLs: pictures or PDFs, split into
+//!   POST /internal_api/ocr                  an OCR model's reading: images [base64 or data URLs: pictures or PDFs, split into
 //!                                 their pages here] (pages, in order), each_page (several pages each read on its
 //!                                 own; default true - false: the model's one-pass multi-page reading), prompt,
 //!                                 tiles (a single page's tiles too; default true), figures (read the text inside
 //!                                 the pictures it marks; default true), max_tokens, temperature, ngram (0: no
 //!                                 repetition rule) -> text (the model's markup kept), tokens, seconds; the text
-//!                                 so far is in /api/progress while it is written
+//!                                 so far is in /internal_api/progress while it is written
 //!   GET  /v1/images/files/<f>     a picture made here (saved in the output directory)
 //!   GET  /v1/models, /health
-//!   GET  /api/info                the model, its defaults, samplers, schedules, the LoRAs it can take
-//!   GET  /api/progress            the request running: its picture, step, seconds; requests waiting
-//!   GET  /api/history             the pictures made since the server started, newest first
-//!   GET  /api/gpu                 the card: VRAM, power, temperatures
+//!   GET  /internal_api/info                the model, its defaults, samplers, schedules, the LoRAs it can take
+//!   GET  /internal_api/progress            the request running: its picture, step, seconds; requests waiting
+//!   GET  /internal_api/history             the pictures made since the server started, newest first
+//!   GET  /internal_api/gpu                 the card: VRAM, power, temperatures
 //!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/image, or wfe/ocr for a model that reads, built into
 //!                                 dist/wfe - TSX on snabbdom, H3's scheme; the page's CSS inlined at __CSS__ as H3's
 //!                                 server does)
@@ -94,9 +94,9 @@ pub struct ImageServer {
     cancel: crate::cancel::Cancel,
     /// ends the process after an idle stretch (`--idle-exit`; none: never)
     pub idle: Option<&'static crate::idle::Idle>,
-    /// its registry entry's licence (`license`, `commercial`, `license_note`; null: none): /api/info says it
+    /// its registry entry's licence (`license`, `commercial`, `license_note`; null: none): /internal_api/info says it
     pub license: Value,
-    /// the model's native describer, when its text encoder reads pictures (POST /v1/images/describe); it is loaded in
+    /// the model's native describer, when its text encoder reads pictures (POST /internal_api/images/describe); it is loaded in
     /// the pipeline's place - the pipeline dropped first, loaded again by the next request that draws
     pub describe_load: Option<DescribeLoader>,
     describer: Mutex<Option<Box<dyn Describer>>>,
@@ -665,7 +665,7 @@ impl ImageServer {
                                "tok_s": tok_s, "pp_tok_s": out.prompt_tokens as f64 / out.prompt_seconds.max(1e-9), "wh": wh}}))
     }
 
-    /// POST /v1/images/svg-fit: {image (base64 / data URL), style, paths, schedule, iters, segments, size, stroke_width,
+    /// POST /internal_api/images/svg-fit: {image (base64 / data URL), style, paths, schedule, iters, segments, size, stroke_width,
     /// udf, xing_weight, background, preview_every, png, seed} - the picture fitted with SVG paths (svgrender); the
     /// progress carries each step, and the SVG so far every preview_every steps; a cancel stops it at the next step
     fn svg_fit(&self, b: &Value) -> Result<Value, (u16, String)> {
@@ -764,7 +764,7 @@ impl ImageServer {
                   "nextsycl": {"seconds": out.seconds, "steps": out.steps, "ms_per_step": 1e3 * out.seconds / out.steps.max(1) as f64, "wh": wh}}))
     }
 
-    /// POST /v1/images/remove-background: {image (base64 / data URL), model, mask, response_format}: the RGBA picture
+    /// POST /internal_api/images/remove-background: {image (base64 / data URL), model, mask, response_format}: the RGBA picture
     /// (straight alpha) and with mask the mask, kept and linked (url) or as base64 (b64_json, the default)
     /// The engine's lock, the pipeline loaded again when the describer took its place
     fn locked(&self) -> std::sync::MutexGuard<'_, Option<Loaded>> {
@@ -793,7 +793,7 @@ impl ImageServer {
         }
     }
 
-    /// POST /v1/images/describe: {image (base64 / data URL), system, user, max_tokens, temperature, seed, request_id} -
+    /// POST /internal_api/images/describe: {image (base64 / data URL), system, user, max_tokens, temperature, seed, request_id} -
     /// the model's own text encoder reading the picture and writing (image.describe's describer "native"). The
     /// pipeline is dropped for it (one or the other on the card) and loaded again by the next request that draws
     pub(crate) fn describe(&self, b: &Value) -> Result<Value, (u16, String)> {
@@ -950,7 +950,7 @@ impl ImageServer {
         }
     }
 
-    /// POST /v1/images/upscale: {image (base64 / data URL), variant, scale, noise, tile, response_format} (the vectorize route: see `vectorize`)
+    /// POST /internal_api/images/upscale: {image (base64 / data URL), variant, scale, noise, tile, response_format} (the vectorize route: see `vectorize`)
     fn upscale(&self, b: &Value, base: &str) -> Result<Value, (u16, String)> {
         let bad = |m: String| (400u16, m);
         let raw = b["image"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| bad("image: the picture (base64 or a data: URL) is required".into()))?;
@@ -1005,7 +1005,7 @@ impl ImageServer {
         Ok(json!({"created": now(), "data": [item], "nextsycl": {"seconds": info.seconds, "tiles": info.tiles, "tile": info.tile, "wh": wh}}))
     }
 
-    /// POST /v1/videos/upscale: {video (base64 / data URL) | path (a clip on this machine: the front door's `file`),
+    /// POST /internal_api/videos/upscale: {video (base64 / data URL) | path (a clip on this machine: the front door's `file`),
     /// variant, scale, noise, tile, crf} - every frame through the upscaler (ffmpeg decodes and encodes, the audio
     /// copied as it was), an MP4 back as a link (the server keeps it) or base64
     fn upscale_video(&self, b: &Value, base: &str) -> Result<Value, (u16, String)> {
@@ -1450,7 +1450,7 @@ impl ImageServer {
         Ok(json!({"created": now(), "data": [item], "nextsycl": {"seconds": seconds, "frames": n, "engine_frames": info.frames, "fps_done": n as f64 / seconds.max(1e-9), "wh": wh}}))
     }
 
-    /// POST /v1/videos/depth: {path (a clip on this machine: the clips directory's), name (the control video's, written
+    /// POST /internal_api/videos/depth: {path (a clip on this machine: the clips directory's), name (the control video's, written
     /// beside it), width, height, frames, start_s} - the front door's video.control with control depth. The clip read
     /// as the studio reads a control video's source, every frame's depth from the engine, the clip scaled by one range
     /// (video/studio/control.rs make_depth)

@@ -14,9 +14,9 @@ export interface InpaintAnswer {
 }
 
 export const api = {
-  info: () => getJSON<Info>("api/info"),
-  progress: () => getJSON<Progress>("api/progress"),
-  gpu: () => getJSON<Gpu>("api/gpu"),
+  info: () => getJSON<Info>("internal_api/info"),
+  progress: () => getJSON<Progress>("internal_api/progress"),
+  gpu: () => getJSON<Gpu>("internal_api/gpu"),
 
   /** A clip inpainted: the clip and the mask as data URLs; an error carries the server's message. */
   async inpaint(body: Record<string, unknown>): Promise<InpaintAnswer> {
@@ -28,6 +28,6 @@ export const api = {
 
   /** Stop the inpainting running */
   async cancel(): Promise<void> {
-    await fetch("api/cancel", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    await fetch("internal_api/cancel", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
   },
 };

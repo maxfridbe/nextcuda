@@ -104,7 +104,7 @@ the licence of the weights its files download - for a quantization the base mode
 licence); a licence that allows it with conditions (a territory, a user or revenue limit, a notice to show, a
 copyleft) is `commercial: true` and the conditions go in `license_note`. The pull copies the three keys into the
 registry entry; an entry registered before (its `catalog` names a card) gets them from its card when the registry is
-read - the registry's file is not rewritten. `system.models` / `system.state` rows, `/api/info` of the model servers,
+read - the registry's file is not rewritten. `system.models` / `system.state` rows, `/internal_api/info` of the model servers,
 the video studio's denoiser list and `nextcuda models search` carry them, and every page shows a "non-commercial" tag
 (the licence and its note as its tooltip) beside a model whose `commercial` is false. The licences as read from each
 repository's `cardData.license` and its licence text (2026-10-27):

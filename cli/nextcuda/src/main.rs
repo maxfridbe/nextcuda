@@ -138,7 +138,7 @@ audio (nextcuda audio ...):
   nextcuda model3d gen PICTURE [PICTURE:SIDE]... [--model ID] [--texture] [--seed N] [--faces N] [--out FILE.glb]
                                 a mesh from a picture or several views (TRELLIS.2, Hunyuan3D, Pixal3D), in this process
   nextcuda model3d rig MESH.glb [--model ID] [--prompt \"the motion\"]   a skeleton and skin weights, or motion
-  nextcuda model3d serve [MODEL] [--wfe] [--port 8088] [--out DIR]    the 3D API (/v1/model3d/generate, /rig) in a container
+  nextcuda model3d serve [MODEL] [--wfe] [--port 8088] [--out DIR]    the 3D API (/internal_api/model3d/generate, /rig) in a container
   nextcuda model3d tool decimate|remesh|uv|convert IN OUT [...]       the CPU mesh tools (no GPU)
   nextcuda model3d engines | selftest [--gpu N]
 
@@ -146,7 +146,7 @@ settings (environment, or NAME=value lines in nextcuda.conf beside the repositor
   NS_MODELS        host directory with the model files, seen as /models                  (required for start)
   NS_MODEL         the model as seen in the container (default /models/glm53-iq2/GLM-5.3-Flash-Uncensored-IQ2-imatrix-MTP-ds4.gguf)
   NS_GPUS          GPUs, e.g. \"0 1\" (default all)
-  NS_HOST, NS_PORT the OpenAI API and /api/chat (default 127.0.0.1, 8085; 0.0.0.0 = the network, no password)
+  NS_HOST, NS_PORT the OpenAI API and /internal_api/chat (default 127.0.0.1, 8085; 0.0.0.0 = the network, no password)
   NS_CORS          web pages that may call the API from a browser, beyond the loopback ones, e.g.
                    \"http://studio:8095\" (comma-separated; * = any)
   NS_CTX           tokens of context per session (default 65536), or one a session: 262144,32768 (one long, one short)

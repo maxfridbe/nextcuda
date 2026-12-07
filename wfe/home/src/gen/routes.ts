@@ -339,11 +339,6 @@ export interface PullView {
   run: number;
 }
 
-/** A run by its id */
-export interface RunId {
-  id: number;
-}
-
 /** Something the page ran (this program with arguments): its output's tail */
 export interface RunView {
   id: number;
@@ -509,7 +504,6 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
     /**
      * The OpenAPI document of what the enabled kinds offer (no token needed; its examples say <token>)
      * @route GET /openapi.yml
-     * @alias /openapi.yaml
      * @tags documents
      * @produces application/yaml
      */
@@ -517,46 +511,33 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
     /**
      * The https port's certificate (PEM; never its key): trust it once on a device instead of clicking through the browser's warning (NS_TLS_PORT, the same routes over https)
      * @route GET /cert.pem
-     * @alias /cert.crt
      * @tags documents
      * @produces application/x-pem-file
      */
     certPem: (): string => r.url("/cert.pem", {}, true),
     /**
-     * The same document as JSON
-     * @route GET /openapi.json
-     * @tags documents
-     */
-    openapiJson: (): Promise<unknown> => r.json("GET", r.url("/openapi.json", {}, true), undefined, undefined, false),
-    /**
      * The box at a glance: the cards, the models, the services, the drives, the downloads (the page polls it)
-     * @route GET /api/state
+     * @route GET /internal_api/state
      * @tags page
      */
-    state: (): Promise<State> => r.json("GET", r.url("/api/state", {}, true), undefined, undefined, false),
+    state: (): Promise<State> => r.json("GET", r.url("/internal_api/state", {}, true), undefined, undefined, false),
     /**
      * The settings file and what each setting is
-     * @route GET /api/config
+     * @route GET /internal_api/config
      * @tags page
      */
-    config: (): Promise<Config> => r.json("GET", r.url("/api/config", {}, true), undefined, undefined, false),
+    config: (): Promise<Config> => r.json("GET", r.url("/internal_api/config", {}, true), undefined, undefined, false),
     /**
      * The API tab: the token and the document with it in the examples
-     * @route GET /api/spec
+     * @route GET /internal_api/spec
      * @tags page
      */
-    spec: (): Promise<Spec> => r.json("GET", r.url("/api/spec", {}, true), undefined, undefined, false),
-    /**
-     * A run's output (its last 64 KiB)
-     * @route GET /api/runs/{id}
-     * @tags page
-     */
-    run: (req: RunId): Promise<RunView> => r.json("GET", r.url("/api/runs/{id}", req, true), undefined, undefined, false),
+    spec: (): Promise<Spec> => r.json("GET", r.url("/internal_api/spec", {}, true), undefined, undefined, false),
     /**
      * A page button: enable, disable, gpus, load, unload, config, restart, maintenance, measure, move, move_cancel, pull, pull_cancel, auto_pull; a load, a measurement and a move run on (the state shows them), the others answer when done
-     * @route POST /api/action
+     * @route POST /internal_api/action
      * @tags page
      */
-    action: (req: Action): Promise<Record<string, unknown>> => r.json("POST", r.url("/api/action", req, false), JSON.stringify(req), "application/json", false),
+    action: (req: Action): Promise<Record<string, unknown>> => r.json("POST", r.url("/internal_api/action", req, false), JSON.stringify(req), "application/json", false),
   };
 }

@@ -32,9 +32,9 @@ for i in 1 2; do
   { printf '{"model":"%s","scale":2,"variant":"realesr-animevideov3","crf":16,"video":"data:video/mp4;base64,' "$MODEL"; base64 -w0 "$W/c$i.mp4"; printf '"}'; } > "$W/r$i.json"
 done
 # the same second, both servers
-curl -s -X POST "localhost:$P1/v1/videos/upscale" --data-binary "@$W/r1.json" > "$W/a1.json" &
+curl -s -X POST "localhost:$P1/internal_api/videos/upscale" --data-binary "@$W/r1.json" > "$W/a1.json" &
 c1=$!
-curl -s -X POST "localhost:$P2/v1/videos/upscale" --data-binary "@$W/r2.json" > "$W/a2.json" &
+curl -s -X POST "localhost:$P2/internal_api/videos/upscale" --data-binary "@$W/r2.json" > "$W/a2.json" &
 c2=$!
 wait $c1 $c2
 fail=0

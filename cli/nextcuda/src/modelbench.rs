@@ -103,7 +103,7 @@ fn start(exe: &str, entry: &Value, gpu: usize, slot: usize) -> Result<Copy, Stri
         let up = if kind == "llm" {
             call_for(&Target::Tcp(format!("127.0.0.1:{port}")), "GET", "/v1/models", None, 3).is_ok()
         } else {
-            call_for(&Target::Tcp(format!("127.0.0.1:{port}")), "GET", "/api/info", None, 3).ok().is_some_and(|i| i["model"] == id && i["loading"] != true)
+            call_for(&Target::Tcp(format!("127.0.0.1:{port}")), "GET", "/internal_api/info", None, 3).ok().is_some_and(|i| i["model"] == id && i["loading"] != true)
         };
         if up {
             return Ok(Copy { kind, slot, port });

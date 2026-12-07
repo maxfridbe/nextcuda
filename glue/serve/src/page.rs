@@ -14,7 +14,7 @@ use crate::http::{self, Conn, Request};
 pub type Fail = (u16, String);
 
 /// The card's licence of a server's model (`license`, `commercial`, `license_note`: an object, or null for none) in
-/// the answer of its `/api/info`, which the page names the model from
+/// the answer of its `/internal_api/info`, which the page names the model from
 pub fn with_license(mut info: Value, licence: &Value) -> Value {
     if let (Some(o), Some(l)) = (info.as_object_mut(), licence.as_object()) {
         o.extend(l.clone());

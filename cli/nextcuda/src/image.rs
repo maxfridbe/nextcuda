@@ -61,7 +61,7 @@ pub fn describer_for(arch: &str) -> Option<nextcuda_image::DescribeLoadFn> {
     }
 }
 
-/// `nextcuda image describe`: the native describer in this process (what the image server's /v1/images/describe runs)
+/// `nextcuda image describe`: the native describer in this process (what the image server's /internal_api/images/describe runs)
 fn describe_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
     let input = args.iter().enumerate().find(|(i, a)| !a.starts_with("--") && (*i == 0 || !args[i - 1].starts_with("--"))).map(|(_, a)| a.clone())
         .ok_or(USAGE)?;

@@ -444,7 +444,7 @@ queue like image.upscale (label, reentrant_id, wait, image.status, image.cancel 
   either way, and a second chat entry would swap with the chat model the platform uses.
 - **How**: the picture flattened on white and shown at most `max_pixels` (1 MP, Lanczos); one instruction per family
   (nextsycl's table) in the system turn; `think_budget: 0` (no thinking), greedy at temperature 0; the answer streamed
-  from `/api/chat` through the switcher and cut at `PROMPT:` / `NEGATIVE:`. A cancel closes the stream: the job ended
+  from `/internal_api/chat` through the switcher and cut at `PROMPT:` / `NEGATIVE:`. A cancel closes the stream: the job ended
   0.47 s after image.cancel.
 - **Measured** (2026-11-11, a 1024 x 768 flat illustration, for z-image-turbo, medium): cold - z-image-turbo stopped
   for it, the describer loaded in ~12 s - 18.3 s in all; the prompt 1,154 tokens read at 415 tok/s with the tower

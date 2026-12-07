@@ -184,7 +184,7 @@ impl Studio {
                 continue;
             }
             out.push(json!({"n": n, "name": stem, "state": "done", "seconds": j["seconds"], "camera": j["camera"], "label": j["label"], "title": j["title"],
-                            "dialogue": dialogue_of(&s(j, "prompt")), "thumb": format!("/thumb/{stem}.webp")}));
+                            "dialogue": dialogue_of(&s(j, "prompt")), "thumb": format!("/internal_api/thumb/{stem}.webp")}));
         }
         let running = st.job.as_ref().filter(|j| !j.finished).map(|j| j.rec.clone());
         for (it, state) in running.iter().map(|r| (r, "running")).chain(st.q.items.iter().map(|i| (i, if st.q.held(i) { "held" } else { "queued" }))) {
@@ -325,7 +325,7 @@ impl Studio {
     /// The denoisers the engine daemon has (its `--model`, INT8, and the GGUF forms of its `--engine`s), in the legacy
     /// shape, by the front end's names; INT8 alone when the daemon does not answer.
     pub fn engines(&self) -> Vec<Value> {
-        let raw: Vec<Value> = super::http::call(&super::http::Target::Unix(self.socket.clone()), "GET", "/engine/status", None)
+        let raw: Vec<Value> = super::http::call(&super::http::Target::Unix(self.socket.clone()), "GET", "/internal_api/engine/status", None)
             .ok()
             .and_then(|v| v["engines"].as_array().cloned())
             .unwrap_or_default();
@@ -384,7 +384,7 @@ impl Studio {
         // 10 s. The daemon's own cards (its status: the smallest, a slot a card); a slot spanning cards (--span, the 12 GB
         // pair) or no answer keeps the 30.3 GiB the table had - the first card alone is not what a split holds
         let frac = std::env::var("NSD_MEM_FRACTION").ok().and_then(|v| v.parse::<f64>().ok()).map(|f| f.clamp(0.05, 0.97)).unwrap_or(0.94); // the engine's own clamp
-        let slots: Vec<Value> = super::http::call(&super::http::Target::Unix(self.socket.clone()), "GET", "/engine/status", None)
+        let slots: Vec<Value> = super::http::call(&super::http::Target::Unix(self.socket.clone()), "GET", "/internal_api/engine/status", None)
             .ok()
             .and_then(|v| v["gpus"].as_array().cloned())
             .unwrap_or_default();

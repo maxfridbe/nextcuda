@@ -87,7 +87,7 @@ fn reply(s: &mut std::net::TcpStream, status: &str, body: &Value) {
     let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
 }
 
-/// A kind's server: answers /api/info and /api/progress from model-PORT and busy-PORT files; with no model file it
+/// A kind's server: answers /internal_api/info and /internal_api/progress from model-PORT and busy-PORT files; with no model file it
 /// does not answer (nothing is loaded)
 fn serve_kind(l: TcpListener, dir: PathBuf, port: u16) {
     std::thread::spawn(move || {
@@ -109,7 +109,7 @@ fn serve_kind(l: TcpListener, dir: PathBuf, port: u16) {
                 });
                 continue;
             }
-            if head.starts_with("GET /api/info") {
+            if head.starts_with("GET /internal_api/info") {
                 reply(&mut s, "200 OK", &json!({"model": model.trim(), "loading": false}));
             } else {
                 reply(&mut s, "200 OK", &json!({"busy": dir.join(format!("busy-{port}")).exists()}));
@@ -118,13 +118,13 @@ fn serve_kind(l: TcpListener, dir: PathBuf, port: u16) {
     });
 }
 
-/// The video studio: /engine/status from the `engines` file (no file: the daemon is down), /rpc/status idle unless
+/// The video studio: /internal_api/engine/status from the `engines` file (no file: the daemon is down), /rpc/status idle unless
 /// a `renders` file is there
 fn serve_studio(l: TcpListener, dir: PathBuf) {
     std::thread::spawn(move || {
         for mut s in l.incoming().flatten() {
             let head = read_head(&mut s);
-            if head.contains("/engine/status") {
+            if head.contains("/internal_api/engine/status") {
                 match std::fs::read_to_string(dir.join("engines")) {
                     Ok(e) => {
                         let engines: Vec<Value> = e.trim().split(',').filter(|x| !x.is_empty()).map(|n| json!({"name": n})).collect();
@@ -132,12 +132,12 @@ fn serve_studio(l: TcpListener, dir: PathBuf) {
                     }
                     Err(_) => reply(&mut s, "502 Bad Gateway", &json!({"error": "the daemon does not answer"})),
                 }
-            } else if head.contains("/engine/keep") {
+            } else if head.contains("/internal_api/engine/keep") {
                 let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("keeps")).unwrap();
                 let _ = writeln!(f, "keep");
                 reply(&mut s, "200 OK", &json!({"keep_until": 0}));
-            } else if let Some(i) = head.find("/api/clip?label=") {
-                let label: String = head[i + 16..].chars().take_while(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect();
+            } else if let Some(i) = head.find("/internal_api/clip?label=") {
+                let label: String = head[i + "/internal_api/clip?label=".len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect();
                 if dir.join(format!("clip-{label}")).exists() {
                     reply(&mut s, "200 OK", &json!({"label": label, "state": "running"}));
                 } else {
@@ -1145,7 +1145,7 @@ fn a_live_conversation_is_spliced_to_the_model_it_names() {
     let row = rows.iter().find(|m| m["id"] == "tts").unwrap();
     assert_eq!(row["lockstep"], false);
     // the document lists it as the WebSocket it is
-    let req = crate::http::read_request(&b"GET /openapi.json HTTP/1.1\r\nHost: box\r\n\r\n"[..]).unwrap();
+    let req = crate::http::read_request(&b"GET /openapi.yml HTTP/1.1\r\nHost: box\r\n\r\n"[..]).unwrap();
     let doc = w.home.openapi(&req, false);
     let op = &doc["paths"]["/v1/realtime"]["get"];
     assert!(op["responses"]["101"].is_object() && op["responses"].get("200").is_none(), "{op}");

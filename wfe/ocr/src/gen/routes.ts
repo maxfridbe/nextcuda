@@ -136,7 +136,7 @@ export interface HistoryEntry {
 /** What a history entry was: a picture made (none), or another kind of work */
 export type HistoryKind = "ocr" | "vectorize" | "svg-fit" | "upscale" | "upscale-video" | "inpaint-video" | "cutout";
 
-/** What /v1/images/describe takes: the picture and the instruction (the front door's image.describe writes it) */
+/** What /internal_api/images/describe takes: the picture and the instruction (the front door's image.describe writes it) */
 export interface ImageDescribeNativeBody {
   /** the picture: PNG, JPEG or WebP as base64 or a data: URL, at the size the describer is to see it */
   image: string;
@@ -168,7 +168,7 @@ export interface ImageDescribeNativeBody {
   seed?: number | null;
   /** this server's model (another: 404) */
   model?: string | null;
-  /** the front door's job id (POST /api/cancel {id} stops it) */
+  /** the front door's job id (POST /internal_api/cancel {id} stops it) */
   request_id?: string | null;
 }
 
@@ -864,7 +864,7 @@ export interface Vectorized {
   nextsycl: VectorizeRun;
 }
 
-/** What /v1/videos/depth takes: a clip on this machine and the depth control video to make of it beside it (the front door's video.control with control depth sends it) */
+/** What /internal_api/videos/depth takes: a clip on this machine and the depth control video to make of it beside it (the front door's video.control with control depth sends it) */
 export interface VideoDepthBody {
   /** the source clip: a path on this machine (a file of the clips directory) */
   path: string;
@@ -896,7 +896,7 @@ export interface VideoDepthBody {
   start_s?: number | null;
   /** this server's model (another: 404) */
   model?: string | null;
-  /** the front door's job id (POST /api/cancel {id} stops it) */
+  /** the front door's job id (POST /internal_api/cancel {id} stops it) */
   request_id?: string | null;
 }
 
@@ -1054,10 +1054,10 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
   return {
     /**
      * The card: its name, memory, power and temperatures
-     * @route GET /api/gpu
+     * @route GET /internal_api/gpu
      * @tags page
      */
-    gpu: (): Promise<Gpu> => r.json("GET", r.url("/api/gpu", {}, true), undefined, undefined, false),
+    gpu: (): Promise<Gpu> => r.json("GET", r.url("/internal_api/gpu", {}, true), undefined, undefined, false),
     /**
      * Whether the server answers: ok, or loading (HTTP 503) while its engine loads (a pipeline not loaded and not loading - deferred for a describe, or dropped for the describer - is ok: it loads with the first picture)
      * @route GET /health
@@ -1067,34 +1067,33 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
     /**
      * The model served, as OpenAI lists models
      * @route GET /v1/models
-     * @alias /models
      * @tags openai
      */
     models: (): Promise<ModelList> => r.json("GET", r.url("/v1/models", {}, true), undefined, undefined, false),
     /**
      * The model and what it takes: its defaults, samplers, LoRAs, options; an OCR model's instructions, an upscaler's variants
-     * @route GET /api/info
+     * @route GET /internal_api/info
      * @tags page
      */
-    info: (): Promise<Info> => r.json("GET", r.url("/api/info", {}, true), undefined, undefined, false),
+    info: (): Promise<Info> => r.json("GET", r.url("/internal_api/info", {}, true), undefined, undefined, false),
     /**
      * What the server is doing now (the page polls it)
-     * @route GET /api/progress
+     * @route GET /internal_api/progress
      * @tags page
      */
-    progress: (): Promise<Progress> => r.json("GET", r.url("/api/progress", {}, true), undefined, undefined, false),
+    progress: (): Promise<Progress> => r.json("GET", r.url("/internal_api/progress", {}, true), undefined, undefined, false),
     /**
      * What the server made, newest first
-     * @route GET /api/history
+     * @route GET /internal_api/history
      * @tags page
      */
-    history: (): Promise<History> => r.json("GET", r.url("/api/history", {}, true), undefined, undefined, false),
+    history: (): Promise<History> => r.json("GET", r.url("/internal_api/history", {}, true), undefined, undefined, false),
     /**
      * Stops a request: the one named (running or waiting), else the one running
-     * @route POST /api/cancel
+     * @route POST /internal_api/cancel
      * @tags page
      */
-    cancel: (req: CancelReq = {}): Promise<Cancelled> => r.json("POST", r.url("/api/cancel", req, false), JSON.stringify(req), "application/json", false),
+    cancel: (req: CancelReq = {}): Promise<Cancelled> => r.json("POST", r.url("/internal_api/cancel", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A picture (or an upscaled clip) an answer links
      * @route GET /v1/images/files/{name}
@@ -1105,48 +1104,46 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
     /**
      * Pictures from a prompt (OpenAI's images API, and ours: steps, seed, sampler, schedule, cfg, negative_prompt, loras); an init picture (image) makes it an img2img
      * @route POST /v1/images/generations
-     * @alias /images/generations
      * @tags openai
      */
     generations: (req: ImageGenerateBody): Promise<Pictures> => r.json("POST", r.url("/v1/images/generations", req, false), JSON.stringify(req), "application/json", false),
     /**
      * An edit: pictures (up to 8) and the instructions, as OpenAI's multipart form (image, image[] files) or JSON with images (base64 / data URLs)
      * @route POST /v1/images/edits
-     * @alias /images/edits
      * @tags openai
      * @body json, multipart
      */
     edits: (body: ImageEditBody | FormData): Promise<Pictures> => r.either("POST", r.url("/v1/images/edits", {}, true), body, false),
     /**
-     * A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written. Internal (OpenAI has no vectorize route): the public call is image.vectorize on the front door
+     * A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /internal_api/progress while it is written. Internal (OpenAI has no vectorize route): the public call is image.vectorize on the front door
      * @route POST /internal_api/images/vectorize
      * @tags internal
      */
     vectorize: (req: ImageVectorizeBody): Promise<Vectorized> => r.json("POST", r.url("/internal_api/images/vectorize", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A picture fitted with SVG paths (svgrender: LIVE's optimisation on the vector rasterizer)
-     * @route POST /v1/images/svg-fit
+     * @route POST /internal_api/images/svg-fit
      * @tags openai
      */
-    svgFit: (req: ImageSvgFitBody): Promise<SvgFit> => r.json("POST", r.url("/v1/images/svg-fit", req, false), JSON.stringify(req), "application/json", false),
+    svgFit: (req: ImageSvgFitBody): Promise<SvgFit> => r.json("POST", r.url("/internal_api/images/svg-fit", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A picture upscaled (Real-ESRGAN, waifu2x): a link, or the PNG as base64
-     * @route POST /v1/images/upscale
+     * @route POST /internal_api/images/upscale
      * @tags openai
      */
-    upscale: (req: ImageUpscaleBody): Promise<Upscaled> => r.json("POST", r.url("/v1/images/upscale", req, false), JSON.stringify(req), "application/json", false),
+    upscale: (req: ImageUpscaleBody): Promise<Upscaled> => r.json("POST", r.url("/internal_api/images/upscale", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A picture's background removed (BiRefNet, IS-Net): the RGBA PNG and with mask the mask, linked or as base64
-     * @route POST /v1/images/remove-background
+     * @route POST /internal_api/images/remove-background
      * @tags openai
      */
-    removeBackground: (req: ImageRemoveBackgroundBody): Promise<CutOut> => r.json("POST", r.url("/v1/images/remove-background", req, false), JSON.stringify(req), "application/json", false),
+    removeBackground: (req: ImageRemoveBackgroundBody): Promise<CutOut> => r.json("POST", r.url("/internal_api/images/remove-background", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A clip upscaled frame by frame (ffmpeg decodes and encodes, the audio copied): the MP4 linked, or as base64
-     * @route POST /v1/videos/upscale
+     * @route POST /internal_api/videos/upscale
      * @tags openai
      */
-    upscaleVideo: (req: VideoUpscaleBody = {}): Promise<Upscaled> => r.json("POST", r.url("/v1/videos/upscale", req, false), JSON.stringify(req), "application/json", false),
+    upscaleVideo: (req: VideoUpscaleBody = {}): Promise<Upscaled> => r.json("POST", r.url("/internal_api/videos/upscale", req, false), JSON.stringify(req), "application/json", false),
     /**
      * Internal (OpenAI has no inpaint route): a clip with what a mask covers removed (a video inpainting model), the MP4 linked or as base64; the public call is video.inpaint on the front door, the page's is this
      * @route POST /internal_api/videos/inpaint
@@ -1155,21 +1152,21 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
     inpaintVideo: (req: VideoInpaintBody = {}): Promise<Inpainted> => r.json("POST", r.url("/internal_api/videos/inpaint", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A clip made a depth control video beside it (a depth model: Depth Anything V2) - every frame's depth, the clip scaled by one range, near bright
-     * @route POST /v1/videos/depth
+     * @route POST /internal_api/videos/depth
      * @tags openai
      */
-    depthVideo: (req: VideoDepthBody): Promise<DepthVideo> => r.json("POST", r.url("/v1/videos/depth", req, false), JSON.stringify(req), "application/json", false),
+    depthVideo: (req: VideoDepthBody): Promise<DepthVideo> => r.json("POST", r.url("/internal_api/videos/depth", req, false), JSON.stringify(req), "application/json", false),
     /**
      * Pages read (an OCR model): pictures or PDFs, the text as the model writes it
-     * @route POST /v1/ocr
+     * @route POST /internal_api/ocr
      * @tags openai
      */
-    ocr: (req: ImageOcrReq): Promise<Reading> => r.json("POST", r.url("/v1/ocr", req, false), JSON.stringify(req), "application/json", false),
+    ocr: (req: ImageOcrReq): Promise<Reading> => r.json("POST", r.url("/internal_api/ocr", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A picture described by the model's own text encoder (its vision tower and language model): image.describe's describer "native"
-     * @route POST /v1/images/describe
+     * @route POST /internal_api/images/describe
      * @tags openai
      */
-    describe: (req: ImageDescribeNativeBody): Promise<NativeDescribed> => r.json("POST", r.url("/v1/images/describe", req, false), JSON.stringify(req), "application/json", false),
+    describe: (req: ImageDescribeNativeBody): Promise<NativeDescribed> => r.json("POST", r.url("/internal_api/images/describe", req, false), JSON.stringify(req), "application/json", false),
   };
 }

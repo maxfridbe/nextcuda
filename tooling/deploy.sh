@@ -75,7 +75,8 @@ sock=$(tr '\0' '\n' < /proc/$pid/cmdline | sed -n '/^--socket$/{n;p}')
 model=$(tr '\0' '\n' < /proc/$pid/cmdline | sed -n '/^--model$/{n;p}')
 # the extra engines it was started with (--engine ID, repeated: LTX beside H3) come back with it
 engines=$(tr '\0' '\n' < /proc/$pid/cmdline | sed -n '/^--engine$/{n;p}' | sed 's/^/--engine /' | tr '\n' ' ')
-if curl -s -m 5 --unix-socket "$sock" http://localhost/engine/status | grep -q '"running":{'; then
+# (the running daemon may be from before the API-standard port: /engine/status there, /internal_api/engine/status now)
+if { curl -s -m 5 --unix-socket "$sock" http://localhost/internal_api/engine/status; curl -s -m 5 --unix-socket "$sock" http://localhost/engine/status; } | grep -q '"running":{'; then
   echo "    a clip is rendering: left on the old program (restart it with: nextcuda video stop; nextcuda video start --model $model $engines)"
   exit 0
 fi

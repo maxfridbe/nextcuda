@@ -2,20 +2,20 @@
 //! it (a viewer of what it made).
 //!
 //! ```text
-//!   POST /v1/model3d/generate     a mesh from pictures: {image (PNG / JPEG / WebP as base64 or a data: URL) | images
+//!   POST /internal_api/model3d/generate     a mesh from pictures: {image (PNG / JPEG / WebP as base64 or a data: URL) | images
 //!                                 [{image, side}] (several views of the object), texture (bool), seed, steps, cfg,
 //!                                 resolution, faces, texture_size, remove_background (bool), options {NAME: value},
 //!                                 response_format: glb (the file) | url (JSON with its link)}
-//!   POST /v1/model3d/rig          a mesh rigged (a skeleton and skin weights) or animated (prompt: the motion):
+//!   POST /internal_api/model3d/rig          a mesh rigged (a skeleton and skin weights) or animated (prompt: the motion):
 //!                                 {mesh (GLB or OBJ, base64 / a data: URL) | file (a GLB made here), prompt, frames,
 //!                                 fps, seed, steps, cfg, options, response_format}
 //!   GET  /v1/model3d/files/<f>    a GLB made here (and its picture, <f>.png; its settings, <f>.json)
-//!   POST /api/cancel              stops the request running (between steps)
+//!   POST /internal_api/cancel              stops the request running (between steps)
 //!   GET  /v1/models, /health
-//!   GET  /api/info                the model, what it does, its defaults, its options
-//!   GET  /api/progress            the request running: its phase, how far, seconds
-//!   GET  /api/history             the meshes in the output directory, newest first (read from it each time)
-//!   GET  /api/gpu                 the card: VRAM, power, temperatures
+//!   GET  /internal_api/info                the model, what it does, its defaults, its options
+//!   GET  /internal_api/progress            the request running: its phase, how far, seconds
+//!   GET  /internal_api/history             the meshes in the output directory, newest first (read from it each time)
+//!   GET  /internal_api/gpu                 the card: VRAM, power, temperatures
 //!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/model3d, built into dist/wfe)
 //! ```
 //!
@@ -67,7 +67,7 @@ pub struct Model3dServer {
     history: Mutex<VecDeque<Value>>,
     /// ends the process after an idle stretch (`--idle-exit`; none: never)
     pub idle: Option<&'static crate::idle::Idle>,
-    /// its registry entry's licence (`license`, `commercial`, `license_note`; null: none): /api/info says it
+    /// its registry entry's licence (`license`, `commercial`, `license_note`; null: none): /internal_api/info says it
     pub license: Value,
 }
 

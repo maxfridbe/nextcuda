@@ -12,7 +12,7 @@
 //!
 //! A request may carry `X-Keep-Up-S: <seconds>` (Open WebUI's connection sends it; empty or not a number: 300): the
 //! model is kept that long after the request ends - the front door does not stop it to make room for pictures,
-//! sound or clips meanwhile (`GET /keep` says which models are kept and for how long). A request without the header
+//! sound or clips meanwhile (`GET /internal_api/keep` says which models are kept and for how long). A request without the header
 //! keeps nothing: once it is answered, the model may be preempted.
 //!
 //! With `idle` (`nextcuda switch --idle-minutes N`, a switcher run as its own process), the loaded model is unloaded
@@ -162,7 +162,7 @@ impl Switch {
 
     /// Whether the model server is answering right now (any client)
     fn busy(&self) -> bool {
-        http::call_for(&self.upstream, "GET", "/status", None, 4).ok().and_then(|v| v["busy"].as_bool()).unwrap_or(false)
+        http::call_for(&self.upstream, "GET", "/internal_api/status", None, 4).ok().and_then(|v| v["busy"].as_bool()).unwrap_or(false)
     }
 
     /// `want` loaded, swapping if another model holds the server: an error to answer with, or none
@@ -220,7 +220,9 @@ impl Switch {
             Ok(r) => r,
             Err(e) => return http::respond(&mut s, 400, &json!({"error": {"message": e}})),
         };
-        if let Some(img) = self.images.as_ref().filter(|_| req.path.starts_with("/v1/images/") || req.path.starts_with("/images/")) {
+        // to the image server: OpenAI's two image routes, and its pictures' (deprecated) file links
+        let to_images = matches!(req.path.split('?').next().unwrap_or(""), "/v1/images/generations" | "/v1/images/edits") || req.path.starts_with("/v1/images/files/");
+        if let Some(img) = self.images.as_ref().filter(|_| to_images) {
             eprintln!("images: {} {} ({} bytes)", req.method, req.path.split('?').next().unwrap_or(""), req.body.len());
             if let Err(e) = http::forward(&mut s, img, &req) {
                 eprintln!("  passing it on: {e}");
@@ -230,7 +232,7 @@ impl Switch {
             }
             return;
         }
-        if req.method == "GET" && req.path.trim_end_matches('/').ends_with("/models") {
+        if req.method == "GET" && req.path.trim_end_matches('/') == "/v1/models" {
             let models = (self.models)();
             let cur = self.loaded();
             let on = cur.as_deref().and_then(|c| self.served(c, &models));
@@ -243,7 +245,7 @@ impl Switch {
             }
             return http::respond(&mut s, 200, &json!({"object": "list", "data": data}));
         }
-        if req.method == "GET" && req.path == "/keep" {
+        if req.method == "GET" && req.path == "/internal_api/keep" {
             let kept: serde_json::Map<String, Value> = self.keep.lock().unwrap().iter()
                 .filter_map(|(m, until)| until.checked_duration_since(Instant::now()).map(|d| (m.clone(), json!(d.as_secs_f64().round()))))
                 .collect();

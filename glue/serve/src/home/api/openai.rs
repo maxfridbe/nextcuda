@@ -13,10 +13,9 @@ use serde_json::{json, Value};
 use super::super::{registry, Home};
 use super::Fail;
 use crate::audio::routes::{AudioSpeechBody, Sound, Transcript};
-use crate::home::methods::{AudioTranscribeBody, ImageEditBody, ImageGenerateBody, Model3dGenerateBody, Model3dRigBody};
+use crate::home::methods::{AudioTranscribeBody, ImageEditBody, ImageGenerateBody};
 use crate::http::{self, Request};
 use crate::image::routes::Pictures;
-use crate::model3d::routes::Meshes;
 use crate::page::{Cx, FileName};
 use crate::serve::routes::{ChatBody, ChatCompletion};
 
@@ -172,41 +171,6 @@ fn model3d_file(h: &Arc<Home>, cx: &mut Cx, req: FileName) -> Result<Sent, Fail>
     Ok(Sent::new())
 }
 
-/// The 3D model for a request: the one named (a card's not downloaded: refused, or with NS_AUTO_PULL fetched first),
-/// else the first enabled that does it
-fn to_model3d(h: &Arc<Home>, cx: &mut Cx, model: Option<String>, want: &str) -> Result<(), Fail> {
-    let fetched = model.as_deref().filter(|n| h.not_downloaded(n).is_some()).map(str::to_string);
-    if let Some(n) = &fetched {
-        h.need_downloaded(n, None, true)?;
-    } else {
-        need(h, "model3d")?;
-    }
-    let all = h.models();
-    let named = model.filter(|n| all.iter().any(|m| m["id"] == n.as_str()));
-    let id = match named {
-        Some(n) => h.pick("model3d", &json!({"model": n}), &all)?,
-        None => all.iter().filter(|m| registry::kind_of(m) == "model3d" && m["enabled"] != false)
-            .find(|m| m["does"].as_array().is_none_or(|a| a.iter().any(|x| x == want || (want == "rig" && x == "animate"))))
-            .map(|m| m["id"].as_str().unwrap_or("").to_string()).ok_or_else(|| (409u16, format!("no enabled 3D model does {want}")))?,
-    };
-    let t = h.ensure(&id)?;
-    pass(cx, &t).map(|_| ())
-}
-
-/// A mesh from a picture (image) or several views (images: [{image, side}]); texture, seed, steps, faces; response_format glb or url
-#[route(post = "/v1/model3d/generate", tags = "openai", produces = "application/json, model/gltf-binary",
-        example = r#"{"image": "data:image/png;base64,iVBORw0...", "texture": true, "response_format": "url"}"#)]
-fn model3d_generate(h: &Arc<Home>, cx: &mut Cx, req: Model3dGenerateBody) -> Result<Sent<Meshes>, Fail> {
-    to_model3d(h, cx, req.model, "generate").map(|_| Sent::new())
-}
-
-/// A mesh rigged (skeleton and skin weights) or animated (prompt: the motion); mesh as base64 GLB / OBJ, or file: a GLB made here
-#[route(post = "/v1/model3d/rig", tags = "openai", produces = "application/json, model/gltf-binary",
-        example = r#"{"file": "1792132541-trellis2-42.glb", "response_format": "url"}"#)]
-fn model3d_rig(h: &Arc<Home>, cx: &mut Cx, req: Model3dRigBody) -> Result<Sent<Meshes>, Fail> {
-    to_model3d(h, cx, req.model, "rig").map(|_| Sent::new())
-}
-
 /// A finished clip: <clip>.mp4 (video.jobs.list's file, video.status's and video.timeline's file URLs); also <clip>.preview.png (video.status's preview while it samples) and <clip>.last.png (a clip's last frame); byte ranges (Range) supported
 #[route(get = "/v1/video/files/{name}", tags = "files", produces = "video/mp4, image/png", ranges = true)]
 fn video_file(h: &Arc<Home>, cx: &mut Cx, req: FileName) -> Result<Sent, Fail> {
@@ -219,8 +183,8 @@ fn video_file(h: &Arc<Home>, cx: &mut Cx, req: FileName) -> Result<Sent, Fail> {
     }
     let head = String::from_utf8_lossy(&cx.req.head).into_owned();
     let range = head.split("\r\n").find(|l| l.split(':').next().is_some_and(|k| k.trim().eq_ignore_ascii_case("range")));
-    let up = format!("GET /out/{name} HTTP/1.1\r\nHost: studio\r\n{}Connection: close\r\n\r\n", range.map(|r| format!("{r}\r\n")).unwrap_or_default());
-    let req = Request { method: "GET".into(), path: format!("/out/{name}"), target: format!("/out/{name}"), head: up.into_bytes(),
+    let up = format!("GET /internal_api/out/{name} HTTP/1.1\r\nHost: studio\r\n{}Connection: close\r\n\r\n", range.map(|r| format!("{r}\r\n")).unwrap_or_default());
+    let req = Request { method: "GET".into(), path: format!("/internal_api/out/{name}"), target: format!("/internal_api/out/{name}"), head: up.into_bytes(),
                         origin: None, host: None, body: Vec::new() };
     http::forward(&mut cx.s, &h.target("video"), &req).map_err(|e| (502, e))?;
     Ok(Sent::new())
@@ -234,8 +198,8 @@ fn video_thumb(h: &Arc<Home>, cx: &mut Cx, req: FileName) -> Result<Sent, Fail> 
     if name.is_empty() || name.contains('/') || !name.ends_with(".webp") {
         return Err((404, format!("no still {name}")));
     }
-    let req = Request { method: "GET".into(), path: format!("/thumb/{name}"), target: format!("/thumb/{name}"),
-                        head: format!("GET /thumb/{name} HTTP/1.1\r\nHost: studio\r\nConnection: close\r\n\r\n").into_bytes(),
+    let req = Request { method: "GET".into(), path: format!("/internal_api/thumb/{name}"), target: format!("/internal_api/thumb/{name}"),
+                        head: format!("GET /internal_api/thumb/{name} HTTP/1.1\r\nHost: studio\r\nConnection: close\r\n\r\n").into_bytes(),
                         origin: None, host: None, body: Vec::new() };
     http::forward(&mut cx.s, &h.target("video"), &req).map_err(|e| (502, e))?;
     Ok(Sent::new())
@@ -284,7 +248,7 @@ fn voice_sample(h: &Arc<Home>, cx: &mut Cx, req: FileName) -> Result<Sent, Fail>
 }
 
 routes![sync Arc<Home>, Cx, Fail; models, chat, generations, edits, speech, transcriptions, image_file, audio_file, model3d_file,
-        model3d_generate, model3d_rig, video_file, video_thumb, voice_sample, realtime];
+        video_file, video_thumb, voice_sample, realtime];
 
 /// The table, made once
 pub(crate) fn table() -> &'static [rpcgen::SyncRoute<Arc<Home>, Cx, Fail>] {

@@ -43,7 +43,7 @@ export interface Cleared {
   cleared: number;
 }
 
-/** A clip's record: a queue item, the running job, or what /api/gen and /api/clip answer - every generate key as the studio settled it, and what starting it added (the engine's id, the clip's name, when it started, its energy) */
+/** A clip's record: a queue item, the running job, or what /internal_api/gen and /internal_api/clip answer - every generate key as the studio settled it, and what starting it added (the engine's id, the clip's name, when it started, its energy) */
 export interface Clip {
   prompt?: string | null;
   label?: string | null;
@@ -74,7 +74,7 @@ export interface Clip {
   upscale?: number | null;
   /** "path:strength" */
   loras?: string[] | null;
-  /** /api/clip: the words spoken, and queued, held or running */
+  /** /internal_api/clip: the words spoken, and queued, held or running */
   dialogue?: string | null;
   state?: ClipState | null;
   /** other keys */
@@ -609,7 +609,7 @@ export interface SpeechReq {
   soundscape?: string | null;
   /** the language the words are in (default English) */
   language?: string | null;
-  /** the picture every clip starts and ends on: a file beside the clips (/api/upload's name). None: clip 1 is made from the prompt alone and the rest start and end on its frame */
+  /** the picture every clip starts and ends on: a file beside the clips (/internal_api/upload's name). None: clip 1 is made from the prompt alone and the rest start and end on its frame */
   picture?: string | null;
   /**
    * the canvas (default 768 x 576, Borg's)

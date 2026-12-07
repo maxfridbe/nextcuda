@@ -1,6 +1,6 @@
 //! The studio's own routes (rpcgen `#[route]`): what it serves besides POST /rpc/<method> and the daemon's /engine
-//! passed through - the page's polling (/api/status, /api/summary ...), the legacy actions (/api/queue/pause,
-//! /api/join, /api/gen ...), uploads, stills and clips. The table is what the studio dispatches by, wfe/video's client
+//! passed through - the page's polling (/internal_api/status, /internal_api/summary ...), the legacy actions (/internal_api/queue/pause,
+//! /internal_api/join, /internal_api/gen ...), uploads, stills and clips. The table is what the studio dispatches by, wfe/video's client
 //! (src/gen/routes.ts) and docs/api/video.openapi.yml are made from it (`nextcuda gen-api`), and each answer the
 //! studio builds as JSON is held to its type as it is sent (`Checked`).
 //!
@@ -101,7 +101,7 @@ pub struct Chain {
     pub rest: Map<String, Value>,
 }
 
-/// A clip asked for (video.generate's body, and the legacy /api/gen's): the studio checks each value and its range
+/// A clip asked for (video.generate's body, and the legacy /internal_api/gen's): the studio checks each value and its range
 #[derive(Serialize, Deserialize, Rpc)]
 pub struct ClipRequest {
     pub prompt: String,
@@ -249,7 +249,7 @@ pub struct ClipRequest {
     pub rest: Map<String, Value>,
 }
 
-/// A clip's record: a queue item, the running job, or what /api/gen and /api/clip answer - every generate key as the
+/// A clip's record: a queue item, the running job, or what /internal_api/gen and /internal_api/clip answer - every generate key as the
 /// studio settled it, and what starting it added (the engine's id, the clip's name, when it started, its energy)
 #[derive(Serialize, Deserialize, Rpc)]
 pub struct Clip {
@@ -304,7 +304,7 @@ pub struct Clip {
     /// "path:strength"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loras: Option<Vec<String>>,
-    /// /api/clip: the words spoken, and queued, held or running
+    /// /internal_api/clip: the words spoken, and queued, held or running
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialogue: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -976,80 +976,80 @@ fn encode<T: Serialize>(v: &T) -> Result<Value, Fail> {
 }
 
 /// The card's telemetry
-#[route(get = "/api/gpu", tags = "page")]
+#[route(get = "/internal_api/gpu", tags = "page")]
 fn gpu(s: &Studio, _cx: &mut Cx) -> Result<Checked<Gpu>, Fail> {
     Ok(Checked::new(s.gpu()))
 }
 
 /// The rates of the last clips made, what the queue will take, the disk, the running project's totals
-#[route(get = "/api/summary", tags = "page")]
+#[route(get = "/internal_api/summary", tags = "page")]
 fn summary(s: &Studio, _cx: &mut Cx) -> Result<Checked<Summary>, Fail> {
     Ok(Checked::new(s.summary(&mut s.st.lock().unwrap())))
 }
 
 /// The denoisers the engine has
-#[route(get = "/api/engines", tags = "page")]
+#[route(get = "/internal_api/engines", tags = "page")]
 fn engines(s: &Studio, _cx: &mut Cx) -> Result<Checked<Engines>, Fail> {
     Ok(Checked::new(json!({"engines": s.engines()})))
 }
 
 /// The canvases offered
-#[route(get = "/api/canvases", tags = "page")]
+#[route(get = "/internal_api/canvases", tags = "page")]
 fn canvases(s: &Studio, _cx: &mut Cx) -> Result<Checked<Canvases>, Fail> {
     Ok(Checked::new(json!({"canvases": s.canvases()})))
 }
 
 /// The canvas table's model: the denoisers, canvases, defaults, what a card holds and each GPU's measured step cost
-#[route(get = "/api/plan", tags = "page")]
+#[route(get = "/internal_api/plan", tags = "page")]
 fn plan(s: &Studio, _cx: &mut Cx) -> Result<Checked<Plan>, Fail> {
     Ok(Checked::new(s.plan()))
 }
 
 /// The studio now (as POST /rpc/status)
-#[route(get = "/api/status", tags = "page")]
+#[route(get = "/internal_api/status", tags = "page")]
 fn status(s: &Studio, _cx: &mut Cx) -> Result<Checked<Status>, Fail> {
     Ok(Checked::new(s.versioned_status()))
 }
 
 /// Every finished clip, newest first
-#[route(get = "/api/list", tags = "page")]
+#[route(get = "/internal_api/list", tags = "page")]
 fn list(s: &Studio, _cx: &mut Cx) -> Result<Checked<Vec<ListRow>>, Fail> {
     Ok(Checked::new(json!(s.listing())))
 }
 
 /// The prompt templates
-#[route(get = "/api/templates", tags = "page")]
+#[route(get = "/internal_api/templates", tags = "page")]
 fn templates(s: &Studio, _cx: &mut Cx) -> Result<Checked<Vec<Template>>, Fail> {
     Ok(Checked::new(json!(s.templates())))
 }
 
 /// The joined films, newest first
-#[route(get = "/api/films", tags = "page")]
+#[route(get = "/internal_api/films", tags = "page")]
 fn films(s: &Studio, _cx: &mut Cx) -> Result<Checked<Vec<Film>>, Fail> {
     Ok(Checked::new(json!(s.films())))
 }
 
 /// The films being joined, and joined since the studio started
-#[route(get = "/api/join", tags = "page")]
+#[route(get = "/internal_api/join", tags = "page")]
 fn joins(s: &Studio, _cx: &mut Cx) -> Result<Checked<Joins>, Fail> {
     Ok(Checked::new(json!({"joins": *s.joins.lock().unwrap()})))
 }
 
 /// A project's clips in edit order: finished (the newest retry of each number), running, held, queued
-#[route(get = "/api/timeline", tags = "page")]
+#[route(get = "/internal_api/timeline", tags = "page")]
 fn timeline(s: &Studio, _cx: &mut Cx, req: ProjectRef) -> Result<Checked<Timeline>, Fail> {
     Ok(Checked::new(json!({"clips": s.timeline(&s.st.lock().unwrap(), req.project.as_deref().unwrap_or(""))})))
 }
 
 /// The RPC layer's TypeScript (its types and an rpc() helper)
-#[route(get = "/api/types.ts", tags = "page", produces = "application/typescript")]
+#[route(get = "/internal_api/types.ts", tags = "page", produces = "application/typescript")]
 fn types_ts(_s: &Studio, cx: &mut Cx) -> Result<Sent, Fail> {
     let _ = http::respond_bytes(&cx.s, 200, "application/typescript; charset=utf-8", TYPES_TS.as_bytes());
     Ok(Sent::new())
 }
 
 /// A project as a portable scene file (pretty JSON)
-#[route(get = "/api/scene", tags = "page")]
+#[route(get = "/internal_api/scene", tags = "page")]
 fn scene(s: &Studio, cx: &mut Cx, req: ProjectRef) -> Result<Sent<Scene>, Fail> {
     let doc = Checked::<Scene>::new(s.scene_export(&s.st.lock().unwrap(), req.project.as_deref().unwrap_or(""))).0;
     let _ = http::respond_bytes(&cx.s, 200, "application/json; charset=utf-8", serde_json::to_string_pretty(&doc).unwrap_or_default().as_bytes());
@@ -1057,7 +1057,7 @@ fn scene(s: &Studio, cx: &mut Cx, req: ProjectRef) -> Result<Sent<Scene>, Fail> 
 }
 
 /// A clip not made yet, by its label: running, held or queued, with the words it speaks
-#[route(get = "/api/clip", tags = "page")]
+#[route(get = "/internal_api/clip", tags = "page")]
 fn clip(s: &Studio, _cx: &mut Cx, req: LabelRef) -> Result<Checked<Clip>, Fail> {
     let label = req.label.unwrap_or_default();
     let st = s.st.lock().unwrap();
@@ -1078,7 +1078,7 @@ fn s_of(v: &Value, k: &str) -> String {
 }
 
 /// A finished clip's record
-#[route(get = "/api/job/{name}", tags = "page")]
+#[route(get = "/internal_api/job/{name}", tags = "page")]
 fn job(s: &Studio, _cx: &mut Cx, req: FileName) -> Result<Checked<ClipRecord>, Fail> {
     let n = queue::basename(&req.name);
     match s.record(&n) {
@@ -1088,7 +1088,7 @@ fn job(s: &Studio, _cx: &mut Cx, req: FileName) -> Result<Checked<ClipRecord>, F
 }
 
 /// A finished clip's 240-pixel still, 5 s in (made once, then kept)
-#[route(get = "/thumb/{name}", tags = "files", produces = "image/webp")]
+#[route(get = "/internal_api/thumb/{name}", tags = "files", produces = "image/webp")]
 fn thumb(s: &Studio, cx: &mut Cx, req: FileName) -> Result<Sent, Fail> {
     let n = queue::basename(&req.name);
     let n = n.strip_suffix(".webp").unwrap_or(&n);
@@ -1102,14 +1102,14 @@ fn thumb(s: &Studio, cx: &mut Cx, req: FileName) -> Result<Sent, Fail> {
 }
 
 /// A clip (mp4, in byte ranges: the player seeks), or its preview while it samples (<clip>.preview.png) and its last frame (<clip>.last.png)
-#[route(get = "/out/{name}", tags = "files", produces = "video/mp4, image/png", ranges = true)]
+#[route(get = "/internal_api/out/{name}", tags = "files", produces = "video/mp4, image/png", ranges = true)]
 fn out(s: &Studio, cx: &mut Cx, req: FileName) -> Result<Sent, Fail> {
     s.file(&cx.s, &cx.req, &queue::basename(&req.name)).map_err(|e| (500, json!({"error": e.0})))?;
     Ok(Sent::new())
 }
 
 /// A reference picture, clip or sound, kept beside the clips (references are named by file there): the body is the file
-#[route(post = "/api/upload", tags = "page", body = "bytes")]
+#[route(post = "/internal_api/upload", tags = "page", body = "bytes")]
 fn upload(s: &Studio, cx: &mut Cx, req: UploadName) -> Result<Uploaded, Fail> {
     match s.upload(&req.name, &cx.req.body) {
         Ok(name) => Ok(Uploaded { ok: true, name }),
@@ -1118,20 +1118,20 @@ fn upload(s: &Studio, cx: &mut Cx, req: UploadName) -> Result<Uploaded, Fail> {
 }
 
 /// Holds the queue, a project or a batch (on), or releases it
-#[route(post = "/api/queue/pause", tags = "page")]
+#[route(post = "/internal_api/queue/pause", tags = "page")]
 fn queue_pause(s: &Studio, _cx: &mut Cx, req: HoldReq) -> Result<Done, Fail> {
     s.hold(req.on == Some(true), req.project.as_deref().unwrap_or("").trim(), req.batch.as_deref().unwrap_or("").trim());
     Ok(Done::new())
 }
 
-/// Joins a project's finished clips, in timeline order, into one film (in the background: GET /api/join follows it)
-#[route(post = "/api/join", tags = "page")]
+/// Joins a project's finished clips, in timeline order, into one film (in the background: GET /internal_api/join follows it)
+#[route(post = "/internal_api/join", tags = "page")]
 fn join(s: &Studio, _cx: &mut Cx, req: ProjectRef) -> Result<Checked<JoinStarted>, Fail> {
     s.join(req.project.as_deref().unwrap_or("").trim()).map(Checked::new).map_err(|e| (400, json!({"ok": false, "error": e})))
 }
 
 /// Empties the queue
-#[route(post = "/api/queue/clear", tags = "page")]
+#[route(post = "/internal_api/queue/clear", tags = "page")]
 fn queue_clear(s: &Studio, _cx: &mut Cx) -> Result<Cleared, Fail> {
     let mut st = s.st.lock().unwrap();
     let n = st.q.items.len();
@@ -1141,7 +1141,7 @@ fn queue_clear(s: &Studio, _cx: &mut Cx) -> Result<Cleared, Fail> {
 }
 
 /// Queues a scene file's clips (all or nothing), as a project, held or not
-#[route(post = "/api/scene/import", tags = "page")]
+#[route(post = "/internal_api/scene/import", tags = "page")]
 fn scene_import(s: &Studio, _cx: &mut Cx, req: SceneImport) -> Result<Checked<Imported>, Fail> {
     let body = encode(&req)?;
     let doc = if body["scene"].is_object() { &body["scene"] } else { &body };
@@ -1151,7 +1151,7 @@ fn scene_import(s: &Studio, _cx: &mut Cx, req: SceneImport) -> Result<Checked<Im
 }
 
 /// The oldest route: a clip made or queued, its seconds and steps clamped (the RPC refuses them instead) and an unknown te read as teacher; answers the queue position and label, or the job started
-#[route(post = "/api/gen", tags = "page")]
+#[route(post = "/internal_api/gen", tags = "page")]
 fn gen(s: &Studio, _cx: &mut Cx, req: ClipRequest) -> Result<Checked<Clip>, Fail> {
     let body = encode(&req)?;
     let mut b = body.clone();

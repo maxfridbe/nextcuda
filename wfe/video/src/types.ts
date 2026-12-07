@@ -7,10 +7,10 @@ export type {
 } from "./gen/routes.js";
 import type { Clip, ClipRecord } from "./gen/routes.js";
 
-/** A clip's record: a queue item, the running job, /api/clip's answer */
+/** A clip's record: a queue item, the running job, /internal_api/clip's answer */
 export type Job = Clip;
 
-/** A finished clip's record (/api/job/<name>) */
+/** A finished clip's record (/internal_api/job/<name>) */
 export type JobDetail = ClipRecord;
 
 /** "prev" = previous clip of this series, "first" = the series hub, "*_cam" = same camera only. */

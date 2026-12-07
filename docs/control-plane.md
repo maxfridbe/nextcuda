@@ -32,7 +32,7 @@ Every enabled model, of every kind (chat, image, audio, 3D, video), is **on dema
 - **Pin (the page's `pin` / `unpin` buttons, `system.pin` / `system.unpin`, `{"do": "pin"}`):** the only manual
   control. A pinned model is **hot**: loaded now (in the background), never unloaded for idleness (its server starts
   without `--idle-exit`, the backplane keeps a running one's idle clock fresh, the video daemon is asked every 10 s
-  to keep its workers (`POST /engine/keep`, which its idle unload respects), the switcher leaves it), never chosen as an evictable idle holder. Kept in the registry entry
+  to keep its workers (`POST /internal_api/engine/keep`, which its idle unload respects), the switcher leaves it), never chosen as an evictable idle holder. Kept in the registry entry
   (`pinned`, beside `enabled`): after a restart of `nextcuda serve` the pinned, enabled models are loaded again, the
   video daemon first. Unpin only clears the flag; the model stays loaded until the idle rules take it. Disabling a model
   unpins it. A pin that cannot load (no room) stays set; the failure is a run on the page and the backplane tries again.
@@ -48,7 +48,7 @@ an error, the object result says `rsvp_granted_s`. The hold is the latest of the
 never shortens it). A held model is not idle for the idle timers and room planning leaves it (the backplane keeps its
 server's idle clock fresh every 10 s), then the normal idle rules begin. `rsvp_s: 0` releases: the model goes as soon
 as it is idle. No `rsvp_s`: the normal idle time. The page shows "held for N more s". Video: the hold keeps the model
-out of room planning, and the front door asks the daemon (`/engine/keep`, every 10 s) not to unload its workers for
+out of room planning, and the front door asks the daemon (`/internal_api/engine/keep`, every 10 s) not to unload its workers for
 idleness while a pin or hold lasts; a video request's hold starts when its clip leaves the studio's queue (finished,
 failed or cancelled; the front door watches the clip). Unpin or the end of a hold just stops the asking: the normal
 idle unload is back, no restart. Chat holds are written to the registry (`hold_until`) for the switcher.
@@ -87,7 +87,7 @@ Every loaded model says both, a copy at a time and as a whole (`glue/serve/src/h
 
 | field | where | what |
 | --- | --- | --- |
-| `loaded_at` | model rows (`system.models`, `system.state`, the page's `/api/state`), `instances[]`, `cards[].vouched[]`, `system.busy` `slots[]` | UTC, Unix seconds: when the copy finished loading (a model: its longest-loaded copy); null: not loaded |
+| `loaded_at` | model rows (`system.models`, `system.state`, the page's `/internal_api/state`), `instances[]`, `cards[].vouched[]`, `system.busy` `slots[]` | UTC, Unix seconds: when the copy finished loading (a model: its longest-loaded copy); null: not loaded |
 | `last_request_at` | the same | UTC, Unix seconds: the last moment a request was on it - now while one runs, else when the last one ended (a model: the latest of any copy); null: no request since it loaded |
 | `loaded_s_ago`, `idle_s` | the same | the two as seconds before the answer (`idle_s` 0 while a request runs, null with no request yet): what a page counts on from, without trusting its own clock |
 | `unload_in_s` | model rows, `instances[]` | seconds until the copy ends itself for idleness (`idle_minutes` after its last request, else after it loaded; a model: the soonest copy); null: pinned, held, busy, idle unload off, a chat model |

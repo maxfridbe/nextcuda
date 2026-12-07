@@ -19,7 +19,7 @@ ws://127.0.0.1:<port>/v1/realtime               the model's audio server itself 
 
 The front door loads the model as for any request (rsvp, room, a card), passes the upgrade on to its audio server and
 copies both ways while the socket lasts; the request's lease is held meanwhile and the server counts as busy (its
-`/api/progress` says `realtime_sessions` and `phase: conversation`), so it is neither stopped for room nor idled out.
+`/internal_api/progress` says `realtime_sessions` and `phase: conversation`), so it is neither stopped for room nor idled out.
 Maintenance mode refuses new conversations. Not an upgrade: 400; no full-duplex model enabled: 409 (OpenAI's error
 JSON, `{"error": {"message", "type"}}`).
 

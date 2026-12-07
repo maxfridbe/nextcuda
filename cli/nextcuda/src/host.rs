@@ -169,7 +169,7 @@ pub fn maintenance(cfg: &Config, args: &[String]) -> Result<(), String> {
         Some(x) => return Err(format!("maintenance {x}: on, off or status")),
     }
     let t = Target::Tcp(format!("127.0.0.1:{port}"));
-    let v = nextcuda_serve::http::call_for(&t, "POST", "/api/action", Some(&body), 60).map_err(|e| format!("the front door (:{port}): {e}"))?;
+    let v = nextcuda_serve::http::call_for(&t, "POST", "/internal_api/action", Some(&body), 60).map_err(|e| format!("the front door (:{port}): {e}"))?;
     if let Some(e) = v["error"].as_str() {
         return Err(e.to_string());
     }

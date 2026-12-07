@@ -6,7 +6,7 @@ info:
 servers:
 - url: /
 paths:
-  /api/gpu:
+  /internal_api/gpu:
     get:
       operationId: gpu
       summary: 'The card: its name, memory, power and temperatures'
@@ -52,9 +52,7 @@ paths:
                 $ref: '#/components/schemas/ModelList'
         default:
           description: 'an error: the body''s `error` says what'
-      x-aliases:
-      - /models
-  /api/info:
+  /internal_api/info:
     get:
       operationId: info
       summary: 'The model and what it takes: its defaults, samplers, LoRAs, options; an OCR model''s instructions, an upscaler''s variants'
@@ -69,7 +67,7 @@ paths:
                 $ref: '#/components/schemas/Info'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/progress:
+  /internal_api/progress:
     get:
       operationId: progress
       summary: What the server is doing now (the page polls it)
@@ -84,7 +82,7 @@ paths:
                 $ref: '#/components/schemas/Progress'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/history:
+  /internal_api/history:
     get:
       operationId: history
       summary: What the server made, newest first
@@ -99,7 +97,7 @@ paths:
                 $ref: '#/components/schemas/History'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/cancel:
+  /internal_api/cancel:
     post:
       operationId: cancel
       summary: 'Stops a request: the one named (running or waiting), else the one running'
@@ -168,8 +166,6 @@ paths:
                 $ref: '#/components/schemas/Pictures'
         default:
           description: 'an error: the body''s `error` says what'
-      x-aliases:
-      - /images/generations
   /v1/images/edits:
     post:
       operationId: edits
@@ -194,15 +190,13 @@ paths:
                 $ref: '#/components/schemas/Pictures'
         default:
           description: 'an error: the body''s `error` says what'
-      x-aliases:
-      - /images/edits
   /internal_api/images/vectorize:
     post:
       operationId: vectorize
       summary: 'A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid,'
       tags:
       - internal
-      description: 'A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /api/progress while it is written. Internal (OpenAI has no vectorize route): the public call is image.vectorize on the front door'
+      description: 'A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png); the SVG so far is in /internal_api/progress while it is written. Internal (OpenAI has no vectorize route): the public call is image.vectorize on the front door'
       requestBody:
         required: true
         content:
@@ -218,7 +212,7 @@ paths:
                 $ref: '#/components/schemas/Vectorized'
         default:
           description: 'an error: the body''s `error` says what'
-  /v1/images/svg-fit:
+  /internal_api/images/svg-fit:
     post:
       operationId: svgFit
       summary: 'A picture fitted with SVG paths (svgrender: LIVE''s optimisation on the vector rasterizer)'
@@ -239,7 +233,7 @@ paths:
                 $ref: '#/components/schemas/SvgFit'
         default:
           description: 'an error: the body''s `error` says what'
-  /v1/images/upscale:
+  /internal_api/images/upscale:
     post:
       operationId: upscale
       summary: 'A picture upscaled (Real-ESRGAN, waifu2x): a link, or the PNG as base64'
@@ -260,7 +254,7 @@ paths:
                 $ref: '#/components/schemas/Upscaled'
         default:
           description: 'an error: the body''s `error` says what'
-  /v1/images/remove-background:
+  /internal_api/images/remove-background:
     post:
       operationId: removeBackground
       summary: 'A picture''s background removed (BiRefNet, IS-Net): the RGBA PNG and with mask the mask, linked or as base64'
@@ -281,7 +275,7 @@ paths:
                 $ref: '#/components/schemas/CutOut'
         default:
           description: 'an error: the body''s `error` says what'
-  /v1/videos/upscale:
+  /internal_api/videos/upscale:
     post:
       operationId: upscaleVideo
       summary: 'A clip upscaled frame by frame (ffmpeg decodes and encodes, the audio copied): the MP4 linked, or as base64'
@@ -324,7 +318,7 @@ paths:
                 $ref: '#/components/schemas/Inpainted'
         default:
           description: 'an error: the body''s `error` says what'
-  /v1/videos/depth:
+  /internal_api/videos/depth:
     post:
       operationId: depthVideo
       summary: 'A clip made a depth control video beside it (a depth model: Depth Anything V2) - every frame''s depth, the clip'
@@ -346,7 +340,7 @@ paths:
                 $ref: '#/components/schemas/DepthVideo'
         default:
           description: 'an error: the body''s `error` says what'
-  /v1/ocr:
+  /internal_api/ocr:
     post:
       operationId: ocr
       summary: 'Pages read (an OCR model): pictures or PDFs, the text as the model writes it'
@@ -367,7 +361,7 @@ paths:
                 $ref: '#/components/schemas/Reading'
         default:
           description: 'an error: the body''s `error` says what'
-  /v1/images/describe:
+  /internal_api/images/describe:
     post:
       operationId: describe
       summary: 'A picture described by the model''s own text encoder (its vision tower and language model): image.describe''s describer "native"'
@@ -736,10 +730,10 @@ components:
           anyOf:
           - type: string
           - type: 'null'
-          description: the front door's job id (POST /api/cancel {id} stops it)
+          description: the front door's job id (POST /internal_api/cancel {id} stops it)
       required:
       - image
-      description: 'What /v1/images/describe takes: the picture and the instruction (the front door''s image.describe writes it)'
+      description: 'What /internal_api/images/describe takes: the picture and the instruction (the front door''s image.describe writes it)'
     ImageEditBody:
       type: object
       properties:
@@ -2218,14 +2212,14 @@ components:
           anyOf:
           - type: string
           - type: 'null'
-          description: the front door's job id (POST /api/cancel {id} stops it)
+          description: the front door's job id (POST /internal_api/cancel {id} stops it)
       required:
       - path
       - name
       - width
       - height
       - frames
-      description: 'What /v1/videos/depth takes: a clip on this machine and the depth control video to make of it beside it (the front door''s video.control with control depth sends it)'
+      description: 'What /internal_api/videos/depth takes: a clip on this machine and the depth control video to make of it beside it (the front door''s video.control with control depth sends it)'
     VideoInpaintBody:
       type: object
       properties:

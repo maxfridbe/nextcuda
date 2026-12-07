@@ -4,7 +4,7 @@
 //! ```text
 //!   POST /v1/audio/speech         a song: {input: the lyrics, instructions: the description, seed, max_new_tokens
 //!                                 (frames, 25 a second) | seconds, response_format: wav (the file) | url (JSON with its
-//!                                 link)} and ours: steps, cfg, options {NAME: value} (the engine's own: /api/info);
+//!                                 link)} and ours: steps, cfg, options {NAME: value} (the engine's own: /internal_api/info);
 //!                                 speech: {input: the text, voice, language, instructions (its style; a designed
 //!                                 voice's description), ref_audio (base64 WAV / data URL: a voice to clone),
 //!                                 ref_text, continue_from (a speech file made here: its last sentences are the
@@ -15,19 +15,19 @@
 //!                                 each word timed), translate (into English), prompt (text leading the first window),
 //!                                 options} -> {text, language, duration, segments [{start, end, text}], words [{start,
 //!                                 end, text, probability}], nextsycl: {took, wh}} (JSON only, no multipart form)
-//!   POST /v1/audio/isolate        a recording's voice isolated (a voice isolator: voice-isolator): {audio (base64 or a data
+//!   POST /internal_api/audio/isolate        a recording's voice isolated (a voice isolator: voice-isolator): {audio (base64 or a data
 //!                                 URL), rate (the answer's; none: the recording's), response_format: url (JSON: the voice
 //!                                 in data, the rest - the recording less the voice - in background) | wav (the voice)};
 //!                                 float32 WAVs, as long as the recording
 //!   GET  /v1/audio/files/<f>      a song made here (saved in the output directory; byte ranges for seeking)
 //!   GET  /v1/realtime             a live conversation with a full-duplex speech model (Haru-4B): the request upgraded
 //!                                 to a WebSocket of OpenAI Realtime's events (crate::realtime; /realtime too)
-//!   POST /api/cancel              stops the request running (between frames or steps)
+//!   POST /internal_api/cancel              stops the request running (between frames or steps)
 //!   GET  /v1/models, /health
-//!   GET  /api/info                the model, its defaults and limits, its options
-//!   GET  /api/progress            the request running: its phase (prompt, tokens, flow, decode), how far, seconds
-//!   GET  /api/history             the songs in the output directory, newest first (their settings from the WAVs)
-//!   GET  /api/gpu                 the card: VRAM, power, temperatures
+//!   GET  /internal_api/info                the model, its defaults and limits, its options
+//!   GET  /internal_api/progress            the request running: its phase (prompt, tokens, flow, decode), how far, seconds
+//!   GET  /internal_api/history             the songs in the output directory, newest first (their settings from the WAVs)
+//!   GET  /internal_api/gpu                 the card: VRAM, power, temperatures
 //!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/audio, built into dist/wfe; H3's scheme)
 //! ```
 //!
@@ -73,7 +73,7 @@ pub struct AudioServer {
     history: Mutex<VecDeque<Value>>,
     /// ends the process after an idle stretch (`--idle-exit`; none: never)
     pub idle: Option<&'static crate::idle::Idle>,
-    /// its registry entry's licence (`license`, `commercial`, `license_note`; null: none): /api/info says it
+    /// its registry entry's licence (`license`, `commercial`, `license_note`; null: none): /internal_api/info says it
     pub license: Value,
     /// this process's card memory once the model was loaded (MiB), and whether to end after the request in hand: a
     /// GPU error, or memory grown well past the loaded model's (caches that keep a piece of every request's shape) -
@@ -210,7 +210,7 @@ impl AudioServer {
             }
         }
         // a live conversation: the WebSocket, not a route of the table (it answers 101, then events both ways)
-        if cx.req.method == "GET" && matches!(cx.req.path.as_str(), "/v1/realtime" | "/realtime") && http::is_upgrade(&cx.req.head) {
+        if cx.req.method == "GET" && cx.req.path == "/v1/realtime" && http::is_upgrade(&cx.req.head) {
             let Cx { s, req, .. } = cx;
             return self.realtime(s, &req);
         }

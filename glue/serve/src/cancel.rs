@@ -1,5 +1,5 @@
 //! Stopping one request of a server that runs them one at a time: a request may carry an id (`request_id`, the
-//! front door's job), and `POST /api/cancel {"id"}` stops that request only - between steps when it runs, before it
+//! front door's job), and `POST /internal_api/cancel {"id"}` stops that request only - between steps when it runs, before it
 //! starts when it waits. Without an id the cancel stops whatever runs (the servers' own pages).
 
 use std::sync::atomic::{AtomicBool, Ordering};

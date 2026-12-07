@@ -8,7 +8,7 @@
 //! - **gray**: the clip's brightness alone (BT.601 luma), for the 2.0 checkpoint's gray control (recolouring).
 //!
 //! - **depth** needs a model: a depth estimator (Depth Anything V2) on the image servers runs it as an image-queue
-//!   job (the front door's `control_depth`, the image server's POST /v1/videos/depth) through `make_depth` here -
+//!   job (the front door's `control_depth`, the image server's POST /internal_api/videos/depth) through `make_depth` here -
 //!   each frame's relative inverse depth, kept until the clip ends, then the whole clip scaled by one range (the 0.5th
 //!   to 99.5th percentile of every frame's values: `depth_range`), near bright. One range for the clip, not a frame's
 //!   own min / max, so the grey of a wall does not pump as something comes close.
@@ -551,7 +551,7 @@ pub fn settings(p: &Value, (w, h, seconds): (u32, u32, f64)) -> Result<Settings,
 
 /// The answer's record of a control video made (`given`: the frames the source gave)
 pub fn answer(name: &str, s: &Settings, given: u32, seconds: f64, took: f64) -> Value {
-    json!({"name": name, "file": format!("/out/{name}"), "control": s.control, "width": s.width, "height": s.height, "frames": s.frames,
+    json!({"name": name, "file": format!("/internal_api/out/{name}"), "control": s.control, "width": s.width, "height": s.height, "frames": s.frames,
            "fps": 24, "seconds": s.frames as f64 / 24.0, "source_frames": given.min(s.frames), "source_seconds": seconds, "start_s": s.start_s,
            "low": s.low, "high": s.high, "levels": s.levels.map(|(a, b)| json!([a, b])), "took_s": (took * 100.0).round() / 100.0})
 }

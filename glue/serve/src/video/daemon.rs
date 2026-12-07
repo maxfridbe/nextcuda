@@ -26,15 +26,15 @@
 //! The API (JSON over HTTP on the socket):
 //!
 //! ```text
-//!   GET  /engine/status              every GPU slot (engine state, process, memory, busy, its job), the queue
-//!   GET  /engine/gpus                the GPUs there are (served or not)
-//!   GET  /engine/jobs                every job, newest first, without logs
-//!   GET  /engine/jobs/<id>           one job with its log and result
-//!   POST /engine/jobs                {"kind": "bench-blocks", ..., "gpu": 1 (optional)}  ->  {"id": 3}
-//!   POST /engine/jobs/<id>/cancel
-//!   POST /engine/jobs/<id>/remove    forget a job that is not running
-//!   POST /engine/unload              {"gpu": N} or every GPU: give it back now (after the running job)
-//!   POST /engine/shutdown            cancel the queue, finish or cancel the running jobs, unload, exit
+//!   GET  /internal_api/engine/status              every GPU slot (engine state, process, memory, busy, its job), the queue
+//!   GET  /internal_api/engine/gpus                the GPUs there are (served or not)
+//!   GET  /internal_api/engine/jobs                every job, newest first, without logs
+//!   GET  /internal_api/engine/jobs/<id>           one job with its log and result
+//!   POST /internal_api/engine/jobs                {"kind": "bench-blocks", ..., "gpu": 1 (optional)}  ->  {"id": 3}
+//!   POST /internal_api/engine/jobs/<id>/cancel
+//!   POST /internal_api/engine/jobs/<id>/remove    forget a job that is not running
+//!   POST /internal_api/engine/unload              {"gpu": N} or every GPU: give it back now (after the running job)
+//!   POST /internal_api/engine/shutdown            cancel the queue, finish or cancel the running jobs, unload, exit
 //! ```
 //!
 //! On a GPU that another program normally holds (`--shared-gpu N`; by default every GPU counts as shared when the
@@ -200,7 +200,7 @@ struct Daemon {
     s: Mutex<Shared>,
     cv: Condvar,
     hooks: Mutex<Hooks>,
-    /// unix seconds: no worker is unloaded for idleness before then (/engine/keep: the front door's pins and holds)
+    /// unix seconds: no worker is unloaded for idleness before then (/internal_api/engine/keep: the front door's pins and holds)
     keep_until: Mutex<f64>,
 }
 

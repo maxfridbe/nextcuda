@@ -8,14 +8,14 @@
 //!   thinking before it starts), greedy by default; the answer cut at `PROMPT:` / `NEGATIVE:`.
 //! - A job in the image queue (jobs.rs) like image.upscale: it takes an image slot, then asks the chat server through
 //!   the switcher (`chat_target`: the room made first - idle models stopped, pinned and held ones never - then the
-//!   describer loaded, or used as it is when loaded). The answer is streamed (/api/chat's lines), so a cancel closes
+//!   describer loaded, or used as it is when loaded). The answer is streamed (/internal_api/chat's lines), so a cancel closes
 //!   the stream within a second and the chat server stops at its next token (while the picture is read: after it).
 //!
 //! - `describer`: "best" (the default: the chat model above), "native" (the target's own text encoder: an exact target
 //!   model's, a family's enabled model with the smallest encoder), or a describer's id from image.describers - a chat
 //!   model that reads pictures, or an image model's text encoder that does (`NATIVES`: Qwen3-VL-8B-Instruct from
 //!   Qwen-Image 2.1's files, Qwen3-VL-4B-Instruct from P-H3-Image's), with any target. A text encoder describes in its
-//!   image model's own server (POST /v1/images/describe: the pipeline dropped for it, loaded again by the next picture),
+//!   image model's own server (POST /internal_api/images/describe: the pipeline dropped for it, loaded again by the next picture),
 //!   reached as image.remove_background reaches its model: room planned, the lease, image.cancel through the server.
 //!
 //! What the answer carries: the prompt (and negative), the family and model it is for, the picture's size and the size
@@ -632,7 +632,7 @@ impl Home {
             body["seed"] = json!(seed);
         }
         let deadline = t0 + Duration::from_secs(MAX_DESCRIBE_S);
-        let (text, done) = stream_lines(&t, "/api/chat", &body, deadline, &|n| {
+        let (text, done) = stream_lines(&t, "/internal_api/chat", &body, deadline, &|n| {
             if n > 0 {
                 self.note(job, "running", &format!("{id} writing: {n} tokens"));
             }
@@ -681,7 +681,7 @@ impl Home {
         let out = self.relay_with_room(host, &|| {
             let t = self.ensure_for(host, job)?;
             self.sent(job);
-            super::api::relay(&t, "POST", "/v1/images/describe", Some(&body), MAX_DESCRIBE_S)
+            super::api::relay(&t, "POST", "/internal_api/images/describe", Some(&body), MAX_DESCRIBE_S)
         })?;
         let num = |k: &str| out[k].as_f64().unwrap_or(0.0);
         let enc = out["encoder"].as_str().filter(|e| !e.is_empty()).unwrap_or(kind.base);
@@ -745,7 +745,7 @@ fn answer(ask: &Ask, wr: Wrote, describer: &str, (w, h): (u32, u32), (sw, sh): (
     v
 }
 
-/// A chat request answered as JSON lines (/api/chat, stream): the content and the closing line. The read wakes every
+/// A chat request answered as JSON lines (/internal_api/chat, stream): the content and the closing line. The read wakes every
 /// 250 ms to ask `stop(tokens so far)`; true closes the connection (the chat server stops at its next token) and
 /// answers 499. Past `deadline`: 504. The server's refusal keeps its status (the switcher's 409 / 503 too).
 fn stream_lines(t: &Target, path: &str, body: &Value, deadline: Instant, stop: &dyn Fn(usize) -> bool) -> Result<(String, Value), Fail> {

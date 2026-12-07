@@ -1,12 +1,12 @@
 openapi: 3.1.0
 info:
-  title: 'nextcuda video daemon (nextcuda video start: /engine/... on its socket)'
+  title: 'nextcuda video daemon (nextcuda video start: /internal_api/engine/... on its socket)'
   version: generated
   description: 'A server''s own routes (127.0.0.1; the front door serves its page under /open/<id>/). Generated from its #[route] handlers by `nextcuda gen-api`: do not edit.'
 servers:
 - url: /
 paths:
-  /engine/status:
+  /internal_api/engine/status:
     get:
       operationId: status
       summary: 'The daemon: its denoisers, GPUs, engines and queue'
@@ -21,7 +21,7 @@ paths:
                 $ref: '#/components/schemas/Status'
         default:
           description: 'an error: the body''s `error` says what'
-  /engine/gpus:
+  /internal_api/engine/gpus:
     get:
       operationId: gpus
       summary: The GPUs found at start, each marked served or not
@@ -38,7 +38,7 @@ paths:
                   $ref: '#/components/schemas/FoundGpu'
         default:
           description: 'an error: the body''s `error` says what'
-  /engine/jobs:
+  /internal_api/engine/jobs:
     get:
       operationId: jobs
       summary: Every job, newest first
@@ -75,7 +75,7 @@ paths:
                 $ref: '#/components/schemas/Queued'
         default:
           description: 'an error: the body''s `error` says what'
-  /engine/jobs/{id}:
+  /internal_api/engine/jobs/{id}:
     get:
       operationId: job
       summary: A job in full
@@ -96,7 +96,7 @@ paths:
                 $ref: '#/components/schemas/Job'
         default:
           description: 'an error: the body''s `error` says what'
-  /engine/jobs/{id}/cancel:
+  /internal_api/engine/jobs/{id}/cancel:
     post:
       operationId: cancel
       summary: 'Stops a job: a queued one is dropped, a running one stops at its next block boundary'
@@ -117,7 +117,7 @@ paths:
                 $ref: '#/components/schemas/Cancelling'
         default:
           description: 'an error: the body''s `error` says what'
-  /engine/jobs/{id}/remove:
+  /internal_api/engine/jobs/{id}/remove:
     post:
       operationId: remove
       summary: Forgets a job that is not running
@@ -138,7 +138,7 @@ paths:
                 $ref: '#/components/schemas/Removed'
         default:
           description: 'an error: the body''s `error` says what'
-  /engine/keep:
+  /internal_api/engine/keep:
     post:
       operationId: keep
       summary: Keeps the loaded workers from unloading for idleness for a while (the front door asks this of a pinned or held model, and stops asking when the pin or hold ends)
@@ -159,7 +159,7 @@ paths:
                 $ref: '#/components/schemas/Kept'
         default:
           description: 'an error: the body''s `error` says what'
-  /engine/unload:
+  /internal_api/engine/unload:
     post:
       operationId: unload
       summary: 'Unloads a GPU''s engine (every GPU''s without one named): now, or after its running job'
@@ -180,7 +180,7 @@ paths:
                 $ref: '#/components/schemas/Unloads'
         default:
           description: 'an error: the body''s `error` says what'
-  /engine/shutdown:
+  /internal_api/engine/shutdown:
     post:
       operationId: shutdown
       summary: 'Stops the daemon: the queue cancelled, running jobs stop at their next block boundary, then the engines unload'

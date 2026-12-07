@@ -17,7 +17,7 @@
 //! - **The API** (`api.rs`): `POST /rpc/<kind>.<method>` (H3's rules: POST only, fixed routes, the JSON body carries
 //!   every variable, no path variables, no query strings; `{"ok": true, "result": ...}` or `{"ok": false, "error":
 //!   {"code", "message"}}`) and the OpenAI-compatible `/v1/...`, both behind `Authorization: Bearer <token>`;
-//!   `GET /openapi.yml` describes what the enabled kinds offer. `/api/...` is this page's own.
+//!   `GET /openapi.yml` describes what the enabled kinds offer. `/internal_api/...` is this page's own.
 //!
 //! A host process (libc only): the cards from sysfs and the DRM clients' fdinfo (gpustat's sampler, one per card), the
 //! services over HTTP, the actions by running this same program (`nextcuda image start ...`) or the video studio's
@@ -50,7 +50,7 @@ pub fn api_files() -> Vec<(&'static str, String)> {
     let ts = rpcgen::typescript("nextcuda's front door (POST /rpc/<kind>.<method>; the answer in {ok, result | error})", &methods::infos())
         .expect("the methods describe consistent types");
     let mut out = vec![("wfe/home/src/gen/nextcuda.ts", ts)];
-    // the video studio's own methods (POST /rpc/<method> on its port): the TypeScript it serves at /api/types.ts, and wfe/video's
+    // the video studio's own methods (POST /rpc/<method> on its port): the TypeScript it serves at /internal_api/types.ts, and wfe/video's
     let studio = crate::video::studio::methods::typescript();
     out.push(("glue/serve/src/video/studio/types.ts", studio.clone()));
     out.push(("wfe/video/src/gen/studio.ts", studio));
@@ -75,8 +75,8 @@ pub fn route_tables() -> Vec<(&'static str, &'static str, Vec<rpcgen::RouteInfo>
         ("audio", "nextcuda audio server (nextcuda audio serve)", crate::audio::route_infos(), vec!["wfe/audio/src/gen/routes.ts"]),
         ("model3d", "nextcuda 3D server (nextcuda model3d serve)", crate::model3d::route_infos(), vec!["wfe/model3d/src/gen/routes.ts"]),
         ("video", "nextcuda video studio (nextcuda video serve)", crate::video::studio::routes::infos(), vec!["wfe/video/src/gen/routes.ts"]),
-        // the daemon's (its Unix socket; the studio passes /engine/... on): a document, no page
-        ("video-engine", "nextcuda video daemon (nextcuda video start: /engine/... on its socket)", crate::video::daemon::route_infos(), vec![]),
+        // the daemon's (its Unix socket; the studio passes /internal_api/engine/... on): a document, no page
+        ("video-engine", "nextcuda video daemon (nextcuda video start: /internal_api/engine/... on its socket)", crate::video::daemon::route_infos(), vec![]),
         ("llm", "nextcuda chat server (nextcuda serve FILE)", crate::serve::route_infos(), vec![]),
         ("home", "nextcuda's front door: its page's API and documents (nextcuda serve)", routes::infos(), vec!["wfe/home/src/gen/routes.ts"]),
         ("v1", "nextcuda's front door: the OpenAI-compatible routes and the files (Authorization: Bearer <token>)", api::openai::infos(), vec![]),

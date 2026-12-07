@@ -13,7 +13,7 @@
 //!                              logprob_chain: true - each entry also "chain": its logprob chained through the
 //!                              attention to this turn's own earlier tokens (see chain_entry), and each
 //!                              alternative a "chained_logprob" (decoded one token a pass, no draft block)
-//! POST /api/chat               the same for a web page, simpler: {"messages": [{"role", "content", "thinking"?}],
+//! POST /internal_api/chat               the same for a web page, simpler: {"messages": [{"role", "content", "thinking"?}],
 //!                              "effort"?, "max_tokens"?, "temperature"?, "top_p"?, "stream"? (default true)};
 //!                              streamed as JSON lines - {"thinking": text} and {"content": text} as they come,
 //!                              then {"done": true, "finish", "prompt_tokens", "reused", "generated",
@@ -205,7 +205,7 @@ fn logprob_entry(tok: &Tokenizer, l: &[f32], y: u32, k: usize) -> Value {
     e
 }
 
-/// How a chat's answer is written: OpenAI's chunks (server-sent events), or /api/chat's JSON lines.
+/// How a chat's answer is written: OpenAI's chunks (server-sent events), or /internal_api/chat's JSON lines.
 #[derive(Clone, Copy, PartialEq)]
 enum Api {
     OpenAi,
@@ -663,7 +663,7 @@ impl Server {
         }) else { return };
         let (method, path) = (req.method.as_str(), req.path.as_str());
         // the control routes answer on the socket only: the API port may be open to the network
-        if path.starts_with("/server/") && s.kind() != "socket" {
+        if path.starts_with("/internal_api/server/") && s.kind() != "socket" {
             return respond(&mut s, 404, &json!({"error": {"message": format!("no route {method} {path} (the control routes are on the server's socket)")}}));
         }
         let cors = cors_headers(req.origin.as_deref(), &self.cors);
@@ -716,7 +716,7 @@ impl Server {
         }
     }
 
-    /// A request's body as an `Ask` (OpenAI's fields, or /api/chat's).
+    /// A request's body as an `Ask` (OpenAI's fields, or /internal_api/chat's).
     fn ask(&self, req: &Value, api: Api) -> Result<Ask, String> {
         let thinking_key = if api == Api::Lines { "thinking" } else { "reasoning_content" };
         let mut pictures = Vec::new();
@@ -1207,7 +1207,7 @@ impl Server {
         let last_user = ask.messages.iter().rev().find(|m| m.role == "user").map_or("", |m| m.content.as_str());
         self.running.lock().unwrap().insert(rid, json!({"id": rid, "via": via, "state": "waiting", "started": now(), "prompt_tokens": ids.len(),
                                                     "max_tokens": max, "generated": 0, "model": self.name,
-                                                    "api": if api == Api::Lines { "/api/chat" } else { "/v1/chat/completions" },
+                                                    "api": if api == Api::Lines { "/internal_api/chat" } else { "/v1/chat/completions" },
                                                     "settings": {"effort": effort, "temperature": round4(temp), "top_p": round4(top_p), "stream": stream,
                                                                  "max_tokens": max},
                                                     "messages": ask.messages.len(),

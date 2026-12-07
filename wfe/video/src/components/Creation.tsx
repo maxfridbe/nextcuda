@@ -251,7 +251,7 @@ type RefKind = "refImages" | "refVideos" | "refAudios";
 const REF_MAX: Record<RefKind, number> = { refImages: 9, refVideos: 3, refAudios: 3 };
 const REF_ACCEPT: Record<RefKind, string> = { refImages: "image/*", refVideos: "video/*", refAudios: "audio/*" };
 
-/** Files to the studio (POST /api/upload), each kept by the name it answers with */
+/** Files to the studio (POST /internal_api/upload), each kept by the name it answers with */
 async function addRefs(kind: RefKind, files: FileList | null): Promise<void> {
   for (const f of Array.from(files ?? [])) {
     if (form[kind].length >= REF_MAX[kind]) break;

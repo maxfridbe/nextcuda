@@ -66,7 +66,7 @@ pub struct SpeechReq {
     /// the language the words are in (default English)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
-    /// the picture every clip starts and ends on: a file beside the clips (/api/upload's name). None: clip 1 is made from the prompt alone and the rest start and end on its frame
+    /// the picture every clip starts and ends on: a file beside the clips (/internal_api/upload's name). None: clip 1 is made from the prompt alone and the rest start and end on its frame
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<String>,
     /// the canvas (default 768 x 576, Borg's)

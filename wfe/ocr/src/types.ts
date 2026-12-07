@@ -2,7 +2,7 @@
 
 export type { Gpu, Info, Progress } from "./gen/routes.js";
 
-/** A reading, as the page keeps it: from /v1/ocr's answer or a history entry (api.ts) */
+/** A reading, as the page keeps it: from /internal_api/ocr's answer or a history entry (api.ts) */
 export interface Reading {
   text: string;
   prompt?: string;

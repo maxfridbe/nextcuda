@@ -196,7 +196,7 @@ pub struct Meshes {
 }
 
 /// The card: its name, memory, power and temperatures
-#[route(get = "/api/gpu", tags = "page")]
+#[route(get = "/internal_api/gpu", tags = "page")]
 fn gpu(s: &Model3dServer, _cx: &mut Cx) -> Result<Gpu, Fail> {
     Ok(s.gpu_json())
 }
@@ -208,19 +208,19 @@ fn health(_s: &Model3dServer, _cx: &mut Cx) -> Result<Health, Fail> {
 }
 
 /// The model served, as OpenAI lists models
-#[route(get = "/v1/models", alias = "/models", tags = "openai")]
+#[route(get = "/v1/models", tags = "openai")]
 fn models(s: &Model3dServer, _cx: &mut Cx) -> Result<ModelList, Fail> {
     Ok(ModelList::of(&s.model))
 }
 
 /// The model and what it does: its abilities, defaults, options
-#[route(get = "/api/info", tags = "page")]
+#[route(get = "/internal_api/info", tags = "page")]
 fn info(s: &Model3dServer, _cx: &mut Cx) -> Result<Checked<Info>, Fail> {
     Ok(Checked::new(crate::page::with_license(s.info(), &s.license)))
 }
 
 /// What the server is doing now (the page polls it)
-#[route(get = "/api/progress", tags = "page")]
+#[route(get = "/internal_api/progress", tags = "page")]
 fn progress(s: &Model3dServer, _cx: &mut Cx) -> Result<Checked<Progress>, Fail> {
     let mut p = s.progress.lock().unwrap().clone();
     p["waiting"] = json!(s.waiting.load(Ordering::Relaxed));
@@ -229,7 +229,7 @@ fn progress(s: &Model3dServer, _cx: &mut Cx) -> Result<Checked<Progress>, Fail> 
 }
 
 /// The meshes made here, newest first
-#[route(get = "/api/history", tags = "page")]
+#[route(get = "/internal_api/history", tags = "page")]
 fn history(s: &Model3dServer, _cx: &mut Cx) -> Result<Checked<History>, Fail> {
     // read again: the front door's model3d.tool writes meshes here too, and deleted ones drop out
     let mut h = s.history.lock().unwrap();
@@ -240,7 +240,7 @@ fn history(s: &Model3dServer, _cx: &mut Cx) -> Result<Checked<History>, Fail> {
 }
 
 /// Stops a request: the one named (running or waiting), else the one running (between steps)
-#[route(post = "/api/cancel", tags = "page")]
+#[route(post = "/internal_api/cancel", tags = "page")]
 fn cancel(s: &Model3dServer, _cx: &mut Cx, req: CancelReq) -> Result<Cancelled, Fail> {
     let busy = s.progress.lock().unwrap()["busy"] == true;
     let running = s.cancel.request(req.id.as_deref(), busy);
@@ -255,14 +255,14 @@ fn file(s: &Model3dServer, cx: &mut Cx, req: FileName) -> Result<Sent, Fail> {
 }
 
 /// A mesh from pictures (image, or images: several views [{image, side}]), textured or not; or a mesh given (mesh / file) painted. response_format glb (default: the file) or url (JSON with its link)
-#[route(post = "/v1/model3d/generate", tags = "openai", produces = "application/json, model/gltf-binary")]
+#[route(post = "/internal_api/model3d/generate", tags = "openai", produces = "application/json, model/gltf-binary")]
 fn generate(s: &Model3dServer, cx: &mut Cx, req: Model3dGenerateBody) -> Result<Sent<Meshes>, Fail> {
     s.answer(cx, false, &serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?);
     Ok(Sent::new())
 }
 
 /// A mesh (mesh: GLB or OBJ, base64 / a data: URL; or file: a GLB made here) rigged - a skeleton and skin weights - or animated (prompt: the motion). response_format glb (default) or url
-#[route(post = "/v1/model3d/rig", tags = "openai", produces = "application/json, model/gltf-binary")]
+#[route(post = "/internal_api/model3d/rig", tags = "openai", produces = "application/json, model/gltf-binary")]
 fn rig(s: &Model3dServer, cx: &mut Cx, req: Model3dRigBody) -> Result<Sent<Meshes>, Fail> {
     s.answer(cx, true, &serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?);
     Ok(Sent::new())

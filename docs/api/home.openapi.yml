@@ -37,8 +37,6 @@ paths:
                 format: binary
         default:
           description: 'an error: the body''s `error` says what'
-      x-aliases:
-      - /openapi.yaml
   /cert.pem:
     get:
       operationId: certPem
@@ -56,23 +54,7 @@ paths:
                 format: binary
         default:
           description: 'an error: the body''s `error` says what'
-      x-aliases:
-      - /cert.crt
-  /openapi.json:
-    get:
-      operationId: openapiJson
-      summary: The same document as JSON
-      tags:
-      - documents
-      responses:
-        '200':
-          description: ok
-          content:
-            application/json:
-              schema: {}
-        default:
-          description: 'an error: the body''s `error` says what'
-  /api/state:
+  /internal_api/state:
     get:
       operationId: state
       summary: 'The box at a glance: the cards, the models, the services, the drives, the downloads (the page polls it)'
@@ -87,7 +69,7 @@ paths:
                 $ref: '#/components/schemas/State'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/config:
+  /internal_api/config:
     get:
       operationId: config
       summary: The settings file and what each setting is
@@ -102,7 +84,7 @@ paths:
                 $ref: '#/components/schemas/Config'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/spec:
+  /internal_api/spec:
     get:
       operationId: spec
       summary: 'The API tab: the token and the document with it in the examples'
@@ -117,28 +99,7 @@ paths:
                 $ref: '#/components/schemas/Spec'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/runs/{id}:
-    get:
-      operationId: run
-      summary: A run's output (its last 64 KiB)
-      tags:
-      - page
-      parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: integer
-      responses:
-        '200':
-          description: ok
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RunView'
-        default:
-          description: 'an error: the body''s `error` says what'
-  /api/action:
+  /internal_api/action:
     post:
       operationId: action
       summary: 'A page button: enable, disable, gpus, load, unload, config, restart, maintenance, measure, move, move_cancel, pull, pull_cancel, auto_pull; a load, a measurement and a move run on (the state shows them), the others answer when done'
@@ -1027,14 +988,6 @@ components:
       - started
       - run
       description: A model's download
-    RunId:
-      type: object
-      properties:
-        id:
-          type: integer
-      required:
-      - id
-      description: A run by its id
     RunView:
       type: object
       properties:

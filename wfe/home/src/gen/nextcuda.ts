@@ -3045,6 +3045,12 @@ export interface VideoJobsListReq {
   [key: string]: unknown;
 }
 
+/** What video.plan takes. */
+export interface VideoPlanReq {
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** What video.projects.list takes. */
 export interface VideoProjectsListReq {
   /** other keys */
@@ -3896,6 +3902,11 @@ export interface Methods {
    */
   "video.canvases.list": { req: VideoCanvasesListReq; resp: any };
   /**
+   * What fits on the cards, for a platform to choose a clip's size and length by: `cap_gib` (the most a card holds), `gib_per_token` and `margin_gib` (the estimate beyond a measured size), `engines` (each denoiser's weights in GiB), `canvases`, and per GPU in `gpus` its `cells`: the sizes and lengths measured as `"<w>x<h>|<seconds>"` with `gib`, `s_per_step` and `tokens`, or `over: true` for a pair that does not fit. A GPU with no measured cell has an empty `cells` (run `nextcuda video plan measure`)
+   * @tags video
+   */
+  "video.plan": { req: VideoPlanReq; resp: any };
+  /**
    * Measured GPU time per second of video, energy, queue ETA
    * @tags video
    */
@@ -3921,7 +3932,7 @@ export interface Methods {
 }
 
 /** The methods that take no parameters (their body may be left out). */
-export type NoParamMethods = "system.state" | "system.busy" | "system.ping" | "system.version" | "system.models" | "system.models.pulls" | "system.cards" | "system.config" | "system.drives" | "system.move.cancel" | "llm.requests" | "llm.models" | "image.describers" | "image.queue.list" | "image.progress" | "image.history" | "audio.progress" | "audio.history" | "audio.queue.list" | "model3d.progress" | "model3d.history" | "model3d.queue.list" | "video.status" | "video.queue.list" | "video.projects.list" | "video.films.list" | "video.templates.list" | "video.canvases.list" | "video.summary";
+export type NoParamMethods = "system.state" | "system.busy" | "system.ping" | "system.version" | "system.models" | "system.models.pulls" | "system.cards" | "system.config" | "system.drives" | "system.move.cancel" | "llm.requests" | "llm.models" | "image.describers" | "image.queue.list" | "image.progress" | "image.history" | "audio.progress" | "audio.history" | "audio.queue.list" | "model3d.progress" | "model3d.history" | "model3d.queue.list" | "video.status" | "video.queue.list" | "video.projects.list" | "video.films.list" | "video.templates.list" | "video.canvases.list" | "video.plan" | "video.summary";
 
 /** Every error's body, whatever the HTTP status: branch on `code`, never on the status (docs/RPC_RULES.md). */
 export interface RpcError {
@@ -4592,6 +4603,11 @@ export function client(post: Post, raw?: PostRaw) {
      * @tags video
      */
     "video.canvases.list": (req: VideoCanvasesListReq = {}): Promise<any> => post("video.canvases.list", req),
+    /**
+     * What fits on the cards, for a platform to choose a clip's size and length by: `cap_gib` (the most a card holds), `gib_per_token` and `margin_gib` (the estimate beyond a measured size), `engines` (each denoiser's weights in GiB), `canvases`, and per GPU in `gpus` its `cells`: the sizes and lengths measured as `"<w>x<h>|<seconds>"` with `gib`, `s_per_step` and `tokens`, or `over: true` for a pair that does not fit. A GPU with no measured cell has an empty `cells` (run `nextcuda video plan measure`)
+     * @tags video
+     */
+    "video.plan": (req: VideoPlanReq = {}): Promise<any> => post("video.plan", req),
     /**
      * Measured GPU time per second of video, energy, queue ETA
      * @tags video

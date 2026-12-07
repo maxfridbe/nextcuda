@@ -1,4 +1,4 @@
-/** Boot, the state, the actions: poll /api/state, keep the tree in sync (H3's scheme). */
+/** Boot, the state, the actions: poll /internal_api/state, keep the tree in sync (H3's scheme). */
 import { init } from "../../vendor/snabbdom/init.js";
 import { attributesModule } from "../../vendor/snabbdom/modules/attributes.js";
 import { classModule } from "../../vendor/snabbdom/modules/class.js";

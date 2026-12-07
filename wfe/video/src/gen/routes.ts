@@ -49,7 +49,7 @@ export interface Cleared {
   cleared: number;
 }
 
-/** A clip's record: a queue item, the running job, or what /api/gen and /api/clip answer - every generate key as the studio settled it, and what starting it added (the engine's id, the clip's name, when it started, its energy) */
+/** A clip's record: a queue item, the running job, or what /internal_api/gen and /internal_api/clip answer - every generate key as the studio settled it, and what starting it added (the engine's id, the clip's name, when it started, its energy) */
 export interface Clip {
   prompt?: string | null;
   label?: string | null;
@@ -80,7 +80,7 @@ export interface Clip {
   upscale?: number | null;
   /** "path:strength" */
   loras?: string[] | null;
-  /** /api/clip: the words spoken, and queued, held or running */
+  /** /internal_api/clip: the words spoken, and queued, held or running */
   dialogue?: string | null;
   state?: ClipState | null;
   /** other keys */
@@ -98,7 +98,7 @@ export interface ClipRecord {
   [key: string]: unknown;
 }
 
-/** A clip asked for (video.generate's body, and the legacy /api/gen's): the studio checks each value and its range */
+/** A clip asked for (video.generate's body, and the legacy /internal_api/gen's): the studio checks each value and its range */
 export interface ClipRequest {
   prompt: string;
   /** 1-15.1, snapped up to 17k + 5 frames; the model is trained on 124-362 frames at 24 fps */
@@ -711,146 +711,146 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
   return {
     /**
      * The card's telemetry
-     * @route GET /api/gpu
+     * @route GET /internal_api/gpu
      * @tags page
      */
-    gpu: (): Promise<Gpu> => r.json("GET", r.url("/api/gpu", {}, true), undefined, undefined, true),
+    gpu: (): Promise<Gpu> => r.json("GET", r.url("/internal_api/gpu", {}, true), undefined, undefined, true),
     /**
      * The rates of the last clips made, what the queue will take, the disk, the running project's totals
-     * @route GET /api/summary
+     * @route GET /internal_api/summary
      * @tags page
      */
-    summary: (): Promise<Summary> => r.json("GET", r.url("/api/summary", {}, true), undefined, undefined, false),
+    summary: (): Promise<Summary> => r.json("GET", r.url("/internal_api/summary", {}, true), undefined, undefined, false),
     /**
      * The denoisers the engine has
-     * @route GET /api/engines
+     * @route GET /internal_api/engines
      * @tags page
      */
-    engines: (): Promise<Engines> => r.json("GET", r.url("/api/engines", {}, true), undefined, undefined, false),
+    engines: (): Promise<Engines> => r.json("GET", r.url("/internal_api/engines", {}, true), undefined, undefined, false),
     /**
      * The canvases offered
-     * @route GET /api/canvases
+     * @route GET /internal_api/canvases
      * @tags page
      */
-    canvases: (): Promise<Canvases> => r.json("GET", r.url("/api/canvases", {}, true), undefined, undefined, false),
+    canvases: (): Promise<Canvases> => r.json("GET", r.url("/internal_api/canvases", {}, true), undefined, undefined, false),
     /**
      * The canvas table's model: the denoisers, canvases, defaults, what a card holds and each GPU's measured step cost
-     * @route GET /api/plan
+     * @route GET /internal_api/plan
      * @tags page
      */
-    plan: (): Promise<Plan> => r.json("GET", r.url("/api/plan", {}, true), undefined, undefined, false),
+    plan: (): Promise<Plan> => r.json("GET", r.url("/internal_api/plan", {}, true), undefined, undefined, false),
     /**
      * The studio now (as POST /rpc/status)
-     * @route GET /api/status
+     * @route GET /internal_api/status
      * @tags page
      */
-    status: (): Promise<Status> => r.json("GET", r.url("/api/status", {}, true), undefined, undefined, true),
+    status: (): Promise<Status> => r.json("GET", r.url("/internal_api/status", {}, true), undefined, undefined, true),
     /**
      * Every finished clip, newest first
-     * @route GET /api/list
+     * @route GET /internal_api/list
      * @tags page
      */
-    list: (): Promise<ListRow[]> => r.json("GET", r.url("/api/list", {}, true), undefined, undefined, false),
+    list: (): Promise<ListRow[]> => r.json("GET", r.url("/internal_api/list", {}, true), undefined, undefined, false),
     /**
      * The prompt templates
-     * @route GET /api/templates
+     * @route GET /internal_api/templates
      * @tags page
      */
-    templates: (): Promise<Template[]> => r.json("GET", r.url("/api/templates", {}, true), undefined, undefined, false),
+    templates: (): Promise<Template[]> => r.json("GET", r.url("/internal_api/templates", {}, true), undefined, undefined, false),
     /**
      * The joined films, newest first
-     * @route GET /api/films
+     * @route GET /internal_api/films
      * @tags page
      */
-    films: (): Promise<Film[]> => r.json("GET", r.url("/api/films", {}, true), undefined, undefined, false),
+    films: (): Promise<Film[]> => r.json("GET", r.url("/internal_api/films", {}, true), undefined, undefined, false),
     /**
      * The films being joined, and joined since the studio started
-     * @route GET /api/join
+     * @route GET /internal_api/join
      * @tags page
      */
-    joins: (): Promise<Joins> => r.json("GET", r.url("/api/join", {}, true), undefined, undefined, false),
+    joins: (): Promise<Joins> => r.json("GET", r.url("/internal_api/join", {}, true), undefined, undefined, false),
     /**
      * A project's clips in edit order: finished (the newest retry of each number), running, held, queued
-     * @route GET /api/timeline
+     * @route GET /internal_api/timeline
      * @tags page
      */
-    timeline: (req: ProjectRef = {}): Promise<Timeline> => r.json("GET", r.url("/api/timeline", req, true), undefined, undefined, false),
+    timeline: (req: ProjectRef = {}): Promise<Timeline> => r.json("GET", r.url("/internal_api/timeline", req, true), undefined, undefined, false),
     /**
      * The RPC layer's TypeScript (its types and an rpc() helper)
-     * @route GET /api/types.ts
+     * @route GET /internal_api/types.ts
      * @tags page
      * @produces application/typescript
      */
-    typesTs: (): string => r.url("/api/types.ts", {}, true),
+    typesTs: (): string => r.url("/internal_api/types.ts", {}, true),
     /**
      * A project as a portable scene file (pretty JSON)
-     * @route GET /api/scene
+     * @route GET /internal_api/scene
      * @tags page
      */
-    scene: (req: ProjectRef = {}): Promise<Scene> => r.json("GET", r.url("/api/scene", req, true), undefined, undefined, false),
+    scene: (req: ProjectRef = {}): Promise<Scene> => r.json("GET", r.url("/internal_api/scene", req, true), undefined, undefined, false),
     /**
      * A clip not made yet, by its label: running, held or queued, with the words it speaks
-     * @route GET /api/clip
+     * @route GET /internal_api/clip
      * @tags page
      */
-    clip: (req: LabelRef = {}): Promise<Clip> => r.json("GET", r.url("/api/clip", req, true), undefined, undefined, false),
+    clip: (req: LabelRef = {}): Promise<Clip> => r.json("GET", r.url("/internal_api/clip", req, true), undefined, undefined, false),
     /**
      * A finished clip's record
-     * @route GET /api/job/{name}
+     * @route GET /internal_api/job/{name}
      * @tags page
      */
-    job: (req: FileName): Promise<ClipRecord> => r.json("GET", r.url("/api/job/{name}", req, true), undefined, undefined, false),
+    job: (req: FileName): Promise<ClipRecord> => r.json("GET", r.url("/internal_api/job/{name}", req, true), undefined, undefined, false),
     /**
      * A finished clip's 240-pixel still, 5 s in (made once, then kept)
-     * @route GET /thumb/{name}
+     * @route GET /internal_api/thumb/{name}
      * @tags files
      * @produces image/webp
      */
-    thumb: (req: FileName): string => r.url("/thumb/{name}", req, true),
+    thumb: (req: FileName): string => r.url("/internal_api/thumb/{name}", req, true),
     /**
      * A clip (mp4, in byte ranges: the player seeks), or its preview while it samples (<clip>.preview.png) and its last frame (<clip>.last.png)
-     * @route GET /out/{name}
+     * @route GET /internal_api/out/{name}
      * @tags files
      * @produces video/mp4, image/png
      * @ranges
      */
-    out: (req: FileName): string => r.url("/out/{name}", req, true),
+    out: (req: FileName): string => r.url("/internal_api/out/{name}", req, true),
     /**
      * A reference picture, clip or sound, kept beside the clips (references are named by file there): the body is the file
-     * @route POST /api/upload
+     * @route POST /internal_api/upload
      * @tags page
      * @body bytes
      */
-    upload: (data: Blob | ArrayBuffer | Uint8Array, req: UploadName = {}): Promise<Uploaded> => r.json("POST", r.url("/api/upload", req, true), data, undefined, false),
+    upload: (data: Blob | ArrayBuffer | Uint8Array, req: UploadName = {}): Promise<Uploaded> => r.json("POST", r.url("/internal_api/upload", req, true), data, undefined, false),
     /**
      * Holds the queue, a project or a batch (on), or releases it
-     * @route POST /api/queue/pause
+     * @route POST /internal_api/queue/pause
      * @tags page
      */
-    queuePause: (req: HoldReq = {}): Promise<Done> => r.json("POST", r.url("/api/queue/pause", req, false), JSON.stringify(req), "application/json", false),
+    queuePause: (req: HoldReq = {}): Promise<Done> => r.json("POST", r.url("/internal_api/queue/pause", req, false), JSON.stringify(req), "application/json", false),
     /**
-     * Joins a project's finished clips, in timeline order, into one film (in the background: GET /api/join follows it)
-     * @route POST /api/join
+     * Joins a project's finished clips, in timeline order, into one film (in the background: GET /internal_api/join follows it)
+     * @route POST /internal_api/join
      * @tags page
      */
-    join: (req: ProjectRef = {}): Promise<JoinStarted> => r.json("POST", r.url("/api/join", req, false), JSON.stringify(req), "application/json", false),
+    join: (req: ProjectRef = {}): Promise<JoinStarted> => r.json("POST", r.url("/internal_api/join", req, false), JSON.stringify(req), "application/json", false),
     /**
      * Empties the queue
-     * @route POST /api/queue/clear
+     * @route POST /internal_api/queue/clear
      * @tags page
      */
-    queueClear: (req: Record<string, never> = {}): Promise<Cleared> => r.json("POST", r.url("/api/queue/clear", {}, false), JSON.stringify(req), "application/json", false),
+    queueClear: (req: Record<string, never> = {}): Promise<Cleared> => r.json("POST", r.url("/internal_api/queue/clear", {}, false), JSON.stringify(req), "application/json", false),
     /**
      * Queues a scene file's clips (all or nothing), as a project, held or not
-     * @route POST /api/scene/import
+     * @route POST /internal_api/scene/import
      * @tags page
      */
-    sceneImport: (req: SceneImport = {}): Promise<Imported> => r.json("POST", r.url("/api/scene/import", req, false), JSON.stringify(req), "application/json", false),
+    sceneImport: (req: SceneImport = {}): Promise<Imported> => r.json("POST", r.url("/internal_api/scene/import", req, false), JSON.stringify(req), "application/json", false),
     /**
      * The oldest route: a clip made or queued, its seconds and steps clamped (the RPC refuses them instead) and an unknown te read as teacher; answers the queue position and label, or the job started
-     * @route POST /api/gen
+     * @route POST /internal_api/gen
      * @tags page
      */
-    gen: (req: ClipRequest): Promise<Clip> => r.json("POST", r.url("/api/gen", req, false), JSON.stringify(req), "application/json", false),
+    gen: (req: ClipRequest): Promise<Clip> => r.json("POST", r.url("/internal_api/gen", req, false), JSON.stringify(req), "application/json", false),
   };
 }

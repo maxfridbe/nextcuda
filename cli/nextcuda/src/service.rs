@@ -343,7 +343,7 @@ pub fn stop(cfg: &Config) -> Result<(), String> {
             println!("server: not running");
             return Ok(());
         }
-        let _ = client::post("/server/shutdown", None);
+        let _ = client::post("/internal_api/server/shutdown", None);
         let t0 = Instant::now();
         while crate::native::running(cfg, SERVER) && t0.elapsed() < Duration::from_secs(300) {
             std::thread::sleep(Duration::from_millis(500));
@@ -358,7 +358,7 @@ pub fn stop(cfg: &Config) -> Result<(), String> {
         println!("server: not running");
         return Ok(());
     }
-    let _ = client::post("/server/shutdown", None);
+    let _ = client::post("/internal_api/server/shutdown", None);
     let t0 = Instant::now();
     while ce.running(SERVER) && t0.elapsed() < Duration::from_secs(300) {
         std::thread::sleep(Duration::from_millis(500));

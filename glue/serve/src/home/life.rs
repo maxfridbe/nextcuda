@@ -682,7 +682,7 @@ impl Home {
             }
         }
         if all.iter().any(|m| registry::kind_of(m) == "video" && m["enabled"] != false) {
-            if let Ok(st) = call_for(&self.target("video"), "GET", "/engine/status", None, 4) {
+            if let Ok(st) = call_for(&self.target("video"), "GET", "/internal_api/engine/status", None, 4) {
                 for g in st["gpus"].as_array().into_iter().flatten() {
                     let mut row = json!({"kind": "video", "slot": g["gpu"], "gpu": g["gpu"], "model": g["denoiser"],
                                          "loading": false, "busy": !g["running"].is_null(), "up": g["engine"].as_str().is_some_and(|e| e != "unloaded")});
@@ -716,8 +716,8 @@ impl Home {
     /// The image or audio server on `port`: its model, whether it is loading, whether it is busy - when one answers
     fn server_at(&self, port: u16) -> Option<(String, bool, bool)> {
         let t = Target::Tcp(format!("127.0.0.1:{port}"));
-        let info = call_for(&t, "GET", "/api/info", None, 3).ok()?;
-        let p = call_for(&t, "GET", "/api/progress", None, 3).unwrap_or(json!({}));
+        let info = call_for(&t, "GET", "/internal_api/info", None, 3).ok()?;
+        let p = call_for(&t, "GET", "/internal_api/progress", None, 3).unwrap_or(json!({}));
         let st = (s(&info, "model"), info["loading"] == true, p["busy"] == true || p["waiting"].as_u64().unwrap_or(0) > 0);
         self.answers.lock().unwrap().insert(port, st.clone());
         Some(st)
@@ -725,7 +725,7 @@ impl Home {
 
     /// The video daemon's engines (their model ids) and the ones loaded on a GPU, when it runs
     fn video_daemon(&self) -> Option<VideoDaemon> {
-        let v = call_for(&self.target("video"), "GET", "/engine/status", None, 4).ok()?;
+        let v = call_for(&self.target("video"), "GET", "/internal_api/engine/status", None, 4).ok()?;
         let names = v["engines"].as_array()?.iter().filter_map(|e| e["name"].as_str().map(str::to_string)).collect();
         // a slot's engine is "unloaded" or holds a denoiser (by its model id)
         let loaded = v["gpus"].as_array().into_iter().flatten()
@@ -1374,14 +1374,14 @@ impl Home {
 
     /// The chat model loaded, when it may be preempted: answering nothing, not changing, and not kept - a request
     /// that sent X-Keep-Up-S (Open WebUI's connection does: 300 s) keeps it that long after it ended, here or through
-    /// the switcher (its GET /keep); a request without the header keeps nothing
+    /// the switcher (its GET /internal_api/keep); a request without the header keeps nothing
     pub(crate) fn chat_idle(&self) -> Option<String> {
         let all = self.models();
         let id = self.chat_loaded(&all)?;
         if self.kept_ids(&all).contains(&id) {
             return None;
         }
-        let v = call_for(&Target::Unix(self.chat_socket()), "GET", "/server/requests", None, 3).ok()?;
+        let v = call_for(&Target::Unix(self.chat_socket()), "GET", "/internal_api/server/requests", None, 3).ok()?;
         if v["active"].as_array().is_some_and(|a| !a.is_empty()) || self.chat_mode().1.is_some() {
             return None;
         }
@@ -1390,7 +1390,7 @@ impl Home {
         }
         if listening(self.o.ports.switch) {
             // the switcher not answering: kept, to be safe
-            let k = call_for(&Target::Tcp(format!("127.0.0.1:{}", self.o.ports.switch)), "GET", "/keep", None, 3).ok()?;
+            let k = call_for(&Target::Tcp(format!("127.0.0.1:{}", self.o.ports.switch)), "GET", "/internal_api/keep", None, 3).ok()?;
             if k["kept"][id.as_str()].as_f64().is_some_and(|s| s > 0.0) {
                 return None;
             }
@@ -1407,7 +1407,7 @@ impl Home {
     /// The chat server's requests: whether one runs now, and when the last one ended (its own list, whatever way
     /// it came: the front door, the switcher, its page)
     fn chat_requests(&self) -> (bool, Option<f64>) {
-        let Ok(v) = call_for(&Target::Unix(self.chat_socket()), "GET", "/server/requests", None, 3) else { return (false, None) };
+        let Ok(v) = call_for(&Target::Unix(self.chat_socket()), "GET", "/internal_api/server/requests", None, 3) else { return (false, None) };
         let active = v["active"].as_array().is_some_and(|a| !a.is_empty());
         let last = v["done"].as_array().into_iter().flatten().filter_map(|r| r["ended"].as_f64().or_else(|| r["started"].as_f64())).reduce(f64::max);
         (active, last)
@@ -1415,7 +1415,7 @@ impl Home {
 
     /// How long the chat server has been up (its /server/status), for a chat model loaded before this front door
     fn chat_uptime(&self) -> Option<f64> {
-        call_for(&Target::Unix(self.chat_socket()), "GET", "/server/status", None, 3).ok()?["uptime_seconds"].as_f64()
+        call_for(&Target::Unix(self.chat_socket()), "GET", "/internal_api/server/status", None, 3).ok()?["uptime_seconds"].as_f64()
     }
 
     pub(crate) fn chat_socket(&self) -> std::path::PathBuf {
@@ -1615,7 +1615,7 @@ impl Home {
 
     /// The video daemon as the enabled video models say: their engines on their cards, or stopped when none is
     /// enabled; restarted only when that changes (and not while a clip renders, unless `force`). A pin or hold on a
-    /// video model never restarts it: the keeper asks the daemon to keep its workers (`/engine/keep`) for as long as
+    /// video model never restarts it: the keeper asks the daemon to keep its workers (`/internal_api/engine/keep`) for as long as
     /// one lasts, and an unpin or the end of a hold simply stops the asking - the daemon's idle unload is back
     pub(crate) fn video_apply(&self, force: bool) -> Result<(), String> {
         let all = self.models();
@@ -1731,7 +1731,7 @@ impl Home {
             let t0 = Instant::now();
             while t0.elapsed() < Duration::from_secs(7 * 86400) {
                 // 200 while the clip is running, held or queued; 404 once it is not
-                match crate::http::call_status(&me.target("video"), "GET", &format!("/api/clip?label={q}"), None, 5) {
+                match crate::http::call_status(&me.target("video"), "GET", &format!("/internal_api/clip?label={q}"), None, 5) {
                     Ok((200, _)) | Err(_) => {}
                     Ok(_) => break,
                 }
@@ -1838,7 +1838,7 @@ impl Home {
         self.withdraw_waiting();
         // a pinned or held video model: the daemon keeps its workers loaded 60 s from this tick (asked again every tick)
         if all.iter().any(|m| registry::kind_of(m) == "video" && m["enabled"] != false && kept.contains(&s(m, "id"))) {
-            let _ = call_for(&self.target("video"), "POST", "/engine/keep", Some(&json!({"seconds": 60})), 3);
+            let _ = call_for(&self.target("video"), "POST", "/internal_api/engine/keep", Some(&json!({"seconds": 60})), 3);
         }
         for id in releasing {
             if self.chat_idle().as_deref() == Some(id.as_str()) {
@@ -1977,7 +1977,7 @@ impl Host for Sched<'_> {
         self.0.exec(label.to_string(), &[kind.into(), "stop".into(), "--slot".into(), slot.to_string()]).map(|_| ()).map_err(|e| (500, e))
     }
     fn free_video(&self, gpu: usize, for_id: &str) -> Result<(), (u16, String)> {
-        call_for(&self.0.target("video"), "POST", "/engine/unload", Some(&json!({"gpu": gpu})), 30).map_err(|e| (502, format!("the video daemon: {e}")))?;
+        call_for(&self.0.target("video"), "POST", "/internal_api/engine/unload", Some(&json!({"gpu": gpu})), 30).map_err(|e| (502, format!("the video daemon: {e}")))?;
         let (rid, log) = self.0.new_run(format!("video: GPU {gpu}'s idle worker let go, for {for_id}"));
         let _ = std::fs::write(log, "");
         self.0.finish(rid, 0);

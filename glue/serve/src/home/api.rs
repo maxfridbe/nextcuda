@@ -514,7 +514,7 @@ impl Home {
         let url = |kind: &str, n: &str| format!("http://{host}/v1/video/{kind}/{n}");
         let r = &mut v["result"];
         for k in ["file", "preview"] {
-            if let Some(f) = r[k].as_str().and_then(|f| f.strip_prefix("/out/")).map(str::to_string) {
+            if let Some(f) = r[k].as_str().and_then(|f| f.strip_prefix("/internal_api/out/").or_else(|| f.strip_prefix("/out/"))).map(str::to_string) {
                 r[k] = json!(url("files", &f));
             }
         }
@@ -546,7 +546,7 @@ impl Home {
             let dir = self.o.cfg.get("NS_SOCKET_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| {
                 std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("nextcuda")
             });
-            call_for(&crate::http::Target::Unix(dir.join("nextcuda.sock")), "GET", "/server/requests", None, 3).ok()
+            call_for(&crate::http::Target::Unix(dir.join("nextcuda.sock")), "GET", "/internal_api/server/requests", None, 3).ok()
                 .and_then(|v| v["active"].as_array().map(|a| a.len())).unwrap_or(0)
         } else {
             0
@@ -825,7 +825,7 @@ impl Home {
                 let dir = self.o.cfg.get("NS_SOCKET_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("nextcuda")
                 });
-                let v = call_for(&crate::http::Target::Unix(dir.join("nextcuda.sock")), "GET", "/server/requests", None, 5)
+                let v = call_for(&crate::http::Target::Unix(dir.join("nextcuda.sock")), "GET", "/internal_api/server/requests", None, 5)
                     .map_err(|e| (502, format!("the chat server does not answer: {e}")))?;
                 let keep = ["id", "model", "state", "via", "started", "ended", "finish", "prompt_tokens", "reused", "source", "read", "read_tok_s", "read_seconds",
                             "generated", "max_tokens", "tok_s", "generate_seconds", "drafts", "energy_j", "avg_watts"];
@@ -860,7 +860,7 @@ impl Home {
                 let t = self.ensure(&id)?;
                 let mut body = b.clone();
                 body["model"] = json!(id);
-                relay(&t, "POST", "/v1/ocr", Some(&body), 3600)
+                relay(&t, "POST", "/internal_api/ocr", Some(&body), 3600)
             }
             ("image", "generate") | ("image", "edit") => {
                 let id = if b["model"].as_str().is_some_and(|x| !x.is_empty()) {
@@ -920,7 +920,7 @@ impl Home {
                 self.relay_with_room(&id, &|| {
                     let t = self.ensure_for(&id, job)?;
                     self.sent(job);
-                    relay(&t, "POST", "/v1/images/svg-fit", Some(&body), 3600)
+                    relay(&t, "POST", "/internal_api/images/svg-fit", Some(&body), 3600)
                 })
             }
             ("image", "svg_generate") => {
@@ -981,7 +981,7 @@ impl Home {
                 let mut out = self.relay_with_room(&fitter, &|| {
                     let t = self.ensure_for(&fitter, job)?;
                     self.sent(job);
-                    relay(&t, "POST", "/v1/images/svg-fit", Some(&fb), 3600)
+                    relay(&t, "POST", "/internal_api/images/svg-fit", Some(&fb), 3600)
                 })?;
                 out["drawing"] = json!({"model": draw, "prompt": prompt, "b64_json": pic, "seed": pics["nextsycl"]["seed"],
                                         "seconds": pics["nextsycl"]["seconds"]});
@@ -1006,7 +1006,7 @@ impl Home {
                 self.sent(job);
                 let mut body = b.clone();
                 body["model"] = json!(id);
-                relay(&t, "POST", "/v1/images/remove-background", Some(&body), 3600)
+                relay(&t, "POST", "/internal_api/images/remove-background", Some(&body), 3600)
             }
             ("image", "upscale") | ("video", "upscale") => {
                 let id = self.upscaler_for(b, &all)?;
@@ -1022,7 +1022,7 @@ impl Home {
                     return self.relay_with_room(&id, &|| {
                         let t = self.ensure_for(&id, job)?;
                         self.sent(job);
-                        relay(&t, "POST", "/v1/images/upscale", Some(&body), 3600)
+                        relay(&t, "POST", "/internal_api/images/upscale", Some(&body), 3600)
                     });
                 }
                 // a clip made here: its path (the same machine), not its bytes
@@ -1038,7 +1038,7 @@ impl Home {
                 self.relay_with_room(&id, &|| {
                     let t = self.ensure_for(&id, job)?;
                     self.sent(job);
-                    relay(&t, "POST", "/v1/videos/upscale", Some(&body), 86400)
+                    relay(&t, "POST", "/internal_api/videos/upscale", Some(&body), 86400)
                 })
             }
             ("video", "inpaint") => {
@@ -1090,7 +1090,7 @@ impl Home {
                 self.sent(job);
                 let mut body = b.clone();
                 body["model"] = json!(id);
-                relay(&t, "POST", "/v1/audio/isolate", Some(&body), 7200)
+                relay(&t, "POST", "/internal_api/audio/isolate", Some(&body), 7200)
             }
             ("audio", "edit") => {
                 // a speech model that edits (its card's speech: edit): the one named, else the first enabled
@@ -1105,7 +1105,7 @@ impl Home {
                 self.sent(job);
                 let mut body = b.clone();
                 body["model"] = json!(id);
-                relay(&t, "POST", "/v1/audio/edit", Some(&body), 3600)
+                relay(&t, "POST", "/internal_api/audio/edit", Some(&body), 3600)
             }
             ("audio", "generate" | "speak") => {
                 let mut b = b.clone();
@@ -1168,7 +1168,7 @@ impl Home {
                 } else {
                     json!({"max_request_bytes": 256u64 << 20})
                 };
-                let mut v = match call_for(&t, "GET", "/api/info", None, 5) {
+                let mut v = match call_for(&t, "GET", "/internal_api/info", None, 5) {
                     Ok(i) if s(&i, "model") == id => json!({"loaded": true, "model": id, "info": i}),
                     _ => json!({"loaded": false, "model": id, "title": e["title"], "defaults": e["defaults"],
                                 "note": "not loaded: the server's own details (info) come once it is (system.load); steps and the limits are known now"}),
@@ -1178,8 +1178,8 @@ impl Home {
                 }
                 Ok(v)
             }
-            ("image" | "audio" | "model3d", "progress") => Ok(call_for(&t, "GET", "/api/progress", None, 5).unwrap_or(json!({"busy": false, "loaded": false}))),
-            ("image" | "audio" | "model3d", "history") => Ok(call_for(&t, "GET", "/api/history", None, 10).unwrap_or(json!({"data": []}))),
+            ("image" | "audio" | "model3d", "progress") => Ok(call_for(&t, "GET", "/internal_api/progress", None, 5).unwrap_or(json!({"busy": false, "loaded": false}))),
+            ("image" | "audio" | "model3d", "history") => Ok(call_for(&t, "GET", "/internal_api/history", None, 10).unwrap_or(json!({"data": []}))),
             ("image" | "audio" | "model3d", "status") => self.job_status(m.kind, b),
             ("image" | "audio" | "model3d", "jobs") => self.job_list(m.kind, b),
             ("image" | "audio" | "model3d", "queue.list") => Ok(self.queue_list(m.kind)),
@@ -1543,7 +1543,7 @@ impl Home {
             }
             "video" => {
                 if ext == "webp" {
-                    return Ok((FileSource::Studio(format!("/thumb/{plain}")), "image/webp"));
+                    return Ok((FileSource::Studio(format!("/internal_api/thumb/{plain}")), "image/webp"));
                 }
                 let t = if plain.ends_with(".preview.png") || plain.ends_with(".last.png") {
                     "image/png"
@@ -1552,7 +1552,7 @@ impl Home {
                 } else {
                     return Err(missing());
                 };
-                Ok((FileSource::Studio(format!("/out/{plain}")), t))
+                Ok((FileSource::Studio(format!("/internal_api/out/{plain}")), t))
             }
             _ => Err((400, "kind: image, audio, video, model3d or voice".into())),
         }
@@ -1627,7 +1627,7 @@ impl Home {
     /// image.canvases.list: the model's tested sizes, with the time measured on the pictures kept
     fn image_canvases(&self, b: &Value, all: &[Value]) -> Result<Value, Fail> {
         let id = self.pick("image", b, all)?;
-        let hist = call_for(&self.file_target("image"), "GET", "/api/history", None, 10).unwrap_or(json!({"data": []}));
+        let hist = call_for(&self.file_target("image"), "GET", "/internal_api/history", None, 10).unwrap_or(json!({"data": []}));
         let def = all.iter().find(|m| m["id"] == id.as_str()).and_then(|m| m["defaults"]["size"].as_str().map(str::to_string)).unwrap_or_else(|| "1024x1024".into());
         let model = all.iter().find(|m| m["id"] == id.as_str()).cloned().unwrap_or(Value::Null);
         let (lo, hi) = super::precheck::size_range(&model);
@@ -1659,7 +1659,7 @@ impl Home {
         use std::io::{Read, Write};
         let mut c = Conn::connect(&self.target("video")).map_err(|e| (502, format!("the studio does not answer: {e}")))?;
         let q: String = name.chars().map(|ch| if ch.is_ascii_alphanumeric() || "._-".contains(ch) { ch.to_string() } else { format!("%{:02X}", ch as u32 & 0xff) }).collect();
-        write!(c, "POST /api/upload?name={q} HTTP/1.1\r\nHost: studio\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len())
+        write!(c, "POST /internal_api/upload?name={q} HTTP/1.1\r\nHost: studio\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len())
             .and_then(|_| c.write_all(data)).map_err(|e| (502, e.to_string()))?;
         let mut out = Vec::new();
         c.read_to_end(&mut out).map_err(|e| (502, e.to_string()))?;

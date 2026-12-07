@@ -315,10 +315,10 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
   return {
     /**
      * The card: its name, memory, power and temperatures
-     * @route GET /api/gpu
+     * @route GET /internal_api/gpu
      * @tags page
      */
-    gpu: (): Promise<Gpu> => r.json("GET", r.url("/api/gpu", {}, true), undefined, undefined, false),
+    gpu: (): Promise<Gpu> => r.json("GET", r.url("/internal_api/gpu", {}, true), undefined, undefined, false),
     /**
      * Whether the server answers
      * @route GET /health
@@ -328,34 +328,33 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
     /**
      * The model served, as OpenAI lists models
      * @route GET /v1/models
-     * @alias /models
      * @tags openai
      */
     models: (): Promise<ModelList> => r.json("GET", r.url("/v1/models", {}, true), undefined, undefined, false),
     /**
      * The model and what it does: its abilities, defaults, options
-     * @route GET /api/info
+     * @route GET /internal_api/info
      * @tags page
      */
-    info: (): Promise<Info> => r.json("GET", r.url("/api/info", {}, true), undefined, undefined, false),
+    info: (): Promise<Info> => r.json("GET", r.url("/internal_api/info", {}, true), undefined, undefined, false),
     /**
      * What the server is doing now (the page polls it)
-     * @route GET /api/progress
+     * @route GET /internal_api/progress
      * @tags page
      */
-    progress: (): Promise<Progress> => r.json("GET", r.url("/api/progress", {}, true), undefined, undefined, false),
+    progress: (): Promise<Progress> => r.json("GET", r.url("/internal_api/progress", {}, true), undefined, undefined, false),
     /**
      * The meshes made here, newest first
-     * @route GET /api/history
+     * @route GET /internal_api/history
      * @tags page
      */
-    history: (): Promise<History> => r.json("GET", r.url("/api/history", {}, true), undefined, undefined, false),
+    history: (): Promise<History> => r.json("GET", r.url("/internal_api/history", {}, true), undefined, undefined, false),
     /**
      * Stops a request: the one named (running or waiting), else the one running (between steps)
-     * @route POST /api/cancel
+     * @route POST /internal_api/cancel
      * @tags page
      */
-    cancel: (req: CancelReq = {}): Promise<Cancelled> => r.json("POST", r.url("/api/cancel", req, false), JSON.stringify(req), "application/json", false),
+    cancel: (req: CancelReq = {}): Promise<Cancelled> => r.json("POST", r.url("/internal_api/cancel", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A file made here: the GLB, its picture (<f>.png) or its settings (<f>.json)
      * @route GET /v1/model3d/files/{name}
@@ -365,17 +364,17 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
     file: (req: FileName): string => r.url("/v1/model3d/files/{name}", req, true),
     /**
      * A mesh from pictures (image, or images: several views [{image, side}]), textured or not; or a mesh given (mesh / file) painted. response_format glb (default: the file) or url (JSON with its link)
-     * @route POST /v1/model3d/generate
+     * @route POST /internal_api/model3d/generate
      * @tags openai
      * @produces application/json, model/gltf-binary
      */
-    generate: (req: Model3dGenerateBody = {}): Promise<Meshes | Blob> => r.blob("POST", r.url("/v1/model3d/generate", req, false), JSON.stringify(req), "application/json"),
+    generate: (req: Model3dGenerateBody = {}): Promise<Meshes | Blob> => r.blob("POST", r.url("/internal_api/model3d/generate", req, false), JSON.stringify(req), "application/json"),
     /**
      * A mesh (mesh: GLB or OBJ, base64 / a data: URL; or file: a GLB made here) rigged - a skeleton and skin weights - or animated (prompt: the motion). response_format glb (default) or url
-     * @route POST /v1/model3d/rig
+     * @route POST /internal_api/model3d/rig
      * @tags openai
      * @produces application/json, model/gltf-binary
      */
-    rig: (req: Model3dRigBody = {}): Promise<Meshes | Blob> => r.blob("POST", r.url("/v1/model3d/rig", req, false), JSON.stringify(req), "application/json"),
+    rig: (req: Model3dRigBody = {}): Promise<Meshes | Blob> => r.blob("POST", r.url("/internal_api/model3d/rig", req, false), JSON.stringify(req), "application/json"),
   };
 }

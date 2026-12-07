@@ -226,7 +226,7 @@ impl Studio {
     pub(super) fn launch(&self, st: &mut State, item: Value) -> Result<(), String> {
         let name = super::stamp();
         let (spec, resolved) = self.spec(st, &item, &name);
-        let r = self.engine("POST", "/engine/jobs", Some(&spec))?;
+        let r = self.engine("POST", "/internal_api/engine/jobs", Some(&spec))?;
         let id = r["id"].as_u64().ok_or("the engine gave no job id")?;
         let mut rec = item.clone();
         for (k, v) in resolved.as_object().into_iter().flatten() {
@@ -259,7 +259,7 @@ impl Studio {
             return Value::Object(out);
         };
         if !job.finished {
-            match self.engine("GET", &format!("/engine/jobs/{}", job.engine_id), None) {
+            match self.engine("GET", &format!("/internal_api/engine/jobs/{}", job.engine_id), None) {
                 Ok(j) => job.last = j,
                 Err(e) => {
                     if job.last.is_null() || !matches!(job.last["state"].as_str(), Some("done" | "failed" | "cancelled")) {
@@ -453,12 +453,12 @@ impl Studio {
         out.insert("steps_total".into(), json!(steps_total));
         out.insert("per_step".into(), Value::Null);
         out.insert("metrics".into(), json!([]));
-        out.insert("file".into(), if done { json!(format!("/out/{name}.mp4")) } else { Value::Null });
+        out.insert("file".into(), if done { json!(format!("/internal_api/out/{name}.mp4")) } else { Value::Null });
         // while it samples: the engine's picture of the shot so far (its latents' middle frame, each step)
         let pv = self.out.join(format!("{name}.preview.png"));
         let pv_at = (!idle).then(|| std::fs::metadata(&pv).and_then(|m| m.modified()).ok()).flatten()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
-        out.insert("preview".into(), pv_at.map_or(Value::Null, |t| json!(format!("/out/{name}.preview.png?t={t}"))));
+        out.insert("preview".into(), pv_at.map_or(Value::Null, |t| json!(format!("/internal_api/out/{name}.preview.png?t={t}"))));
         out.insert("engine_log".into(), json!(log.iter().rev().take(12).rev().collect::<Vec<_>>()));
         out.extend(st.q.payload());
         out.insert("all_projects".into(), json!(self.all_projects(&st.q)));
@@ -474,7 +474,7 @@ impl Studio {
     pub(super) fn cancel(&self, st: &mut State) -> Result<(), String> {
         let id = st.job.as_ref().filter(|j| !j.finished).map(|j| j.engine_id).ok_or("no job is running")?;
         st.current_item = None; // no retry
-        self.engine("POST", &format!("/engine/jobs/{id}/cancel"), None).map(|_| ())
+        self.engine("POST", &format!("/internal_api/engine/jobs/{id}/cancel"), None).map(|_| ())
     }
 
     /// One scheduler tick (every second).
@@ -491,7 +491,7 @@ impl Studio {
                 } else if now() - j.stall.1 > self.stall_s as f64 && j.last["state"] == "running" {
                     eprintln!("watchdog: {} wrote nothing for {} min, stopping it", s(&j.rec, "name"), self.stall_s / 60);
                     let id = j.engine_id;
-                    let _ = self.engine("POST", &format!("/engine/jobs/{id}/cancel"), None);
+                    let _ = self.engine("POST", &format!("/internal_api/engine/jobs/{id}/cancel"), None);
                     j.stall.1 = now();
                 }
             }

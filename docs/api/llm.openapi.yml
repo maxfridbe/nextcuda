@@ -21,7 +21,7 @@ paths:
                 $ref: '#/components/schemas/Health'
         default:
           description: 'an error: the body''s `error` says what'
-  /status:
+  /internal_api/status:
     get:
       operationId: status
       summary: Whether it is busy, and its prompt cache's figures
@@ -36,7 +36,7 @@ paths:
                 $ref: '#/components/schemas/Status'
         default:
           description: 'an error: the body''s `error` says what'
-  /server/status:
+  /internal_api/server/status:
     get:
       operationId: serverStatus
       summary: 'The server in full: the model, its cards, the requests running, the cache (its socket only)'
@@ -51,7 +51,7 @@ paths:
                 $ref: '#/components/schemas/ServerStatus'
         default:
           description: 'an error: the body''s `error` says what'
-  /server/requests:
+  /internal_api/server/requests:
     get:
       operationId: requests
       summary: The requests running and the last ones done (its socket only)
@@ -66,7 +66,7 @@ paths:
                 $ref: '#/components/schemas/Requests'
         default:
           description: 'an error: the body''s `error` says what'
-  /server/requests/{id}:
+  /internal_api/server/requests/{id}:
     get:
       operationId: request
       summary: A request, running or among the last done (its socket only)
@@ -88,7 +88,7 @@ paths:
                 $ref: '#/components/schemas/RequestRow'
         default:
           description: 'an error: the body''s `error` says what'
-  /server/cache:
+  /internal_api/server/cache:
     get:
       operationId: cache
       summary: The prompt cache's entries (its socket only); 409 while a prompt is being read with it
@@ -103,7 +103,7 @@ paths:
                 $ref: '#/components/schemas/CacheList'
         default:
           description: 'an error: the body''s `error` says what'
-  /server/cache/clear:
+  /internal_api/server/cache/clear:
     post:
       operationId: cacheClear
       summary: Empties the prompt cache (its socket only); 409 while a prompt is being read with it
@@ -124,7 +124,7 @@ paths:
                 $ref: '#/components/schemas/Cleared'
         default:
           description: 'an error: the body''s `error` says what'
-  /server/shutdown:
+  /internal_api/server/shutdown:
     post:
       operationId: shutdown
       summary: Ends the server once the requests running end (its socket only)
@@ -160,8 +160,6 @@ paths:
                 $ref: '#/components/schemas/LlmModels'
         default:
           description: 'an error: the body''s `error` says what'
-      x-aliases:
-      - /models
   /v1/chat/completions:
     post:
       operationId: chat
@@ -187,12 +185,10 @@ paths:
                 format: binary
         default:
           description: 'an error: the body''s `error` says what'
-      x-aliases:
-      - /chat/completions
-  /api/chat:
+  /internal_api/chat:
     post:
       operationId: chatLines
-      summary: 'A chat for the page: the answer streamed as lines of JSON (effort, thinking as /api/chat names them)'
+      summary: 'A chat for the page: the answer streamed as lines of JSON (effort, thinking as /internal_api/chat names them)'
       tags:
       - page
       requestBody:
@@ -287,7 +283,7 @@ components:
           type: array
           items:
             type: object
-          description: '[{role, content}]: content a string or OpenAI''s parts (text, image_url); an assistant''s reasoning_content (/api/chat: thinking) and tool_calls'
+          description: '[{role, content}]: content a string or OpenAI''s parts (text, image_url); an assistant''s reasoning_content (/internal_api/chat: thinking) and tool_calls'
         model:
           anyOf:
           - type: string
@@ -297,7 +293,7 @@ components:
           anyOf:
           - type: boolean
           - type: 'null'
-          description: 'as server-sent events (default false; /api/chat: true, as lines)'
+          description: 'as server-sent events (default false; /internal_api/chat: true, as lines)'
         max_tokens:
           anyOf:
           - type: integer
@@ -331,7 +327,7 @@ components:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'none, low, medium, high or max (/api/chat: effort)'
+          description: 'none, low, medium, high or max (/internal_api/chat: effort)'
         chat_template_kwargs:
           anyOf:
           - type: object
@@ -346,7 +342,7 @@ components:
       required:
       - messages
       additionalProperties: true
-      description: 'A chat: OpenAI''s chat completions body (and /api/chat''s: effort, thinking)'
+      description: 'A chat: OpenAI''s chat completions body (and /internal_api/chat''s: effort, thinking)'
     ChatChoice:
       type: object
       properties:

@@ -128,7 +128,7 @@ pub struct Studio {
     pub st: Mutex<State>,
     pub cache: Mutex<Cache>,
     pub llm: &'static llm::Llm,
-    /// the films being joined and joined since the start (`/api/join`), newest last
+    /// the films being joined and joined since the start (`/internal_api/join`), newest last
     pub joins: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -204,7 +204,7 @@ impl Studio {
     /// loaded or a job running. With no GPU marked shared, any GPU counts (one card for both). An engine on a GPU of
     /// its own does not keep the model off its card (2026-10-05: a job on the second GPU held the restore back).
     pub fn engine_holds_card(&self) -> bool {
-        match http::call(&Target::Unix(self.socket.clone()), "GET", "/engine/status", None) {
+        match http::call(&Target::Unix(self.socket.clone()), "GET", "/internal_api/engine/status", None) {
             Ok(v) => v["gpus"].as_array().is_some_and(|g| {
                 let any_shared = g.iter().any(|x| x["shared"] == true);
                 g.iter().filter(|x| !any_shared || x["shared"] == true).any(|x| !x["worker"].is_null() || !x["running"].is_null())
@@ -323,7 +323,7 @@ impl Studio {
                                "project": project_of(it), "batch": s(it, "batch"), "held": held, "frames": len(it)["frames"], "seconds": it["seconds"]}));
         }
         let (stem, side) = self.sidecars().into_iter().find(|(_, side)| side["job"]["reentrant_id"] == r)?;
-        Some(json!({"queued": false, "state": "done", "name": stem, "file": format!("/out/{stem}.mp4"), "job": side["job"],
+        Some(json!({"queued": false, "state": "done", "name": stem, "file": format!("/internal_api/out/{stem}.mp4"), "job": side["job"],
                     "frames": side["frames"], "seconds": side["job"]["seconds"]}))
     }
 
@@ -438,7 +438,7 @@ impl Studio {
             }
             "jobs.list" => {
                 let limit = num(p, "limit", 50.0, 1.0, 500.0, true)?.as_u64().unwrap_or(50) as usize;
-                // one type a key: size in bytes, canvas WxH (the page's /api/list keeps the legacy mixed size)
+                // one type a key: size in bytes, canvas WxH (the page's /internal_api/list keeps the legacy mixed size)
                 let rows = self.listing().into_iter().take(limit).map(|mut r| {
                     if let Some(b) = r.get("size2").cloned() {
                         r["canvas"] = r["size"].clone();
@@ -558,7 +558,7 @@ impl Studio {
 
     fn route(&self, stream: &TcpStream, req: http::Request) -> http::Result<()> {
         let path = req.path.clone();
-        if path.starts_with("/engine/") {
+        if path.starts_with("/internal_api/engine/") {
             if let Err(e) = http::forward(stream, &Target::Unix(self.socket.clone()), &req) {
                 let _ = http::respond(stream, 503, &json!({"error": format!("the engine is not running (nextcuda video start): {}", e.0)}));
             }

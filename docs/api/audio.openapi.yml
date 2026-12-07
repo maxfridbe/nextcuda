@@ -6,7 +6,7 @@ info:
 servers:
 - url: /
 paths:
-  /api/gpu:
+  /internal_api/gpu:
     get:
       operationId: gpu
       summary: 'The card: its name, memory, power and temperatures'
@@ -51,9 +51,7 @@ paths:
                 $ref: '#/components/schemas/ModelList'
         default:
           description: 'an error: the body''s `error` says what'
-      x-aliases:
-      - /models
-  /api/info:
+  /internal_api/info:
     get:
       operationId: info
       summary: 'The model and what it takes: its defaults, options, a speech engine''s voices, a recogniser''s languages'
@@ -68,7 +66,7 @@ paths:
                 $ref: '#/components/schemas/Info'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/progress:
+  /internal_api/progress:
     get:
       operationId: progress
       summary: What the server is doing now (the page polls it)
@@ -83,7 +81,7 @@ paths:
                 $ref: '#/components/schemas/Progress'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/history:
+  /internal_api/history:
     get:
       operationId: history
       summary: The songs and speech made here, newest first (their settings from the WAVs)
@@ -98,7 +96,7 @@ paths:
                 $ref: '#/components/schemas/History'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/cancel:
+  /internal_api/cancel:
     post:
       operationId: cancel
       summary: 'Stops a request: the one named (running or waiting), else the one running (between frames or steps)'
@@ -155,7 +153,7 @@ paths:
               schema:
                 type: string
                 format: binary
-  /api/voices:
+  /internal_api/voices:
     get:
       operationId: voices
       summary: The saved voices (none without an output directory)
@@ -192,7 +190,7 @@ paths:
                 format: binary
         default:
           description: 'an error: the body''s `error` says what'
-  /api/voices/add:
+  /internal_api/voices/add:
     post:
       operationId: voiceAdd
       summary: 'Saves a voice: a recording sent, or a file made here (its text, description and language with it)'
@@ -213,7 +211,7 @@ paths:
                 $ref: '#/components/schemas/SavedVoice'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/voices/remove:
+  /internal_api/voices/remove:
     post:
       operationId: voiceRemove
       summary: Removes a saved voice
@@ -255,8 +253,6 @@ paths:
                 $ref: '#/components/schemas/Transcript'
         default:
           description: 'an error: the body''s `error` says what'
-      x-aliases:
-      - /audio/transcriptions
   /v1/audio/speech:
     post:
       operationId: speech
@@ -302,9 +298,7 @@ paths:
                 format: binary
         default:
           description: 'an error: the body''s `error` says what'
-      x-aliases:
-      - /audio/speech
-  /v1/audio/edit:
+  /internal_api/audio/edit:
     post:
       operationId: edit
       summary: 'Speech editing (a model that edits: zonos3-mini): the recording with the words the target changes said anew in its'
@@ -329,7 +323,7 @@ paths:
                 format: binary
         default:
           description: 'an error: the body''s `error` says what'
-  /v1/audio/isolate:
+  /internal_api/audio/isolate:
     post:
       operationId: isolate
       summary: 'A recording''s voice isolated (a voice isolator: voice-isolator): JSON with the voice''s and the rest''s links - the rest'
@@ -505,7 +499,7 @@ components:
           anyOf:
           - type: object
           - type: 'null'
-          description: 'the engine''s own options, {NAME: value} (/api/info lists them)'
+          description: 'the engine''s own options, {NAME: value} (/internal_api/info lists them)'
         seconds:
           anyOf:
           - type: number

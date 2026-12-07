@@ -1,5 +1,5 @@
 //! `nextcuda video plan`: what a denoiser step costs on each of this box's GPUs, measured, for the studio's canvas table
-//! (`/api/plan`, the front end's CanvasPicker).
+//! (`/internal_api/plan`, the front end's CanvasPicker).
 //!
 //!     nextcuda video plan measure [--gpu N ...] [--engine NAME ...] [--tokens 2048,4096,...] [--no-clip] [--no-cells]
 //!     nextcuda video plan show
@@ -8,7 +8,7 @@
 //! one step, pinned to that GPU), then one short real clip: a clip's step is the 50 blocks plus its own small extras
 //! (embeddings, the final layer, the sampler), so the clip's median step over the bench at the clip's token count is
 //! the GPU's step factor. The result goes to `plan.json` in the studio's directory, which the studio reads on every
-//! `/api/plan` - a new measurement shows without a restart. It also benches every cell of the canvas table (each
+//! `/internal_api/plan` - a new measurement shows without a restart. It also benches every cell of the canvas table (each
 //! canvas at each of LENGTHS, at the cell's exact token count): the cell's own step time and peak memory, or "over"
 //! when the engine refuses it (it counts its allocations and refuses past its cap - no stall). GPUs run their jobs side by side; one the engine shares
 //! with another program is handed over the usual way (lock file, model switch).
@@ -56,13 +56,13 @@ fn now() -> f64 {
 }
 
 fn add(spec: Value) -> Result<u64> {
-    client::post("/engine/jobs", Some(&spec))?["id"].as_u64().ok_or_else(|| Error("no job id in the answer".into()))
+    client::post("/internal_api/engine/jobs", Some(&spec))?["id"].as_u64().ok_or_else(|| Error("no job id in the answer".into()))
 }
 
 /// Wait for a job to end; its record, or the reason it did not finish.
 fn wait(id: u64) -> Result<Value> {
     loop {
-        let j = client::get(&format!("/engine/jobs/{id}"))?;
+        let j = client::get(&format!("/internal_api/engine/jobs/{id}"))?;
         match j["state"].as_str().unwrap_or("") {
             "done" => return Ok(j),
             s @ ("failed" | "cancelled") => return Err(Error(format!("job {id} {s}: {}", j["error"].as_str().unwrap_or("")))),
@@ -163,7 +163,7 @@ fn measure(cfg: &Config, raw: &[String]) -> Result<()> {
             other => return Err(Error(format!("nextcuda video plan measure: unknown option {other}"))),
         }
     }
-    let status = client::get("/engine/status")?;
+    let status = client::get("/internal_api/engine/status")?;
     let served: Vec<Value> = status["gpus"].as_array().cloned().unwrap_or_default();
     if gpus.is_empty() {
         gpus = served.iter().filter_map(|g| g["gpu"].as_u64()).collect();

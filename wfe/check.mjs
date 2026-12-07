@@ -49,8 +49,8 @@ globalThis.document = { getElementById: () => null };
 const app = entry.split("/")[2];
 const { App } = await import(join(root, `${app}/src/components/App.js`));
 const { state } = await import(join(root, `${app}/src/state.js`));
-state.info = await (await fetch(base + "/api/info")).json();
-state.gpu = await (await fetch(base + "/api/gpu")).json();
+state.info = await (await fetch(base + "/internal_api/info")).json();
+state.gpu = await (await fetch(base + "/internal_api/gpu")).json();
 state.busy = true;
 if (app === "audio") {
   state.progress = { busy: true, phase: "tokens", at: 300, of: 750, seconds: 15.2 };

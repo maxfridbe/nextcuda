@@ -102,7 +102,7 @@ pub fn depth_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `nextcuda image depth-clip`: what the image server's POST /v1/videos/depth does, in this process
+/// `nextcuda image depth-clip`: what the image server's POST /internal_api/videos/depth does, in this process
 pub fn depth_clip_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let (src, dst) = match (pos.first(), pos.get(1)) {

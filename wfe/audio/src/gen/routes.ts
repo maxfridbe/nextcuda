@@ -90,7 +90,7 @@ export interface AudioSpeechBody {
   language?: string | null;
   /** the model's id (this server's; OpenAI's and the reference servers' names are taken for it) */
   model?: string | null;
-  /** the engine's own options, {NAME: value} (/api/info lists them) */
+  /** the engine's own options, {NAME: value} (/internal_api/info lists them) */
   options?: Record<string, unknown> | null;
   /** a song: its length; speech: the most to make (also as duration, or max_new_tokens: frames) */
   seconds?: number | null;
@@ -593,10 +593,10 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
   return {
     /**
      * The card: its name, memory, power and temperatures
-     * @route GET /api/gpu
+     * @route GET /internal_api/gpu
      * @tags page
      */
-    gpu: (): Promise<Gpu> => r.json("GET", r.url("/api/gpu", {}, true), undefined, undefined, false),
+    gpu: (): Promise<Gpu> => r.json("GET", r.url("/internal_api/gpu", {}, true), undefined, undefined, false),
     /**
      * Whether the server answers
      * @route GET /health
@@ -606,34 +606,33 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
     /**
      * The model served, as OpenAI lists models
      * @route GET /v1/models
-     * @alias /models
      * @tags openai
      */
     models: (): Promise<ModelList> => r.json("GET", r.url("/v1/models", {}, true), undefined, undefined, false),
     /**
      * The model and what it takes: its defaults, options, a speech engine's voices, a recogniser's languages
-     * @route GET /api/info
+     * @route GET /internal_api/info
      * @tags page
      */
-    info: (): Promise<Info> => r.json("GET", r.url("/api/info", {}, true), undefined, undefined, false),
+    info: (): Promise<Info> => r.json("GET", r.url("/internal_api/info", {}, true), undefined, undefined, false),
     /**
      * What the server is doing now (the page polls it)
-     * @route GET /api/progress
+     * @route GET /internal_api/progress
      * @tags page
      */
-    progress: (): Promise<Progress> => r.json("GET", r.url("/api/progress", {}, true), undefined, undefined, false),
+    progress: (): Promise<Progress> => r.json("GET", r.url("/internal_api/progress", {}, true), undefined, undefined, false),
     /**
      * The songs and speech made here, newest first (their settings from the WAVs)
-     * @route GET /api/history
+     * @route GET /internal_api/history
      * @tags page
      */
-    history: (): Promise<History> => r.json("GET", r.url("/api/history", {}, true), undefined, undefined, false),
+    history: (): Promise<History> => r.json("GET", r.url("/internal_api/history", {}, true), undefined, undefined, false),
     /**
      * Stops a request: the one named (running or waiting), else the one running (between frames or steps)
-     * @route POST /api/cancel
+     * @route POST /internal_api/cancel
      * @tags page
      */
-    cancel: (req: CancelReq = {}): Promise<Cancelled> => r.json("POST", r.url("/api/cancel", req, false), JSON.stringify(req), "application/json", false),
+    cancel: (req: CancelReq = {}): Promise<Cancelled> => r.json("POST", r.url("/internal_api/cancel", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A song or speech an answer links, whole or the byte range asked for (the player seeks)
      * @route GET /v1/audio/files/{name}
@@ -644,10 +643,10 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
     file: (req: FileName): string => r.url("/v1/audio/files/{name}", req, true),
     /**
      * The saved voices (none without an output directory)
-     * @route GET /api/voices
+     * @route GET /internal_api/voices
      * @tags voices
      */
-    voices: (): Promise<Voices> => r.json("GET", r.url("/api/voices", {}, true), undefined, undefined, false),
+    voices: (): Promise<Voices> => r.json("GET", r.url("/internal_api/voices", {}, true), undefined, undefined, false),
     /**
      * A saved voice's sample
      * @route GET /v1/audio/voices/{name}
@@ -657,44 +656,42 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
     voiceSample: (req: VoiceName): string => r.url("/v1/audio/voices/{name}", req, true),
     /**
      * Saves a voice: a recording sent, or a file made here (its text, description and language with it)
-     * @route POST /api/voices/add
+     * @route POST /internal_api/voices/add
      * @tags voices
      */
-    voiceAdd: (req: VoiceAdd): Promise<SavedVoice> => r.json("POST", r.url("/api/voices/add", req, false), JSON.stringify(req), "application/json", false),
+    voiceAdd: (req: VoiceAdd): Promise<SavedVoice> => r.json("POST", r.url("/internal_api/voices/add", req, false), JSON.stringify(req), "application/json", false),
     /**
      * Removes a saved voice
-     * @route POST /api/voices/remove
+     * @route POST /internal_api/voices/remove
      * @tags voices
      */
-    voiceRemove: (req: VoiceRemove): Promise<VoiceRemoved> => r.json("POST", r.url("/api/voices/remove", req, false), JSON.stringify(req), "application/json", false),
+    voiceRemove: (req: VoiceRemove): Promise<VoiceRemoved> => r.json("POST", r.url("/internal_api/voices/remove", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A recording written down (a recogniser: whisper): its text, language, timed stretches and words (JSON only, no multipart form)
      * @route POST /v1/audio/transcriptions
-     * @alias /audio/transcriptions
      * @tags openai
      */
     transcriptions: (req: AudioTranscribeBody = {}): Promise<Transcript> => r.json("POST", r.url("/v1/audio/transcriptions", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A song or speech, as the model is (the reference server's speech endpoint, and OpenAI's): speech streamed (chunked, sent as each stretch of the text is spoken) in mp3 (the default), opus, aac, flac, wav or pcm (raw s16le, 24 kHz, mono); a song's WAV, or another of those formats streamed; with response_format url JSON with its link
      * @route POST /v1/audio/speech
-     * @alias /audio/speech
      * @tags openai
      * @produces application/json, audio/mpeg, audio/ogg, audio/aac, audio/flac, audio/wav, audio/L16
      */
     speech: (req: AudioSpeechBody = {}): Promise<Sound | Blob> => r.blob("POST", r.url("/v1/audio/speech", req, false), JSON.stringify(req), "application/json"),
     /**
      * Speech editing (a model that edits: zonos3-mini): the recording with the words the target changes said anew in its voice, the rest kept frame for frame; JSON with its link and the regions (response_format wav: the file)
-     * @route POST /v1/audio/edit
+     * @route POST /internal_api/audio/edit
      * @tags audio
      * @produces application/json, audio/wav
      */
-    edit: (req: AudioEditBody): Promise<unknown | Blob> => r.blob("POST", r.url("/v1/audio/edit", req, false), JSON.stringify(req), "application/json"),
+    edit: (req: AudioEditBody): Promise<unknown | Blob> => r.blob("POST", r.url("/internal_api/audio/edit", req, false), JSON.stringify(req), "application/json"),
     /**
      * A recording's voice isolated (a voice isolator: voice-isolator): JSON with the voice's and the rest's links - the rest is the recording less the voice - float32 WAVs (response_format wav: the voice's file)
-     * @route POST /v1/audio/isolate
+     * @route POST /internal_api/audio/isolate
      * @tags audio
      * @produces application/json, audio/wav
      */
-    isolate: (req: AudioIsolateBody): Promise<unknown | Blob> => r.blob("POST", r.url("/v1/audio/isolate", req, false), JSON.stringify(req), "application/json"),
+    isolate: (req: AudioIsolateBody): Promise<unknown | Blob> => r.blob("POST", r.url("/internal_api/audio/isolate", req, false), JSON.stringify(req), "application/json"),
   };
 }

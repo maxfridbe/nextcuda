@@ -229,7 +229,10 @@ pub fn start(cfg: &Config, raw: &[String]) -> Result<(), String> {
 pub fn stop(cfg: &Config) -> Result<(), String> {
     if crate::native::native(cfg) {
         if crate::native::running(cfg, ENGINE) {
-            let _ = client::post("/engine/shutdown", None);
+            // (a daemon still on a build from before the API-standard port answers /engine/ only: a deploy stops it once so)
+            if client::post("/internal_api/engine/shutdown", None).is_err() {
+                let _ = client::post("/engine/shutdown", None);
+            }
             let t0 = Instant::now();
             while crate::native::running(cfg, ENGINE) && t0.elapsed() < Duration::from_secs(150) {
                 std::thread::sleep(Duration::from_millis(500));
@@ -243,7 +246,10 @@ pub fn stop(cfg: &Config) -> Result<(), String> {
     }
     let ce = Ce::new(cfg)?;
     if ce.running(ENGINE) {
-        let _ = client::post("/engine/shutdown", None);
+        // (a daemon still on a build from before the API-standard port answers /engine/ only: a deploy stops it once so)
+            if client::post("/internal_api/engine/shutdown", None).is_err() {
+                let _ = client::post("/engine/shutdown", None);
+            }
         let t0 = Instant::now();
         while ce.running(ENGINE) && t0.elapsed() < Duration::from_secs(150) {
             std::thread::sleep(Duration::from_millis(500));
@@ -264,7 +270,7 @@ pub fn gpus(cfg: &Config, raw: &[String]) -> Result<(), String> {
     if raw.iter().any(|a| a == "--json") {
         return super::gpus(raw); // in the container (the daemon asks it so)
     }
-    let list = match client::get("/engine/gpus") {
+    let list = match client::get("/internal_api/engine/gpus") {
         Ok(v) => v,
         Err(_) => {
             let ce = Ce::new(cfg)?;

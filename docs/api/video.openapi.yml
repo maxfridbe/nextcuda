@@ -6,7 +6,7 @@ info:
 servers:
 - url: /
 paths:
-  /api/gpu:
+  /internal_api/gpu:
     get:
       operationId: gpu
       summary: The card's telemetry
@@ -21,7 +21,7 @@ paths:
                 $ref: '#/components/schemas/Gpu'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/summary:
+  /internal_api/summary:
     get:
       operationId: summary
       summary: The rates of the last clips made, what the queue will take, the disk, the running project's totals
@@ -36,7 +36,7 @@ paths:
                 $ref: '#/components/schemas/Summary'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/engines:
+  /internal_api/engines:
     get:
       operationId: engines
       summary: The denoisers the engine has
@@ -51,7 +51,7 @@ paths:
                 $ref: '#/components/schemas/Engines'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/canvases:
+  /internal_api/canvases:
     get:
       operationId: canvases
       summary: The canvases offered
@@ -66,7 +66,7 @@ paths:
                 $ref: '#/components/schemas/Canvases'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/plan:
+  /internal_api/plan:
     get:
       operationId: plan
       summary: 'The canvas table''s model: the denoisers, canvases, defaults, what a card holds and each GPU''s measured step cost'
@@ -81,7 +81,7 @@ paths:
                 $ref: '#/components/schemas/Plan'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/status:
+  /internal_api/status:
     get:
       operationId: status
       summary: The studio now (as POST /rpc/status)
@@ -96,7 +96,7 @@ paths:
                 $ref: '#/components/schemas/Status'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/list:
+  /internal_api/list:
     get:
       operationId: list
       summary: Every finished clip, newest first
@@ -113,7 +113,7 @@ paths:
                   $ref: '#/components/schemas/ListRow'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/templates:
+  /internal_api/templates:
     get:
       operationId: templates
       summary: The prompt templates
@@ -130,7 +130,7 @@ paths:
                   $ref: '#/components/schemas/Template'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/films:
+  /internal_api/films:
     get:
       operationId: films
       summary: The joined films, newest first
@@ -147,7 +147,7 @@ paths:
                   $ref: '#/components/schemas/Film'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/join:
+  /internal_api/join:
     get:
       operationId: joins
       summary: The films being joined, and joined since the studio started
@@ -164,7 +164,7 @@ paths:
           description: 'an error: the body''s `error` says what'
     post:
       operationId: join
-      summary: 'Joins a project''s finished clips, in timeline order, into one film (in the background: GET /api/join follows it)'
+      summary: 'Joins a project''s finished clips, in timeline order, into one film (in the background: GET /internal_api/join follows it)'
       tags:
       - page
       requestBody:
@@ -182,7 +182,7 @@ paths:
                 $ref: '#/components/schemas/JoinStarted'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/timeline:
+  /internal_api/timeline:
     get:
       operationId: timeline
       summary: 'A project''s clips in edit order: finished (the newest retry of each number), running, held, queued'
@@ -203,7 +203,7 @@ paths:
                 $ref: '#/components/schemas/Timeline'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/types.ts:
+  /internal_api/types.ts:
     get:
       operationId: typesTs
       summary: The RPC layer's TypeScript (its types and an rpc() helper)
@@ -219,7 +219,7 @@ paths:
                 format: binary
         default:
           description: 'an error: the body''s `error` says what'
-  /api/scene:
+  /internal_api/scene:
     get:
       operationId: scene
       summary: A project as a portable scene file (pretty JSON)
@@ -240,7 +240,7 @@ paths:
                 $ref: '#/components/schemas/Scene'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/clip:
+  /internal_api/clip:
     get:
       operationId: clip
       summary: 'A clip not made yet, by its label: running, held or queued, with the words it speaks'
@@ -261,7 +261,7 @@ paths:
                 $ref: '#/components/schemas/Clip'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/job/{name}:
+  /internal_api/job/{name}:
     get:
       operationId: job
       summary: A finished clip's record
@@ -283,7 +283,7 @@ paths:
                 $ref: '#/components/schemas/ClipRecord'
         default:
           description: 'an error: the body''s `error` says what'
-  /thumb/{name}:
+  /internal_api/thumb/{name}:
     get:
       operationId: thumb
       summary: A finished clip's 240-pixel still, 5 s in (made once, then kept)
@@ -306,7 +306,7 @@ paths:
                 format: binary
         default:
           description: 'an error: the body''s `error` says what'
-  /out/{name}:
+  /internal_api/out/{name}:
     get:
       operationId: out
       summary: 'A clip (mp4, in byte ranges: the player seeks), or its preview while it samples (<clip>.preview.png) and its last frame (<clip>.last.png)'
@@ -350,7 +350,7 @@ paths:
               schema:
                 type: string
                 format: binary
-  /api/upload:
+  /internal_api/upload:
     post:
       operationId: upload
       summary: 'A reference picture, clip or sound, kept beside the clips (references are named by file there): the body is the file'
@@ -379,7 +379,7 @@ paths:
                 $ref: '#/components/schemas/Uploaded'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/queue/pause:
+  /internal_api/queue/pause:
     post:
       operationId: queuePause
       summary: Holds the queue, a project or a batch (on), or releases it
@@ -400,7 +400,7 @@ paths:
                 $ref: '#/components/schemas/Done'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/queue/clear:
+  /internal_api/queue/clear:
     post:
       operationId: queueClear
       summary: Empties the queue
@@ -421,7 +421,7 @@ paths:
                 $ref: '#/components/schemas/Cleared'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/scene/import:
+  /internal_api/scene/import:
     post:
       operationId: sceneImport
       summary: Queues a scene file's clips (all or nothing), as a project, held or not
@@ -442,7 +442,7 @@ paths:
                 $ref: '#/components/schemas/Imported'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/gen:
+  /internal_api/gen:
     post:
       operationId: gen
       summary: 'The oldest route: a clip made or queued, its seconds and steps clamped (the RPC refuses them instead) and an unknown te read as teacher; answers the queue position and label, or the job started'
@@ -665,13 +665,13 @@ components:
           anyOf:
           - type: string
           - type: 'null'
-          description: '/api/clip: the words spoken, and queued, held or running'
+          description: '/internal_api/clip: the words spoken, and queued, held or running'
         state:
           anyOf:
           - $ref: '#/components/schemas/ClipState'
           - type: 'null'
       additionalProperties: true
-      description: 'A clip''s record: a queue item, the running job, or what /api/gen and /api/clip answer - every generate key as the studio settled it, and what starting it added (the engine''s id, the clip''s name, when it started, its energy)'
+      description: 'A clip''s record: a queue item, the running job, or what /internal_api/gen and /internal_api/clip answer - every generate key as the studio settled it, and what starting it added (the engine''s id, the clip''s name, when it started, its energy)'
     ClipRecord:
       type: object
       properties:
@@ -948,7 +948,7 @@ components:
       required:
       - prompt
       additionalProperties: true
-      description: 'A clip asked for (video.generate''s body, and the legacy /api/gen''s): the studio checks each value and its range'
+      description: 'A clip asked for (video.generate''s body, and the legacy /internal_api/gen''s): the studio checks each value and its range'
     ClipState:
       type: string
       enum:

@@ -269,63 +269,6 @@ paths:
                 format: binary
         default:
           description: 'an error: the body''s `error` says what'
-  /v1/model3d/generate:
-    post:
-      operationId: model3dGenerate
-      summary: 'A mesh from a picture (image) or several views (images: [{image, side}]); texture, seed, steps, faces; response_format glb or url'
-      tags:
-      - openai
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/Model3dGenerateBody'
-            example:
-              image: data:image/png;base64,iVBORw0...
-              texture: true
-              response_format: url
-      responses:
-        '200':
-          description: ok
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Meshes'
-            model/gltf-binary:
-              schema:
-                type: string
-                format: binary
-        default:
-          description: 'an error: the body''s `error` says what'
-  /v1/model3d/rig:
-    post:
-      operationId: model3dRig
-      summary: 'A mesh rigged (skeleton and skin weights) or animated (prompt: the motion); mesh as base64 GLB / OBJ, or file: a GLB made here'
-      tags:
-      - openai
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/Model3dRigBody'
-            example:
-              file: 1792132541-trellis2-42.glb
-              response_format: url
-      responses:
-        '200':
-          description: ok
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Meshes'
-            model/gltf-binary:
-              schema:
-                type: string
-                format: binary
-        default:
-          description: 'an error: the body''s `error` says what'
   /v1/video/files/{name}:
     get:
       operationId: videoFile
@@ -494,7 +437,7 @@ components:
           anyOf:
           - type: object
           - type: 'null'
-          description: 'the engine''s own options, {NAME: value} (/api/info lists them)'
+          description: 'the engine''s own options, {NAME: value} (/internal_api/info lists them)'
         seconds:
           anyOf:
           - type: number
@@ -716,7 +659,7 @@ components:
           type: array
           items:
             type: object
-          description: '[{role, content}]: content a string or OpenAI''s parts (text, image_url); an assistant''s reasoning_content (/api/chat: thinking) and tool_calls'
+          description: '[{role, content}]: content a string or OpenAI''s parts (text, image_url); an assistant''s reasoning_content (/internal_api/chat: thinking) and tool_calls'
         model:
           anyOf:
           - type: string
@@ -726,7 +669,7 @@ components:
           anyOf:
           - type: boolean
           - type: 'null'
-          description: 'as server-sent events (default false; /api/chat: true, as lines)'
+          description: 'as server-sent events (default false; /internal_api/chat: true, as lines)'
         max_tokens:
           anyOf:
           - type: integer
@@ -760,7 +703,7 @@ components:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'none, low, medium, high or max (/api/chat: effort)'
+          description: 'none, low, medium, high or max (/internal_api/chat: effort)'
         chat_template_kwargs:
           anyOf:
           - type: object
@@ -775,7 +718,7 @@ components:
       required:
       - messages
       additionalProperties: true
-      description: 'A chat: OpenAI''s chat completions body (and /api/chat''s: effort, thinking)'
+      description: 'A chat: OpenAI''s chat completions body (and /internal_api/chat''s: effort, thinking)'
     ChatChoice:
       type: object
       properties:
@@ -1124,283 +1067,6 @@ components:
       - prompt
       additionalProperties: true
       description: 'What image.generate makes from: the body its kind''s server takes.'
-    Mesh:
-      type: object
-      properties:
-        url:
-          type: string
-          description: 'the GLB (glTF binary): GET it here'
-        picture:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: the picture it was made from (PNG)
-        bytes:
-          type: integer
-        created:
-          type: integer
-          description: unix seconds
-        model:
-          anyOf:
-          - type: string
-          - type: 'null'
-        arch:
-          anyOf:
-          - type: string
-          - type: 'null'
-        seed:
-          anyOf:
-          - type: integer
-          - type: 'null'
-        steps:
-          anyOf:
-          - type: integer
-          - type: 'null'
-        cfg:
-          anyOf:
-          - type: number
-          - type: 'null'
-        resolution:
-          anyOf:
-          - type: integer
-          - type: 'null'
-        faces:
-          anyOf:
-          - type: integer
-          - type: 'null'
-          description: the triangle budget asked
-        triangles:
-          anyOf:
-          - type: integer
-          - type: 'null'
-          description: what it has
-        texture:
-          anyOf:
-          - type: boolean
-          - type: 'null'
-          description: a texture was asked for
-        textured:
-          anyOf:
-          - type: boolean
-          - type: 'null'
-          description: it has one
-        rigged:
-          anyOf:
-          - type: integer
-          - type: 'null'
-          description: 'rigged: its joints'
-        animated:
-          anyOf:
-          - type: integer
-          - type: 'null'
-          description: 'animated: its frames'
-        prompt:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: a rig's motion
-        frames:
-          anyOf:
-          - type: integer
-          - type: 'null'
-          description: 'rig: the frames asked'
-        views:
-          anyOf:
-          - type: array
-            items:
-              anyOf:
-              - type: string
-              - type: 'null'
-          - type: 'null'
-          description: 'each picture''s side (null: not said)'
-        took:
-          anyOf:
-          - type: number
-          - type: 'null'
-          description: seconds it took
-        wh:
-          anyOf:
-          - type: number
-          - type: 'null'
-          description: the card's energy, watt-hours
-      required:
-      - url
-      - bytes
-      - created
-      additionalProperties: true
-      description: 'A mesh made here: its links, and its settings (its sidecar <name>.json)'
-    MeshRun:
-      type: object
-      properties:
-        took:
-          type: number
-        seed:
-          type: integer
-        wh:
-          anyOf:
-          - type: number
-          - type: 'null'
-        triangles:
-          type: integer
-      required:
-      - took
-      - seed
-      - triangles
-      description: How a mesh was made
-    Meshes:
-      type: object
-      properties:
-        created:
-          type: integer
-        data:
-          type: array
-          items:
-            $ref: '#/components/schemas/Mesh'
-        nextcuda:
-          $ref: '#/components/schemas/MeshRun'
-      required:
-      - created
-      - data
-      - nextcuda
-      description: 'A mesh made (response_format url): its links and settings, and how it was made (`nextcuda`: this server''s key)'
-    Model3dGenerateBody:
-      type: object
-      properties:
-        cfg:
-          anyOf:
-          - type: number
-          - type: 'null'
-          description: guidance
-        faces:
-          anyOf:
-          - type: integer
-          - type: 'null'
-          description: at most this many triangles (decimated to it)
-        file:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: or a GLB made here to paint (its file name or url), as mesh
-        image:
-          anyOf:
-          - {}
-          - type: 'null'
-          description: 'the picture: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (model3d.upload); a transparent background is the object''s outline, an opaque one is cut out (remove_background) (or {image, side}, as an item of images)'
-        images:
-          anyOf:
-          - type: array
-            items: {}
-          - type: 'null'
-          maxItems: 8
-          items:
-            oneOf:
-            - type: string
-            - properties:
-                image:
-                  type: string
-                side:
-                  description: front, back, left, right, top, bottom, or an azimuth in degrees
-                  type: string
-              type: object
-          description: 'several views of the object (a multi-view model: model3d.info''s abilities.views); each a picture or {image, side}'
-        mesh:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: 'a mesh to paint instead of making one (a model that textures: Hunyuan3D 2.1, hunyuan3d-2.1-paint): a GLB or OBJ as base64 or a data: URL; image says how it is painted'
-        model:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: 'the model''s id; none: the loaded one, else the first enabled'
-        options:
-          anyOf:
-          - type: object
-          - type: 'null'
-          description: the engine's own (model3d.info lists them)
-        remove_background:
-          anyOf:
-          - type: boolean
-          - type: 'null'
-          default: true
-          description: cut the background out of an opaque picture
-        resolution:
-          anyOf:
-          - type: integer
-          - type: 'null'
-          description: 'the shape''s grid / octree resolution: detail against time and memory'
-        seed:
-          anyOf:
-          - type: integer
-          - type: 'null'
-        steps:
-          anyOf:
-          - type: integer
-          - type: 'null'
-          description: denoising steps of each stage
-        texture:
-          anyOf:
-          - type: boolean
-          - type: 'null'
-          description: 'PBR textures too (base colour, metallic-roughness); default: what the model does (model3d.info)'
-        texture_size:
-          anyOf:
-          - type: integer
-          - type: 'null'
-          description: the texture's side in texels
-      additionalProperties: true
-      description: 'What model3d.generate makes from: the body its kind''s server takes.'
-    Model3dRigBody:
-      type: object
-      properties:
-        cfg:
-          anyOf:
-          - type: number
-          - type: 'null'
-        file:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: or a GLB made here (model3d.generate's file name or url)
-        fps:
-          anyOf:
-          - type: number
-          - type: 'null'
-        frames:
-          anyOf:
-          - type: integer
-          - type: 'null'
-          description: 'an animating model: frames to make (UniMate: its 60-frame clip resampled to this many, 2 to 600)'
-        mesh:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: 'the mesh: GLB or OBJ as base64, a data: URL or upload:<name> (model3d.upload); UniMate''s a rigged GLB (a skin of at most 71 joints under one root)'
-        model:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: 'the model''s id; none: the loaded one, else the first enabled'
-        options:
-          anyOf:
-          - type: object
-          - type: 'null'
-          description: the engine's own
-        prompt:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: 'an animating model: the motion, in words ("a dragon flapping its wings"; UniMate: plain ASCII, "An object walks forward.")'
-        seed:
-          anyOf:
-          - type: integer
-          - type: 'null'
-        steps:
-          anyOf:
-          - type: integer
-          - type: 'null'
-      additionalProperties: true
-      description: 'What model3d.rig makes from: the body its kind''s server takes.'
     PictureMade:
       type: object
       properties:

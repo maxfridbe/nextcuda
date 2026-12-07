@@ -6,7 +6,7 @@ info:
 servers:
 - url: /
 paths:
-  /api/gpu:
+  /internal_api/gpu:
     get:
       operationId: gpu
       summary: 'The card: its name, memory, power and temperatures'
@@ -51,9 +51,7 @@ paths:
                 $ref: '#/components/schemas/ModelList'
         default:
           description: 'an error: the body''s `error` says what'
-      x-aliases:
-      - /models
-  /api/info:
+  /internal_api/info:
     get:
       operationId: info
       summary: 'The model and what it does: its abilities, defaults, options'
@@ -68,7 +66,7 @@ paths:
                 $ref: '#/components/schemas/Info'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/progress:
+  /internal_api/progress:
     get:
       operationId: progress
       summary: What the server is doing now (the page polls it)
@@ -83,7 +81,7 @@ paths:
                 $ref: '#/components/schemas/Progress'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/history:
+  /internal_api/history:
     get:
       operationId: history
       summary: The meshes made here, newest first
@@ -98,7 +96,7 @@ paths:
                 $ref: '#/components/schemas/History'
         default:
           description: 'an error: the body''s `error` says what'
-  /api/cancel:
+  /internal_api/cancel:
     post:
       operationId: cancel
       summary: 'Stops a request: the one named (running or waiting), else the one running (between steps)'
@@ -150,7 +148,7 @@ paths:
                 format: binary
         default:
           description: 'an error: the body''s `error` says what'
-  /v1/model3d/generate:
+  /internal_api/model3d/generate:
     post:
       operationId: generate
       summary: 'A mesh from pictures (image, or images: several views [{image, side}]), textured or not; or a mesh given (mesh / file) painted. response_format glb (default: the file) or url (JSON with its link)'
@@ -175,7 +173,7 @@ paths:
                 format: binary
         default:
           description: 'an error: the body''s `error` says what'
-  /v1/model3d/rig:
+  /internal_api/model3d/rig:
     post:
       operationId: rig
       summary: 'A mesh (mesh: GLB or OBJ, base64 / a data: URL; or file: a GLB made here) rigged - a skeleton and skin weights - or animated (prompt: the motion). response_format glb (default) or url'

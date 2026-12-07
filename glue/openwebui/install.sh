@@ -8,7 +8,7 @@ door=${2:-http://127.0.0.1:8000}
 here=$(dirname "$0")
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 tok=${OWUI_TOKEN:-$(curl -sf -X POST "$owui/api/v1/auths/signin" -H 'Content-Type: application/json' -d '{"email":"","password":""}' | json 'd["token"]')}
-door_tok=${NS_API_TOKEN:-$(curl -sf "$door/api/spec" | json 'd["token"]')}
+door_tok=${NS_API_TOKEN:-$(curl -sf "$door/internal_api/spec" | json 'd["token"]')}
 body=$(python3 -c '
 import json,sys
 src=open(sys.argv[1]).read()
