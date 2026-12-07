@@ -225,6 +225,16 @@ kernels read their rows and skip the arithmetic took 1628 ms against the real ke
 of the experts read from host memory, ~26 GB/s, the link's rate). With adaptation on (~19% from host) the link alone is
 ~590 of the 910 ms, so an int8 NVFP4 kernel would win little; fewer host reads (VRAM room, the profile) would.
 
+**Tried and not kept (2026-12-06), from Basalt (jesdga95/basalt):**
+- *Predicting the next layer's experts and copying them into VRAM beside the work* (the 5070, a fast link). At layer
+  l, layer l + 1's router on layer l's MoE input: its top 8 hold 63% of the experts layer l + 1 routes to. The
+  predicted ones in host memory were copied into staging slots by a kernel on a side stream and read there by the next
+  layer. Slower on both ports (the pack 62-74 -> 47-56 tok/s, the GGUF 81-84 -> 72): the copies did not overlap - the
+  next layer waited for them (fewer copy blocks made it worse: 1 a blob 47.6, 2 53.4, 4 56.3), and 37% of them were
+  wasted reads of the link. A copy-engine version needs the predicted ids on the host, a sync a layer.
+- *The learned expert profile* was kept: Basalt's `data/profiles/qwen4exp-40x256.prof`, learned on a 16 GB card, is
+  now both ports' starting profile (host reads 10.7 -> 7.9% on the pack, 24.4 -> 21.3% and 15.4 -> 12.7% on the GGUF).
+
 Where a decode token's time goes (NVFP4, before fusion, `NS_QW4_TIME=1`): experts 43% (the host reads), hyper-connection
 reads 16%, DeltaNet 14%, shared expert 8%, head 5%, QSA 4%. The GGUF decodes faster than the pack (66 vs 53) mostly
 because nemotronh's int8 expert products beat this engine's float NVFP4 kernel; an int8 NVFP4 kernel is the next step
