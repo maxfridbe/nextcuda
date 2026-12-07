@@ -149,6 +149,23 @@ Memory serving on the 3060: 11.4 GiB VRAM (dense 1.97 GiB and ~5,200 experts at 
 GGUF's own perplexity on the 2,900-token doc is 4.04 on the 5070, against 4.22 for the NVFP4 pack's reference; it is
 another quantization, so this is a sanity check, not a parity check.
 
+**Decode on the 3060, 2026-12-06** (`nextcuda llm generate`, a 39-token prompt + 256, the learned profile, 18-20% of
+the experts on the CPU; nsys first: per token 16 ms of kernels and 10 ms of the GPU idle, ~107 copies back and ~137
+stream syncs):
+
+| step | decode |
+|---|---|
+| before | 42.7 tok/s |
+| a layer's routing and rows copied into pinned memory behind a ticket, the shared expert and the GPU's experts queued after it; the host waits for that copy alone; the CPU's sums left in pinned memory for the finish to read (no upload, no sync) | |
+| the CPU's pool armed while the host waits (its threads spin for the layer's jobs: a wake-up in this VM costs tens of microseconds), half the CPU's threads (8: 35-39 tok/s, the host thread starved) | 49.5 |
+| Q8_0 decode rows read 8 values a lane, not a block of 32 (a warp's loads 34 bytes apart touched 17 x the L1 sectors) | **48-53** |
+
+The CPU's experts alone (`cpu_experts_clock`, one decode row): 96 -> 50 us for one expert, 109 -> 71 for two. The
+pinned path and the pool give the same logits as before, bit for bit (512 tokens through the decode path,
+`NS_QW4_ROWS=1`, the profile fixed: KL 0). The Q8_0 kernel sums in another order: KL 0.030 against the old build, top-1
+91.8%, perplexity 9.55 (old 9.69) - the same as the port's own reordering, `NS_QW4_FUSE=0` against fusion (KL 0.027,
+92.2%, 9.47): one expert routed otherwise moves the rest.
+
 **The RTX 3080 (16 GB), by calculation.** Nothing is sized by name: experts take what `free_or_guess` leaves after the
 dense weights (2.0 GiB), the arena (0.4), the reserve (0.6) and the session (0.9 GiB at 32K). On 16 GB that is ~11.6
 GiB, ~6,800 experts (66%, against the 3060's ~46% at 32K). From the 3060's timing (12 ms a token on the CPU, ~16 ms on

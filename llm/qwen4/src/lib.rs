@@ -300,6 +300,18 @@ struct Experts {
     /// decode passes' routing counts on the GPU, i32 [layers][experts], since the last `adapt`
     counts: DevBuf,
     cache: Mutex<Cache>,
+    /// a decode pass's routing and rows read back into pinned memory (async, a ticket the host waits on while the GPU
+    /// runs its experts), and the CPU's weighted sums there for the finish to read in place: no sync, no upload
+    rb: Option<Mutex<Readback>>,
+}
+
+/// Pinned host memory a decode layer's CPU share goes through: `back` takes ids [pairs] i32, weights [pairs] f32 and the
+/// rows [t][d] f32; `extra` the CPU's weighted sums [t][d]; each with its device address
+struct Readback {
+    back: HostBuf,
+    extra: HostBuf,
+    back_dev: DevBuf,
+    extra_dev: DevBuf,
 }
 
 /// A layer's share for the CPU: the rows read back, and each expert's (token, weight) pairs
@@ -933,7 +945,9 @@ impl<'g> Qwen4<'g> {
                 Ok("gpu") => false,
                 _ => gbs < 4.0,
             };
-        let threads = env_usize("NS_QW4_CPU_THREADS").unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+        // half the CPU's threads: the workers spin through a decode layer, and the host thread that drives the GPU (and the
+        // driver's own) keep a core (8 vCPUs, 256 tokens: 4 threads 49.5 tok/s, 6 44-48, 8 35-39)
+        let threads = env_usize("NS_QW4_CPU_THREADS").unwrap_or_else(|| std::thread::available_parallelism().map(|n| (n.get() / 2).max(1)).unwrap_or(4));
         log(format!("qwen4: host memory to {} at {gbs:.1} GB/s: the experts without a VRAM slot {}", gpu.name,
                     if host_cpu { format!("on the CPU ({threads} threads)") } else { "read in place by the GPU".into() }));
         let zero = if host_cpu {
@@ -972,8 +986,20 @@ impl<'g> Qwen4<'g> {
         }
         let cache = Cache { owner, slot_of, table_host, total: vec![0; layers * ne], score, hits: 0, misses: 0, swaps: 0, passes: 0 };
         let stage = if stage_n > 0 { Some(DevBuf::new(gpu, stage_n * blob)?) } else { None };
+        let rb = match &pool {
+            Some(_) => {
+                let (mut back, mut extra) = (HostBuf::new(gpu, MV_ROWS * g.used * 8 + MV_ROWS * g.n_embd * 4)?, HostBuf::new(gpu, MV_ROWS * g.n_embd * 4)?);
+                if back.pinned() && extra.pinned() {
+                    let (back_dev, extra_dev) = (back.device_view(0, back.len)?, extra.device_view(0, extra.len)?);
+                    Some(Mutex::new(Readback { back, extra, back_dev, extra_dev }))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         Ok(Experts { fmt, pool, zero, swap_every, swap_max, blob, up_off, down_off, scale_off, vram, host, table, n_vram, stage, stage_n, stage_done: Mutex::new(None), counts,
-                     cache: Mutex::new(cache) })
+                     cache: Mutex::new(cache), rb })
     }
 
     /// After a decode pass: every few passes the routing counts are read, the scores decay and take them in, and host
@@ -1311,6 +1337,20 @@ impl<'g> Qwen4<'g> {
         let (ids, wts) = (a.bytes(t * kk * 4)?, a.f32(t * kk)?);
         // SAFETY: logits [t][E], ids and weights [t][K].
         ffi::check(unsafe { (k.route)(raw, logits.fp(), ids.ptr().cast(), wts.fp(), t as i64, g.experts as i64, kk as i64, g.norm_topk as c_int) }, "route")?;
+        // a decode pass with experts on the CPU: the routing and the rows on their way to pinned memory now, the shared
+        // expert and the GPU's experts queued behind them while the host waits for that copy alone
+        let early = match (&ex.fmt, &ex.rb, &ex.pool) {
+            (ExpertFmt::Quant { .. }, Some(rb), Some(pool)) if t <= MV_ROWS => {
+                let r = rb.lock().unwrap();
+                let pairs = t * kk;
+                r.back_dev.copy_within(0, &ids, 0, pairs * 4)?;
+                r.back_dev.copy_within(pairs * 4, &wts, 0, pairs * 4)?;
+                r.back_dev.copy_within(pairs * 8, x, 0, t * d * 4)?;
+                pool.arm();
+                self.gpu.ticket()?
+            }
+            _ => None,
+        };
         // the shared expert
         let sf = g.shared_ff;
         let (sg, su, sh, shg) = (a.f32(t * sf)?, a.f32(t * sf)?, a.f32(t * d)?, a.f32(t)?);
@@ -1335,7 +1375,7 @@ impl<'g> Qwen4<'g> {
         self.time.mark(&self.gpu, "moe shared");
         let pairs = t * kk;
         if let ExpertFmt::Quant { gate, up, down } = ex.fmt {
-            return self.moe_quant(l, x, inj, xs, t, &ids, &wts, &sh, &shg, (gate, up, down));
+            return self.moe_quant(l, x, inj, xs, t, &ids, &wts, &sh, &shg, (gate, up, down), early);
         }
         // the routed experts' entries: a pair each for a few rows (made on the GPU), grouped by expert for a prompt
         let (ptrs, beg, cnt, tok, slot);
@@ -1439,7 +1479,7 @@ impl<'g> Qwen4<'g> {
     /// products on Q8_1 rows - gate and up from x's rows, SwiGLU, down from the activations' rows
     #[allow(clippy::too_many_arguments)]
     fn moe_quant(&self, l: usize, x: &DevBuf, inj: &DevBuf, xs: &DevBuf, t: usize, ids: &DevBuf, wts: &DevBuf, sh: &DevBuf, shg: &DevBuf,
-                 types: (GType, GType, GType)) -> Result<()> {
+                 types: (GType, GType, GType), early: Option<i64>) -> Result<()> {
         let (g, k, a, ex) = (&self.g, self.k, &self.arena, &self.experts);
         let (d, kk, ff) = (g.n_embd, g.used, g.ff);
         let pairs = t * kk;
@@ -1452,7 +1492,7 @@ impl<'g> Qwen4<'g> {
         // the experts the CPU computes (a slow link): the pairs routed to experts with no VRAM slot, from the routing and
         // the rows read back; the GPU's products give 0 for them (their table entries are a blob of zeros)
         let mut cpu_work: Option<CpuShare> = None;
-        if let Some(pool) = &ex.pool {
+        if let (Some(pool), None) = (&ex.pool, early) {
             let mut raw_ids = vec![0u8; pairs * 4];
             ids.read(0, &mut raw_ids)?;
             let mut raw_w = vec![0u8; pairs * 4];
@@ -1516,8 +1556,45 @@ impl<'g> Qwen4<'g> {
             let _ = hw;
             eprintln!("[cpu check: layer {l}: {pairs} pairs, largest difference {worst:.3e} of outputs up to {big:.3e}]");
         }
-        // meanwhile the CPU's share, its weighted sums uploaded for the finish
+        // the early readback (decode): wait for the copy (the GPU runs its experts meanwhile), the share from pinned memory,
+        // the weighted sums left there for the finish to read
         let mut extra: *const f32 = std::ptr::null();
+        if let (Some(tk), Some(rb), Some(pool)) = (early, &ex.rb, &ex.pool) {
+            self.gpu.wait_ticket(tk)?;
+            let mut r = rb.lock().unwrap();
+            let back = r.back.as_slice();
+            let i32_at = |i: usize| i32::from_le_bytes(back[4 * i..4 * i + 4].try_into().unwrap());
+            let f32_at = |i: usize| f32::from_le_bytes(back[4 * i..4 * i + 4].try_into().unwrap());
+            let c = ex.cache.lock().unwrap();
+            let mut by: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+            for p in 0..pairs {
+                let x = i32_at(p) as usize;
+                if c.slot_of[l * g.experts + x].is_none() {
+                    match by.iter_mut().find(|e| e.0 == x) {
+                        Some(e) => e.1.push((p / kk, f32_at(pairs + p))),
+                        None => by.push((x, vec![(p / kk, f32_at(pairs + p))])),
+                    }
+                }
+            }
+            drop(c);
+            // by expert, as the CPU's sums have always been added (the same output as before)
+            by.sort_unstable_by_key(|e| e.0);
+            if !by.is_empty() {
+                let xf: Vec<f32> = (0..t * d).map(|i| f32_at(2 * pairs + i)).collect();
+                let host = ex.host[l].as_slice();
+                let work: Vec<cpu::Work> = by.iter().map(|(x, ps)| cpu::Work { blob: &host[x * ex.blob..(x + 1) * ex.blob], pairs: ps.clone() }).collect();
+                let mut part = vec![0f32; t * d];
+                cpu::experts(pool, &work, &xf, &mut part, d, ff, types, ex.up_off, ex.down_off);
+                self.time.mark(&self.gpu, "moe cpu");
+                let dst = r.extra.as_mut_slice();
+                for (i, v) in part.iter().enumerate() {
+                    dst[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                extra = r.extra_dev.fp();
+            }
+            pool.disarm();
+        }
+        // meanwhile the CPU's share, its weighted sums uploaded for the finish
         if let (Some((hx, by)), Some(pool)) = (&cpu_work, &ex.pool) {
             let xf: Vec<f32> = hx.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             let host = ex.host[l].as_slice();

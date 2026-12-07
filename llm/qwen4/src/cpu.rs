@@ -5,7 +5,7 @@
 //! same arithmetic in scalar code otherwise. Formats: ggml's IQ4_XS and Q4_K (unsloth's UD-IQ4_XS experts), Q4_0's
 //! sibling layouts are not needed. A persistent pool of threads takes an expert's rows in slices.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use nextcuda_gguf::GType;
@@ -195,11 +195,16 @@ pub fn dot(t: GType, row: &[u8], x: &Q8) -> f32 {
     dot_scalar(t, row, x)
 }
 
-/// A pool of threads that run a function over task indices 0..n, the caller among them
+/// A pool of threads that run a function over task indices 0..n, the caller among them. Asleep between jobs, except while
+/// armed (`arm`, a decode layer that may have CPU work: woken while the host still waits for the GPU's routing, so a job
+/// starts without the wake-up, which costs tens of microseconds in a VM): then they spin for the next job, at most
+/// SPIN_LIMIT after the arming
 pub struct Pool {
     shared: Arc<Shared>,
     threads: usize,
 }
+
+const SPIN_LIMIT: std::time::Duration = std::time::Duration::from_millis(20);
 
 struct Job {
     f: *const (dyn Fn(usize) + Sync),
@@ -209,28 +214,50 @@ struct Job {
 unsafe impl Send for Job {}
 
 struct Shared {
-    state: Mutex<(u64, Option<Job>, usize)>, // (epoch, job, workers done)
+    state: Mutex<Option<Job>>,
+    /// the job's number (bumped under the lock, read without it by spinning workers)
+    epoch: AtomicU64,
     go: Condvar,
-    done: Condvar,
+    /// workers done with the current job
+    done: AtomicUsize,
     next: AtomicUsize,
+    armed: AtomicBool,
+    armed_at: Mutex<std::time::Instant>,
 }
 
 impl Pool {
     pub fn new(threads: usize) -> Pool {
-        let shared = Arc::new(Shared { state: Mutex::new((0, None, 0)), go: Condvar::new(), done: Condvar::new(), next: AtomicUsize::new(0) });
+        let shared = Arc::new(Shared { state: Mutex::new(None), epoch: AtomicU64::new(0), go: Condvar::new(), done: AtomicUsize::new(0),
+                                       next: AtomicUsize::new(0), armed: AtomicBool::new(false), armed_at: Mutex::new(std::time::Instant::now()) });
         for _ in 1..threads {
             let sh = shared.clone();
             std::thread::spawn(move || {
                 let mut seen = 0u64;
                 loop {
-                    let (f, n) = {
+                    // spin while armed (bounded), else sleep until the next job or an arming
+                    let (f, n) = loop {
+                        if sh.epoch.load(Ordering::Acquire) == seen && sh.armed.load(Ordering::Relaxed) && sh.armed_at.lock().unwrap().elapsed() < SPIN_LIMIT {
+                            for _ in 0..256 {
+                                if sh.epoch.load(Ordering::Acquire) != seen || !sh.armed.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                std::hint::spin_loop();
+                            }
+                            continue;
+                        }
                         let mut st = sh.state.lock().unwrap();
-                        while st.0 == seen {
+                        while sh.epoch.load(Ordering::Acquire) == seen {
+                            if sh.armed.load(Ordering::Relaxed) && sh.armed_at.lock().unwrap().elapsed() < SPIN_LIMIT {
+                                break;
+                            }
                             st = sh.go.wait(st).unwrap();
                         }
-                        seen = st.0;
-                        let j = st.1.as_ref().unwrap();
-                        (j.f, j.n)
+                        let e = sh.epoch.load(Ordering::Acquire);
+                        if e != seen {
+                            seen = e;
+                            let j = st.as_ref().unwrap();
+                            break (j.f, j.n);
+                        }
                     };
                     loop {
                         let i = sh.next.fetch_add(1, Ordering::Relaxed);
@@ -240,9 +267,7 @@ impl Pool {
                         // SAFETY: `run` keeps the function alive until every worker has counted itself done.
                         unsafe { (*f)(i) };
                     }
-                    let mut st = sh.state.lock().unwrap();
-                    st.2 += 1;
-                    sh.done.notify_all();
+                    sh.done.fetch_add(1, Ordering::Release);
                 }
             });
         }
@@ -251,6 +276,22 @@ impl Pool {
 
     pub fn threads(&self) -> usize {
         self.threads
+    }
+
+    /// The workers awake and spinning for the jobs to come (until `disarm`, or SPIN_LIMIT)
+    pub fn arm(&self) {
+        if self.threads <= 1 {
+            return;
+        }
+        *self.shared.armed_at.lock().unwrap() = std::time::Instant::now();
+        self.shared.armed.store(true, Ordering::Relaxed);
+        let _st = self.shared.state.lock().unwrap();
+        self.shared.go.notify_all();
+    }
+
+    /// Back to sleeping between jobs
+    pub fn disarm(&self) {
+        self.shared.armed.store(false, Ordering::Relaxed);
     }
 
     /// f(0) .. f(n - 1), spread over the threads; returns when all are done
@@ -266,13 +307,13 @@ impl Pool {
         }
         let sh = &self.shared;
         sh.next.store(0, Ordering::Relaxed);
+        sh.done.store(0, Ordering::Relaxed);
         {
             let mut st = sh.state.lock().unwrap();
             // SAFETY (lifetime): the pointer is used only until the wait below sees every worker done.
             let fp: *const (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(f) };
-            st.1 = Some(Job { f: fp, n });
-            st.2 = 0;
-            st.0 += 1;
+            *st = Some(Job { f: fp, n });
+            sh.epoch.fetch_add(1, Ordering::Release);
             sh.go.notify_all();
         }
         loop {
@@ -282,11 +323,17 @@ impl Pool {
             }
             f(i);
         }
-        let mut st = sh.state.lock().unwrap();
-        while st.2 < self.threads - 1 {
-            st = sh.done.wait(st).unwrap();
+        // every worker counts itself in (a sleeping one wakes first): spin, then yield
+        let mut spins = 0u32;
+        while sh.done.load(Ordering::Acquire) < self.threads - 1 {
+            spins += 1;
+            if spins < 1 << 14 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
         }
-        st.1 = None;
+        *sh.state.lock().unwrap() = None;
     }
 }
 
@@ -444,6 +491,69 @@ mod tests {
         }
         for got in [dot_scalar(GType::Q4K, &row, &xq), dot(GType::Q4K, &row, &xq)] {
             assert!((got as f64 - want).abs() < 1e-3 * want.abs().max(1.0), "Q4_K {got} vs {want}");
+        }
+    }
+
+    /// A clock, not a check (`cargo test --release -p nextcuda-llm-qwen4 cpu_experts_clock -- --ignored --nocapture`):
+    /// one decode row through 1..4 of Qwen4's experts (IQ4_XS gate / up, Q4_K down, 2,048 x 512), per call
+    #[test]
+    #[ignore]
+    fn cpu_experts_clock() {
+        let (h, ff) = (2048usize, 512usize);
+        let types = (GType::IQ4XS, GType::IQ4XS, GType::Q4K);
+        let (rb_g, rb_d) = (types.0.bytes(h as u64).unwrap() as usize, types.2.bytes(ff as u64).unwrap() as usize);
+        let (up_off, down_off) = (ff * rb_g, 2 * ff * rb_g);
+        let blob_len = down_off + h * rb_d;
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        // many experts so the clock reads memory, not cache; every block's scales small and finite
+        let n_exp = 64;
+        let mut blobs = vec![0u8; n_exp * blob_len];
+        for v in blobs.iter_mut() {
+            *v = rng(&mut s) as u8;
+        }
+        for e in 0..n_exp {
+            let b = &mut blobs[e * blob_len..(e + 1) * blob_len];
+            for r in b[..down_off].as_chunks_mut::<136>().0.iter_mut() {
+                r[0..2].copy_from_slice(&0x2000u16.to_le_bytes());
+            }
+            for r in b[down_off..].as_chunks_mut::<144>().0.iter_mut() {
+                r[0..2].copy_from_slice(&0x2000u16.to_le_bytes());
+                r[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
+            }
+        }
+        let x: Vec<f32> = (0..h).map(|_| (rng(&mut s) % 2000) as f32 / 1000.0 - 1.0).collect();
+        let threads: usize = std::env::var("CLOCK_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let pool = Pool::new(threads);
+        let arm = std::env::var("CLOCK_ARM").is_ok_and(|v| v == "1");
+        if arm {
+            println!("armed before each call");
+        }
+        for k in 1..=4usize {
+            let iters = 400;
+            let mut out = vec![0f32; h];
+            let mut busy = 0f64;
+            for it in 0..iters {
+                let work: Vec<Work> = (0..k).map(|j| {
+                    let e = (it * 7 + j * 13) % n_exp;
+                    Work { blob: &blobs[e * blob_len..(e + 1) * blob_len], pairs: vec![(0, 0.5)] }
+                }).collect();
+                if arm {
+                    pool.arm();
+                    // the GPU's part of a layer before its routing reaches the host
+                    let t = std::time::Instant::now();
+                    while t.elapsed() < std::time::Duration::from_micros(150) {
+                        std::hint::spin_loop();
+                    }
+                }
+                let t1 = std::time::Instant::now();
+                experts(&pool, &work, &x, &mut out, h, ff, types, up_off, down_off);
+                busy += t1.elapsed().as_secs_f64();
+                if arm {
+                    pool.disarm();
+                }
+            }
+            let us = busy * 1e6 / iters as f64;
+            println!("{threads} threads, {k} expert(s): {us:.1} us a call, {:.1} GB/s", (k * blob_len) as f64 / us / 1e3);
         }
     }
 

@@ -601,7 +601,7 @@ __global__ void sparse_attn_k(const float* q, int64_t qs, const __half* kc, cons
 // ---- decode products: y [T][n_out] = W [n_out][n_in] . x [T][n_in], float32 rows, T at most 16 ----
 // Tall matrices (the head, the up-projections): a warp a row. Wide, short ones (the hyper-connections' gate: 256 rows of
 // 8,192; the injection: 4): a block a row, its warps splitting the row, so a few rows still fill the GPU. F32, BF16
-// (8 values a lane a step, one 16-byte load) and Q8_0 (a block of 32 a lane a step); the sums in float32.
+// (8 values a lane a step, one 16-byte load) and Q8_0 (8 values of a block a lane a step); the sums in float32.
 template <int TY>
 __device__ __forceinline__ void mv_load(const uint8_t* row, int64_t i, float* w) {
     if constexpr (TY == 30) {
@@ -632,11 +632,13 @@ __device__ __forceinline__ void mv_load(const uint8_t* row, int64_t i, float* w)
             w[e] = dl * (float) ((lo | (hi << 4)) - 32);
         }
     } else {
+        // Q8_0: 8 values of a block of 32 (34 bytes: a half d, 32 int8), so the lanes of a warp read 8 consecutive
+        // blocks, 272 bytes, per load (a lane a whole block put 32 lanes' loads 34 bytes apart: 17 x the L1 traffic)
         const uint8_t* p = row + (i / 32) * 34;
-        const float d = __half2float(__ushort_as_half((uint16_t) (p[0] | (p[1] << 8))));
-        const uint16_t* q = (const uint16_t*) (p + 2);   // 2-byte aligned
+        const float d = __half2float(__ushort_as_half(*(const uint16_t*) p));
+        const uint16_t* q = (const uint16_t*) (p + 2 + (i % 32));   // 2-byte aligned
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
+        for (int j = 0; j < 4; ++j) {
             const uint16_t v = q[j];
             w[2 * j] = d * (float) (int8_t) (v & 0xFF);
             w[2 * j + 1] = d * (float) (int8_t) (v >> 8);
@@ -651,7 +653,7 @@ __host__ __device__ constexpr int64_t mv_row_bytes(int64_t n) {
 // partial sums of row r over the steps [s0, n_in) step `stride` (in values), for R input rows
 template <int TY, int R>
 __device__ __forceinline__ void mv_part(const uint8_t* row, const float* x, int64_t n_in, int T, int64_t s0, int64_t stride, float* acc) {
-    constexpr int S = TY == 8 ? 32 : 8;
+    constexpr int S = 8;
     float w[S];
     for (int64_t i = s0; i < n_in; i += stride) {
         mv_load<TY>(row, i, w);
@@ -682,7 +684,7 @@ __global__ void mv_warp_k(const uint8_t* w, const float* x, float* y, int64_t n_
     const int64_t r = (int64_t) blockIdx.x * (blockDim.x / WS) + threadIdx.x / WS;
     const int lane = threadIdx.x % WS;
     if (r >= n_out) return;
-    constexpr int S = TY == 8 ? 32 : 8;
+    constexpr int S = 8;
     float acc[R];
 #pragma unroll
     for (int t = 0; t < R; ++t) acc[t] = 0.0f;
@@ -700,7 +702,7 @@ __global__ void mv_split_k(const uint8_t* w, const float* x, float* y, int64_t n
     __shared__ float sh[R][32];
     const int64_t r = blockIdx.x;
     const int lane = threadIdx.x % WS, wp = threadIdx.x / WS, nw = blockDim.x / WS;
-    constexpr int S = TY == 8 ? 32 : 8;
+    constexpr int S = 8;
     float acc[R];
 #pragma unroll
     for (int t = 0; t < R; ++t) acc[t] = 0.0f;
@@ -744,7 +746,7 @@ __global__ void hc_upmix_k(const uint8_t* w, const float* low, const float* nrm,
     __shared__ float part[8];
     const int64_t c = blockIdx.x;
     const int s = threadIdx.x / WS, lane = threadIdx.x % WS;
-    constexpr int S = TY == 8 ? 32 : 8;
+    constexpr int S = 8;
     float acc[1] = {0.0f};
     if (s < G) {
         const int64_t r = (int64_t) s * C + c;
