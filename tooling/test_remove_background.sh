@@ -30,7 +30,7 @@ for model in birefnet isnet-general-use; do
   if [ "$st" != done ]; then echo "FAIL $model: $st $(echo "$r" | field "d['result'].get('error')")"; fail=1; continue; fi
   echo "$r" | field "d['result']['result']['data'][0]['b64_json']" | base64 -d > "$W/$model.png"
   echo "$r" | field "d['result']['result']['data'][0]['mask_b64_json']" | base64 -d > "$W/$model-mask.png"
-  secs=$(echo "$r" | field "d['result']['result']['nextsycl']['seconds']")
+  secs=$(echo "$r" | field "(d['result']['result'].get('run') or d['result']['result'].get('nextsycl') or {}).get('seconds')")
   cut=$(ffprobe -v error -show_entries stream=width,height,pix_fmt -of csv=p=0 "$W/$model.png")
   msk=$(ffprobe -v error -show_entries stream=width,height,pix_fmt -of csv=p=0 "$W/$model-mask.png")
   echo "$model: cut-out $cut, mask $msk, $secs s (picture $size)"

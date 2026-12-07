@@ -155,6 +155,20 @@ pub struct Api {
         *mut c_void,    // out
         c_int,          // out_dt
     ) -> c_int,
+    /// The MoE experts' kernels (`nsd_moe_*`); `None` in a kernel library built before them - everything else still
+    /// loads, and only an engine given an experts file fails (at load, with the rebuild named)
+    pub moe: Option<Moe>,
+}
+
+/// `nsd_moe_route`, `nsd_moe_gather_rows`, `nsd_moe_scatter_add_rows` (nsd.h)
+#[derive(Clone, Copy)]
+pub struct Moe {
+    /// ctx, x, x_dt, M, C, router f32 [E, C], E, out i32 [M]
+    pub route: unsafe extern "C" fn(*mut c_void, *const c_void, c_int, i64, i64, *const f32, i64, *mut i32) -> c_int,
+    /// ctx, src, dt, idx i32 [M], M, C, dst
+    pub gather_rows: unsafe extern "C" fn(*mut c_void, *const c_void, c_int, *const i32, i64, i64, *mut c_void) -> c_int,
+    /// ctx, dst, dst_dt, src, src_dt, idx i32 [M], M, C
+    pub scatter_add_rows: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *const c_void, c_int, *const i32, i64, i64) -> c_int,
 }
 
 
@@ -230,6 +244,15 @@ impl Api {
             gate_add: sym!("nsd_gate_add"),
             attention: sym!("nsd_attention"),
             attention_batch: sym!("nsd_attention_batch"),
+            moe: {
+                let (r, g, a) = (find("nsd_moe_route"), find("nsd_moe_gather_rows"), find("nsd_moe_scatter_add_rows"));
+                if r.is_null() || g.is_null() || a.is_null() {
+                    None
+                } else {
+                    // SAFETY: the symbols' types are the ones declared in nsd.h.
+                    Some(unsafe { Moe { route: std::mem::transmute(r), gather_rows: std::mem::transmute(g), scatter_add_rows: std::mem::transmute(a) } })
+                }
+            },
         })
     }
 

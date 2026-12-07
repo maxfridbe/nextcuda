@@ -47,6 +47,17 @@ pub struct Config {
     pub norm_eps: f32,
     pub qk_eps: f32,
     pub blocks: usize,
+    /// The blocks (first, last) whose FFN is H3's MoE experts (`moe.rs`): their dense `mlp.fc1` / `mlp.fc2` are not
+    /// loaded, and the experts' forward runs in their place. Set from the experts file at engine load; `None` in a
+    /// checkpoint's own reading.
+    pub moe: Option<(usize, usize)>,
+}
+
+impl Config {
+    /// Whether block `i` of `prefix` ("blocks"; not a ControlNet's) runs the MoE experts.
+    pub fn routed(&self, prefix: &str, i: usize) -> bool {
+        prefix == "blocks" && self.moe.is_some_and(|(a, b)| (a..=b).contains(&i))
+    }
 }
 
 impl Config {
@@ -74,6 +85,7 @@ impl Config {
             norm_eps: 1e-5,
             qk_eps: 1e-5,
             blocks,
+            moe: None,
         })
     }
 }
@@ -101,14 +113,24 @@ pub struct Block {
     k_norm: Tensor,
     qkv: Weight,
     out_proj: Weight,
-    fc1: Weight,
-    fc2: Weight,
+    /// the dense FFN; `None` in a block that runs the MoE experts (`Config::moe`)
+    fc1: Option<Weight>,
+    fc2: Option<Weight>,
     /// [6 * hidden * modalities, t_dim] and its bias
     adaln_w: Vec<f32>,
     adaln_b: Vec<f32>,
 }
 
 const LINEARS: [&str; 4] = ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"];
+
+/// The linears a block loads: all four, or the attention's two when its FFN is the MoE experts.
+fn linears_of(routed: bool) -> &'static [&'static str] {
+    if routed {
+        &LINEARS[..2]
+    } else {
+        &LINEARS
+    }
+}
 
 pub(crate) fn small(dev: &Arc<Device>, ck: &Checkpoint, name: &str) -> Result<Tensor> {
     let e = ck.get(name)?;
@@ -123,7 +145,7 @@ pub(crate) fn host(ck: &Checkpoint, name: &str) -> Result<Vec<f32>> {
 
 impl Block {
     /// `big`: the int8 weights and their scales, already on the device (see `Blocks::load`).
-    fn assemble(dev: &Arc<Device>, ck: &Checkpoint, prefix: &str, index: usize, big: &mut BTreeMap<String, Tensor>) -> Result<Block> {
+    fn assemble(dev: &Arc<Device>, ck: &Checkpoint, prefix: &str, index: usize, routed: bool, big: &mut BTreeMap<String, Tensor>) -> Result<Block> {
         let p = format!("{prefix}.{index}");
         let mut linear = |l: &str| -> Result<Weight> {
             let name = format!("{p}.{l}");
@@ -139,8 +161,8 @@ impl Block {
         Ok(Block {
             qkv: linear(LINEARS[0])?,
             out_proj: linear(LINEARS[1])?,
-            fc1: linear(LINEARS[2])?,
-            fc2: linear(LINEARS[3])?,
+            fc1: if routed { None } else { Some(linear(LINEARS[2])?) },
+            fc2: if routed { None } else { Some(linear(LINEARS[3])?) },
             norm1: small(dev, ck, &format!("{p}.norm1.weight"))?,
             norm2: small(dev, ck, &format!("{p}.norm2.weight"))?,
             q_norm: small(dev, ck, &format!("{p}.attn.q_norm.weight"))?,
@@ -152,6 +174,11 @@ impl Block {
 
     /// The block's six tables for the timestep embeddings `t_emb` [R, t_dim]: shift, scale, gate for the attention
     /// half, then for the MLP half; each [R * modalities, hidden], row = timestep index * modalities + modality.
+    /// The block's matrices on the device (the FFN's two only when it has them).
+    fn weights(&self) -> impl Iterator<Item = &Weight> {
+        [Some(&self.qkv), Some(&self.out_proj), self.fc1.as_ref(), self.fc2.as_ref()].into_iter().flatten()
+    }
+
     pub fn tables(&self, cfg: &Config, t_emb: &[f32]) -> [Vec<f32>; 6] {
         let (c, m, td) = (cfg.hidden, cfg.modalities, cfg.t_dim);
         let r = t_emb.len() / td;
@@ -298,6 +325,8 @@ pub struct Blocks {
     /// freed its own buffers: the kernels CUDA loaded on their first launch, cuBLAS's workspaces - room the first
     /// clip took out of its margin once and that stays taken (`Denoiser::new`'s room check). None until a clip ran
     pub warm: std::sync::Mutex<Option<Vec<u64>>>,
+    /// the MoE experts of the blocks `cfg.moe` names, once attached (`Blocks::with_moe`)
+    pub moe: Option<crate::moe::Moe>,
 }
 
 impl Blocks {
@@ -315,27 +344,32 @@ impl Blocks {
         let wanted = |name: &str| -> bool {
             let Some(rest) = name.strip_prefix(lead.as_str()) else { return false };
             let Some((idx, tail)) = rest.split_once('.') else { return false };
-            idx.parse::<usize>().is_ok_and(|i| i < n) && LINEARS.iter().any(|l| tail == format!("{l}.weight") || tail == format!("{l}.weight_scale"))
+            idx.parse::<usize>().is_ok_and(|i| i < n && linears_of(cfg.routed(prefix, i)).iter().any(|l| tail == format!("{l}.weight") || tail == format!("{l}.weight_scale")))
         };
         let mut loaded = load::load(dev, ck, threads, wanted).ctx("loading the denoiser's weights")?;
         let mut blocks = Vec::with_capacity(n);
         for i in 0..n {
-            blocks.push(Block::assemble(dev, ck, prefix, i, &mut loaded.tensors).ctx(format!("block {i}"))?);
+            blocks.push(Block::assemble(dev, ck, prefix, i, cfg.routed(prefix, i), &mut loaded.tensors).ctx(format!("block {i}"))?);
         }
         let kquant = ck.kquant_of(&format!("{prefix}.0.mlp.fc1.weight"));
         let wbuf = match kquant {
             Some(_) => {
-                let most = blocks.iter().flat_map(|b| [&b.qkv, &b.out_proj, &b.fc1, &b.fc2]).map(|w| { let (n, k) = w.size(); n * k }).max().unwrap_or(0);
+                let most = blocks.iter().flat_map(|b| b.weights()).map(|w| { let (n, k) = w.size(); n * k }).max().unwrap_or(0);
                 Some(Tensor::new(dev, DType::BF16, &[most]).ctx("the buffer the k-quant matrices expand into")?)
             }
             None => None,
         };
-        Ok(Blocks { cfg, blocks, load_seconds: loaded.seconds, load_bytes: loaded.bytes, kquant, wbuf: vec![wbuf], devs: vec![dev.clone()], dev_of: vec![0; n], warm: Default::default() })
+        Ok(Blocks { cfg, blocks, load_seconds: loaded.seconds, load_bytes: loaded.bytes, kquant, wbuf: vec![wbuf], devs: vec![dev.clone()], dev_of: vec![0; n], warm: Default::default(), moe: None })
     }
 
     /// The bytes of block `i`'s matrices in the checkpoint
     pub fn block_bytes(ck: &Checkpoint, prefix: &str, i: usize) -> u64 {
-        LINEARS.iter().flat_map(|l| [format!("{prefix}.{i}.{l}.weight"), format!("{prefix}.{i}.{l}.weight_scale")])
+        Self::block_bytes_of(ck, prefix, i, false)
+    }
+
+    /// The same for a block whose FFN is the MoE experts (`routed`: the attention's two matrices only)
+    pub fn block_bytes_of(ck: &Checkpoint, prefix: &str, i: usize, routed: bool) -> u64 {
+        linears_of(routed).iter().flat_map(|l| [format!("{prefix}.{i}.{l}.weight"), format!("{prefix}.{i}.{l}.weight_scale")])
             .filter_map(|n| ck.get(&n).ok().map(|e| e.bytes as u64)).sum()
     }
 
@@ -344,21 +378,26 @@ impl Blocks {
     /// they do not fit - nothing is streamed. `side[i]`: bytes that ride beside block `i` on its card once it is placed
     /// (a LoRA's matrices; empty: none)
     pub fn load_split(devs: &[Arc<Device>], ck: &Checkpoint, reserve: &[u64], side: &[u64], threads: usize) -> Result<Blocks> {
-        let cfg = Config::from_checkpoint(ck)?;
+        Self::load_split_cfg(devs, ck, Config::from_checkpoint(ck)?, reserve, side, threads)
+    }
+
+    /// `load_split` for a `cfg` that is the checkpoint's own with `cfg.moe` set: the MoE blocks' FFN is left out (their
+    /// experts are placed after, `Blocks::with_moe`), which is what takes the denoiser's int8 form from 19.5 GiB to 15.
+    pub fn load_split_cfg(devs: &[Arc<Device>], ck: &Checkpoint, cfg: Config, reserve: &[u64], side: &[u64], threads: usize) -> Result<Blocks> {
         let n = cfg.blocks;
         if devs.len() < 2 {
             return Self::load_from(devs.first().ok_or("no card for the denoiser")?, ck, "blocks", cfg, threads);
         }
         let kquant = ck.kquant_of("blocks.0.mlp.fc1.weight");
         // the expansion buffer each card needs beside its blocks (the widest matrix, bfloat16)
-        let widest: u64 = LINEARS.iter().filter_map(|l| ck.get(&format!("blocks.0.{l}.weight")).ok()).map(|e| e.shape.iter().product::<usize>() as u64 * 2).max().unwrap_or(0);
+        let widest: u64 = linears_of(cfg.routed("blocks", 0)).iter().filter_map(|l| ck.get(&format!("blocks.0.{l}.weight")).ok()).map(|e| e.shape.iter().product::<usize>() as u64 * 2).max().unwrap_or(0);
         let mut room: Vec<u64> = devs.iter().enumerate()
-            .map(|(d, dev)| dev.mem_cap().saturating_sub(dev.mem_used()).saturating_sub(reserve.get(d).copied().unwrap_or(0)).saturating_sub(if kquant.is_some() { widest } else { 0 }))
+            .map(|(d, dev)| dev.free_or_guess().saturating_sub(reserve.get(d).copied().unwrap_or(0)).saturating_sub(if kquant.is_some() { widest } else { 0 }))
             .collect();
         // the cards left the same room beside the blocks (each at least its reserve): filling the first card to its
         // reserve left the 5070 2 GiB for a clip's buffers (a 10 s pass at 384x288, 8,600 tokens, did not get them)
         // while the 3060 kept 6
-        let bytes = |j: usize| Self::block_bytes(ck, "blocks", j) + side.get(j).copied().unwrap_or(0);
+        let bytes = |j: usize| Self::block_bytes_of(ck, "blocks", j, cfg.routed("blocks", j)) + side.get(j).copied().unwrap_or(0);
         let total: u64 = (0..n).map(bytes).sum();
         let extra = room.iter().sum::<u64>().saturating_sub(total) / devs.len() as u64;
         let last = devs.len() - 1;
@@ -403,27 +442,41 @@ impl Blocks {
             let wanted = |name: &str| -> bool {
                 let Some(rest) = name.strip_prefix(lead.as_str()) else { return false };
                 let Some((idx, tail)) = rest.split_once('.') else { return false };
-                idx.parse::<usize>().is_ok_and(|i| mine.contains(&i)) && LINEARS.iter().any(|l| tail == format!("{l}.weight") || tail == format!("{l}.weight_scale"))
+                idx.parse::<usize>().is_ok_and(|i| mine.contains(&i) && linears_of(cfg.routed(prefix, i)).iter().any(|l| tail == format!("{l}.weight") || tail == format!("{l}.weight_scale")))
             };
             let mut loaded = load::load(dev, ck, threads, wanted).ctx(format!("loading the {prefix} onto {}", dev.name()))?;
             seconds += loaded.seconds;
             bytes += loaded.bytes;
             for i in &mine {
-                blocks[*i] = Some(Block::assemble(dev, ck, prefix, *i, &mut loaded.tensors).ctx(format!("block {i}"))?);
+                blocks[*i] = Some(Block::assemble(dev, ck, prefix, *i, cfg.routed(prefix, *i), &mut loaded.tensors).ctx(format!("block {i}"))?);
             }
         }
         let blocks: Vec<Block> = blocks.into_iter().map(|b| b.ok_or("a block was not placed")).collect::<std::result::Result<_, _>>()?;
         let wbuf = devs.iter().enumerate().map(|(di, dev)| -> Result<Option<Tensor>> {
             match kquant {
                 Some(_) if dev_of.contains(&di) => {
-                    let most = blocks.iter().zip(&dev_of).filter(|(_, d)| **d == di).flat_map(|(b, _)| [&b.qkv, &b.out_proj, &b.fc1, &b.fc2])
+                    let most = blocks.iter().zip(&dev_of).filter(|(_, d)| **d == di).flat_map(|(b, _)| b.weights())
                         .map(|w| { let (n, k) = w.size(); n * k }).max().unwrap_or(0);
                     Ok(Some(Tensor::new(dev, DType::BF16, &[most]).ctx("the buffer the k-quant matrices expand into")?))
                 }
                 _ => Ok(None),
             }
         }).collect::<Result<Vec<_>>>()?;
-        Ok(Blocks { cfg, blocks, load_seconds: seconds, load_bytes: bytes, kquant, wbuf, devs: devs.to_vec(), dev_of, warm: Default::default() })
+        Ok(Blocks { cfg, blocks, load_seconds: seconds, load_bytes: bytes, kquant, wbuf, devs: devs.to_vec(), dev_of, warm: Default::default(), moe: None })
+    }
+
+    /// Places the experts of `file` beside the blocks (`cfg.moe` must be what `file` covers): see `moe::Moe::load`. `room[d]`:
+    /// the bytes card `d` may spend on them. `cap`: at most this many blocks' experts resident (a trial of the streaming).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_moe(mut self, file: &crate::moe::ExpertsFile, room: &[u64], cap: Option<usize>, threads: usize, cache: &mut crate::moe::HostCache,
+                    log: &mut dyn FnMut(String)) -> Result<Blocks> {
+        if self.cfg.moe != Some((file.spec.first, file.spec.last)) {
+            return Err(Error(format!("the blocks were loaded for MoE blocks {:?}, the experts cover {}..{}", self.cfg.moe, file.spec.first, file.spec.last)));
+        }
+        let dev_of = self.dev_of.clone();
+        let moe = crate::moe::Moe::load(&self.devs, &|l| dev_of.get(l).copied().unwrap_or(0), file, room, cap, threads, cache, log)?;
+        self.moe = Some(moe);
+        Ok(self)
     }
 
     /// Block `i`'s card (an index into `devs`)
@@ -447,6 +500,9 @@ impl Blocks {
         let card = self.card_of(index);
         let (rows, cs) = (&step.rows[card.min(step.rows.len() - 1)], &step.cs[card.min(step.cs.len() - 1)]);
         let [shift_a, scale_a, gate_a, shift_m, scale_m, gate_m] = &step.tables[index];
+        if let Some(moe) = &self.moe {
+            moe.begin(index, card)?;
+        }
         let mut tap = |name: &str, t: &Tensor| -> Result<()> {
             match tap.as_mut() {
                 Some(f) => f(name, t),
@@ -474,12 +530,18 @@ impl Blocks {
         // MLP half
         ops::rms_norm_mod(x, &b.norm2, cfg.norm_eps, Some(&Mod { rows: rows, scale: scale_m, shift: shift_m }), &s.h)?;
         tap("h2", &s.h)?;
-        self.mm(&b.fc1, &s.h, &s.fc1, card)?;
-        side(lora, 2, &s.h, &s.fc1, &s.lora)?;
-        tap("fc1", &s.fc1)?;
-        ops::swiglu(&s.fc1, &s.act)?;
-        self.mm(&b.fc2, &s.act, &s.proj, card)?;
-        side(lora, 3, &s.act, &s.proj, &s.lora)?;
+        match (&b.fc1, &b.fc2) {
+            (Some(fc1), Some(fc2)) => {
+                self.mm(fc1, &s.h, &s.fc1, card)?;
+                side(lora, 2, &s.h, &s.fc1, &s.lora)?;
+                tap("fc1", &s.fc1)?;
+                ops::swiglu(&s.fc1, &s.act)?;
+                self.mm(fc2, &s.act, &s.proj, card)?;
+                side(lora, 3, &s.act, &s.proj, &s.lora)?;
+            }
+            // the MoE experts in the FFN's place (a LoRA's FFN layers have nothing to patch here)
+            _ => self.moe.as_ref().ok_or_else(|| Error(format!("block {index} runs the MoE experts, and none are loaded")))?.mlp(index, card, &s.h, &s.proj, s)?,
+        }
         tap("mlp", &s.proj)?;
         ops::gate_add(x, &s.proj, rows, gate_m)?;
         tap("x2", x)

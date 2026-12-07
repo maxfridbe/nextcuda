@@ -22,7 +22,7 @@ pub const ARCH: &str = "minimax-h3";
 
 /// The files it takes, by role (the denoiser at load; the others go into each job, where a job does not name its own)
 pub const ROLES: &[&str] = &["denoiser", "text-encoder", "tokenizer", "vae", "audio-vae", "vision", "controlnet", "te-standin", "te-key-ridge", "te-key-lora",
-                             "te-sink"];
+                             "te-sink", "moe-experts"];
 
 /// A role and the job key it fills
 const ROLE_KEYS: &[(&str, &str)] = &[("text-encoder", "te"), ("tokenizer", "tokenizer"), ("vae", "vae"), ("audio-vae", "audio_vae"),
@@ -39,6 +39,10 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "sage-min-s", env: "NSD_SAGE_MIN_S", value: "TOKENS", help: "the shortest sequence Sage takes (default 8192)", at: At::Load },
     EngineOption { name: "attn-rows", env: "NSD_ATTN_ROWS", value: "N", help: "query rows a fused attention call takes", at: At::Load },
     EngineOption { name: "mem-fraction", env: "NSD_MEM_FRACTION", value: "F", help: "the share of the card the kernels may hold (default 0.94)", at: At::Load },
+    EngineOption { name: "moe-experts", env: "H3_MOE_EXPERTS", value: "FILE", help: "H3's MoE experts (Agnes: a shared expert + 1 of 8 in blocks 15-34, Winnougan/MiniMax-H3-MoE-Experts): the prebuilt int8 file cut from this very denoiser; overrides the card's moe-experts file (docs/h3-moe-experts.md)", at: At::Load },
+    EngineOption { name: "moe-force", env: "H3_MOE_FORCE", value: "0|1", help: "run the experts though the file names another base than the denoiser (a renamed file, a GGUF of the same finetune; untested quality)", at: At::Load },
+    EngineOption { name: "moe-resident", env: "H3_MOE_RESIDENT", value: "N", help: "at most N blocks' experts (0.84 GiB each) stay on the cards, the rest stream from pinned host memory (default: as many as fit)", at: At::Load },
+    EngineOption { name: "reserve-gib", env: "H3_RESERVE_GIB", value: "G", help: "memory kept free on each card beside the denoiser's blocks for a clip's buffers (default 2: ~11k tokens; ~3 for 16k and more - with the MoE experts it comes out of their staging buffers' room)", at: At::Load },
     EngineOption { name: "profile", env: "NSD_PROFILE", value: "", help: "the kernels' and decoders' times by part, on stderr", at: At::Load },
     EngineOption { name: "first_frame", env: "", value: "PNG", help: "the clip starts on this picture (a clip: its last frame, a still - no motion; guide_clip carries motion)", at: At::Request },
     EngineOption { name: "last_frame", env: "", value: "PNG", help: "the clip ends on this picture", at: At::Request },
@@ -73,7 +77,16 @@ fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn Fn
     // the text encoder are split over them (nextcuda's 12 GB pair: models that fit, nothing streamed)
     let idx: Vec<usize> = if gpus.is_empty() { vec![0] } else { gpus.iter().map(|g| g.index).collect() };
     let devs = idx.iter().map(|i| device::Device::open_index(*i)).collect::<Result<Vec<_>>>().map_err(ve)?;
-    let e = jobs::Engine::load_cards(devs, denoiser, None, threads, log).map_err(ve)?;
+    // the MoE experts: the option's file, else the model card's `moe-experts`
+    let moe = o.setting("H3_MOE_EXPERTS").filter(|f| !f.is_empty()).map(PathBuf::from).or_else(|| files.get("moe-experts").cloned()).map(|file| jobs::MoeOptions {
+        file,
+        force: o.setting("H3_MOE_FORCE").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        resident: o.setting("H3_MOE_RESIDENT").and_then(|v| v.parse().ok()),
+    });
+    let mut e = jobs::Engine::load_cards_moe(devs, denoiser, None, threads, moe, log).map_err(ve)?;
+    if let Some(g) = o.setting("H3_RESERVE_GIB").and_then(|v| v.parse::<f64>().ok()).filter(|g| *g >= 0.0) {
+        e.reserve = (g * 1073741824.0) as u64; // before the blocks are placed (a split engine places them at the first job)
+    }
     Ok(Box::new(H3 { e, files: files.clone(), load_s: t0.elapsed().as_secs_f64() }))
 }
 

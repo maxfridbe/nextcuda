@@ -53,6 +53,7 @@ with its Download off (`system.models.pull` still fetches it, for bigger cards).
 | video | `minimax-h3-q6k` | MiniMax H3 Q6_K: the denoiser in 15.4 GiB | 15.4 GiB | download |
 | video | `minimax-h3-q8` | MiniMax H3 Q8_0, a reference form | 20.0 GiB | too big |
 | video | `minimax-h3-ref2va` | MiniMax H3 Ref2VA (int8 ConvRot): reference pictures, clips and sounds to video | 19.5 GiB | too big |
+| video | `minimax-h3-moe-prism` | MiniMax H3 Singularity x 10Eros-Max PRISM (int8 ConvRot) with Winnougan's prebuilt MoE experts: blocks 15-34 run a shared expert + the router's top-1 of 8 (9,216 of 14,336 FFN neurons a token); experts stream from pinned host RAM ([h3-moe-experts.md](h3-moe-experts.md)) | 18.9 GiB + 15.7 GiB | download (unmeasured) |
 | video | `minimax-h3` | MiniMax H3, int8 ConvRot denoiser: the fastest | 47.9 GiB | too big |
 | video | `ltx-2.5` | LTX-2.5 (Lightricks), the dev DiT Q4_K_M: text and a first frame to video with its own 48 kHz sound, 30 guided steps; engines `ltx2` (variant dev or distilled) and `ltx2_upscale` (a clip twice the size). LTX-2.x Community License: free below US$10M annual revenue, a paid license above ([ports/ltx2.md](ports/ltx2.md)) | 58.7 GiB of files (both DiTs, the bf16 text encoder, connectors, VAEs, vocoder, upsampler) + a 10.7 GiB text cache made beside them | served, both cards |
 | video | `ltx-2.5-fast` | the same with the distilled DiT (8 steps, no guidance: a preview, thinner sound); its files are `ltx-2.5`'s (the distilled DiT, 13.2 GiB, is the one it runs) | (the above's) | served, both cards |

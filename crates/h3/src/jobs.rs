@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::Ctx as _;
 use crate::device::{Device, Tensor};
 use crate::dtype::{f32_to_bf16, DType};
 use crate::rng::Rng;
@@ -45,6 +46,21 @@ pub struct Engine {
     /// bytes that ride beside each block on its card (a resident LoRA's matrices, `lora::block_bytes`), counted when the
     /// blocks are placed over the cards; empty: none
     pub side: Vec<u64>,
+    /// H3's MoE experts in blocks 15..34 in place of the dense FFN (`moe.rs`), when an experts file was named
+    moe: Option<(Arc<crate::moe::ExpertsFile>, MoeOptions)>,
+    /// the experts' pinned host copies, kept when the blocks are released and loaded again
+    moe_host: std::sync::Mutex<crate::moe::HostCache>,
+}
+
+/// How the experts are run (`Engine::load_cards_moe`).
+#[derive(Clone, Debug, Default)]
+pub struct MoeOptions {
+    /// the experts file (prebuilt, from the base this denoiser is)
+    pub file: std::path::PathBuf,
+    /// run them though the file's own base name differs from the denoiser's
+    pub force: bool,
+    /// at most this many blocks' experts resident on the cards (the rest streamed); `None`: as many as fit
+    pub resident: Option<usize>,
 }
 
 impl Engine {
@@ -60,6 +76,13 @@ impl Engine {
 
     /// On several cards: the blocks split over them, loaded when first needed (one card: loaded now, as before)
     pub fn load_cards(devs: Vec<Arc<Device>>, path: &Path, count: Option<usize>, threads: usize, log: &mut dyn FnMut(String)) -> Result<Engine> {
+        Engine::load_cards_moe(devs, path, count, threads, None, log)
+    }
+
+    /// The same with H3's MoE experts: the experts file is opened and checked against the denoiser first (a file for another
+    /// base is an error, here, before anything is loaded); blocks 15..34 then load without their dense FFN, and their
+    /// experts are placed beside them when the blocks load (`blocks`).
+    pub fn load_cards_moe(devs: Vec<Arc<Device>>, path: &Path, count: Option<usize>, threads: usize, moe: Option<MoeOptions>, log: &mut dyn FnMut(String)) -> Result<Engine> {
         let dev = devs.first().cloned().ok_or("no card for the engine")?;
         let ck = Checkpoint::open(path)?;
         log(format!("device : {}", devs.iter().map(|d| d.name()).collect::<Vec<_>>().join(" + ")));
@@ -67,7 +90,24 @@ impl Engine {
         let mut cfg = dit::Config::from_checkpoint(&ck)?;
         cfg.blocks = count.unwrap_or(cfg.blocks).min(cfg.blocks);
         denoiser::check_fits(&cfg, &outer)?;
-        let e = Engine { dev, devs, ck, cfg, model: std::sync::Mutex::new(None), count, outer, threads, reserve: 2u64 << 30, side: Vec::new() };
+        let moe = match moe {
+            None => None,
+            Some(o) => {
+                if count.is_some() {
+                    return Err(Error("the MoE experts need the whole denoiser (no block count)".into()));
+                }
+                let f = crate::moe::ExpertsFile::open(&o.file).ctx(format!("the MoE experts {}", o.file.display()))?;
+                for note in f.check_base(&cfg, path, o.force).ctx(format!("the MoE experts {}", o.file.display()))? {
+                    log(format!("moe    : {note}"));
+                }
+                log(format!("moe    : {} ({} blocks {}..{}: shared {} + 1 of {} x {} of the FFN's {} neurons a token)", o.file.display(), f.spec.layers().count(), f.spec.first,
+                            f.spec.last, f.spec.shared_w, f.spec.experts, f.spec.private_w, cfg.ffn));
+                cfg.moe = Some((f.spec.first, f.spec.last));
+                Some((Arc::new(f), o))
+            }
+        };
+        let e = Engine { dev, devs, ck, cfg, model: std::sync::Mutex::new(None), count, outer, threads, reserve: 2u64 << 30, side: Vec::new(), moe,
+                         moe_host: Default::default() };
         if e.devs.len() == 1 {
             let m = e.blocks()?;
             log(format!("blocks : {} loaded, {:.2} GiB in {:.1} s", m.blocks.len(), gib(m.load_bytes), m.load_seconds));
@@ -81,12 +121,45 @@ impl Engine {
         if let Some(b) = m.as_ref() {
             return Ok(b.clone());
         }
-        let b = if self.devs.len() > 1 {
-            let reserve: Vec<u64> = self.devs.iter().map(|_| self.reserve).collect();
-            dit::Blocks::load_split(&self.devs, &self.ck, &reserve, &self.side, self.threads)?
-        } else {
-            dit::Blocks::load(&self.dev, &self.ck, self.count, self.threads)?
+        let reserve: Vec<u64> = self.devs.iter().map(|_| self.reserve).collect();
+        let mut b = match (&self.moe, self.devs.len() > 1) {
+            (_, true) if self.moe.is_none() => dit::Blocks::load_split(&self.devs, &self.ck, &reserve, &self.side, self.threads)?,
+            (None, _) => dit::Blocks::load(&self.dev, &self.ck, self.count, self.threads)?,
+            (Some((file, _)), true) => {
+                // cards whose links to host memory differ: the blocks that stream experts go to the fast one
+                let rates: Vec<f64> = self.devs.iter().map(|d| d.upload_rate().unwrap_or(0.0)).collect();
+                eprintln!("moe    : host to card: {}", self.devs.iter().zip(&rates).map(|(d, r)| format!("{} {r:.1} GB/s", d.name())).collect::<Vec<_>>().join(", "));
+                let rooms: Vec<u64> = self.devs.iter().map(|d| d.free_or_guess().saturating_sub(self.reserve)).collect();
+                let n = self.cfg.blocks;
+                let routed: Vec<bool> = (0..n).map(|i| self.cfg.routed("blocks", i)).collect();
+                let bytes: Vec<u64> = (0..n).map(|i| dit::Blocks::block_bytes_of(&self.ck, "blocks", i, routed[i]) + self.side.get(i).copied().unwrap_or(0)).collect();
+                match crate::moe::place(&rates, &rooms, &bytes, &routed, file.layout.bytes as u64)? {
+                    Some(dev_of) => dit::Blocks::load_placed(&self.devs, &self.ck, "blocks", self.cfg, dev_of, self.threads)?,
+                    None => dit::Blocks::load_split_cfg(&self.devs, &self.ck, self.cfg, &reserve, &self.side, self.threads)?,
+                }
+            }
+            (Some(_), false) => dit::Blocks::load_from(&self.dev, &self.ck, "blocks", self.cfg, self.threads)?,
         };
+        let report = |what: &str, b: &dit::Blocks| {
+            for d in &b.devs {
+                eprintln!("memory : {what}: {} {:.2} GiB counted of {:.2} (card free {:?})", d.name(), d.mem_used() as f64 / 1073741824.0, d.mem_cap() as f64 / 1073741824.0,
+                          d.mem_free().map(|f| f as f64 / 1073741824.0));
+            }
+        };
+        report("dense blocks placed", &b);
+        if let Some((file, o)) = &self.moe {
+            // each card's room for the experts: what it has free beside the denoiser, less the buffers a run needs and
+            // the LoRAs' matrices that will ride beside the blocks
+            let room: Vec<u64> = b.devs.iter().enumerate()
+                .map(|(d, dev)| {
+                    let lora: u64 = self.side.iter().zip(&b.dev_of).filter(|(_, c)| **c == d).map(|(s, _)| *s).sum();
+                    dev.free_or_guess().saturating_sub(self.reserve).saturating_sub(lora)
+                })
+                .collect();
+            let mut host = self.moe_host.lock().unwrap_or_else(|e| e.into_inner());
+            b = b.with_moe(file, &room, o.resident, self.threads, &mut host, &mut |l| eprintln!("{l}"))?;
+            report("experts placed", &b);
+        }
         let b = Arc::new(b);
         *m = Some(b.clone());
         Ok(b)
@@ -272,7 +345,14 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, ctl: &mut 
     let xb: Vec<u8> = pattern.iter().copied().cycle().take(tokens * cfg.hidden * 2).collect();
     ctl.check()?;
     let x = Tensor::from_bytes(dev, DType::BF16, &[tokens, cfg.hidden], &xb)?;
-    let n = blocks.unwrap_or(e.cfg.blocks).min(e.cfg.blocks);
+    let mut n = blocks.unwrap_or(e.cfg.blocks).min(e.cfg.blocks);
+    // the stream and scratch here are on the first card: a model split over cards is timed on the blocks that sit there
+    // (the denoiser itself moves the stream between cards)
+    let on_first = model.dev_of.iter().take_while(|d| **d == 0).count();
+    if on_first < n {
+        ctl.say(format!("note   : the blocks are split over {} cards; timing the first {on_first} (the ones on the first card)", model.devs.len()));
+        n = on_first;
+    }
 
     // warm-up: the first call of each kernel shape compiles it
     model.block(0, &x, &step, &scratch, None, None)?;
@@ -1525,6 +1605,13 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
             return Err(Error(format!("LoRA rank {} is over {}", l.max_rank, crate::dit::MAX_LORA_RANK)));
         }
         ctl.say(format!("lora   : {} @ {strength} ({} layers, rank {})", p.display(), l.layers, l.max_rank));
+        if let Some((a, z)) = model.cfg.moe {
+            // the dense FFN a LoRA patches is not run in the MoE blocks
+            let dead: usize = (a..=z).filter_map(|i| l.blocks.get(i)).map(|b| b[2].len() + b[3].len()).sum();
+            if dead > 0 {
+                ctl.say(format!("lora   : {dead} of its FFN layers are in blocks {a}..{z}, which run the MoE experts: they do not apply"));
+            }
+        }
         match lora.as_mut() {
             Some(set) => set.stack(l),
             None => lora = Some(l),
@@ -1754,7 +1841,9 @@ fn write_preview(path: &Path, v: &[f32], shape: Shape) -> Result<()> {
 /// One job, as the daemon receives it: `{"kind": "bench-blocks", "tokens": 47173}` and so on.
 pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
     let kind = spec.get("kind").and_then(|k| k.as_str()).ok_or("a job needs a \"kind\"")?;
-    let num = |k: &str| spec.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+    // a whole number: the CLI writes every number it can parse as a float ("--tokens 2048" arrives as 2048.0, which as_u64 refuses -
+    // bench-blocks then ran its default 16,500 tokens whatever was asked)
+    let num = |k: &str| spec.get(k).and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64))).map(|v| v as usize);
     match kind {
         "bench-blocks" => bench_blocks(e, num("tokens").unwrap_or(16500), num("blocks"), ctl),
         "check-block" => {

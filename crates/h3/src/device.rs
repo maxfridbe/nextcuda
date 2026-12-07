@@ -113,6 +113,22 @@ impl Device {
         Ok(Buf { dev: self.clone(), ptr, bytes })
     }
 
+    /// What this card's link takes from pinned host memory, GB/s (three copies of 64 MiB, timed): a card on a narrow
+    /// slot (the 3060 of nextcuda's box sits on x1: 1.6 GB/s against the 5070's 29) is a bad place to stream from.
+    pub fn upload_rate(self: &Arc<Self>) -> Result<f64> {
+        const N: usize = 64 << 20;
+        let pin = self.alloc_pinned(N)?;
+        let buf = self.alloc(N)?;
+        buf.upload(0, &pin, 0, N)?;
+        self.upload_wait()?;
+        let t = std::time::Instant::now();
+        for _ in 0..3 {
+            buf.upload(0, &pin, 0, N)?;
+            self.upload_wait()?;
+        }
+        Ok(3.0 * N as f64 / 1e9 / t.elapsed().as_secs_f64().max(1e-9))
+    }
+
     /// Waits until everything queued has run.
     pub fn wait(&self) -> Result<()> {
         self.check(unsafe { (self.api.wait)(self.ctx) })
