@@ -160,6 +160,14 @@ stream syncs):
 | the CPU's pool armed while the host waits (its threads spin for the layer's jobs: a wake-up in this VM costs tens of microseconds), half the CPU's threads (8: 35-39 tok/s, the host thread starved) | 49.5 |
 | Q8_0 decode rows read 8 values a lane, not a block of 32 (a warp's loads 34 bytes apart touched 17 x the L1 sectors) | **48-53** |
 
+| the n-gram rows read on 16 threads at once from the pass's start (a token's 16 rows mostly miss the page cache, ~0.2 ms a read, read one after another before), the token rows copied up from the pinned table instead of read in place over x1, no blocking uploads | **55.9** (cold cache, 4 prompts; 49.2 before) |
+
+Tried and not kept: the head's Q6_K rows read two bytes at a time (no change: 340 vs 351 ms for 128 tokens). Not
+done, measured first: CUDA graphs. With nsys, a token is ~13.7 ms of kernels and ~11.5 ms idle, but the idle is 64 gaps
+of ~130 us at the layers' waits for the CPU's experts, not launches (a kernel is ~8.6 us, a launch ~2 us: the host stays
+ahead between waits), so graphs would give well under 1 ms. The MTP drafter is in the GGUF (block 40, Q5_K experts the
+CPU path does not take yet); verifying needs a rollback of the DeltaNet state, not done.
+
 The CPU's experts alone (`cpu_experts_clock`, one decode row): 96 -> 50 us for one expert, 109 -> 71 for two. The
 pinned path and the pool give the same logits as before, bit for bit (512 tokens through the decode path,
 `NS_QW4_ROWS=1`, the profile fixed: KL 0). The Q8_0 kernel sums in another order: KL 0.030 against the old build, top-1
