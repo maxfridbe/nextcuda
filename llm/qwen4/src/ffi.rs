@@ -38,7 +38,11 @@ pub struct Api {
     pub swiglu_rows_half: unsafe extern "C" fn(G, F, M, i64, i64) -> c_int,
     pub scatter_rows: unsafe extern "C" fn(G, F, I, FM, i64, i64) -> c_int,
     pub ptr_offset: unsafe extern "C" fn(G, *const u64, *mut u64, i64, i64) -> c_int,
-    pub moe_finish: unsafe extern "C" fn(G, FM, F, F, F, F, F, F, i64, i64, i64, i64) -> c_int,
+    /// (x, e, w, sh, shg, inj, extra, has: a device i32, 0 = no extra this time, or null, T, K, G, C)
+    pub moe_finish: unsafe extern "C" fn(G, FM, F, F, F, F, F, F, *const i32, i64, i64, i64, i64) -> c_int,
+    /// the CPU's experts' ring: (ids, w, x, dst pinned, n, nx, posted, seq) and (done, abort, seq, has)
+    pub ring_post: unsafe extern "C" fn(G, *const i32, F, F, P, i64, i64, *mut u32, u32) -> c_int,
+    pub ring_wait: unsafe extern "C" fn(G, *const u32, *const u32, u32, *mut i32) -> c_int,
     pub ple_gate: unsafe extern "C" fn(G, F, F, F, FM, i64, i64, i64) -> c_int,
     pub ple_conv: unsafe extern "C" fn(G, FM, F, F, FM, FM, F, i64, i64, c_int, c_int) -> c_int,
     pub idx_compress: unsafe extern "C" fn(G, F, FM, F, i64, i64, i64, i64, f32, i64, f32) -> c_int,
@@ -122,6 +126,8 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             scatter_rows: sym!("ns_qw4_scatter_rows"),
             ptr_offset: sym!("ns_qw4_ptr_offset"),
             moe_finish: sym!("ns_qw4_moe_finish"),
+            ring_post: sym!("ns_qw4_ring_post"),
+            ring_wait: sym!("ns_qw4_ring_wait"),
             ple_gate: sym!("ns_qw4_ple_gate"),
             ple_conv: sym!("ns_qw4_ple_conv"),
             idx_compress: sym!("ns_qw4_idx_compress"),

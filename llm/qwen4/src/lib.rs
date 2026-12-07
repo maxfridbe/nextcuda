@@ -300,18 +300,109 @@ struct Experts {
     /// decode passes' routing counts on the GPU, i32 [layers][experts], since the last `adapt`
     counts: DevBuf,
     cache: Mutex<Cache>,
-    /// a decode pass's routing and rows read back into pinned memory (async, a ticket the host waits on while the GPU
-    /// runs its experts), and the CPU's weighted sums there for the finish to read in place: no sync, no upload
-    rb: Option<Mutex<Readback>>,
+    /// the CPU's experts' ring for decode passes (a slow link): see Ring
+    ring: Option<Ring>,
 }
 
-/// Pinned host memory a decode layer's CPU share goes through: `back` takes ids [pairs] i32, weights [pairs] f32 and the
-/// rows [t][d] f32; `extra` the CPU's weighted sums [t][d]; each with its device address
-struct Readback {
-    back: HostBuf,
-    extra: HostBuf,
-    back_dev: DevBuf,
-    extra_dev: DevBuf,
+/// The CPU's experts through a ring (Basalt's doorbell): per layer a slot of pinned memory the GPU posts its routing and
+/// rows into (ids [pairs] i32, weights [pairs] f32, rows [t][d] f32) and rings (`posted`), the host's ring thread
+/// computes the CPU's share, leaves the weighted sums in the layer's `extra` slot and rings back (`done`: the pass's
+/// number << 1 | whether there are sums), and one GPU thread waits for that before the layer's finish. The host
+/// launches a whole pass and never waits inside it. Words: posted [layers], done [layers], abort; each buffer's device
+/// address is its host address (pinned, mapped)
+struct Ring {
+    back: DevBuf,
+    extra: DevBuf,
+    words: DevBuf,
+    /// whether a layer has sums, for the finish: i32 [layers] (device memory)
+    has: DevBuf,
+    back_sz: usize,
+    extra_sz: usize,
+    layers: usize,
+    seq: std::sync::atomic::AtomicU32,
+    _mem: (HostBuf, HostBuf, HostBuf),
+}
+
+impl Ring {
+    fn word(&self, i: usize) -> &std::sync::atomic::AtomicU32 {
+        // SAFETY: words is pinned host memory of 2 layers + 1 u32, 4-byte aligned, alive with the ring.
+        unsafe { &*(self.words.ptr().cast::<std::sync::atomic::AtomicU32>().add(i)) }
+    }
+    fn abort(&self) -> &std::sync::atomic::AtomicU32 {
+        self.word(2 * self.layers)
+    }
+}
+
+/// Sets the ring's abort word unless disarmed: a pass that fails part way does not leave the GPU waiting for a layer
+/// the ring thread will never answer
+struct RingGuard<'a>(Option<&'a Ring>);
+
+impl Drop for RingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(r) = self.0 {
+            r.abort().store(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// The ring thread of a decode pass `seq` of `t` rows: layer by layer, as the GPU posts it, the experts with no VRAM slot
+/// computed here from the posted routing and rows, their weighted sums left in the layer's extra slot, the layer
+/// answered. Stops on the abort word (the pass failed) or after ~10 s without a post
+fn ring_serve(ex: &Experts, g: &Geometry, seq: u32, t: usize, types: (GType, GType, GType)) -> std::result::Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let (r, pool) = (ex.ring.as_ref().ok_or("no ring")?, ex.pool.as_ref().ok_or("no pool")?);
+    let (d, kk, ff) = (g.n_embd, g.used, g.ff);
+    let pairs = t * kk;
+    for l in 0..r.layers {
+        pool.arm();
+        let t0 = Instant::now();
+        let mut spins = 0u32;
+        while r.word(l).load(Ordering::Acquire) != seq {
+            if r.abort().load(Ordering::Acquire) != 0 {
+                pool.disarm();
+                return Err("the pass stopped".into());
+            }
+            spins += 1;
+            if spins & 1023 == 0 && t0.elapsed() > std::time::Duration::from_secs(10) {
+                pool.disarm();
+                return Err(format!("layer {l} was never posted"));
+            }
+            std::hint::spin_loop();
+        }
+        // SAFETY: the layer's slot, written by the GPU before it rang (posted is released after the rows).
+        let back = unsafe { std::slice::from_raw_parts(r.back.ptr().cast::<u8>().add(l * r.back_sz), pairs * 8 + t * d * 4) };
+        let i32_at = |i: usize| i32::from_le_bytes(back[4 * i..4 * i + 4].try_into().unwrap());
+        let f32_at = |i: usize| f32::from_le_bytes(back[4 * i..4 * i + 4].try_into().unwrap());
+        let mut by: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+        {
+            let c = ex.cache.lock().unwrap();
+            for p in 0..pairs {
+                let x = i32_at(p) as usize;
+                if c.slot_of[l * g.experts + x].is_none() {
+                    match by.iter_mut().find(|e| e.0 == x) {
+                        Some(e) => e.1.push((p / kk, f32_at(pairs + p))),
+                        None => by.push((x, vec![(p / kk, f32_at(pairs + p))])),
+                    }
+                }
+            }
+        }
+        // by expert, as the CPU's sums have always been added
+        by.sort_unstable_by_key(|e| e.0);
+        let mut has = 0u32;
+        if !by.is_empty() {
+            let xf: Vec<f32> = (0..t * d).map(|i| f32_at(2 * pairs + i)).collect();
+            let host = ex.host[l].as_slice();
+            let work: Vec<cpu::Work> = by.iter().map(|(x, ps)| cpu::Work { blob: &host[x * ex.blob..(x + 1) * ex.blob], pairs: ps.clone() }).collect();
+            let mut part = vec![0f32; t * d];
+            cpu::experts(pool, &work, &xf, &mut part, d, ff, types, ex.up_off, ex.down_off);
+            // SAFETY: the layer's extra slot (t rows), read by the GPU only after done below.
+            unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), r.extra.fp().add(l * r.extra_sz / 4), t * d) };
+            has = 1;
+        }
+        r.word(r.layers + l).store(((seq & 0x7FFF_FFFF) << 1) | has, Ordering::Release);
+    }
+    pool.disarm();
+    Ok(())
 }
 
 /// A layer's share for the CPU: the rows read back, and each expert's (token, weight) pairs
@@ -1002,20 +1093,24 @@ impl<'g> Qwen4<'g> {
         }
         let cache = Cache { owner, slot_of, table_host, total: vec![0; layers * ne], score, hits: 0, misses: 0, swaps: 0, passes: 0 };
         let stage = if stage_n > 0 { Some(DevBuf::new(gpu, stage_n * blob)?) } else { None };
-        let rb = match &pool {
-            Some(_) => {
-                let (mut back, mut extra) = (HostBuf::new(gpu, MV_ROWS * g.used * 8 + MV_ROWS * g.n_embd * 4)?, HostBuf::new(gpu, MV_ROWS * g.n_embd * 4)?);
-                if back.pinned() && extra.pinned() {
-                    let (back_dev, extra_dev) = (back.device_view(0, back.len)?, extra.device_view(0, extra.len)?);
-                    Some(Mutex::new(Readback { back, extra, back_dev, extra_dev }))
+        let ring = match &pool {
+            Some(_) if std::env::var("NS_QW4_RING").map_or(true, |v| v != "0") => {
+                let back_sz = (MV_ROWS * g.used * 8 + MV_ROWS * g.n_embd * 4).next_multiple_of(256);
+                let extra_sz = MV_ROWS * g.n_embd * 4;
+                let (mut b, mut x, mut w) = (HostBuf::new(gpu, layers * back_sz)?, HostBuf::new(gpu, layers * extra_sz)?, HostBuf::new(gpu, (2 * layers + 1) * 4)?);
+                if b.pinned() && x.pinned() && w.pinned() {
+                    w.as_mut_slice().fill(0);
+                    let (back, extra, words) = (b.device_view(0, b.len)?, x.device_view(0, x.len)?, w.device_view(0, w.len)?);
+                    let has = DevBuf::new(gpu, layers * 4)?;
+                    Some(Ring { back, extra, words, has, back_sz, extra_sz, layers, seq: std::sync::atomic::AtomicU32::new(0), _mem: (b, x, w) })
                 } else {
                     None
                 }
             }
-            None => None,
+            _ => None,
         };
         Ok(Experts { fmt, pool, zero, swap_every, swap_max, blob, up_off, down_off, scale_off, vram, host, table, n_vram, stage, stage_n, stage_done: Mutex::new(None), counts,
-                     cache: Mutex::new(cache), rb })
+                     cache: Mutex::new(cache), ring })
     }
 
     /// After a decode pass: every few passes the routing counts are read, the scores decay and take them in, and host
@@ -1353,17 +1448,15 @@ impl<'g> Qwen4<'g> {
         let (ids, wts) = (a.bytes(t * kk * 4)?, a.f32(t * kk)?);
         // SAFETY: logits [t][E], ids and weights [t][K].
         ffi::check(unsafe { (k.route)(raw, logits.fp(), ids.ptr().cast(), wts.fp(), t as i64, g.experts as i64, kk as i64, g.norm_topk as c_int) }, "route")?;
-        // a decode pass with experts on the CPU: the routing and the rows on their way to pinned memory now, the shared
-        // expert and the GPU's experts queued behind them while the host waits for that copy alone
-        let early = match (&ex.fmt, &ex.rb, &ex.pool) {
-            (ExpertFmt::Quant { .. }, Some(rb), Some(pool)) if t <= MV_ROWS => {
-                let r = rb.lock().unwrap();
-                let pairs = t * kk;
-                r.back_dev.copy_within(0, &ids, 0, pairs * 4)?;
-                r.back_dev.copy_within(pairs * 4, &wts, 0, pairs * 4)?;
-                r.back_dev.copy_within(pairs * 8, x, 0, t * d * 4)?;
-                pool.arm();
-                self.gpu.ticket()?
+        // a decode pass with experts on the CPU: the routing and the rows posted to the ring now (the ring thread computes
+        // the CPU's share while the GPU runs the shared expert and its own)
+        let ring = match (&ex.fmt, &ex.ring, &ex.pool) {
+            (ExpertFmt::Quant { .. }, Some(r), Some(_)) if t <= MV_ROWS => {
+                let seq = r.seq.load(std::sync::atomic::Ordering::Relaxed);
+                // SAFETY: the layer's slot of the ring (back_sz bytes: pairs ids and weights, t rows), its posted word.
+                ffi::check(unsafe { (k.ring_post)(raw, ids.ptr().cast(), wts.fp(), x.fp(), r.back.ptr().cast::<u8>().add(l * r.back_sz).cast(), (t * kk) as i64,
+                                                  (t * d) as i64, r.words.ptr().cast::<u32>().add(l), seq) }, "ring post")?;
+                Some(seq)
             }
             _ => None,
         };
@@ -1391,7 +1484,7 @@ impl<'g> Qwen4<'g> {
         self.time.mark(&self.gpu, "moe shared");
         let pairs = t * kk;
         if let ExpertFmt::Quant { gate, up, down } = ex.fmt {
-            return self.moe_quant(l, x, inj, xs, t, &ids, &wts, &sh, &shg, (gate, up, down), early);
+            return self.moe_quant(l, x, inj, xs, t, &ids, &wts, &sh, &shg, (gate, up, down), ring);
         }
         // the routed experts' entries: a pair each for a few rows (made on the GPU), grouped by expert for a prompt
         let (ptrs, beg, cnt, tok, slot);
@@ -1480,7 +1573,7 @@ impl<'g> Qwen4<'g> {
                                        act.fp(), d as i64, g.ff as i64, ex.up_off as i64, ex.scale_off as i64), "experts gate/up")?;
             ffi::check((k.moe_down)(raw, ptrs.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), slot.ptr().cast(), n_entries as i64, act.fp(), eo.fp(), d as i64,
                                     g.ff as i64, ex.down_off as i64, ex.scale_off as i64), "experts down")?;
-            ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), std::ptr::null(), t as i64, kk as i64, g.hc as i64, d as i64),
+            ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), std::ptr::null(), std::ptr::null(), t as i64, kk as i64, g.hc as i64, d as i64),
                        "moe finish")?;
         }
         if t > MV_ROWS && ex.stage.is_some() {
@@ -1495,7 +1588,7 @@ impl<'g> Qwen4<'g> {
     /// products on Q8_1 rows - gate and up from x's rows, SwiGLU, down from the activations' rows
     #[allow(clippy::too_many_arguments)]
     fn moe_quant(&self, l: usize, x: &DevBuf, inj: &DevBuf, xs: &DevBuf, t: usize, ids: &DevBuf, wts: &DevBuf, sh: &DevBuf, shg: &DevBuf,
-                 types: (GType, GType, GType), early: Option<i64>) -> Result<()> {
+                 types: (GType, GType, GType), ring: Option<u32>) -> Result<()> {
         let (g, k, a, ex) = (&self.g, self.k, &self.arena, &self.experts);
         let (d, kk, ff) = (g.n_embd, g.used, g.ff);
         let pairs = t * kk;
@@ -1508,7 +1601,7 @@ impl<'g> Qwen4<'g> {
         // the experts the CPU computes (a slow link): the pairs routed to experts with no VRAM slot, from the routing and
         // the rows read back; the GPU's products give 0 for them (their table entries are a blob of zeros)
         let mut cpu_work: Option<CpuShare> = None;
-        if let (Some(pool), None) = (&ex.pool, early) {
+        if let (Some(pool), None) = (&ex.pool, ring) {
             let mut raw_ids = vec![0u8; pairs * 4];
             ids.read(0, &mut raw_ids)?;
             let mut raw_w = vec![0u8; pairs * 4];
@@ -1572,45 +1665,20 @@ impl<'g> Qwen4<'g> {
             let _ = hw;
             eprintln!("[cpu check: layer {l}: {pairs} pairs, largest difference {worst:.3e} of outputs up to {big:.3e}]");
         }
-        // the early readback (decode): wait for the copy (the GPU runs its experts meanwhile), the share from pinned memory,
-        // the weighted sums left there for the finish to read
+        // the ring (decode): one GPU thread waits for the ring thread's answer; the finish reads its sums in place when
+        // there are any
         let mut extra: *const f32 = std::ptr::null();
-        if let (Some(tk), Some(rb), Some(pool)) = (early, &ex.rb, &ex.pool) {
-            self.gpu.wait_ticket(tk)?;
-            let mut r = rb.lock().unwrap();
-            let back = r.back.as_slice();
-            let i32_at = |i: usize| i32::from_le_bytes(back[4 * i..4 * i + 4].try_into().unwrap());
-            let f32_at = |i: usize| f32::from_le_bytes(back[4 * i..4 * i + 4].try_into().unwrap());
-            let c = ex.cache.lock().unwrap();
-            let mut by: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
-            for p in 0..pairs {
-                let x = i32_at(p) as usize;
-                if c.slot_of[l * g.experts + x].is_none() {
-                    match by.iter_mut().find(|e| e.0 == x) {
-                        Some(e) => e.1.push((p / kk, f32_at(pairs + p))),
-                        None => by.push((x, vec![(p / kk, f32_at(pairs + p))])),
-                    }
-                }
+        let mut has: *const i32 = std::ptr::null();
+        if let (Some(seq), Some(r)) = (ring, &ex.ring) {
+            // SAFETY: the layer's done word, the abort word, its has; its extra slot [t][d].
+            unsafe {
+                ffi::check((k.ring_wait)(raw, r.words.ptr().cast::<u32>().add(r.layers + l), r.words.ptr().cast::<u32>().add(2 * r.layers), seq,
+                                         r.has.ptr().cast::<i32>().add(l)), "ring wait")?;
+                extra = r.extra.fp().add(l * r.extra_sz / 4);
+                has = r.has.ptr().cast::<i32>().add(l);
             }
-            drop(c);
-            // by expert, as the CPU's sums have always been added (the same output as before)
-            by.sort_unstable_by_key(|e| e.0);
-            if !by.is_empty() {
-                let xf: Vec<f32> = (0..t * d).map(|i| f32_at(2 * pairs + i)).collect();
-                let host = ex.host[l].as_slice();
-                let work: Vec<cpu::Work> = by.iter().map(|(x, ps)| cpu::Work { blob: &host[x * ex.blob..(x + 1) * ex.blob], pairs: ps.clone() }).collect();
-                let mut part = vec![0f32; t * d];
-                cpu::experts(pool, &work, &xf, &mut part, d, ff, types, ex.up_off, ex.down_off);
-                self.time.mark(&self.gpu, "moe cpu");
-                let dst = r.extra.as_mut_slice();
-                for (i, v) in part.iter().enumerate() {
-                    dst[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
-                }
-                extra = r.extra_dev.fp();
-            }
-            pool.disarm();
         }
-        // meanwhile the CPU's share, its weighted sums uploaded for the finish
+        // the CPU's share (no ring: a prompt pass), its weighted sums uploaded for the finish
         if let (Some((hx, by)), Some(pool)) = (&cpu_work, &ex.pool) {
             let xf: Vec<f32> = hx.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             let host = ex.host[l].as_slice();
@@ -1624,7 +1692,7 @@ impl<'g> Qwen4<'g> {
         }
         // SAFETY: the buffers above; extra null or [t][d].
         unsafe {
-            ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), extra, t as i64, kk as i64, g.hc as i64, d as i64), "moe finish")?;
+            ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), extra, has, t as i64, kk as i64, g.hc as i64, d as i64), "moe finish")?;
         }
         self.time.mark(&self.gpu, "moe experts");
         Ok(())
@@ -1800,6 +1868,23 @@ impl<'g> Qwen4<'g> {
             let (file, table, dim, io) = (self.file, self.ple_table.as_ref().unwrap(), g.ple_dim, &self.io);
             sc.spawn(move || ple::gather(file, table, &rows, dim, Some(io)))
         });
+        // a decode pass with experts on the CPU: the ring thread, answering each layer as the GPU posts it (the pass's own
+        // number, never 0; the abort word set by the guard if this pass fails part way)
+        let ex = &self.experts;
+        let ring_job = match (&ex.ring, &ex.pool, &ex.fmt) {
+            (Some(r), Some(_), ExpertFmt::Quant { gate, up, down }) if t <= MV_ROWS => {
+                let mut seq = r.seq.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+                if seq & 0x7FFF_FFFF == 0 {
+                    seq = seq.wrapping_add(1);
+                }
+                r.seq.store(seq, std::sync::atomic::Ordering::Relaxed);
+                r.abort().store(0, std::sync::atomic::Ordering::Release);
+                let (g2, types) = (&self.g, (*gate, *up, *down));
+                Some(sc.spawn(move || ring_serve(ex, g2, seq, t, types)))
+            }
+            _ => None,
+        };
+        let mut ring_guard = RingGuard(ring_job.as_ref().and(ex.ring.as_ref()));
         // the token rows, into every stream: the raw rows copied out of the pinned table into the staging, one copy up,
         // the kernel reading them from VRAM (in place over a PCIe x1 link it took ~1 ms a token)
         let row_bytes = self.embd_ty.bytes(d as u64).ok_or_else(|| e("the embedding's row size"))? as usize;
@@ -1873,6 +1958,11 @@ impl<'g> Qwen4<'g> {
             r += m;
         }
         tm.mark(&self.gpu, "head");
+        // the ring thread has answered every layer by now (the head read waited for the last finish)
+        ring_guard.0 = None;
+        if let Some(h) = ring_job {
+            h.join().map_err(|_| e("the ring thread panicked"))?.map_err(|x| e(format!("the CPU's experts: {x}")))?;
+        }
         self.adapt(t > MV_ROWS)?;
         tm.mark(&self.gpu, "adapt");
         Ok(out)

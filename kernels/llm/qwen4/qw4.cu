@@ -379,15 +379,59 @@ __global__ void ptr_offset_k(const uint64_t* src, uint64_t* dst, int64_t n, int6
 
 // expert_output + sigmoid(shared_expert_gate(x)) * shared_expert(x), then into the streams with the injection weights
 __global__ void moe_finish_k(float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, const float* extra,
-                             int64_t T, int64_t K, int64_t G, int64_t C) {
+                             const int32_t* has, int64_t T, int64_t K, int64_t G, int64_t C) {
     const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
     if (i >= T * C) return;
+    if (has && *has == 0) extra = nullptr;
     const int64_t t = i / C, c = i % C;
     float v = 0.0f;
     for (int64_t k = 0; k < K; ++k) v += w[t * K + k] * e[(t * K + k) * C + c];
     if (sh) v += sigm(shg[t]) * sh[t * C + c];
     if (extra) v += extra[t * C + c];
     for (int64_t g = 0; g < G; ++g) x[(t * G + g) * C + c] += v * inj[t * G + g];
+}
+
+// ---- the CPU's experts through a ring (a slow link): the GPU posts a layer's routing and rows to pinned memory and
+// rings, the host's ring thread computes and rings back, the GPU waits for that alone - the host never stops the queue
+
+// one block: ids [n] and weights [n] (4 bytes each) then the rows [nx] floats into dst (pinned, its device address),
+// then posted = seq, released to the system
+__global__ void ring_post_k(const int32_t* ids, const float* w, const float* x, uint8_t* dst, int64_t n, int64_t nx, uint32_t* posted, uint32_t seq) {
+    int32_t* di = (int32_t*) dst;
+    float* dw = (float*) (dst + 4 * n);
+    float* dx = (float*) (dst + 8 * n);
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+        di[i] = ids[i];
+        dw[i] = w[i];
+    }
+    for (int64_t i = threadIdx.x; i < nx; i += blockDim.x) dx[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *(volatile uint32_t*) posted = seq;
+    }
+}
+
+// one thread: until done says seq (done = seq << 1 | the CPU had work), or abort, or ~10 s (a lost host thread: the
+// pass goes on and the host reports it); whether there is CPU work into has (device memory, for the finish)
+__global__ void ring_wait_k(const uint32_t* done, const uint32_t* abort, uint32_t seq, int32_t* has) {
+    uint64_t t0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    for (;;) {
+        const uint32_t v = *(const volatile uint32_t*) done;
+        if ((v >> 1) == (seq & 0x7FFFFFFFu)) {
+            __threadfence_system();
+            *has = (int32_t) (v & 1u);
+            return;
+        }
+        if (*(const volatile uint32_t*) abort) break;
+        uint64_t t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        if (t - t0 > 10000000000ull) break;
+        __nanosleep(200);
+    }
+    *has = 0;
 }
 
 // ---- PLE ----
@@ -969,11 +1013,25 @@ int ns_qw4_ptr_offset(ns_gpu* g, const uint64_t* src, uint64_t* dst, int64_t n, 
     return 0;
 }
 
-int ns_qw4_moe_finish(ns_gpu* g, float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, const float* extra, int64_t T,
-                      int64_t K, int64_t G, int64_t C) {
+int ns_qw4_moe_finish(ns_gpu* g, float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, const float* extra,
+                      const int32_t* has, int64_t T, int64_t K, int64_t G, int64_t C) {
     if (T <= 0) return 0;
     SETDEV(g);
-    moe_finish_k<<<blocks(T * C, 256), 256, 0, Q(g)>>>(x, e, w, sh, shg, inj, extra, T, K, G, C);
+    moe_finish_k<<<blocks(T * C, 256), 256, 0, Q(g)>>>(x, e, w, sh, shg, inj, extra, has, T, K, G, C);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+int ns_qw4_ring_post(ns_gpu* g, const int32_t* ids, const float* w, const float* x, void* dst, int64_t n, int64_t nx, uint32_t* posted, uint32_t seq) {
+    SETDEV(g);
+    ring_post_k<<<1, 256, 0, Q(g)>>>(ids, w, x, (uint8_t*) dst, n, nx, posted, seq);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+int ns_qw4_ring_wait(ns_gpu* g, const uint32_t* done, const uint32_t* abort, uint32_t seq, int32_t* has) {
+    SETDEV(g);
+    ring_wait_k<<<1, 1, 0, Q(g)>>>(done, abort, seq, has);
     NS_LAUNCH_CHECK();
     return 0;
 }

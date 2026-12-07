@@ -75,8 +75,12 @@ int ns_qw4_scatter_rows(ns_gpu* g, const float* src, const int32_t* slot, float*
 int ns_qw4_ptr_offset(ns_gpu* g, const uint64_t* src, uint64_t* dst, int64_t n, int64_t off);
 /* the layer's output into the streams: v = sum_k w[t][k] e[t K + k] + sigmoid(shg[t]) sh[t] (sh nullable: no shared
  * expert) + extra[t] (nullable: the experts the CPU computed, weighted); x [T][G][C] += v x inj [T][G] */
-int ns_qw4_moe_finish(ns_gpu* g, float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, const float* extra, int64_t T,
+int ns_qw4_moe_finish(ns_gpu* g, float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, const float* extra, const int32_t* has, int64_t T,
                       int64_t K, int64_t G, int64_t C);
+/* the CPU's experts through a ring: ids [n], weights [n] and rows [nx] into pinned dst (its device address), then
+ * *posted = seq; and a one-thread wait until *done >> 1 == seq (or *abort, or ~10 s), *has = done & 1 (device memory) */
+int ns_qw4_ring_post(ns_gpu* g, const int32_t* ids, const float* w, const float* x, void* dst, int64_t n, int64_t nx, uint32_t* posted, uint32_t seq);
+int ns_qw4_ring_wait(ns_gpu* g, const uint32_t* done, const uint32_t* abort, uint32_t seq, int32_t* has);
 
 /* ---- the per-layer n-gram embedding ---- */
 /* gv [T][G][C] = sigmoid(sgn(a) sqrt(max(|a|, 1e-6))) v[t] with a = (kn[t][s] . qn[t][s]) / sqrt(C) */
