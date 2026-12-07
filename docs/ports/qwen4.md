@@ -218,6 +218,13 @@ was already so here. Experts choosing on the card (no read-back in decode) was a
 Not done yet: CUDA graphs, a tensor-core grouped expert kernel for the NVFP4 prompt path (the GGUF's half-GEMM grouping
 is the first step), the tiled indexer (the indexer is not the cost below 32K), MTP.
 
+**The NVFP4 pack on the 5070, 2026-12-06.** Its expert values and scales from a block's table in shared memory instead
+of branches and `ldexpf` per value: the same logits (KL 0 over 512 tokens), expert time 1365 -> 910 ms for 128 tokens,
+decode 55-56 -> **68-70 tok/s** (cold cache, 256 tokens). What bounds it now is reading host memory: a build whose expert
+kernels read their rows and skip the arithmetic took 1628 ms against the real kernel's 1866 ms (adaptation off, 41-49%
+of the experts read from host memory, ~26 GB/s, the link's rate). With adaptation on (~19% from host) the link alone is
+~590 of the 910 ms, so an int8 NVFP4 kernel would win little; fewer host reads (VRAM room, the profile) would.
+
 Where a decode token's time goes (NVFP4, before fusion, `NS_QW4_TIME=1`): experts 43% (the host reads), hyper-connection
 reads 16%, DeltaNet 14%, shared expert 8%, head 5%, QSA 4%. The GGUF decodes faster than the pack (66 vs 53) mostly
 because nemotronh's int8 expert products beat this engine's float NVFP4 kernel; an int8 NVFP4 kernel is the next step
