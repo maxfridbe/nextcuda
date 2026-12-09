@@ -14,8 +14,8 @@ it applies before spending time on it. The full story with every number is in `p
 Do these first; several items below were only found because of them.
 
 1. **Host time per pass vs GPU time per pass.** Time the host's queuing of one decode pass (wall clock around the
-   launch loop) against the GPU's time (events around the pass). If the host is longer, launch overhead is the
-   problem (items 4, 6). If the GPU is longer, kernel time is (items 2, 3, 7).
+   launch loop) against the GPU's time (events around the pass). If the host is longer, launch and host overhead is
+   the problem (items 5, 7, 9). If the GPU is longer, kernel time is (items 2, 3, 4, 8).
 2. **Per-part GPU time** with events at part boundaries (embed, attention, DeltaNet/SSM, router, shared expert, routed
    experts, head). Record them *inside* the graph if you use graphs (`cudaEventRecordWithFlags(...,
    cudaEventRecordExternal)`). Use **one label per call site**: a shared helper booking time under its caller's label
