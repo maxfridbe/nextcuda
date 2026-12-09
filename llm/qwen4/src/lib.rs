@@ -1931,11 +1931,25 @@ impl<'g> Qwen4<'g> {
                                           cap_idx as i64, std::ptr::null_mut()), "indexer selection")?;
                 }
                 self.time.mark(&self.gpu, "qsa select");
+                if t > 16 && pdp.is_none() && h == 8 * hk && hd == 256 && sparse_mma_on() {
+                    // prompt rows: llamAmpere's way, the tensor-core flash attention over the keys each row selected
+                    // (a bit mask), a block of 16 rows reading only the key tiles its rows chose
+                    let mw = (p0 + t).div_ceil(32);
+                    let rb = t.div_ceil(16);
+                    let (mask, live, nlive) = (a.bytes(t * mw * 4)?, a.bytes(rb * mw * 4)?, a.bytes(rb * 4)?);
+                    ffi::check((k.qsa_mask)(raw, idx.ptr().cast(), nsel.ptr().cast(), cap_idx as i64, t as i64, mw as i64, mask.ptr().cast(), live.ptr().cast(),
+                                            nlive.ptr().cast()), "sparse mask")?;
+                    ffi::check((k.attn_masked)(raw, qn.fp(), (h * hd) as i64, c.k.ptr(), c.v.ptr(), t as i64, h as i64, hk as i64, hd as i64, cap as i64,
+                                               p0 as i64, att.fp(), mask.ptr().cast(), mw as i64, live.ptr().cast(), nlive.ptr().cast(), mw as i64),
+                               "sparse attention (masked)")?;
+                } else {
                 ffi::check((k.sparse_attn)(raw, qn.fp(), (h * hd) as i64, c.k.ptr(), c.v.ptr(), idx.ptr().cast(), nsel.ptr().cast(), cap_idx as i64, att.fp(),
                                            t as i64, h as i64, hk as i64, hd as i64, cap as i64), "sparse attention")?;
+                }
                 self.time.mark(&self.gpu, "qsa sparse attn");
             }
         }
+        self.time.mark(&self.gpu, "qsa attn");
         // SAFETY: att [t][h][hd], the gates in qf's rows.
         ffi::check(unsafe { (k.gate_mul)(raw, att.fp(), qf.fp(), qw as i64, t as i64, h as i64, hd as i64) }, "gate")?;
         self.mm(&m.o, att.fp(), t, out.fp())
@@ -2100,6 +2114,52 @@ impl<'g> Qwen4<'g> {
         Ok(())
     }
 
+    /// The routed experts of a prompt pass on the int8 tensor cores (AIT3_U experts, NS_QW4_AIT_GEMM not 0): the routes
+    /// grouped by expert on the device into tiles of up to 64, one grouped GEMM for gate + up + SwiGLU and one for down
+    /// (llamAmpere's expert prefill GEMM), the experts read where the table points (VRAM or mapped host memory).
+    /// false: not taken (the CPU computes host experts, a ring, other types).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn ait_gemm(&self, l: usize, x: &DevBuf, ids: &DevBuf, t: usize, types: (GType, GType, GType), ring: Option<u32>,
+                (pg, pd, beg, cnt, tok, slot): (&DevBuf, &DevBuf, &DevBuf, &DevBuf, &DevBuf, &DevBuf), yg: &DevBuf, eo: &DevBuf) -> Result<bool> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ex = &self.experts;
+        if types != (GType::AIT3U, GType::AIT3U, GType::AIT3U) || ex.pool.is_some() || ring.is_some()
+            || !*ON.get_or_init(|| std::env::var("NS_QW4_AIT_GEMM").map_or(true, |v| v != "0")) {
+            return Ok(false);
+        }
+        let (k, a, g) = (self.k, &self.arena, &self.g);
+        let (d, kk, ff, e) = (g.n_embd, g.used, g.ff, g.experts);
+        let pairs = t * kk;
+        let max_tiles = pairs / 64 + e;
+        let raw = self.raw();
+        let mark = a.mark();
+        let (order, tiles, nt) = (a.bytes(pairs * 4)?, a.bytes(max_tiles * 8)?, a.bytes(16)?);
+        // SAFETY: arithmetic only.
+        let (xp, ap) = unsafe { (a.bytes((k.ait_prep_bytes)(d as i64, t as i64))?, a.bytes((k.ait_prep_bytes)(ff as i64, pairs as i64))?) };
+        let code = GType::AIT3U.code() as c_int;
+        // SAFETY: the buffers above and the caller's (pairs entries each), the layer's table [E], the blobs' layout.
+        unsafe {
+            ffi::check((k.moe_pairs)(raw, ids.ptr().cast(), ex.table[l].ptr().cast(), pg.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), tok.ptr().cast(),
+                                     slot.ptr().cast(), t as i64, kk as i64, ex.counts.ptr().cast::<i32>().add(l * e)), "pairs")?;
+            ffi::check((k.ptr_offset)(raw, pg.ptr().cast(), pd.ptr().cast(), pairs as i64, ex.lq[l].down_off as i64), "down table")?;
+            ffi::check((k.ait_moe_tiles)(raw, ids.ptr().cast(), pairs as i64, e as i64, order.ptr().cast(), tiles.ptr().cast(), nt.ptr().cast(), max_tiles as i64),
+                       "expert tiles")?;
+            ffi::check((k.ait_prep)(raw, x.fp(), t as i64, d as i64, xp.ptr()), "experts prep")?;
+            let r = (k.ait_moe_gemm)(raw, code, 1, pg.ptr(), ex.lq[l].up_off as i64, order.ptr().cast(), tiles.ptr().cast(), nt.ptr().cast(), max_tiles as i64,
+                                     kk as i64, xp.ptr(), t as i64, yg.fp(), d as i64, ff as i64);
+            if r == 1 {
+                a.rewind(mark);
+                return Ok(false);
+            }
+            ffi::check(r, "experts gate+up (grouped)")?;
+            ffi::check((k.ait_prep)(raw, yg.fp(), pairs as i64, ff as i64, ap.ptr()), "experts prep act")?;
+            ffi::check((k.ait_moe_gemm)(raw, code, 0, pd.ptr(), 0, order.ptr().cast(), tiles.ptr().cast(), nt.ptr().cast(), max_tiles as i64, 0,
+                                        ap.ptr(), pairs as i64, eo.fp(), ff as i64, d as i64), "experts down (grouped)")?;
+        }
+        a.rewind(mark);
+        Ok(true)
+    }
+
     /// A GGUF's experts (k-quant / i-quant matrices in each blob): a pair an entry, made on the GPU, through nemotronh's
     /// products on Q8_1 rows - gate and up from x's rows, SwiGLU, down from the activations' rows
     #[allow(clippy::too_many_arguments)]
@@ -2172,7 +2232,34 @@ impl<'g> Qwen4<'g> {
         }
         self.time.mark(&self.gpu, "moe entries");
         if t > MV_ROWS {
-            self.moe_grouped(l, x, ids, t, types, &eo)?;
+            if !self.ait_gemm(l, x, ids, t, types, ring, (&pg, &pd, &beg, &cnt, &tok, &slot), &yg, &eo)? {
+                self.moe_grouped(l, x, ids, t, types, &eo)?;
+            } else if std::env::var("NS_QW4_AIT_GEMM_CHECK").is_ok_and(|v| v == "1") {
+                // a check: the grouped GEMM's rows against the half-precision cuBLAS path's (relative RMS, worst row)
+                let alt = a.f32(pairs * d)?;
+                self.moe_grouped(l, x, ids, t, types, &alt)?;
+                let rd = |b: &DevBuf| -> Result<Vec<f32>> {
+                    let mut r = vec![0u8; pairs * d * 4];
+                    b.read(0, &mut r)?;
+                    Ok(r.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+                };
+                let (u, v) = (rd(&eo)?, rd(&alt)?);
+                let (mut num, mut den, mut worst) = (0f64, 0f64, 0f64);
+                for p in 0..pairs {
+                    let (mut n1, mut d1) = (0f64, 0f64);
+                    for c in 0..d {
+                        let (x1, y1) = (u[p * d + c] as f64, v[p * d + c] as f64);
+                        n1 += (x1 - y1) * (x1 - y1);
+                        d1 += y1 * y1;
+                    }
+                    num += n1;
+                    den += d1;
+                    if d1 > 0.0 {
+                        worst = worst.max((n1 / d1).sqrt());
+                    }
+                }
+                eprintln!("[grouped gemm check: layer {l}: {pairs} pairs, relative RMS {:.3e}, worst row {:.3e}]", (num / den.max(1e-30)).sqrt(), worst);
+            }
         } else {
         // SAFETY: the arrays sized above; the layer's table [E]; the blobs' layout from the load.
         unsafe {
@@ -3387,6 +3474,12 @@ impl Engine for Qwen4<'_> {
 /// NS_QW4_KV_BUCKET: the context a kept graph's attention grids are sized for, in steps of this many tokens (a new
 /// step: each row count's graph captured again; llamAmpere pads n_kv to 4,096, LLAMA_NK_KV_PAD)
 /// the most CUDA graphs kept of each kind (decode/verify passes, draft steps): NS_QW4_GRAPHS_KEPT
+/// NS_QW4_SPARSE_MMA (default 1): prompt rows' sparse attention on the tensor cores over a key mask; 0: the gather kernel
+fn sparse_mma_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_QW4_SPARSE_MMA").map_or(true, |v| v != "0"))
+}
+
 /// the shared expert on the aux stream (NS_QW4_AUX, default on)
 fn aux_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

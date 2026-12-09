@@ -1244,6 +1244,41 @@ __global__ void mv_ep_k(float* y, int64_t n_out, int64_t n, int64_t split, float
 
 }  // namespace
 
+
+// ---- prompt rows of sparse attention on the tensor cores (ns_q35_attn_masked): each row's selected keys as a bit mask
+// [T][mw] (from the selection's lists idx [T][cap] of nsel [T] keys), then each block of 16 rows' tiles of 32 keys that
+// any of its rows selected, in order (live [T/16][mw], nlive [T/16])
+__global__ void qsa_mask_k(const int32_t* __restrict__ idx, const int32_t* __restrict__ nsel, int64_t cap, int64_t mw, uint32_t* __restrict__ mask) {
+    extern __shared__ uint32_t mrow[];
+    const int64_t r = blockIdx.x;
+    for (int64_t i = threadIdx.x; i < mw; i += blockDim.x) mrow[i] = 0u;
+    __syncthreads();
+    const int n = nsel[r];
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        const int key = idx[r * cap + j];
+        if (key >= 0 && key < mw * 32) atomicOr(&mrow[key >> 5], 1u << (key & 31));
+    }
+    __syncthreads();
+    for (int64_t i = threadIdx.x; i < mw; i += blockDim.x) mask[r * mw + i] = mrow[i];
+}
+
+__global__ void qsa_live_k(const uint32_t* __restrict__ mask, int64_t T, int64_t mw, int32_t* __restrict__ live, int32_t* __restrict__ nlive) {
+    const int64_t rb = blockIdx.x, r0 = rb * 16;
+    const int lane = threadIdx.x;
+    const int rows = (int) min((int64_t) 16, T - r0);
+    int cnt = 0;
+    for (int64_t w0 = 0; w0 < mw; w0 += 32) {
+        const int64_t w = w0 + lane;
+        uint32_t o = 0;
+        if (w < mw)
+            for (int r = 0; r < rows; ++r) o |= mask[(r0 + r) * mw + w];
+        const uint32_t b = __ballot_sync(0xffffffffu, o != 0u);
+        if (o) live[rb * mw + cnt + __popc(b & ((1u << lane) - 1u))] = (int32_t) w;
+        cnt += __popc(b);
+    }
+    if (lane == 0) nlive[rb] = cnt;
+}
+
 extern "C" {
 // the AI+ products (nemotronh/nh_ait.cu, the same library): rotate + Q8_1 the inputs, then the product
 int ns_nh_ait_type(int type);
@@ -1843,6 +1878,18 @@ int ns_qw4_idx_select(ns_gpu* g, const float* s, int32_t* idx, int32_t* n, int64
     static const bool old_sel = getenv("NS_QW4_SELECT_OLD") && atoi(getenv("NS_QW4_SELECT_OLD")) != 0;
     if (old_sel) idx_select_old_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, idx, n, ng, k, p0, gsz, cap_idx);
     else idx_select_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, idx, n, ng, k, p0, gsz, cap_idx);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+
+int ns_qw4_qsa_mask(ns_gpu* g, const int32_t* idx, const int32_t* nsel, int64_t cap, int64_t T, int64_t mw, uint32_t* mask, int32_t* live, int32_t* nlive) {
+    if (T <= 0) return 0;
+    SETDEV(g);
+    if (mw * 4 > 48 * 1024) return ns_fail("ns_qw4_qsa_mask: a mask row past 48 KiB");
+    qsa_mask_k<<<(unsigned) T, 256, (size_t) mw * 4, Q(g)>>>(idx, nsel, cap, mw, mask);
+    NS_LAUNCH_CHECK();
+    qsa_live_k<<<(unsigned) ((T + 15) / 16), 32, 0, Q(g)>>>(mask, T, mw, live, nlive);
     NS_LAUNCH_CHECK();
     return 0;
 }

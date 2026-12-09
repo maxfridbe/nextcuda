@@ -512,6 +512,148 @@ __global__ void __launch_bounds__(128, 8) ait3_moe_mma_k(const unsigned long lon
     }
 }
 
+// ---- prompt passes: the routed experts as one grouped GEMM over all experts (llamAmpere's ai23_launch_id_gemm idea)
+// The routes sorted by expert on the device into tiles of at most GT_BN rows (no host read-back), then one launch a
+// matrix: a block per (64 output rows, tile); each warp owns a 16-row slab across all of K and decodes each 128-column
+// unit once for up to 8 MMAs of 8 routes (the decode kernel above decodes it for one).
+constexpr int GT_BN = 64;
+
+// order [n]: the routes grouped by expert; tiles [max_tiles][2]: (start in order, rows); *ntiles. One block.
+__global__ void ait3_tiles_k(const int32_t* __restrict__ ids, int n, int E, int32_t* __restrict__ order, int32_t* __restrict__ tiles,
+                             int32_t* __restrict__ ntiles, int max_tiles) {
+    extern __shared__ int tsh[];
+    int *cnt = tsh, *off = tsh + E, *toff = tsh + 2 * E;
+    for (int i = threadIdx.x; i < E; i += blockDim.x) cnt[i] = 0;
+    __syncthreads();
+    for (int p = threadIdx.x; p < n; p += blockDim.x) atomicAdd(&cnt[ids[p]], 1);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int o = 0, to = 0;
+        for (int e = 0; e < E; ++e) {
+            off[e] = o;
+            toff[e] = to;
+            o += cnt[e];
+            to += (cnt[e] + GT_BN - 1) / GT_BN;
+        }
+        *ntiles = to < max_tiles ? to : max_tiles;
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < E; e += blockDim.x)
+        for (int j = 0; j * GT_BN < cnt[e]; ++j) {
+            const int t = toff[e] + j;
+            if (t < max_tiles) {
+                tiles[2 * t] = off[e] + j * GT_BN;
+                tiles[2 * t + 1] = min(GT_BN, cnt[e] - j * GT_BN);
+            }
+        }
+    __syncthreads();
+    for (int p = threadIdx.x; p < n; p += blockDim.x) order[atomicAdd(&off[ids[p]], 1)] = p;
+}
+
+// GLU: gate (wp[p]) and up (wp[p] + up_off) -> y [p][M] = silu(gate) * up; else one matrix -> y [p][M]. Route p's
+// activation row: p / kk (kk > 0: the token's row of x) or p (kk = 0: the route's own row). xq/xs from ns_nh_ait_prep.
+template<bool GLU, int K>
+__global__ void __launch_bounds__(128) ait3_moe_gemm_k(const unsigned long long* __restrict__ wp, int64_t up_off, const int32_t* __restrict__ order,
+                                                       const int32_t* __restrict__ tiles, const int32_t* __restrict__ ntiles, int kk,
+                                                       const int8_t* __restrict__ xq, const float* __restrict__ xs, float* __restrict__ y, int M) {
+    constexpr int NU = K / 128, NB = GLU ? 2 : 1;
+    const int tile = blockIdx.y;
+    if (tile >= *ntiles) return;
+    const int beg = tiles[2 * tile], cnt = tiles[2 * tile + 1];
+    __shared__ int pr[GT_BN], xr[GT_BN];
+    if (threadIdx.x < GT_BN) {
+        const int p = threadIdx.x < cnt ? order[beg + threadIdx.x] : -1;
+        pr[threadIdx.x] = p;
+        xr[threadIdx.x] = p < 0 ? 0 : (kk > 0 ? p / kk : p);
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, slab = blockIdx.x * 4 + warp;
+    if (slab * 16 >= M) return;
+    const int g = lane >> 2, t = lane & 3, NT = (cnt + 7) >> 3;
+    const uint8_t* wg = (const uint8_t*) wp[pr[0]] + (size_t) slab * NU * U3;
+    const Win wa = k3_win(g), wb = k3_win(g + 8);
+    extern __shared__ __align__(16) uint8_t gsm[];
+    uint8_t* ring = gsm + warp * 2 * NB * ST3;
+    auto load_unit = [&](const uint8_t* u, uint8_t* st) {
+        for (int i = lane; i < ST3 / 16; i += 32) cp_async16(st + i * 16, (i < CH3 / 16 ? u + 32 + i * 16 : u + (i - CH3 / 16) * 16));
+    };
+    auto load = [&](int i) {
+        uint8_t* st = ring + (i & 1) * NB * ST3;
+        load_unit(wg + (size_t) i * U3, st);
+        if (GLU) load_unit(wg + up_off + (size_t) i * U3, st + ST3);
+        cp_commit();
+    };
+    auto mma_unit = [&](const uint8_t* st, int i, float (&acc)[8][4]) {
+        const uint32_t* tw = (const uint32_t*) st;
+        const __half* sd = (const __half*) (st + CH3);
+        const int k0 = i * 128;
+        uint32_t a[4][4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t* tl = tw + (4 * j + t) * 12;
+            levels8_k3(tl, wa, a[j][0], a[j][2]);
+            levels8_k3(tl, wb, a[j][1], a[j][3]);
+        }
+        const float d0 = __half2float(sd[g]), d1 = __half2float(sd[g + 8]);
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            if (nt >= NT) break;
+            const int8_t* xp = xq + (int64_t) xr[nt * 8 + g] * K + k0 + 8 * t;
+            int p4[4] = {0, 0, 0, 0};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint2 v = __ldg((const uint2*) (xp + 32 * j));
+                mma_s8(p4, a[j], v.x, v.y);
+            }
+            const float x0 = __ldg(xs + (int64_t) xr[nt * 8 + 2 * t] * (K / 256) + (k0 >> 8));
+            const float x1 = __ldg(xs + (int64_t) xr[nt * 8 + 2 * t + 1] * (K / 256) + (k0 >> 8));
+            acc[nt][0] += (float) p4[0] * d0 * x0;
+            acc[nt][1] += (float) p4[1] * d0 * x1;
+            acc[nt][2] += (float) p4[2] * d1 * x0;
+            acc[nt][3] += (float) p4[3] * d1 * x1;
+        }
+    };
+    float ag[8][4], au[GLU ? 8 : 1][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            ag[nt][q] = 0.f;
+            if (GLU) au[GLU ? nt : 0][q] = 0.f;
+        }
+    load(0);
+#pragma unroll 1
+    for (int i = 0; i < NU; ++i) {
+        if (i + 1 < NU) {
+            load(i + 1);
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncwarp();
+        const uint8_t* st = ring + (i & 1) * NB * ST3;
+        mma_unit(st, i, ag);
+        if constexpr (GLU) mma_unit(st + ST3, i, *reinterpret_cast<float(*)[8][4]>(&au[0][0]));
+        __syncwarp();
+    }
+    const int r = slab * 16 + g;
+    auto out = [&](float gv, float uv) { return GLU ? uv * (gv / (1.f + __expf(-gv))) : gv; };
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        if (nt >= NT) break;
+        const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
+        const int u = GLU ? nt : 0;
+        if (c0 < cnt) {
+            y[(int64_t) pr[c0] * M + r] = out(ag[nt][0], GLU ? au[u][0] : 0.f);
+            y[(int64_t) pr[c0] * M + r + 8] = out(ag[nt][2], GLU ? au[u][2] : 0.f);
+        }
+        if (c1 < cnt) {
+            y[(int64_t) pr[c1] * M + r] = out(ag[nt][1], GLU ? au[u][1] : 0.f);
+            y[(int64_t) pr[c1] * M + r + 8] = out(ag[nt][3], GLU ? au[u][3] : 0.f);
+        }
+    }
+}
+
 // the experts' down product (K = 512) without split-K, llamAmpere's DGROUP_M4 (ai4-exp-dgroup.cu
 // exp_turbo_dgroup_nosplit_s8): each warp owns a whole 16-row slab across the 4 units of K, two in flight through its
 // cp.async ring, and writes its rows itself - no block reduction, no __syncthreads. ait3_moe_mma_k split K over its
@@ -1220,6 +1362,41 @@ int ns_nh_ait_moe(ns_gpu* g, int type, int glu, const void* wptrs, int64_t up_of
         else
             ait3_moe_mma_k<false, 512><<<grid, block, smem, g->q>>>(wp, 0, xrow, q, sc, y, (int) n_out, (int) n);
     }
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+// prompt passes' routed experts (AIT3_U), all experts in one launch a matrix. ns_nh_ait_moe_tiles groups the n routes
+// ids [n] by expert (E experts) into order [n] and tiles [max_tiles][2] (max_tiles >= n / 64 + E), *ntiles on the device.
+int ns_nh_ait_moe_tiles(ns_gpu* g, const int32_t* ids, int64_t n, int64_t E, int32_t* order, int32_t* tiles, int32_t* ntiles, int64_t max_tiles) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (n <= 0) return 0;
+    ait3_tiles_k<<<1, 1024, (size_t) (3 * E) * sizeof(int), g->q>>>(ids, (int) n, (int) E, order, tiles, ntiles, (int) max_tiles);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+// glu: gate at wptrs[p], up at wptrs[p] + up_off -> y [p][n_out] = silu(gate) * up (K = n_in), else one matrix. Route
+// p's activation row of xp (ns_nh_ait_prep of x_rows rows): p / kk, or p when kk = 0. 1: a shape it does not take.
+int ns_nh_ait_moe_gemm(ns_gpu* g, int type, int glu, const void* wptrs, int64_t up_off, const int32_t* order, const int32_t* tiles,
+                       const int32_t* ntiles, int64_t max_tiles, int64_t kk, const void* xp, int64_t x_rows, float* y, int64_t n_in,
+                       int64_t n_out) {
+    if (type != AIT3_U || n_out % 64 != 0 || (n_in != 2048 && n_in != 512)) return 1;
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (max_tiles <= 0) return 0;
+    const int8_t* q = (const int8_t*) xp;
+    const float* sc = (const float*) (((uintptr_t) xp + (size_t) (x_rows * n_in) + 15) & ~(uintptr_t) 15);
+    const dim3 grid((unsigned) (n_out / 64), (unsigned) max_tiles), block(128);
+    const auto* wp = (const unsigned long long*) wptrs;
+    const int smem = 4 * 2 * (glu ? 2 : 1) * ST3;
+    if (glu && n_in == 2048) ait3_moe_gemm_k<true, 2048><<<grid, block, smem, g->q>>>(wp, up_off, order, tiles, ntiles, (int) kk, q, sc, y, (int) n_out);
+    else if (glu) ait3_moe_gemm_k<true, 512><<<grid, block, smem, g->q>>>(wp, up_off, order, tiles, ntiles, (int) kk, q, sc, y, (int) n_out);
+    else if (n_in == 2048) ait3_moe_gemm_k<false, 2048><<<grid, block, smem, g->q>>>(wp, 0, order, tiles, ntiles, (int) kk, q, sc, y, (int) n_out);
+    else ait3_moe_gemm_k<false, 512><<<grid, block, smem, g->q>>>(wp, 0, order, tiles, ntiles, (int) kk, q, sc, y, (int) n_out);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

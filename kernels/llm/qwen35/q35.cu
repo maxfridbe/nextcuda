@@ -112,7 +112,7 @@ constexpr int64_t DECODE_ROWS = 16;   // rows up to this: the float32 split kern
 // drafts shares each key tile over its rows, where the split kernel reads the cache once a row: at 128K keys, 0.91 ms a
 // row on the 5070 against 2.0 ms for 3..16 rows; 1.77 against 4.85 on the 3060); else the float32 split kernel up to
 // 16 rows, float32 tiles past that
-__host__ __device__ inline bool use_mma(int64_t T, int64_t G) { return T > 2 && G <= 6; }
+__host__ __device__ inline bool use_mma(int64_t T, int64_t G) { return T > 2 && (G <= 6 || (G == 8 && T > DECODE_ROWS)); }
 
 // keys a split: enough splits that the card has ~512 blocks whatever the context, at least 32 keys each
 __host__ __device__ inline int64_t split_keys(int64_t T, int64_t kv, int64_t Hkv) {
@@ -421,7 +421,10 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
 template <int G, int KT>
 __global__ void __launch_bounds__(G * 32, 1) attn_mma_k(const float* __restrict__ qp, int64_t qs, const void* __restrict__ kc,
                                                         const void* __restrict__ vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap,
-                                                        int64_t p0, int64_t ns, int64_t KB, float* __restrict__ out, float* __restrict__ part) {
+                                                        int64_t p0, int64_t ns, int64_t KB, float* __restrict__ out, float* __restrict__ part,
+                                                        int64_t gfull = G, int nh = 1, const uint32_t* __restrict__ mask = nullptr, int64_t mw = 0,
+                                                        const int32_t* __restrict__ live = nullptr, const int32_t* __restrict__ nlive = nullptr,
+                                                        int64_t lstride = 0) {
     // the queries in registers (each warp its head's 16 rows as the products' A fragments); the key and value tiles in
     // two stages, the next read (cp.async) while this one is multiplied. q8: the raw rows in the stages, widened to the
     // half tiles once they are in
@@ -434,7 +437,8 @@ __global__ void __launch_bounds__(G * 32, 1) attn_mma_k(const float* __restrict_
     unsigned char* raw = smem + (QZ ? 2 : 4) * TB * 2;   // quantized: [2 stages][K, V][BKT][RAW]
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nth = G * 32;
     const int gr = lane >> 2, tq = lane & 3;          // the fragment's row group and column pair
-    const int64_t r0 = (int64_t) blockIdx.x * MR, hk = blockIdx.y, sp = blockIdx.z;
+    const int64_t r0 = (int64_t) blockIdx.x * MR, hk = blockIdx.y, sp = blockIdx.z / nh;
+    const int64_t hb = blockIdx.z % nh;   // which G of the key head's gfull query heads (nh blocks share a key head)
     const int64_t rows = min((int64_t) MR, T - r0);
     const int64_t kv_end = p0 + r0 + rows;           // the last row's keys
     const int64_t j0 = sp * KB, j1 = min(kv_end, ns > 1 ? (sp + 1) * KB : kv_end);
@@ -465,11 +469,15 @@ __global__ void __launch_bounds__(G * 32, 1) attn_mma_k(const float* __restrict_
         }
         cp_async_commit();
     };
-    if (j0 < j1) load(0, j0);
+    // the key tiles this block reads: all from j0 to j1, or (a mask: the sparse rows) the listed tiles any of its rows
+    // selected, a key's bit in the row's mask word for the tile (BKT = 32 keys = one word)
+    const int ntl = live ? nlive[blockIdx.x] : (int) ((j1 - j0 + BKT - 1) / BKT);
+    auto tile_at = [&](int i) -> int64_t { return live ? (int64_t) live[blockIdx.x * lstride + i] * BKT : j0 + (int64_t) i * BKT; };
+    if (ntl > 0) load(0, tile_at(0));
     // the queries: rows gr, gr + 8 of this warp's head, scaled, as halves (rows past T zero)
     uint32_t qa[MD / 16][4];
     {
-        const float* qr_a = qp + (r0 + gr) * qs + (hk * G + w) * MD;
+        const float* qr_a = qp + (r0 + gr) * qs + (hk * gfull + hb * G + w) * MD;
         const float* qr_b = qr_a + 8 * qs;
         const bool ra = gr < rows, rb = gr + 8 < rows;
 #pragma unroll
@@ -490,10 +498,11 @@ __global__ void __launch_bounds__(G * 32, 1) attn_mma_k(const float* __restrict_
     for (int n = 0; n < MD / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
     float m_a = -INFINITY, m_b = -INFINITY, l_a = 0.0f, l_b = 0.0f;   // rows gr and gr + 8 (l: this thread's part)
     int st = 0;
-    for (int64_t k0 = j0; k0 < j1; k0 += BKT, st ^= 1) {
+    for (int it = 0; it < ntl; ++it, st ^= 1) {
+        const int64_t k0 = tile_at(it);
         // the next tile on its way while this one is used
-        if (k0 + BKT < j1) {
-            load(st ^ 1, k0 + BKT);
+        if (it + 1 < ntl) {
+            load(st ^ 1, tile_at(it + 1));
             cp_async_wait<1>();
         } else {
             cp_async_wait<0>();
@@ -534,14 +543,20 @@ __global__ void __launch_bounds__(G * 32, 1) attn_mma_k(const float* __restrict_
         }
         // the causal mask, the online softmax (a row's 4 threads: lanes 4 gr .. 4 gr + 3)
         const int64_t lim_a = p0 + r0 + gr, lim_b = p0 + r0 + gr + 8;
+        uint32_t mk_a = 0xffffffffu, mk_b = 0xffffffffu;
+        if (mask) {
+            mk_a = gr < rows ? mask[(r0 + gr) * mw + (k0 >> 5)] : 0u;
+            mk_b = gr + 8 < rows ? mask[(r0 + gr + 8) * mw + (k0 >> 5)] : 0u;
+        }
         float mx_a = -INFINITY, mx_b = -INFINITY;
 #pragma unroll
         for (int n = 0; n < BKT / 8; ++n)
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const int64_t key = k0 + n * 8 + tq * 2 + e;
-                if (key >= j1 || key > lim_a) s[n][e] = -INFINITY;
-                if (key >= j1 || key > lim_b) s[n][2 + e] = -INFINITY;
+                const int bit = n * 8 + tq * 2 + e;
+                if (key >= j1 || key > lim_a || !((mk_a >> bit) & 1u)) s[n][e] = -INFINITY;
+                if (key >= j1 || key > lim_b || !((mk_b >> bit) & 1u)) s[n][2 + e] = -INFINITY;
                 mx_a = fmaxf(mx_a, s[n][e]);
                 mx_b = fmaxf(mx_b, s[n][2 + e]);
             }
@@ -596,7 +611,7 @@ __global__ void __launch_bounds__(G * 32, 1) attn_mma_k(const float* __restrict_
     l_a += __shfl_xor_sync(0xffffffffu, l_a, 2);
     l_b += __shfl_xor_sync(0xffffffffu, l_b, 1);
     l_b += __shfl_xor_sync(0xffffffffu, l_b, 2);
-    const int64_t hq = hk * G + w;
+    const int64_t hq = hk * gfull + hb * G + w;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const int r = gr + 8 * half;
@@ -973,20 +988,26 @@ template <int G, int KT>
 int attn_launch(ns_gpu* g, const float* q, int64_t qs, const void* k, const void* v, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap,
                 int64_t p0, float* out, float* scratch) {
     if (use_mma(T, G)) {
-        constexpr size_t sm = mma_smem<G <= 6 ? G : 1, KT>();
+        constexpr size_t sm = mma_smem<G <= 6 ? G : (G == 8 ? 4 : 1), KT>();
         static std::mutex mu;
         static bool raised[64] = {};
         {
             std::lock_guard<std::mutex> lk(mu);
             if (g->dev < 0 || g->dev >= 64) return ns_fail("ns_q35_attn: device ordinal");
             if (!raised[g->dev]) {
-                NS_CU(cudaFuncSetAttribute(attn_mma_k<G <= 6 ? G : 1, KT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm));
+                NS_CU(cudaFuncSetAttribute(attn_mma_k<G <= 6 ? G : (G == 8 ? 4 : 1), KT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm));
                 raised[g->dev] = true;
             }
         }
         const int64_t kv = p0 + T, ns = mma_splits(T, kv, Hkv), KB = mma_split_keys(T, kv, Hkv);
         const dim3 grid((unsigned) ((T + MR - 1) / MR), (unsigned) Hkv, (unsigned) ns);
-        attn_mma_k<G <= 6 ? G : 1, KT><<<grid, G * 32, sm, g->q>>>(q, qs, k, v, T, Hq, Hkv, cap, p0, ns, KB, out, scratch);
+        if constexpr (G == 8) {
+            // 8 query heads a key head: two blocks of 4 (8 warps' registers would fill the SM), each reading the tiles
+            const dim3 g2((unsigned) ((T + MR - 1) / MR), (unsigned) Hkv, (unsigned) (2 * ns));
+            attn_mma_k<4, KT><<<g2, 4 * 32, sm, g->q>>>(q, qs, k, v, T, Hq, Hkv, cap, p0, ns, KB, out, scratch, 8, 2);
+        } else {
+            attn_mma_k<G <= 6 ? G : 1, KT><<<grid, G * 32, sm, g->q>>>(q, qs, k, v, T, Hq, Hkv, cap, p0, ns, KB, out, scratch);
+        }
         NS_LAUNCH_CHECK();
         if (ns > 1) {
             attn_merge_k<<<(unsigned) (T * Hq), 256, 0, g->q>>>(scratch, ns, out);
@@ -1145,6 +1166,33 @@ int ns_q35_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const voi
                 int64_t cap, int64_t p0, float* out, float* scratch) {
     NS_TRY
     return attn_entry<0>(g, q, qs, kc, vc, T, Hq, Hkv, D, cap, p0, out, scratch);
+    NS_CATCH
+}
+
+// prompt rows of a sparse attention (Qwen4's QSA) on the tensor cores: the f16 cache, 8 query heads a key head, each
+// row only the keys set in its mask row (mask [T][mw] words, a bit a key), each block of 16 rows reading only the key
+// tiles listed for it (live [T/16][lstride] tile numbers, nlive [T/16]; ns_qw4_qsa_mask makes both)
+int ns_q35_attn_masked(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D,
+                       int64_t cap, int64_t p0, float* out, const uint32_t* mask, int64_t mw, const int32_t* live, const int32_t* nlive, int64_t lstride) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    if (D != 256 || Hkv <= 0 || Hq != 8 * Hkv || p0 + T > cap) return ns_fail("ns_q35_attn_masked: head 256, 8 query heads a key head, within the cache");
+    constexpr size_t sm = mma_smem<4, 0>();
+    static std::mutex mu;
+    static bool raised[64] = {};
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (g->dev < 0 || g->dev >= 64) return ns_fail("ns_q35_attn_masked: device ordinal");
+        if (!raised[g->dev]) {
+            NS_CU(cudaFuncSetAttribute(attn_mma_k<4, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm));
+            raised[g->dev] = true;
+        }
+    }
+    const dim3 grid((unsigned) ((T + MR - 1) / MR), (unsigned) Hkv, 2u);
+    attn_mma_k<4, 0><<<grid, 4 * 32, sm, g->q>>>(q, qs, kc, vc, T, Hq, Hkv, cap, p0, 1, p0 + T, out, nullptr, 8, 2, mask, mw, live, nlive, lstride);
+    NS_LAUNCH_CHECK();
+    return 0;
     NS_CATCH
 }
 
