@@ -52,6 +52,9 @@ int ns_mark(ns_gpu* g, int64_t* ticket);
 int ns_stream_copy(ns_gpu* g, void* dst, const void* src, size_t bytes, const int64_t* after, int ndeps, int lane, int64_t* ticket);
 int ns_await(ns_gpu* g, int64_t ticket);
 /* the work queued between begin and launch recorded, then launched as one graph (ns.cu); abort: a failed capture ended */
+int ns_aux_begin(ns_gpu* g);   /* launches go to a second work stream (independent work), until ns_aux_end */
+int ns_aux_end(ns_gpu* g);
+int ns_aux_wait(ns_gpu* g);    /* the work stream waits for the aux stream's work */
 int ns_capture_begin(ns_gpu* g);
 int ns_capture_launch(ns_gpu* g);
 int ns_capture_abort(ns_gpu* g);

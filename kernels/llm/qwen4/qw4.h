@@ -28,6 +28,8 @@ int ns_qw4_mv_ep(ns_gpu* g, int type, const void* w, const float* x, float* y, i
 int ns_qw4_hc_upmix(ns_gpu* g, int type, const void* w, const float* low, const float* nrm, float* out, int64_t C, int64_t rank, int64_t G);
 /* the DeltaNet's q / k / v of rows cv [T][2 Hk d + Hv d] (cs floats apart): q, k L2-normalized (eps inside the root)
  * and expanded to the value heads (h reads h % Hk), v copied - qx, kx, vx [T][Hv][d] */
+int ns_qw4_gdn_unpack(ns_gpu* g, const float* y, int64_t ys, const float* bab, int64_t bs, float* q2, float* b2, float* eg, const float* dt, const float* a,
+                      int64_t T, int64_t ch, int64_t hv, int64_t d);
 int ns_qw4_gdn_prep(ns_gpu* g, const float* cv, int64_t cs, float* qx, float* kx, float* vx, int64_t T, int64_t Hk, int64_t Hv, int64_t d, float eps);
 
 /* ---- element-wise and norms ---- */

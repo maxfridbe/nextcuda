@@ -102,7 +102,10 @@ int ns_gpu_open(int index, ns_gpu** out) {
     g->stamps = pf && std::string(pf) == "gpu";
     if (cudaStreamCreateWithFlags(&g->q, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&g->cq, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&g->cq2, cudaStreamNonBlocking) != cudaSuccess) {
+        cudaStreamCreateWithFlags(&g->cq2, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&g->aux, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&g->aux_fork, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&g->aux_join, cudaEventDisableTiming) != cudaSuccess) {
         delete g;
         return ns_fail("creating the GPU's streams failed");
     }
@@ -269,6 +272,35 @@ int ns_elapsed(ns_gpu* g, int64_t t0, int64_t t1, double* ns) {
 // Graphs: the work queued on the GPU's stream between ns_capture_begin and ns_capture_launch recorded (not run), then
 // launched as one graph - a thousand kernels one entry in the stream's queue, so the host never waits on a full queue
 // and queues the other GPU's work. Nothing between them may allocate or wait (the capture is the thread's own).
+// independent work on a second stream (llamAmpere's aux stream: the shared expert beside the routed ones). ns_aux_begin:
+// the work so far ordered before it, then every launch (they all go to g->q) lands on the aux stream; ns_aux_end: back
+// to the work stream, not waiting; ns_aux_wait: the work stream waits for what the aux stream was given. Inside a graph
+// capture the aux stream joins the capture by the event, so the graph gets two branches. Not nested.
+int ns_aux_begin(ns_gpu* g) {
+    NS_CU(use(g));
+    if (g->main_q) return ns_fail("ns_aux_begin: already on the aux stream");
+    NS_CU(cudaEventRecord(g->aux_fork, g->q));
+    NS_CU(cudaStreamWaitEvent(g->aux, g->aux_fork, 0));
+    g->main_q = g->q;
+    g->q = g->aux;
+    return 0;
+}
+
+int ns_aux_end(ns_gpu* g) {
+    NS_CU(use(g));
+    if (!g->main_q) return ns_fail("ns_aux_end: not on the aux stream");
+    NS_CU(cudaEventRecord(g->aux_join, g->aux));
+    g->q = g->main_q;
+    g->main_q = nullptr;
+    return 0;
+}
+
+int ns_aux_wait(ns_gpu* g) {
+    NS_CU(use(g));
+    NS_CU(cudaStreamWaitEvent(g->q, g->aux_join, 0));
+    return 0;
+}
+
 int ns_capture_begin(ns_gpu* g) {
     NS_CU(use(g));
     NS_CU(cudaStreamBeginCapture(g->q, cudaStreamCaptureModeThreadLocal));

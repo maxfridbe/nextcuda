@@ -1370,6 +1370,32 @@ int ns_qw4_hc_upmix_rows(ns_gpu* g, int type, const void* w, const float* low, i
     return 0;
 }
 
+// a verify pass's DeltaNet inputs in one launch: the qkv part of the qkvz rows made contiguous (rows of ch, T > 1; at
+// T = 1 q2 is null and the conv reads y as it is), beta's sigmoid and the gates exp(softplus(alpha + dt) a) from the
+// beta | alpha rows - 3 strided copies + the gates' 2 kernels before (ns_q35_gdn_gates)
+__global__ void gdn_unpack_k(const float* y, int64_t ys, const float* bab, int64_t bs, float* q2, float* b2, float* eg, const float* dt, const float* a,
+                             int64_t T, int64_t ch, int64_t hv, int64_t d) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (q2 && i < T * ch) q2[i] = y[(i / ch) * ys + i % ch];
+    if (i < T * hv * d) {
+        const int64_t h = (i / d) % hv, t = i / (d * hv);
+        const float x = bab[t * bs + hv + h] + dt[h];
+        const float sp = x > 20.0f ? x : log1pf(expf(x));
+        eg[i] = expf(sp * a[h]);
+    }
+    if (i < T * hv) b2[i] = 1.0f / (1.0f + expf(-bab[(i / hv) * bs + i % hv]));
+}
+
+int ns_qw4_gdn_unpack(ns_gpu* g, const float* y, int64_t ys, const float* bab, int64_t bs, float* q2, float* b2, float* eg, const float* dt, const float* a,
+                      int64_t T, int64_t ch, int64_t hv, int64_t d) {
+    if (T <= 0) return 0;
+    SETDEV(g);
+    const int64_t n = (q2 && T * ch > T * hv * d) ? T * ch : T * hv * d;
+    gdn_unpack_k<<<blocks(n, 256), 256, 0, Q(g)>>>(y, ys, bab, bs, q2, b2, eg, dt, a, T, ch, hv, d);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
 int ns_qw4_gdn_prep(ns_gpu* g, const float* cv, int64_t cs, float* qx, float* kx, float* vx, int64_t T, int64_t Hk, int64_t Hv, int64_t d, float eps) {
     if (T <= 0) return 0;
     SETDEV(g);

@@ -512,6 +512,109 @@ __global__ void __launch_bounds__(128, 8) ait3_moe_mma_k(const unsigned long lon
     }
 }
 
+// the experts' down product (K = 512) without split-K, llamAmpere's DGROUP_M4 (ai4-exp-dgroup.cu
+// exp_turbo_dgroup_nosplit_s8): each warp owns a whole 16-row slab across the 4 units of K, two in flight through its
+// cp.async ring, and writes its rows itself - no block reduction, no __syncthreads. ait3_moe_mma_k split K over its
+// 4 warps (a unit each: one load, nothing to overlap it with, then a reduction through shared memory). Same grouping:
+// a block leads up to 8 routes of one expert (the 1st, 9th, ... in route order).
+template<int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) ait3_moe_down_ns_k(const unsigned long long* __restrict__ wp, const int32_t* __restrict__ xrow,
+                                                                const int8_t* __restrict__ xq, const float* __restrict__ xs, float* __restrict__ y, int M,
+                                                                int routes) {
+    constexpr int K = 512, NU = K / 128;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, slab = blockIdx.x * WARPS + warp, own = blockIdx.y;
+    const unsigned long long me = wp[own];
+    uint32_t m[2];
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        const int r = w * 32 + lane;
+        m[w] = __ballot_sync(0xffffffffu, r < routes && wp[r] == me);
+    }
+    const int ow = own >> 5;
+    const uint32_t omask = (1u << (own & 31)) - 1u;
+    const int before = __popc(ow == 0 ? (m[0] & omask) : m[0]) + (ow == 1 ? __popc(m[1] & omask) : 0);
+    if (before & 7) return;
+    if (slab * 16 >= M) return;
+    __shared__ int cols[WARPS][8];
+    int N = 0;
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        const uint32_t fw = w < ow ? 0u : w == ow ? (m[w] & ~omask) : m[w];
+        if (N < 8 && fw) {
+            if ((fw >> lane) & 1u) {
+                const int idx = N + __popc(fw & ((1u << lane) - 1u));
+                if (idx < 8) cols[warp][idx] = w * 32 + lane;
+            }
+            N += __popc(fw);
+        }
+    }
+    if (N > 8) N = 8;
+    __syncwarp();
+    const int g = lane >> 2, t = lane & 3;
+    const bool has = g < N;
+    const int8_t* xr = xq + (int64_t) (has ? xrow[cols[warp][g]] : 0) * K;
+    const int c0 = 2 * t, c1 = 2 * t + 1;
+    const float* xs0 = xs + (int64_t) (c0 < N ? xrow[cols[warp][c0]] : 0) * (K / 256);
+    const float* xs1 = xs + (int64_t) (c1 < N ? xrow[cols[warp][c1]] : 0) * (K / 256);
+    const Win wa = k3_win(g), wb = k3_win(g + 8);
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint8_t* ring = smem + warp * 2 * ST3;
+    const uint8_t* wbase = (const uint8_t*) me + (size_t) slab * NU * U3;
+    auto load_unit = [&](const uint8_t* u, int slot) {
+        uint8_t* st = ring + slot * ST3;
+        for (int i = lane; i < ST3 / 16; i += 32) cp_async16(st + i * 16, (i < CH3 / 16 ? u + 32 + i * 16 : u + (i - CH3 / 16) * 16));
+    };
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    load_unit(wbase, 0);
+    cp_commit();
+#pragma unroll
+    for (int i = 0; i < NU; ++i) {
+        if (i + 1 < NU) {
+            load_unit(wbase + (size_t) (i + 1) * U3, (i + 1) & 1);
+            cp_commit();
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncwarp();
+        const uint8_t* st = ring + (i & 1) * ST3;
+        const uint32_t* tw = (const uint32_t*) st;
+        const __half* sd = (const __half*) (st + CH3);
+        const int k0 = i * 128;
+        int p[4] = {0, 0, 0, 0};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t* tile = tw + (4 * j + t) * 12;
+            uint32_t a[4];
+            levels8_k3(tile, wa, a[0], a[2]);
+            levels8_k3(tile, wb, a[1], a[3]);
+            uint32_t b0 = 0, b1 = 0;
+            if (has) {
+                const uint2 v = *(const uint2*) (xr + k0 + (4 * j + t) * 8);
+                b0 = v.x;
+                b1 = v.y;
+            }
+            mma_s8(p, a, b0, b1);
+        }
+        const float d0 = __half2float(sd[g]), d1 = __half2float(sd[g + 8]);
+        const float x0 = c0 < N ? xs0[k0 >> 8] : 0.f, x1 = c1 < N ? xs1[k0 >> 8] : 0.f;
+        acc[0] += (float) p[0] * d0 * x0;
+        acc[1] += (float) p[1] * d0 * x1;
+        acc[2] += (float) p[2] * d1 * x0;
+        acc[3] += (float) p[3] * d1 * x1;
+        __syncwarp();
+    }
+    const int r = slab * 16 + g;
+    if (c0 < N) {
+        y[(int64_t) cols[warp][c0] * M + r] = acc[0];
+        y[(int64_t) cols[warp][c0] * M + r + 8] = acc[2];
+    }
+    if (c1 < N) {
+        y[(int64_t) cols[warp][c1] * M + r] = acc[1];
+        y[(int64_t) cols[warp][c1] * M + r + 8] = acc[3];
+    }
+}
+
 // ---- dense AIT5_U products of 1..8 rows on the int8 tensor cores, ported from llamAmpere's k_ai5_verify_imma
 // (ggml-cuda/ai5-verify-fast.cu, ai4-kern.cuh levels4_k5 / k5_win; MIT). A block is one 16-row slab (mma M), the rows
 // of x its N <= 8 columns; each warp takes units warp, warp + W, ... (a unit: 16 x 128, 32 B of row scales then 16 tiles
@@ -1105,7 +1208,18 @@ int ns_nh_ait_moe(ns_gpu* g, int type, int glu, const void* wptrs, int64_t up_of
     if (glu && n_in == 2048) ait3_moe_mma_k<true, 2048><<<grid, block, smem, g->q>>>(wp, up_off, xrow, q, sc, y, (int) n_out, (int) n);
     else if (!glu && n_in == 2048) ait3_moe_mma_k<false, 2048><<<grid, block, smem, g->q>>>(wp, 0, xrow, q, sc, y, (int) n_out, (int) n);
     else if (glu) ait3_moe_mma_k<true, 512><<<grid, block, smem, g->q>>>(wp, up_off, xrow, q, sc, y, (int) n_out, (int) n);
-    else ait3_moe_mma_k<false, 512><<<grid, block, smem, g->q>>>(wp, 0, xrow, q, sc, y, (int) n_out, (int) n);
+    else {
+        // verify passes (more than one row's 8 routes): no split-K (at one row the split kernel's 4x the blocks win);
+        // NS_AIT_DOWN_NS=0: always the split-K kernel, 4: 4 warps a block (default 2: more blocks, measured better:
+        // 32 routes 58.9 split-K, 51.5 four warps, 47.5 us two)
+        static const int ns_mode = getenv("NS_AIT_DOWN_NS") ? atoi(getenv("NS_AIT_DOWN_NS")) : 2;
+        if (ns_mode != 0 && ns_mode != 4 && n > 8 && n_out % 32 == 0)
+            ait3_moe_down_ns_k<2><<<dim3((unsigned) (n_out / 32), (unsigned) n), dim3(64), 2 * 2 * ST3, g->q>>>(wp, xrow, q, sc, y, (int) n_out, (int) n);
+        else if (ns_mode != 0 && n > 8 && n_out % 64 == 0)
+            ait3_moe_down_ns_k<4><<<dim3((unsigned) (n_out / 64), (unsigned) n), block, smem, g->q>>>(wp, xrow, q, sc, y, (int) n_out, (int) n);
+        else
+            ait3_moe_mma_k<false, 512><<<grid, block, smem, g->q>>>(wp, 0, xrow, q, sc, y, (int) n_out, (int) n);
+    }
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
