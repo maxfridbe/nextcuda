@@ -237,6 +237,10 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_PIPESTOP` | 0.88 | Stop drafting once the drafter's top-1 probability falls below this (llamAmpere's PIPESTOP); 0: always NS_QW4_DRAFTS drafts | llm qwen4 |
 | `NS_QW4_COPY_FIRST` | 4 | llamAmpere's copy-first: when the last `NS_QW4_COPY_FIRST_MIN` (8) tokens repeat an earlier stretch of the session, verify up to this many tokens copied from it instead of drafting (span starts at `NS_QW4_COPY_FIRST_START` 3, doubles on a full accept; `NS_QW4_COPY_FIRST_COOL` 2 rounds off after a poor one); 0: off | llm qwen4 |
 | `NS_QW4_AUX` | 1 | The shared expert on a second work stream beside the routed experts (llamAmpere's aux stream; two graph branches); 0: in line | llm qwen4 |
+| `NS_QW4_AIT_GEMM` | 1 | Prompt passes' routed experts (AIT3_U) as one grouped int8 tensor-core GEMM a matrix, the routes tiled by expert on the device; 0: per-expert half dequant + cuBLAS | llm qwen4 |
+| `NS_QW4_AIT_GEMM_CHECK` | 0 | 1: each prompt layer's grouped-GEMM expert rows compared with the half-precision path (relative RMS printed; slow) | llm qwen4 |
+| `NS_QW4_SPARSE_MMA` | 1 | Prompt rows' sparse attention as masked tensor-core flash attention over the selected keys; 0: the gather kernel | llm qwen4 |
+| `NS_WARM_PREFILL` | 1 | After a chat reply, read the next request's known start (the reply as the template renders it, without its thinking) while the server is idle, so the next turn finds it cached; a request stops it at a chunk's end; 0: off | llm serve |
 | `NS_QW4_DRAFT_MIN` | 3 | llamAmpere's adaptive draft depth: the floor (the ceiling is `NS_QW4_DRAFTS`); climbs after full accepts, drops after misses; 0: always the ceiling | llm qwen4 |
 | `NS_AIT_DOWN_NS` | 2 | The experts' down product for verify passes without split-K (llamAmpere's DGROUP_M4), 2 warps a block; 4: 4 warps; 0: split-K always | llm qwen4 |
 | `NS_QW4_GRAPHS_KEPT` | 16 | The most CUDA graphs kept of each kind (verify passes, draft steps); a new context bucket re-captures into the same graph (`cudaGraphExecUpdate`), the oldest dropped past this | llm qwen4 |

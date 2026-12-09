@@ -113,6 +113,10 @@ pub struct Server {
     tele: Arc<Telemetry>,
     /// origins beyond the loopback ones a browser may call from
     cors: Vec<String>,
+    /// the warm prefill (llamAmpere's --warm-prefill; NS_WARM_PREFILL=0 turns it off): after a chat reply, the start of
+    /// the conversation's next request as the template will render it (the reply without its thinking, the next user
+    /// turn's opening), read while the server is idle so the next turn finds it in the prompt cache. The newest only.
+    warm: Mutex<Option<Vec<u32>>>,
 }
 
 /// A chat request, from either API.
@@ -536,7 +540,7 @@ impl Server {
         Ok(Server { engine, tok, chat, name, max_ctx, slot_ctx, default_effort, queue: Mutex::new(VecDeque::new()), wake: std::sync::Condvar::new(),
                     inflight: AtomicU64::new(0), parallel, default_max, cache: Mutex::new(cache),
                     live_lens: Mutex::new(vec![0; parallel]), started: Instant::now(), running: Mutex::new(Default::default()),
-                    done: Mutex::new(VecDeque::new()), next_id: AtomicU64::new(1), keep, tele, cors })
+                    done: Mutex::new(VecDeque::new()), next_id: AtomicU64::new(1), keep, tele, cors, warm: Mutex::new(None) })
     }
 
     /// The checkpoint positions of a prompt: the end of its first turn and the start of its last user turn (each
@@ -895,6 +899,12 @@ impl Server {
                 self.lives(&slots);
             }
             if active.is_empty() {
+                // idle: the warm prefill, if one waits (stopped at a chunk's end by a request)
+                let warm = if self.queue.lock().unwrap().is_empty() { self.warm.lock().unwrap().take() } else { None };
+                if let Some(ids) = warm {
+                    self.warm_read(&mut slots, &ids, &mut none);
+                    continue;
+                }
                 let q = self.queue.lock().unwrap();
                 if q.is_empty() {
                     let _ = self.wake.wait_timeout(q, std::time::Duration::from_millis(200));
@@ -980,6 +990,68 @@ impl Server {
             active.append(&mut readers);
             self.lives(&slots);
         }
+    }
+
+    /// The warm prefill's read: into the session holding the longest prefix of it (its checkpoints saved as a prompt's,
+    /// the end's included); nothing when the cache holds all of it; a request arriving stops it at a chunk's end
+    fn warm_read(&self, slots: &mut [Slot], ids: &[u32], none: nextcuda_llm::Tap) {
+        let t0 = Instant::now();
+        if self.cache.lock().unwrap().best(ids).is_some_and(|(_, len)| len >= ids.len()) {
+            return;
+        }
+        let Some(i) = (0..slots.len()).filter(|&i| slots[i].sess.max_ctx() >= ids.len() + 16).max_by_key(|&i| {
+            let l = &slots[i].live;
+            (if ids.starts_with(l) { l.len() + 1 } else { 0 }, slots[i].live.len())
+        }) else { return };
+        self.engine.hold_arena(true);
+        let r = self.begin_read(&mut slots[i], ids).and_then(|mut rd| {
+            let from = rd.from;
+            self.read_some(0, &mut slots[i], ids, &mut rd, usize::MAX, none).map(|done| (done.is_some(), from, rd.saved))
+        });
+        self.engine.hold_arena(false);
+        match r {
+            Ok((true, from, saved)) => {
+                slots[i].live = ids.to_vec();
+                eprintln!("[warm prefill: {} tokens ({from} reused, {} read in {:.1} s, {saved} checkpoint(s) saved)]", ids.len(), ids.len() - from,
+                          t0.elapsed().as_secs_f64());
+            }
+            Ok((false, _, _)) => eprintln!("[warm prefill: stopped for a request after {:.1} s]", t0.elapsed().as_secs_f64()),
+            Err(e) => eprintln!("[warm prefill: {e}]"),
+        }
+        self.lives(slots);
+    }
+
+    /// The warm prefill's tokens for a reply (none for pictures or tool calls): the conversation, the reply as the next
+    /// request carries it (Open WebUI sends the answer without its thinking) and two different next user turns, their
+    /// common prefix less a token (the last one may merge with the real turn's text)
+    fn post_warm(&self, ask: &Ask, text: &str, has_calls: bool) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("NS_WARM_PREFILL").map_or(true, |v| v != "0")) || has_calls || !ask.pictures.is_empty() || text.is_empty() {
+            return;
+        }
+        let tools: Vec<String> = ask.tools.iter().map(py_json).collect();
+        let reply = Msg { role: "assistant".into(), content: text.to_string(), reasoning: None, calls: Vec::new() };
+        let mut prefix: Option<Vec<u32>> = None;
+        for next in ["A", "B"] {
+            let user = Msg { role: "user".into(), content: next.into(), reasoning: None, calls: Vec::new() };
+            let messages: Vec<Message> = ask.messages.iter().chain([&reply, &user])
+                .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls }).collect();
+            let ids = self.tok.encode(&(self.chat)(&messages, ask.effort, &tools));
+            prefix = Some(match prefix {
+                None => ids,
+                Some(p) => {
+                    let n = p.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+                    p[..n].to_vec()
+                }
+            });
+        }
+        let Some(mut p) = prefix else { return };
+        p.pop();
+        if p.len() < MIN_CHECKPOINT || p.len() + 16 > self.max_ctx {
+            return;
+        }
+        *self.warm.lock().unwrap() = Some(p);
+        self.wake.notify_one();
     }
 
     fn lives(&self, slots: &[Slot]) {
@@ -1443,6 +1515,7 @@ impl Server {
                                     "timings": {"prompt_n": ids.len() - from, "prompt_ms": prefill * 1000.0, "predicted_n": n,
                                                 "predicted_per_second": n as f64 / dt.max(1e-9), "energy_wh": wh}}), cors);
         }
+        self.post_warm(ask, &text, !tool_calls.is_empty());
         Ok(())
     }
 }

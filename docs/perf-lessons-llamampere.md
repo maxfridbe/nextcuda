@@ -394,6 +394,56 @@ row is ~2.5 ms against llamAmpere's ~1.9. Per row, routed experts +845 us (gate+
 DeltaNet +340 us. Sparse attention + select add ~1.1 ms a verify pass at 2.8K-10K: llamAmpere reads a 4-bit KV
 cache (SJ-KVaRN 4/4) there, a format port.
 
+## Fifth round: prompt reading and the chat cache
+
+### Prompt reading (CLI, `--max 1` per-part timing, NS_QW4_TIME_PROMPT=1)
+
+| prompt | before | after | llamAmpere |
+|---|---|---|---|
+| ~2.8K tokens | 893 tok/s | **1,869** | 2,571 |
+| ~10K tokens | 1,386 | **1,967** | 2,776 |
+
+| part at 2.8K | before (ms) | after (ms) | change |
+|---|---|---|---|
+| routed experts | 1,541 | 416 | grouped int8 tensor-core GEMM over all experts |
+| dense attention (2 of 3 chunks) | 179 | 12 | 8 query heads a key head on the tensor cores |
+| sparse attention, 10K (8 chunks) | 2,265 | 267 | masked tensor-core flash attention (+ the mask build) |
+
+- **Routed experts of a prompt pass ran one expert at a time**: per expert, its three matrices dequantized to half, a
+  cuBLAS product of ~32 rows, a scatter, and a host read-back of the routing each layer (~2,000 launches a layer).
+  Now (llamAmpere's `ai23_launch_id_gemm`): the routes sorted by expert **on the device** into tiles of 64, then one
+  launch a matrix, a block per (64 output rows, tile), each warp decoding its 16-row slab once per 128 columns for up
+  to 8 MMAs of 8 routes. ~1% relative RMS against the f16 path (int8 activations, a scale a 256).
+- **The tensor-core attention refused 8 query heads a key head** (Qwen4's QSA: 16 / 2). One warp a query head holds the
+  queries' fragments and 256 output features (~255 registers a thread), so 8 warps fill the register file and the
+  limit was 6; Qwen4 silently ran prompts on the float32 kernel. Two blocks of 4 heads each (each reads the key tiles)
+  fix it. **Lesson: a fast path's shape gate can exclude the very model you are tuning; log which path a layer takes.**
+- **Sparse attention over prompt rows gathered each row's 2,051 keys**: ~4 GB of reads a 1,024-row chunk. llamAmpere
+  runs it as ordinary flash attention with a per-row mask. Here: the selection lists become a bit mask (a key a bit, a
+  32-key tile one word a row), each block of 16 rows lists the tiles any of its rows chose, and the tensor-core kernel
+  walks that list, unselected keys at -inf. Same key set per row.
+
+### The chat cache: lessons from llamAmpere's server (tools/server/server-context.cpp)
+
+Open WebUI sends each turn's history with the earlier answers **without their thinking**, and the Qwen template drops
+an old turn's thinking too. The session holds the reply as generated (thinking included), so the next prompt matches
+only up to where the reply began: every turn re-read the whole previous answer (5-8K tokens a turn in a long chat,
+10-14 s at the old prompt speed). What llamAmpere does about it:
+
+| technique | what it does | nextcuda |
+|---|---|---|
+| **warm prefill** (`--warm-prefill`, on in its card presets) | after a reply, renders the next request with two placeholder user turns ("A", "B"), keeps their common token prefix less one token, and reads it on the same slot in the background; any new request stops it at the next ubatch | **ported** (`NS_WARM_PREFILL`, default on): turn 2 of a 2.8K chat read 17 tokens instead of 381 |
+| placeholders of the right kind | a tool result after a tool call, else a user turn: Qwen keeps the reasoning of an assistant turn after the last user message, so the two kinds render the reply differently | user turns only; tool-call replies are skipped |
+| the last turn left unsealed | idle KV compression leaves the generated turn alone, since the next request re-renders it | n/a (no KV compression) |
+| checkpoints at turn boundaries | a recurrent model cannot roll back, so it saves states at fixed spots and restores the nearest one | already: first turn's end, last user turn, reply start, prompt end |
+| checkpoint gap control (`LLAMA_RTB_CKPTGAP`) | spreads checkpoints over a long prompt so an edit in the middle resumes near it; evicts the one leaving the smallest gap | not yet |
+| RAM + disk prompt tiers sized from host memory | `--cache-ram` from total RAM, disk tier with a free-space guard, restored after a restart | already (prompt-cache-mib, cache-dir, disk GiB) |
+| checkpoint buffers prefaulted on a helper thread | a fresh multi-hundred-MiB buffer costs page faults on the main thread while the GPU idles (~75 ms for 195 MiB) | not yet |
+
+**Generalizes:** any engine behind a chat UI that strips reasoning should re-read the reply as the template renders it
+right after answering, while the user is reading. It costs idle GPU time only and turns each follow-up's prompt read
+into a few tokens.
+
 ## Carrying over
 
 The portable, impact-ordered summary for other engines and MoE models is `moe-decode-playbook.md`.
