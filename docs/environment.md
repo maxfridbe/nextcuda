@@ -235,6 +235,11 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_DRAFT_GRAPH` | 1 | 0: a draft step runs its kernels plainly instead of replaying one CUDA graph | llm qwen4 |
 | `NS_QW4_DRAFT_MAP` | unset | A llamAmpere `llama-mtp-vocab-v1` shortlist (e.g. its `docs/mtp-vocab/flash_next_65536.txt`): the MTP draft head becomes those rows of the head as Q4_0, built at load | llm qwen4 |
 | `NS_QW4_PIPESTOP` | 0.88 | Stop drafting once the drafter's top-1 probability falls below this (llamAmpere's PIPESTOP); 0: always NS_QW4_DRAFTS drafts | llm qwen4 |
+| `NS_QW4_COPY_FIRST` | 4 | llamAmpere's copy-first: when the last `NS_QW4_COPY_FIRST_MIN` (8) tokens repeat an earlier stretch of the session, verify up to this many tokens copied from it instead of drafting (span starts at `NS_QW4_COPY_FIRST_START` 3, doubles on a full accept; `NS_QW4_COPY_FIRST_COOL` 2 rounds off after a poor one); 0: off | llm qwen4 |
+| `NS_QW4_GRAPHS_KEPT` | 16 | The most CUDA graphs kept of each kind (verify passes, draft steps); a new context bucket re-captures into the same graph (`cudaGraphExecUpdate`), the oldest dropped past this | llm qwen4 |
+| `NS_QW4_KV_BUCKET` | 256 | The context bucket (tokens) a pass's graph is captured for | llm qwen4 |
+| `NS_QW4_SELECT_OLD` | unset | 1: the indexer's top-k by 32-step bisection (the radix select it was replaced by, a check) | llm qwen4 |
+| `NS_QW4_TIME_MTP` | unset | 1 with `NS_QW4_TIME`: the MTP draft step's parts timed too | llm qwen4 |
 | `NS_QW4_PIPESTOP_SURV` | 0.70 | ... or once the survival estimate prod(0.25 + 0.75 q) falls below this | llm qwen4 |
 | `NS_QW4_PROF` | unset | Prints the wall time per step: verify pass by rows and the draft call, every 64 steps | llm qwen4 |
 | `NS_QW4_REPLAY` | 1 | 0: a decode / verify pass re-captures its graph each time instead of replaying the kept one | llm qwen4 |

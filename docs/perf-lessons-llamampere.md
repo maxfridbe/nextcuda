@@ -352,6 +352,48 @@ Where a 4-row verify pass still loses time against a 1-row one (device µs per p
 The next levers, roughly by size: a verify pass with fewer launches per MoE layer, and HC products split over K. Then
 the MTP cache rows inside the verify graph, and DeltaNet without the strided copies.
 
+## Fourth round: like-for-like with a warm server
+
+llamAmpere's server measured on clibench's exact prompts (`llamA_same.py`, the same tags), and nextcuda's own `llm serve`
+on the same prompts twice (the second pass warm):
+
+| scenario | llamAmpere | 5% floor | nextcuda CLI | nextcuda server (warm) |
+|---|---|---|---|---|
+| prose ~750 | 149.8 | 142.5 | 136.3 | **145.4** |
+| prose ~2.8K | 166.3 | 158.7 | 135.6 | 139.0 |
+| prose ~10K | 150.3 | 141.6 | 130.7 | 137.8 |
+| chat x3 | 170.0 | 159.6 | 145.8 | 146.9 |
+
+Acceptance is the same on both (e.g. 10K #3: 154/194 against 153/207). The gap is per-step cost, and it grows with
+context: at short context both take ~16.5 ms a step, at 10K llamAmpere 16.6 and nextcuda 18.2.
+
+What this round changed:
+- **A server's graphs grew until `cudaGraphInstantiate` ran out of memory** (HTTP 500 after a few requests): verify and
+  draft graphs were kept one per context bucket, forever. Now the slot key leaves the bucket out, a new bucket
+  re-captures into the same exec (`cudaGraphExecUpdate`), and at most 16 are kept. Lesson: **any graph cache keyed by
+  something that grows with the context is a leak** (llamAmpere pads its KV to 4096 so its shapes rarely change).
+- **The indexer's top-k by radix select** (4 passes of a 256-bin histogram) instead of 32 bisection steps, each a block
+  reduction over every group. Identical selection; no-spec at 2.8K 84.8 -> 87.8 tok/s.
+- **Sparse attention's score loop**: the query slices in registers (from shared memory each lane's 8 consecutive floats
+  were an 8-way bank conflict every key) and the 8 heads' shuffle reductions interleaved; the value loop loads 8 keys at
+  once. Microbench (2,048 keys, Hq 16 / Hkv 2): T=1 50.7 -> 37 us, T=5 124 -> 109 us.
+- **Copy-first** (llamAmpere's `speculative-copy.h`, its qwen4 defaults): no effect on these prompts (summaries do not
+  quote 8+ tokens verbatim), kept as llamAmpere ships it.
+
+Tried and dropped:
+- **A union gather for verify rows** (each selected key read once for all rows): 2x slower. The per-(row, head) score
+  reductions, not the key reads, are its cost, and its 64 blocks starved the card. More splits per head did not help.
+- **The HC norm folded into the gate product** (llamAmpere's hc-q4p down kernel): -0.4 ms of event-timed device time
+  at T=1, but no tok/s change under graph replay (the norm launch it removes costs little inside a graph), and the
+  per-stream accumulators spilled at T > 1. **Event timing inflates small kernels; check a fusion under graphs first.**
+- **More sparse-attention splits (64, 128)**: no change.
+
+Where the per-step gap is (2.8K, ~3 rows a step: llamAmpere ~15.3 ms, nextcuda ~17.9 ms): our marginal cost per verify
+row is ~2.5 ms against llamAmpere's ~1.9. Per row, routed experts +845 us (gate+up ~280 GB/s, down ~220 GB/s against
+448 peak: llamAmpere's `DGROUP_M4` down kernel is the next port), HC read +477 us (L2-bound activation reads),
+DeltaNet +340 us. Sparse attention + select add ~1.1 ms a verify pass at 2.8K-10K: llamAmpere reads a 4-bit KV
+cache (SJ-KVaRN 4/4) there, a format port.
+
 ## Carrying over
 
 ### Other models in nextcuda

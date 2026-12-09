@@ -617,6 +617,105 @@ __global__ void __launch_bounds__(WARPS * 32) ait5_mma_k(const uint8_t* __restri
     }
 }
 
+// ---- dense AITk_U2_512 products (129 k=3, 130 k=4) of 1..8 rows on the int8 tensor cores: ait5_mma_k's scheme for
+// the 512-column blocks (32 B of row scales, then 4 units of 16 tiles of 4k words). A lane's 4 symbols n0 = 8 R + 4 h
+// of a tile are the 32-bit window ending at bit k n0 + 4 k (states at shifts 3k, 2k, k, 0: levels4<k>), as k5_win
+// for k = 5. Stage = the block's scales + one unit's tiles.
+template<int KB>
+__device__ __forceinline__ Win ku2_win(int R, int h) {
+    constexpr int TB = 128 * KB;
+    int s = KB * (8 * R + 4 * h) + 4 * KB - 32;
+    if (s < 0) s += TB;
+    return Win{s >> 5, (s >> 5) + 1 == 4 * KB ? 0 : (s >> 5) + 1, s & 31};
+}
+template<int KB, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) aitu2_mma_k(const uint8_t* __restrict__ W, const int8_t* __restrict__ xq, const float* __restrict__ xs,
+                                                          float* __restrict__ Y, int M, int N, int K) {
+    constexpr int TW = 4 * KB, UT = 16 * TW * 4, BB = 32 + 4 * UT, ST = 32 + UT;
+    constexpr uint32_t CM = KB == 3 ? 0x87D8D12Du : 0xAA73876Bu;
+    extern __shared__ __align__(16) uint8_t smem[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, slab = blockIdx.x;
+    const int nk = K >> 7, xsn = K >> 8;
+    const uint8_t* wsl = W + (int64_t) slab * (nk / 4) * BB;
+    const bool has = g < N;
+    const int8_t* xr = xq + (int64_t) (has ? g : 0) * K + 32 * t;
+    const int c0 = 2 * t, c1 = c0 + 1;
+    const float* xs0 = xs + (int64_t) (c0 < N ? c0 : 0) * xsn;
+    const float* xs1 = xs + (int64_t) (c1 < N ? c1 : 0) * xsn;
+    uint8_t* ring = smem + warp * 2 * ST;
+    const Win wa = ku2_win<KB>(g, t & 1), wb = ku2_win<KB>(g + 8, t & 1);
+    auto load_unit = [&](int u, int st) {
+        uint8_t* d = ring + st * ST;
+        const uint8_t* blk = wsl + (int64_t) (u >> 2) * BB;
+        const uint8_t* tiles = blk + 32 + (u & 3) * UT;
+        for (int i = lane; i < ST / 16; i += 32) cp_async16(d + i * 16, i < 2 ? blk + i * 16 : tiles + (i - 2) * 16);
+        cp_commit();
+    };
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    int st = 0;
+    if (warp < nk) load_unit(warp, 0);
+#pragma unroll 1
+    for (int u = warp; u < nk; u += WARPS) {
+        const int un = u + WARPS;
+        if (un < nk) {
+            load_unit(un, st ^ 1);
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncwarp();
+        const uint8_t* us = ring + st * ST;
+        const __half* sd = (const __half*) us;
+        const uint32_t* tl = (const uint32_t*) (us + 32) + (t >> 1) * TW;
+        int p[4] = {0, 0, 0, 0};
+        uint4 xv[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
+        if (has) {
+            xv[0] = __ldg((const uint4*) (xr + u * 128));
+            xv[1] = __ldg((const uint4*) (xr + u * 128) + 1);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t* ta = tl + 4 * j * TW;
+            const uint32_t* tb = ta + 2 * TW;
+            uint32_t a[4];
+            a[0] = levels4<KB>(__funnelshift_l(ta[wa.w1], ta[wa.w0], wa.sh), CM);
+            a[1] = levels4<KB>(__funnelshift_l(ta[wb.w1], ta[wb.w0], wb.sh), CM);
+            a[2] = levels4<KB>(__funnelshift_l(tb[wa.w1], tb[wa.w0], wa.sh), CM);
+            a[3] = levels4<KB>(__funnelshift_l(tb[wb.w1], tb[wb.w0], wb.sh), CM);
+            const uint4& x = xv[j >> 1];
+            mma_s8(p, a, (j & 1) ? x.z : x.x, (j & 1) ? x.w : x.y);
+        }
+        const float d0 = __half2float(sd[g]), d1 = __half2float(sd[g + 8]);
+        const float x0 = c0 < N ? __ldg(xs0 + (u >> 1)) : 0.f, x1 = c1 < N ? __ldg(xs1 + (u >> 1)) : 0.f;
+        acc[0] += (float) p[0] * d0 * x0;
+        acc[1] += (float) p[1] * d0 * x1;
+        acc[2] += (float) p[2] * d1 * x0;
+        acc[3] += (float) p[3] * d1 * x1;
+        __syncwarp();
+        st ^= 1;
+    }
+    __syncthreads();
+    float* red = (float*) smem;
+    if (warp > 0)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) red[((warp - 1) * 4 + q) * 32 + lane] = acc[q];
+    __syncthreads();
+    if (warp == 0) {
+        for (int w = 0; w < WARPS - 1; ++w)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[q] += red[(w * 4 + q) * 32 + lane];
+        const int r0 = slab * 16 + g;
+        if (c0 < N) {
+            Y[(int64_t) c0 * M + r0] = acc[0];
+            Y[(int64_t) c0 * M + r0 + 8] = acc[2];
+        }
+        if (c1 < N) {
+            Y[(int64_t) c1 * M + r0] = acc[1];
+            Y[(int64_t) c1 * M + r0 + 8] = acc[3];
+        }
+    }
+}
+
 // ---- dense AI65NL products of 1..8 rows on the int8 tensor cores, ported from llamAmpere's k_ai65nl_verify_imma
 // (ggml-cuda/ai65-verify-fast.cu; MIT). A unit is 16 rows x 128: two halves of 64 columns, each 13 words a row (32 pair
 // codes of 13 bits: an 11-bit index into the 2,048 magnitude pairs, two signs), words row-interleaved; the 16 fp16 row
@@ -1016,12 +1115,27 @@ int ns_nh_ait_moe(ns_gpu* g, int type, int glu, const void* wptrs, int64_t up_of
 // ns_nh_ait_prep_frag(x, T, n_in).
 // 0 when taken, 1 when the shape is not one it takes
 int ns_nh_ait_mma(ns_gpu* g, int type, const void* w, const void* xp, float* y, int64_t n_in, int64_t n_out, int64_t T) {
-    if ((type != AIT5_U && type != AI65NL) || T < 1 || T > 8 || n_out % 16 != 0 || n_in % 256 != 0 || ((uintptr_t) w & 15)) return 1;
+    if ((type != AIT5_U && type != AI65NL && type != AIT3_U2_512 && type != AIT4_U2_512) || T < 1 || T > 8 || n_out % 16 != 0 || n_in % 256 != 0 ||
+        ((uintptr_t) w & 15))
+        return 1;
+    if ((type == AIT3_U2_512 || type == AIT4_U2_512) && n_in % 512 != 0) return 1;
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     const int8_t* q = (const int8_t*) xp;
     const float* sc = (const float*) (((uintptr_t) xp + (size_t) (T * n_in) + 15) & ~(uintptr_t) 15);
     const int nk = (int) (n_in / 128);
+    if (type == AIT3_U2_512 || type == AIT4_U2_512) {
+        // (the reduction, 3 x 4 x 32 floats, fits in the rings)
+        if (type == AIT3_U2_512) {
+            constexpr int smem = 4 * 2 * (32 + 768);
+            aitu2_mma_k<3, 4><<<(unsigned) (n_out / 16), 128, smem, g->q>>>((const uint8_t*) w, q, sc, y, (int) n_out, (int) T, (int) n_in);
+        } else {
+            constexpr int smem = 4 * 2 * (32 + 1024);
+            aitu2_mma_k<4, 4><<<(unsigned) (n_out / 16), 128, smem, g->q>>>((const uint8_t*) w, q, sc, y, (int) n_out, (int) T, (int) n_in);
+        }
+        NS_LAUNCH_CHECK();
+        return 0;
+    }
     if (type == AI65NL) {
         static bool lut_made[64] = {};
         if (g->dev >= 0 && g->dev < 64 && !lut_made[g->dev]) {

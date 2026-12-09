@@ -549,7 +549,8 @@ __device__ __forceinline__ uint32_t fkey(float f) {
 
 // a block a row: the k largest finite scores (the lower group first on a tie) by a search for the k-th key, then the
 // chosen groups in order, expanded to tokens, then the tail (select_compression_indices with include_tail)
-__global__ void idx_select_k(const float* s, int32_t* idx, int32_t* nout, int64_t ng, int64_t k, int64_t p0, int64_t gsz, int64_t cap_idx,
+// (the bisection select it replaced: NS_QW4_SELECT_OLD=1, a check)
+__global__ void idx_select_old_k(const float* s, int32_t* idx, int32_t* nout, int64_t ng, int64_t k, int64_t p0, int64_t gsz, int64_t cap_idx,
                              const int64_t* p0d = nullptr) {
     __shared__ float sh[32];
     __shared__ int base;
@@ -612,6 +613,109 @@ __global__ void idx_select_k(const float* s, int32_t* idx, int32_t* nout, int64_
         eq_seen += pre_eq[blockDim.x - 1];
         __syncthreads();
         if (threadIdx.x == 0) base += pre_sel[blockDim.x - 1];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        int64_t n = (int64_t) base * gsz;
+        for (int64_t o = 0; o < gsz - 1; ++o)
+            if (complete * gsz + o < count) out[n++] = (int32_t) (complete * gsz + o);
+        nout[t] = (int32_t) n;
+    }
+}
+
+__global__ void idx_select_k(const float* s, int32_t* idx, int32_t* nout, int64_t ng, int64_t k, int64_t p0, int64_t gsz, int64_t cap_idx,
+                             const int64_t* p0d = nullptr) {
+    // the k-th largest key by a radix select, 8 bits a pass (4 passes of a 256-bin histogram; was 32 bisection steps,
+    // each a block reduction over every group: ~50 us a layer at 2.8K of context), then the groups in order with
+    // ballot prefix sums: a group taken when its key > thr, or == thr among the first take_eq such (lowest first)
+    __shared__ int hist[256];
+    __shared__ int wsum[32], wsum2[32];
+    __shared__ uint32_t s_prefix;
+    __shared__ int s_need;
+    __shared__ int base;
+    if (p0d) p0 += *p0d;
+    const int64_t t = blockIdx.x;
+    const float* r = s + t * ng;
+    int32_t* out = idx + t * cap_idx;
+    const int64_t count = p0 + t + 1, complete = count / gsz;
+    const int64_t valid = complete < ng ? complete : ng;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const bool all = valid <= k;
+    uint32_t thr = 0;
+    int64_t take_eq = 0;
+    if (!all) {
+        if (threadIdx.x == 0) { s_prefix = 0; s_need = (int) k; }
+        uint32_t mask = 0;
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = 24 - 8 * pass;
+            for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0;
+            __syncthreads();
+            const uint32_t prefix = s_prefix;
+            for (int64_t i = threadIdx.x; i < valid; i += blockDim.x) {
+                const uint32_t key = fkey(r[i]);
+                if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255], 1);
+            }
+            __syncthreads();
+            if (wp == 0) {
+                // lane l: bins 255 - 8 l down to 248 - 8 l; the first lane (from the top) where the running count reaches need
+                int v[8], sum = 0;
+#pragma unroll
+                for (int q = 0; q < 8; ++q) { v[q] = hist[255 - 8 * lane - q]; sum += v[q]; }
+                int incl = sum;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int u = __shfl_up_sync(0xffffffffu, incl, o);
+                    if (lane >= o) incl += u;
+                }
+                const int need = s_need;
+                const uint32_t hit = __ballot_sync(0xffffffffu, incl >= need);
+                const int fl = __ffs(hit) - 1;
+                if (lane == fl) {
+                    int cum = incl - sum;
+                    int d = 0;
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        if (cum + v[q] >= need) { d = 255 - 8 * lane - q; break; }
+                        cum += v[q];
+                    }
+                    s_prefix = prefix | ((uint32_t) d << shift);
+                    s_need = need - cum;
+                }
+            }
+            mask |= 255u << shift;
+            __syncthreads();
+        }
+        thr = s_prefix;
+        take_eq = s_need;
+    }
+    if (threadIdx.x == 0) base = 0;
+    __syncthreads();
+    int64_t eq_seen = 0;
+    const uint32_t lt = (1u << lane) - 1u;
+    for (int64_t c0 = 0; c0 < valid; c0 += blockDim.x) {
+        const int64_t i = c0 + threadIdx.x;
+        const bool in = i < valid;
+        const uint32_t key = in ? fkey(r[i]) : 0u;
+        const int is_eq = (!all && in && key == thr) ? 1 : 0;
+        const uint32_t eqm = __ballot_sync(0xffffffffu, is_eq);
+        if (lane == 0) wsum[wp] = __popc(eqm);
+        __syncthreads();
+        int eq_before = 0, eq_total = 0;
+        for (int w = 0; w < nw; ++w) { const int c = wsum[w]; eq_total += c; if (w < wp) eq_before += c; }
+        const int64_t eq_rank = eq_seen + eq_before + __popc(eqm & lt);
+        const int sel = in && (all || key > thr || (is_eq && eq_rank < take_eq)) ? 1 : 0;
+        const uint32_t selm = __ballot_sync(0xffffffffu, sel);
+        if (lane == 0) wsum2[wp] = __popc(selm);
+        __syncthreads();
+        int sel_before = 0, sel_total = 0;
+        for (int w = 0; w < nw; ++w) { const int c = wsum2[w]; sel_total += c; if (w < wp) sel_before += c; }
+        if (sel) {
+            const int64_t at = (int64_t) (base + sel_before + __popc(selm & lt)) * gsz;
+            for (int64_t o = 0; o < gsz; ++o) out[at + o] = (int32_t) (i * gsz + o);
+        }
+        eq_seen += eq_total;
+        __syncthreads();
+        if (threadIdx.x == 0) base += sel_total;
         __syncthreads();
     }
     if (threadIdx.x == 0) {
@@ -743,6 +847,7 @@ __global__ void __launch_bounds__(256) sparse_attn_split_k(const float* q, int64
     const int G = (int) (Hq / Hkv);
     float* qsh = sps_sm;           // [G][D]
     float* sc = sps_sm + G * D;    // [G][per_max]
+    int* ids = (int*) (sc + G * per_max);   // [per_max] the block's key positions (the value loop's loads issued 8 at once)
     const int s = blockIdx.x % SPS;
     const int64_t tk = blockIdx.x / SPS, t = tk / Hkv, kvh = tk % Hkv;
     const int n = nsel[t], per = (n + SPS - 1) / SPS, j0 = s * per, cnt = max(0, min(n, j0 + per) - j0);
@@ -751,22 +856,37 @@ __global__ void __launch_bounds__(256) sparse_attn_split_k(const float* q, int64
     const __half* vb = vc + kvh * cap * D;
     const int lane = threadIdx.x % WS, wp = threadIdx.x / WS, nw = blockDim.x / WS;
     for (int i = threadIdx.x; i < G * D; i += blockDim.x) qsh[i] = q[t * qs + (kvh * G + i / D) * D + i % D];
+    for (int j = threadIdx.x; j < cnt; j += blockDim.x) ids[j] = id[j];
     __syncthreads();
     const float scale = rsqrtf((float) D);
+    // the G heads' query slices in registers (read once; from shared memory, a lane's 8 consecutive floats were an 8-way
+    // bank conflict every key), the G dot products reduced together (their shuffles interleaved, not G chains in a row)
+    float qr[SPG_MAX][8];
+#pragma unroll
+    for (int hh = 0; hh < SPG_MAX; ++hh)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) qr[hh][e] = hh < G ? qsh[hh * D + lane * 8 + e] : 0.0f;
     for (int j = wp; j < cnt; j += nw) {
-        const uint4 kv = *reinterpret_cast<const uint4*>(kb + (int64_t) id[j] * D + lane * 8);
+        const uint4 kv = *reinterpret_cast<const uint4*>(kb + (int64_t) ids[j] * D + lane * 8);
         const __half2* k2 = reinterpret_cast<const __half2*>(&kv);
         float k8[8];
 #pragma unroll
         for (int e = 0; e < 4; ++e) { const float2 f = __half22float2(k2[e]); k8[2 * e] = f.x; k8[2 * e + 1] = f.y; }
-        for (int hh = 0; hh < G; ++hh) {
-            const float* qr = qsh + hh * D + lane * 8;
-            float a = 0.0f;
+        float a[SPG_MAX];
 #pragma unroll
-            for (int e = 0; e < 8; ++e) a += qr[e] * k8[e];
-            a = warp_sum(a);
-            if (lane == 0) sc[hh * per_max + j] = a * scale;
+        for (int hh = 0; hh < SPG_MAX; ++hh) {
+            a[hh] = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) a[hh] += qr[hh][e] * k8[e];
         }
+#pragma unroll
+        for (int o = WS / 2; o > 0; o /= 2)
+#pragma unroll
+            for (int hh = 0; hh < SPG_MAX; ++hh) a[hh] += __shfl_xor_sync(0xffffffffu, a[hh], o);
+        if (lane == 0)
+#pragma unroll
+            for (int hh = 0; hh < SPG_MAX; ++hh)
+                if (hh < G) sc[hh * per_max + j] = a[hh] * scale;
     }
     __syncthreads();
     if (wp < G) {
@@ -783,8 +903,20 @@ __global__ void __launch_bounds__(256) sparse_attn_split_k(const float* q, int64
     __syncthreads();
     const int i = threadIdx.x;  // a thread a dimension
     float acc[SPG_MAX] = {};
-    for (int j = 0; j < cnt; ++j) {
-        const float v = __half2float(vb[(int64_t) id[j] * D + i]);
+    // 8 keys' values loaded before their sums: one key at a time, each load waited for in turn, was most of the kernel
+    int j = 0;
+    for (; j + 8 <= cnt; j += 8) {
+        float v[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) v[u] = __half2float(vb[(int64_t) ids[j + u] * D + i]);
+#pragma unroll
+        for (int u = 0; u < 8; ++u)
+#pragma unroll
+            for (int hh = 0; hh < SPG_MAX; ++hh)
+                if (hh < G) acc[hh] += sc[hh * per_max + j + u] * v[u];
+    }
+    for (; j < cnt; ++j) {
+        const float v = __half2float(vb[(int64_t) ids[j] * D + i]);
 #pragma unroll
         for (int hh = 0; hh < SPG_MAX; ++hh)
             if (hh < G) acc[hh] += sc[hh * per_max + j] * v;
@@ -1023,11 +1155,14 @@ int mv_launch(ns_gpu* g, const void* w, const float* x, float* y, int64_t n_in, 
         else if (T <= 4 && ro == 4) mv_split_ro_k<TY, 4, 4><<<(unsigned) ((n_out + 3) / 4), 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
         else if (T <= 4 && ro == 2) mv_split_ro_k<TY, 4, 2><<<(unsigned) ((n_out + 1) / 2), 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
         else if (T <= 4) mv_split_k<TY, 4><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
+        else if (T <= 8 && ro == 2) mv_split_ro_k<TY, 8, 2><<<(unsigned) ((n_out + 1) / 2), 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
+        else if (T <= 8) mv_split_k<TY, 8><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
         else mv_split_k<TY, 16><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
     } else {
         const unsigned nb = blocks(n_out, 8);
         if (T == 1) mv_warp_k<TY, 1><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
         else if (T <= 4) mv_warp_k<TY, 4><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
+        else if (T <= 8) mv_warp_k<TY, 8><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
         else mv_warp_k<TY, 16><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es);
     }
     NS_LAUNCH_CHECK();
@@ -1212,17 +1347,18 @@ int ns_qw4_hc_upmix(ns_gpu* g, int type, const void* w, const float* low, const 
     return ns_qw4_hc_upmix_rows(g, type, w, low, 0, nrm, 0, out, 0, 1, C, rank, G);
 }
 
-// as ns_qw4_hc_upmix for T rows (at most 4) in one launch: row t's low [rank] at low + t ls, its normed streams at
+// as ns_qw4_hc_upmix for T rows (at most 8) in one launch: row t's low [rank] at low + t ls, its normed streams at
 // nrm + t ns, its mixed row at out + t os
 int ns_qw4_hc_upmix_rows(ns_gpu* g, int type, const void* w, const float* low, int64_t ls, const float* nrm, int64_t ns, float* out, int64_t os,
                          int64_t T, int64_t C, int64_t rank, int64_t G) {
-    if (G > 8 || T < 1 || T > 4 || !mv_native(type, rank)) return ns_fail("ns_qw4_hc_upmix_rows: at most 8 streams and 4 rows, rows the decode products take");
+    if (G > 8 || T < 1 || T > 8 || !mv_native(type, rank)) return ns_fail("ns_qw4_hc_upmix_rows: at most 8 streams and 8 rows, rows the decode products take");
     SETDEV(g);
     const unsigned nb = (unsigned) C, nt = (unsigned) (G * WS);
     const uint8_t* wb = (const uint8_t*) w;
     const int t = (int) T;
 #define UPMIX(TY) (T == 1 ? (hc_upmix_k<TY, 1><<<nb, nt, 0, Q(g)>>>(wb, low, nrm, out, C, rank, (int) G, t, ls, ns, os), 0) \
-                          : (hc_upmix_k<TY, 4><<<nb, nt, 0, Q(g)>>>(wb, low, nrm, out, C, rank, (int) G, t, ls, ns, os), 0))
+                 : T <= 4 ? (hc_upmix_k<TY, 4><<<nb, nt, 0, Q(g)>>>(wb, low, nrm, out, C, rank, (int) G, t, ls, ns, os), 0) \
+                          : (hc_upmix_k<TY, 8><<<nb, nt, 0, Q(g)>>>(wb, low, nrm, out, C, rank, (int) G, t, ls, ns, os), 0))
     switch (type) {
         case 0: UPMIX(0); break;
         case 30: UPMIX(30); break;
@@ -1419,6 +1555,25 @@ __global__ void add_bcast_k(float* x, const float* e, int64_t T, int64_t G, int6
     x[i] += e[(i / (G * C)) * C + i % C];
 }
 
+// the MTP input's rows for eh_proj kept in its own type: out [T][G][2C], row (t, s) = [a[t] | b[t][s]] (a one row a
+// token, b one a stream; swap: [b | a])
+__global__ void eh_concat_k(const float* a, const float* b, float* out, int64_t T, int64_t G, int64_t C, int swap) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * G * 2 * C) return;
+    const int64_t c = i % (2 * C), ts = i / (2 * C), t = ts / G;
+    const bool first = c < C;
+    const int64_t cc = first ? c : c - C;
+    out[i] = (first != (swap != 0)) ? a[t * C + cc] : b[ts * C + cc];
+}
+
+int ns_qw4_eh_concat(ns_gpu* g, const float* a, const float* b, float* out, int64_t T, int64_t G, int64_t C, int swap) {
+    if (T <= 0) return 0;
+    SETDEV(g);
+    eh_concat_k<<<blocks(T * G * 2 * C, 256), 256, 0, Q(g)>>>(a, b, out, T, G, C, swap);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
 int ns_qw4_add_bcast(ns_gpu* g, float* x, const float* e, int64_t T, int64_t G, int64_t C) {
     if (T <= 0) return 0;
     SETDEV(g);
@@ -1453,13 +1608,18 @@ __global__ void argmax_k(const float* x, int64_t n, int* out) {
 }
 
 // as argmax_k for one row, with the softmax probability of the winner after it (out[1], a float's bits): the draft's
-// confidence, llamAmpere's PIPESTOP q_used (top-1 under argmax drafting)
-__global__ void argmax_p_k(const float* r, int64_t n, int* out) {
-    __shared__ float bv[1024];
-    __shared__ int bi[1024];
+// confidence, llamAmpere's PIPESTOP q_used (top-1 under argmax drafting). Two stages: AP_B blocks each a chunk's
+// (max, first index, sum of exp(x - max)), then one block combining them (one block over 65,536 logits took ~40 us)
+constexpr int AP_B = 64;
+__device__ float g_ap_part[2 * AP_B];
+__device__ int g_ap_idx[AP_B];
+__global__ void argmax_p1_k(const float* r, int64_t n) {
+    __shared__ float bv[256];
+    __shared__ int bi[256];
+    const int64_t per = (n + AP_B - 1) / AP_B, lo = blockIdx.x * per, hi = min(n, lo + per);
     float v = -INFINITY;
     int b = 0x7fffffff;
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+    for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
         const float y = r[i];
         if (y > v) { v = y; b = (int) i; }
     }
@@ -1478,7 +1638,8 @@ __global__ void argmax_p_k(const float* r, int64_t n, int* out) {
     const int best = bi[0];
     __syncthreads();
     float e = 0.0f;
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) e += __expf(r[i] - m);
+    if (m > -INFINITY)
+        for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) e += __expf(r[i] - m);
     bv[threadIdx.x] = e;
     __syncthreads();
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
@@ -1486,14 +1647,42 @@ __global__ void argmax_p_k(const float* r, int64_t n, int* out) {
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        out[0] = best;
-        out[1] = __float_as_int(1.0f / bv[0]);
+        g_ap_part[blockIdx.x] = m;
+        g_ap_part[AP_B + blockIdx.x] = bv[0];
+        g_ap_idx[blockIdx.x] = best;
+    }
+}
+__global__ void argmax_p2_k(int* out) {
+    // one warp, AP_B = 64 parts: two a lane
+    const int l = threadIdx.x;
+    float m = g_ap_part[l];
+    int b = g_ap_idx[l];
+    {
+        const float o = g_ap_part[l + 32];
+        const int oi = g_ap_idx[l + 32];
+        if (o > m || (o == m && oi < b)) { m = o; b = oi; }
+    }
+    for (int s = 16; s > 0; s >>= 1) {
+        const float o = __shfl_xor_sync(0xffffffffu, m, s);
+        const int oi = __shfl_xor_sync(0xffffffffu, b, s);
+        if (o > m || (o == m && oi < b)) { m = o; b = oi; }
+    }
+    float e = 0.0f;
+    for (int i = l; i < AP_B; i += 32) {
+        const float mi = g_ap_part[i];
+        if (mi > -INFINITY) e += g_ap_part[AP_B + i] * __expf(mi - m);
+    }
+    for (int s = 16; s > 0; s >>= 1) e += __shfl_xor_sync(0xffffffffu, e, s);
+    if (l == 0) {
+        out[0] = b;
+        out[1] = __float_as_int(1.0f / e);
     }
 }
 
 int ns_qw4_argmax_p(ns_gpu* g, const float* x, int64_t n, int* out) {
     SETDEV(g);
-    argmax_p_k<<<1, 1024, 0, Q(g)>>>(x, n, out);
+    argmax_p1_k<<<AP_B, 256, 0, Q(g)>>>(x, n);
+    argmax_p2_k<<<1, 32, 0, Q(g)>>>(out);
     NS_LAUNCH_CHECK();
     return 0;
 }
@@ -1583,7 +1772,9 @@ int ns_qw4_idx_select_dp(ns_gpu* g, const float* s, int32_t* idx, int32_t* n, in
     if (T <= 0) return 0;
     if (cap_idx < k * gsz + gsz - 1) return ns_fail("ns_qw4_idx_select_dp: room for k groups and a tail");
     SETDEV(g);
-    idx_select_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, idx, n, ng, k, 0, gsz, cap_idx, p0d);
+    static const bool old_sel = getenv("NS_QW4_SELECT_OLD") && atoi(getenv("NS_QW4_SELECT_OLD")) != 0;
+    if (old_sel) idx_select_old_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, idx, n, ng, k, 0, gsz, cap_idx, p0d);
+    else idx_select_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, idx, n, ng, k, 0, gsz, cap_idx, p0d);
     NS_LAUNCH_CHECK();
     return 0;
 }
@@ -1623,7 +1814,9 @@ int ns_qw4_idx_select(ns_gpu* g, const float* s, int32_t* idx, int32_t* n, int64
     if (T <= 0) return 0;
     if (cap_idx < k * gsz + gsz - 1) return ns_fail("ns_qw4_idx_select: room for k groups and a tail");
     SETDEV(g);
-    idx_select_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, idx, n, ng, k, p0, gsz, cap_idx);
+    static const bool old_sel = getenv("NS_QW4_SELECT_OLD") && atoi(getenv("NS_QW4_SELECT_OLD")) != 0;
+    if (old_sel) idx_select_old_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, idx, n, ng, k, p0, gsz, cap_idx);
+    else idx_select_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, idx, n, ng, k, p0, gsz, cap_idx);
     NS_LAUNCH_CHECK();
     return 0;
 }
@@ -1643,7 +1836,7 @@ int ns_qw4_sparse_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, co
     static const bool split_off = [] { const char* e = getenv("NS_QW4_SPARSE_SPLIT"); return e && atoi(e) == 0; }();
     const int per_max = (int) ((cap_idx + SPS - 1) / SPS);
     const size_t need = (size_t) (T * Hkv * SPS * G) * (256 * 4 + 8);
-    const size_t shs = (size_t) (G * 256 + G * per_max) * sizeof(float);
+    const size_t shs = (size_t) (G * 256 + G * per_max + per_max) * sizeof(float);
     void* scr = nullptr;
     const bool split = !v1 && !split_off && D == 256 && G >= 1 && G <= SPG_MAX && Hq % Hkv == 0 && T <= 8 && need <= SCR_BYTES[1] && shs <= 48 * 1024 &&
                        (scr = decode_scratch(g, 1)) != nullptr;
