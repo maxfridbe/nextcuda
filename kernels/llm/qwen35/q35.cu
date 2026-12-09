@@ -129,8 +129,10 @@ __host__ __device__ inline int64_t n_splits(int64_t T, int64_t kv, int64_t Hkv) 
 template <int G, int KT>
 __global__ void __launch_bounds__(NW * 32) attn_decode_k(const float* __restrict__ qp, int64_t qs, const void* __restrict__ kc,
                                                          const void* __restrict__ vc, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0,
-                                                         int64_t ns, int64_t KB, float* __restrict__ out, float* __restrict__ part) {
+                                                         int64_t ns, int64_t KB, float* __restrict__ out, float* __restrict__ part,
+                                                         const int64_t* __restrict__ p0d = nullptr) {
     constexpr int D = 256, DL = D / 32;
+    if (p0d) p0 += *p0d;   // a replayed graph's position: read on the device
     __shared__ float slm[NW * G * (D + 2)];
     const int lane = threadIdx.x & 31, wi = threadIdx.x >> 5;
     int64_t gi = blockIdx.x;
@@ -689,8 +691,9 @@ __global__ void __launch_bounds__(256) kda_scan_k(const float* __restrict__ qv, 
 // pos3 (nullable): each row's (t, h, w) positions [3][T] - Qwen3.8's interleaved M-RoPE (llama.cpp's IMROPE with
 // sections 11 / 11 / 10): pair k turns by position section k % 3; without it every pair by p0 + t
 __global__ void qk_norm_rope_k(const float* src, int64_t ss, int64_t hs, float* dst, int64_t ds, int64_t H, int64_t D, const float* w,
-                               float eps, int64_t n_rot, float theta, int64_t p0, const int32_t* pos3, int64_t T) {
+                               float eps, int64_t n_rot, float theta, int64_t p0, const int32_t* pos3, int64_t T, const int64_t* p0d = nullptr) {
     extern __shared__ float row[];   // the normed row: dst may be src
+    if (p0d) p0 += *p0d;
     const int l = threadIdx.x;
     const int64_t th = blockIdx.x, t = th / H, h = th % H;
     const float* x = src + t * ss + h * hs;
@@ -719,9 +722,10 @@ __global__ void qk_norm_rope_k(const float* src, int64_t ss, int64_t hs, float* 
 }
 
 __global__ void kv_store_k(const float* k, int64_t ks, const float* v, int64_t vs, int64_t T, int64_t Hkv, int64_t D, int64_t cap, int64_t p0,
-                           __half* ko, __half* vo) {
+                           __half* ko, __half* vo, const int64_t* p0d = nullptr) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * Hkv * D) return;
+    if (p0d) p0 += *p0d;
     const int64_t d = i % D, h = (i / D) % Hkv, t = i / (D * Hkv);
     const int64_t at = (h * cap + p0 + t) * D + d;
     ko[at] = __float2half(k[t * ks + h * D + d]);
@@ -1018,6 +1022,21 @@ int attn_launch(ns_gpu* g, const float* q, int64_t qs, const void* k, const void
     return 0;
 }
 
+// decode rows with the position on the device (a graph replayed as it is): the splits sized for kvb keys (a bucket's
+// most), the ones past the row's keys empty
+template <int G>
+int attn_dp_launch(ns_gpu* g, const float* q, int64_t qs, const void* k, const void* v, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t kvb,
+                   const int64_t* p0d, float* out, float* scratch) {
+    const int64_t ns = n_splits(T, kvb, Hkv), KB = split_keys(T, kvb, Hkv);
+    attn_decode_k<G, 0><<<(unsigned) (T * Hkv * ns), NW * 32, 0, g->q>>>(q, qs, k, v, Hq, Hkv, cap, 0, ns, KB, out, scratch, p0d);
+    NS_LAUNCH_CHECK();
+    if (ns > 1) {
+        attn_merge_k<<<(unsigned) (T * Hq), 256, 0, g->q>>>(scratch, ns, out);
+        NS_LAUNCH_CHECK();
+    }
+    return 0;
+}
+
 template <int KT>
 int attn_entry(ns_gpu* g, const float* q, int64_t qs, const void* k, const void* v, int64_t T, int64_t Hq, int64_t Hkv, int64_t D,
                int64_t cap, int64_t p0, float* out, float* scratch) {
@@ -1126,6 +1145,51 @@ int ns_q35_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const voi
                 int64_t cap, int64_t p0, float* out, float* scratch) {
     NS_TRY
     return attn_entry<0>(g, q, qs, kc, vc, T, Hq, Hkv, D, cap, p0, out, scratch);
+    NS_CATCH
+}
+
+// the f16 cache's decode attention (T rows, at most DECODE_ROWS, not the tensor-core pass) at the device position *p0d,
+// the grid and the scratch (ns_q35_attn_scratch(T, Hq, Hkv, D, kvb - T)) sized for kvb keys at most
+int ns_q35_attn_dp(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D,
+                   int64_t cap, int64_t kvb, const int64_t* p0d, float* out, float* scratch) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    if (D != 256 || Hkv <= 0 || Hq % Hkv || T > DECODE_ROWS || use_mma(T, Hq / Hkv) || kvb > cap)
+        return ns_fail("ns_q35_attn_dp: head 256, decode rows outside the tensor-core pass, kvb within the cache");
+    if (ns_q35_attn_scratch(T, Hq, Hkv, D, kvb - T) > 0 && !scratch) return ns_fail("ns_q35_attn_dp: no scratch");
+    switch (Hq / Hkv) {
+        case 1: return attn_dp_launch<1>(g, q, qs, kc, vc, T, Hq, Hkv, cap, kvb, p0d, out, scratch);
+        case 2: return attn_dp_launch<2>(g, q, qs, kc, vc, T, Hq, Hkv, cap, kvb, p0d, out, scratch);
+        case 4: return attn_dp_launch<4>(g, q, qs, kc, vc, T, Hq, Hkv, cap, kvb, p0d, out, scratch);
+        case 6: return attn_dp_launch<6>(g, q, qs, kc, vc, T, Hq, Hkv, cap, kvb, p0d, out, scratch);
+        case 8: return attn_dp_launch<8>(g, q, qs, kc, vc, T, Hq, Hkv, cap, kvb, p0d, out, scratch);
+        default: return ns_fail("ns_q35_attn_dp: 1, 2, 4, 6 or 8 query heads a key head");
+    }
+    NS_CATCH
+}
+
+// qk_norm_rope / kv_store at the device position *p0d (+ p0)
+int ns_q35_qk_norm_rope_dp(ns_gpu* g, const float* src, int64_t ss, int64_t hs, float* dst, int64_t ds, int64_t T, int64_t H, int64_t D,
+                           const float* w, float eps, int64_t n_rot, float theta, int64_t p0, const int64_t* p0d) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    if (D % 32 != 0 || D > 4096 || n_rot > D || n_rot % 2) return ns_fail("ns_q35_qk_norm_rope_dp: D a multiple of 32 (at most 4096), n_rot even and at most D");
+    qk_norm_rope_k<<<(unsigned) (T * H), 32, (size_t) D * 4, g->q>>>(src, ss, hs, dst, ds, H, D, w, eps, n_rot, theta, p0, nullptr, T, p0d);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_q35_kv_store_dp(ns_gpu* g, const float* k, int64_t ks, const float* v, int64_t vs, int64_t T, int64_t Hkv, int64_t D, int64_t cap, const int64_t* p0d,
+                       void* kc, void* vc) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    kv_store_k<<<blocks(T * Hkv * D), 256, 0, g->q>>>(k, ks, v, vs, T, Hkv, D, cap, 0, (__half*) kc, (__half*) vc, p0d);
+    NS_LAUNCH_CHECK();
+    return 0;
     NS_CATCH
 }
 

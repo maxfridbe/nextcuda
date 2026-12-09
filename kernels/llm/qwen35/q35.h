@@ -28,6 +28,14 @@ int ns_q35_qk_norm_rope(ns_gpu* g, const float* src, int64_t ss, int64_t hs, flo
 int ns_q35_qk_norm_mrope(ns_gpu* g, const float* src, int64_t ss, int64_t hs, float* dst, int64_t ds, int64_t T, int64_t H, int64_t D,
                          const float* w, float eps, int64_t n_rot, float theta, const int32_t* pos3);
 /* The cache [Hkv][cap][D] half: rows k [T, Hkv x D] (ks floats apart) and v (vs apart) at positions p0.. */
+/* Device-position variants (a graph replayed as it is): the position *p0d (+ p0); the attention's grid and scratch
+   sized for kvb keys at most (decode rows outside the tensor-core pass only). */
+int ns_q35_qk_norm_rope_dp(ns_gpu* g, const float* src, int64_t ss, int64_t hs, float* dst, int64_t ds, int64_t T, int64_t H, int64_t D,
+                           const float* w, float eps, int64_t n_rot, float theta, int64_t p0, const int64_t* p0d);
+int ns_q35_kv_store_dp(ns_gpu* g, const float* k, int64_t ks, const float* v, int64_t vs, int64_t T, int64_t Hkv, int64_t D, int64_t cap, const int64_t* p0d,
+                       void* kc, void* vc);
+int ns_q35_attn_dp(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D,
+                   int64_t cap, int64_t kvb, const int64_t* p0d, float* out, float* scratch);
 int ns_q35_kv_store(ns_gpu* g, const float* k, int64_t ks, const float* v, int64_t vs, int64_t T, int64_t Hkv, int64_t D, int64_t cap, int64_t p0,
                     void* kc, void* vc);
 /* As ns_q35_kv_store into a q8_0 cache (llama.cpp's cache-type q8_0; D 256): a row [Hkv][cap] is the 256 features

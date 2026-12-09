@@ -114,6 +114,20 @@ int ns_qw4_idx_select(ns_gpu* g, const float* s, int32_t* idx, int32_t* n, int64
 int ns_qw4_sparse_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, const int32_t* idx, const int32_t* n, int64_t cap_idx,
                        float* out, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap);
 
+/* The device-position variants (a decode pass's graph replayed as it is, the position in *p0d): the indexer's steps
+   (ng: a bucket's groups, the scores' stride), a copy into row *p0d, and *p = v in stream order. */
+int ns_qw4_idx_compress_dp(ns_gpu* g, const float* raw, float* ck, const float* w, int64_t T, int64_t gsz, int64_t d, float eps, int64_t n_rot,
+                           float theta, const int64_t* p0d);
+int ns_qw4_idx_scores_dp(ns_gpu* g, const float* q, int64_t qs, const float* ck, float* s, int64_t T, int64_t Hi, int64_t d, int64_t ng, int64_t gsz,
+                         const int64_t* p0d);
+int ns_qw4_idx_select_dp(ns_gpu* g, const float* s, int32_t* idx, int32_t* n, int64_t T, int64_t ng, int64_t k, int64_t gsz, int64_t cap_idx,
+                         const int64_t* p0d);
+int ns_qw4_copy_at(ns_gpu* g, float* dst, const float* src, int64_t n, int64_t row, const int64_t* p0d);
+int ns_qw4_set_i64(ns_gpu* g, int64_t* p, int64_t v);
+int ns_qw4_hc_upmix_rows(ns_gpu* g, int type, const void* w, const float* low, int64_t ls, const float* nrm, int64_t ns, float* out, int64_t os,
+                         int64_t T, int64_t C, int64_t rank, int64_t G);
+int ns_qw4_argmax_p(ns_gpu* g, const float* x, int64_t n, int* out);
+int ns_qw4_q4_0_cols(ns_gpu* g, const float* cols, int64_t n_rows, const int* ids, int64_t n_sel, void* out, int64_t row_bytes, int64_t cb);
 #ifdef __cplusplus
 }
 #endif

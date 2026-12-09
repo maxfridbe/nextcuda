@@ -518,6 +518,14 @@ impl nextcuda_llm::Sampler for TempSampler<'_> {
 }
 
 /// `nextcuda generate <model.gguf> --prompt TEXT [--effort low|high|max] [--max N] [--temp T] [--top-p P] [--gpu N]`
+/// A language model's file, and NS_GGUF_SIDECAR's (paths split by ':'): further files whose tensors join the model's -
+/// e.g. llamAmpere's Qwen4 files keep the per-layer embedding table in a file of its own (a card names it as a file
+/// and passes `{key}`). The metadata stays the model's.
+fn open_llm(path: &Path) -> Result<Gguf, nextcuda_gguf::Error> {
+    let extra: Vec<std::path::PathBuf> = std::env::var("NS_GGUF_SIDECAR").map(|v| v.split(':').filter(|p| !p.is_empty()).map(Into::into).collect()).unwrap_or_default();
+    Gguf::open_with(path, &extra)
+}
+
 fn generate(args: &[String]) -> Result<(), String> {
     use std::io::Write;
     let e = |x: nextcuda_core::Error| x.0;
@@ -537,7 +545,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     let temp: f32 = opt("--temp").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let top_p: f32 = opt("--top-p").and_then(|v| v.parse().ok()).unwrap_or(0.95);
     let gpus: Vec<usize> = opt("--gpu").unwrap_or_else(|| "0".into()).split(',').map(|v| v.trim().parse().map_err(|_| format!("--gpu {v}: a GPU number"))).collect::<Result<_, _>>()?;
-    let f = Gguf::open(Path::new(model)).map_err(|e| e.0)?;
+    let f = open_llm(Path::new(model)).map_err(|e| e.0)?;
     let tok = nextcuda_tok::Tokenizer::from_gguf(&f)?;
     let ids = match &ids_file {
         Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?
@@ -718,7 +726,7 @@ fn batch_check(args: &[String]) -> Result<(), String> {
         .split('|').map(String::from).collect();
     let n: usize = opt("--n").and_then(|v| v.parse().ok()).unwrap_or(32);
     let gpus: Vec<usize> = opt("--gpu").unwrap_or_else(|| "1,0".into()).split(',').map(|v| v.trim().parse().map_err(|_| format!("--gpu {v}"))).collect::<Result<_, _>>()?;
-    let f = Gguf::open(Path::new(model)).map_err(|e| e.0)?;
+    let f = open_llm(Path::new(model)).map_err(|e| e.0)?;
     let tok = nextcuda_tok::Tokenizer::from_gguf(&f)?;
     let chat = chat_of(&f)?;
     let ids: Vec<Vec<u32>> = prompts.iter()
@@ -804,7 +812,7 @@ fn spec_check(args: &[String]) -> Result<(), String> {
     };
     let n: usize = opt("--n").and_then(|v| v.parse().ok()).unwrap_or(32);
     let gpus: Vec<usize> = opt("--gpu").unwrap_or_else(|| "0,1".into()).split(',').map(|v| v.trim().parse().map_err(|_| format!("--gpu {v}"))).collect::<Result<_, _>>()?;
-    let f = Gguf::open(Path::new(model)).map_err(|e| e.0)?;
+    let f = open_llm(Path::new(model)).map_err(|e| e.0)?;
     let tok = nextcuda_tok::Tokenizer::from_gguf(&f)?;
     let ids = tok.encode(&chat_of(&f)?(&[nextcuda_tok::Message { role: "user", content: &prompt, ..Default::default() }], nextcuda_tok::Effort::Default, &[]));
     let gs: Vec<std::sync::Arc<nextcuda_core::Gpu>> = gpus.iter().map(|i| nextcuda_core::Gpu::open(*i)).collect::<Result<_, _>>().map_err(e)?;
@@ -929,7 +937,7 @@ fn serve_cmd(args: &[String]) -> Result<(), String> {
     let effort = nextcuda_tok::Effort::parse(&opt("--effort").unwrap_or_else(|| "default".into())).ok_or("--effort none|low|medium|high|max (default: the template's own)")?;
     let gib_opt = |k: &str| opt(k).and_then(|v| v.parse::<f64>().ok()).map(|x| (x * (1u64 << 30) as f64) as usize);
     // the model's file lives as long as the server
-    let f: &'static Gguf = Box::leak(Box::new(Gguf::open(Path::new(model)).map_err(|e| e.0)?));
+    let f: &'static Gguf = Box::leak(Box::new(open_llm(Path::new(model)).map_err(|e| e.0)?));
     let name = opt("--name").unwrap_or_else(|| Path::new(model).file_stem().map_or("model".into(), |s| s.to_string_lossy().to_lowercase()));
     let tok = nextcuda_tok::Tokenizer::from_gguf(f)?;
     let gs: Vec<std::sync::Arc<nextcuda_core::Gpu>> = gpus.iter().map(|i| nextcuda_core::Gpu::open(*i)).collect::<Result<_, _>>().map_err(e)?;

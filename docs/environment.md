@@ -232,8 +232,17 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
+| `NS_QW4_DRAFT_GRAPH` | 1 | 0: a draft step runs its kernels plainly instead of replaying one CUDA graph | llm qwen4 |
+| `NS_QW4_DRAFT_MAP` | unset | A llamAmpere `llama-mtp-vocab-v1` shortlist (e.g. its `docs/mtp-vocab/flash_next_65536.txt`): the MTP draft head becomes those rows of the head as Q4_0, built at load | llm qwen4 |
+| `NS_QW4_PIPESTOP` | 0.88 | Stop drafting once the drafter's top-1 probability falls below this (llamAmpere's PIPESTOP); 0: always NS_QW4_DRAFTS drafts | llm qwen4 |
+| `NS_QW4_PIPESTOP_SURV` | 0.70 | ... or once the survival estimate prod(0.25 + 0.75 q) falls below this | llm qwen4 |
+| `NS_QW4_PROF` | unset | Prints the wall time per step: verify pass by rows and the draft call, every 64 steps | llm qwen4 |
+| `NS_QW4_REPLAY` | 1 | 0: a decode / verify pass re-captures its graph each time instead of replaying the kept one | llm qwen4 |
+| `NS_QW4_TIME_PROMPT` | unset | With NS_QW4_TIME: count prompt passes too | llm qwen4 |
+| `NS_QW4_MV_RO` | 2 | Output rows per block of the short decode products at T 2..4 (1: one) | llm qwen4 |
+| `NS_GRAPH_FP` | unset | 1: fingerprint captured graphs' kernel parameters and print what changes between captures (turns replay off) | ns |
 | `NS_QW4_ADAPT` | 1 | 0: the experts' VRAM slots stay as the load filled them (by the profile) instead of following what decode routes to | llm qwen4 |
-| `NS_QW4_ADAPT_EVERY` | 4 (16 on a link under 4 GB/s) | Decode passes between two reads of the routing counts (each may copy experts into VRAM) | llm qwen4 |
+| `NS_QW4_ADAPT_EVERY` | 1 (16 on a link under 4 GB/s) | Decode passes between two reads of the routing counts (each may copy experts into VRAM) | llm qwen4 |
 | `NS_QW4_CHUNK` | 512 | A prompt pass's rows (32..2048) (--opt-chunk) | llm qwen4 |
 | `NS_QW4_EXACT` | 0 | Check: 1 = no product rounds its activations (float32-row kernels, else the matrix expanded to float32 and cuBLAS): the engine against the reference without the Q8_1 / int8 rows | llm qwen4 |
 | `NS_QW4_EXPERTS_VRAM` | as many as fit | Experts in VRAM slots at most (0: every expert read from host memory: a measurement) (--opt-experts-vram) | llm qwen4 |
@@ -251,8 +260,11 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_PROFILE` | `NS_EXPERT_PROFILE`, else expert-profile.qw4, else the pack's `.prof` beside the model | The expert profile that decides which experts the load puts in VRAM (Basalt's format) (--opt-profile) | llm qwen4 |
 | `NS_QW4_RESERVE_MIB` | 600 | VRAM left free after the context and the experts are placed (--opt-reserve-mib) | llm qwen4 |
 | `NS_QW4_ROWS` | off | Check: N = forward_rows reads its rows in passes of at most N (1: the decode path for every row) | llm qwen4 |
-| `NS_QW4_STAGE` | 64 | Experts' room in VRAM for a prompt pass's host experts, copied in once a layer (0: read in place by every group of 16 rows) | llm qwen4 |
-| `NS_QW4_SWAPS` | 32 (4 on a link under 4 GB/s) | Experts copied into VRAM at most each time the routing counts are read | llm qwen4 |
+| `NS_QW4_STAGE` | 64 (NVFP4), 192 (GGUF) | Experts' room in VRAM for a prompt pass's host experts. NVFP4: copied in once a layer (0: read in place by every group of 16 rows). GGUF on a fast link: two halves, the next layer's host experts copied on the copy lane while a layer computes (0: read in place) | llm qwen4 |
+| `NS_QW4_SPARSE_V1` | 0 | 1: QSA's sparse attention a block a query head (the first kernel) instead of a block a KV head shared by its query heads (8x less of the cache read; 99 -> 55 ms a layer for a 2,048-row chunk on the A5000) | kernels:llm (qwen4) |
+| `NS_QW4_SPARSE_CHECK` | 0 | Check: 1 = the sparse attention through both kernels, the largest difference printed a pass (2.4e-6 of values up to 4 measured) | kernels:llm (qwen4) |
+| `NS_QW4_SWAPS` | 128 (4 on a link under 4 GB/s) | Experts copied into VRAM at most each time the routing counts are read | llm qwen4 |
+| `NS_GGUF_SIDECAR` | - | further GGUF files (paths split by `:`) whose tensors join a language model's own, the metadata staying the model's: llamAmpere's Qwen4 files keep the per-layer embedding table in a file of their own (a card lists it under `files` and passes `{key}`) | llm |
 | `NS_QW4_TIME` | 0 | Debug: 1 syncs the GPU between a pass's parts and prints each part's time with the report | llm qwen4 |
 
 ### qwen35

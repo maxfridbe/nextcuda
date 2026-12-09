@@ -1,0 +1,40 @@
+# Qwen4-35B-A3B in llamAmpere's own ATX 3.5bpw file (jakeatx), read in its AI+ types (kernels/llm/nemotronh/nh_ait.cu):
+# experts AIT3_U (3.125 bpw trellis-coded), dense AI65NL / AIT5_U / AITk_U2_512, all in llamAmpere's rotated basis. Its
+# per-layer embedding table is a file of its own (Q8_0), joined to the model's through NS_GGUF_SIDECAR. One 16 GB card +
+# host memory, the settings of qwen4-35b-a3b-iq4xs-16g.
+id: qwen4-35b-a3b-atx35-16g
+kind: llm
+arch: qwen4exp
+license: apache-2.0
+commercial: true
+title: Qwen4-35B-A3B ATX 3.5 bpw (llamAmpere's file; one 16 GB card + host memory; 32K)
+about: 'Qwen''s first Qwen4 (2026-12): a 35B mixture of experts with 3B active, in llamAmpere''s ATX 3.5bpw file (jakeatx): experts in its 3.125-bit trellis-coded AIT3_U, the dense weights in its 6.6-bit AI65NL and 5-bit AIT5_U, every matrix in its rotated basis, and the per-layer embedding table a Q8_0 file of its own. On one 16 GB card nearly every expert sits in VRAM, the rest read from page-locked host memory. Thinks before it answers. Text only. 32K of context. 37 GB on disk.'
+summary: 'Qwen4-35B-A3B in llamAmpere''s ATX 3.5 bpw file (its own AI+ types) on one 16 GB card with host memory. Thinks before it answers; text only.'
+gpus: '0'
+vram_gib: 15.0
+ctx: '32768'
+tools: true
+tasks: true
+env:
+  NS_EXPERT_PROFILE: '{model}.experts'
+  NS_PARALLEL: '1'
+  NS_QW4_CHUNK: '1024'
+  NS_GGUF_SIDECAR: '{ple}'
+  # llamAmpere's drafting: 3 MTP drafts (verify rows share one weight pass), the draft scored over the first 65,536
+  # vocabulary rows (acceptance unchanged, the head's read ~4x smaller)
+  NS_QW4_DRAFTS: '3'
+  NS_QW4_DRAFT_VOCAB: '65536'
+files:
+  model:
+    key: qwen4-35b-a3b-atx35
+    url: https://huggingface.co/jakeatx/Qwen4-35B-A3B-ATX-12GB-3.5bpw-GGUF/resolve/18b61c91316340d110bd83b69c447128795ccbdd/Qwen4-35B-A3B-ATX-12GB-3.5bpw.gguf
+    size: 15506420096
+    sha256: df3c65092b1643ca9c9b2641a9a484153b7fa974ade9b9d2ea0486b86c1d20d2
+    path: qwen4-atx/Qwen4-35B-A3B-ATX-12GB-3.5bpw.gguf
+  ple:
+    key: qwen4-35b-a3b-atx-ple-q8
+    url: https://huggingface.co/jakeatx/Qwen4-35B-A3B-ATX-Companions-GGUF/resolve/e6c8d609705259e6bf08d5279403207172a1158f/qwen4_ple_q8_0.gguf
+    size: 21760490304
+    sha256: 02ee2551dd0e7f93f01be55c39e1dbec06799ab22430d68838fcdad0d439567c
+    path: qwen4-atx/qwen4_ple_q8_0.gguf
+guide: guides/chat.md

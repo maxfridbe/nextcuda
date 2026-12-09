@@ -1,0 +1,30 @@
+# Qwen4-35B-A3B UD-IQ2_M (unsloth's GGUF; ~3.4 bpw, the size of llamAmpere's ATX 3.5bpw) on one 16 GB card + host memory.
+# Made to compare like with like against llamAmpere's Qwen4-35B-A3B-ATX-12GB-3.5bpw on deepthought's RTX A5000 Laptop:
+# its experts are 11.61 GiB (IQ3_XXS / IQ3_S / IQ2_S) against the ATX file's 11.72 GiB, so about as many of them fit the
+# card. The same engram part as the IQ4_XS cards (byte-identical file). Settings as qwen4-35b-a3b-iq4xs-16g.
+id: qwen4-35b-a3b-iq2m-16g
+kind: llm
+arch: qwen4exp
+license: apache-2.0
+commercial: true
+title: Qwen4-35B-A3B UD-IQ2_M ~3.4 bpw (one 16 GB card + host memory; 32K)
+about: 'Qwen''s first Qwen4 (2026-12): a 35B mixture of experts with 3B active. unsloth''s dynamic UD-IQ2_M GGUF: despite the name its experts are mostly 3-bit (IQ3_XXS / IQ3_S, some IQ2_S), 11.6 GiB in all, dense Q8_0 / Q6_K, the engram table IQ4_NL read from the file. On one 16 GB card most experts sit in VRAM, the rest read from page-locked host memory. Thinks before it answers. Text only. 32K of context. 27 GB on disk.'
+summary: 'Qwen4-35B-A3B in unsloth''s ~3.4 bpw UD-IQ2_M GGUF on one 16 GB card with host memory; the same size class as llamAmpere''s ATX 3.5bpw. Thinks before it answers; text only.'
+gpus: '0'
+vram_gib: 15.0
+ctx: '32768'
+tools: true
+tasks: true
+env:
+  NS_EXPERT_PROFILE: '{model}.experts'
+  NS_PARALLEL: '1'
+  NS_QW4_CHUNK: '1024'
+files:
+  model:
+    key: qwen4-35b-a3b-ud-iq2m-1
+    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf
+    size: 15092736096
+    sha256: 01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38
+    path: qwen4-35b-a3b-gguf/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf
+  engram: qwen4-35b-a3b-ud-iq4xs-2       # the same IQ4_NL table (UD-IQ2_M's part 2 has the same SHA-256)
+guide: guides/chat.md

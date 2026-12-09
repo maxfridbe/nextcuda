@@ -147,6 +147,32 @@ __global__ void expand_k(const uint8_t* __restrict__ src, int64_t nsub, D* __res
     expand<T, D>(src + (j / spb) * Fmt<T>::bytes, (int) (j % spb), dst + j * 32);
 }
 
+// n values to half, a thread a piece of 32 like expand_k, its 64 bytes built in registers and written as four 16-byte
+// stores (expand_k's 32 two-byte stores per thread, 64 bytes apart across a warp, ran at ~45 GB/s: 46 us for one
+// 512 x 2048 expert matrix on the A5000; a prompt pass expands three a routed expert). dst 16-byte aligned.
+template<int T>
+__global__ void expand_h_k(const uint8_t* __restrict__ src, int64_t nsub, __half* __restrict__ dst) {
+    const int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= nsub) return;
+    constexpr int spb = Fmt<T>::qk / 32;
+    Sub p;
+    nsq::sub<T>(src + (j / spb) * Fmt<T>::bytes, (int) (j % spb), p);
+    uint4 o[4];
+    uint32_t* w = reinterpret_cast<uint32_t*>(o);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float sc = i < 4 ? p.s0 : p.s1, of = i < 4 ? p.m0 : p.m1;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const __half2 h = __floats2half2_rn(sc * (float) (int8_t) (p.v[i] >> (16 * k)) + of, sc * (float) (int8_t) (p.v[i] >> (16 * k + 8)) + of);
+            w[2 * i + k] = *reinterpret_cast<const uint32_t*>(&h);
+        }
+    }
+    uint4* out = reinterpret_cast<uint4*>(dst + j * 32);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) out[q] = o[q];
+}
+
 // rows of an embedding table: token t's row (row_bytes apart) to float32, a thread a piece of 32
 template<int T>
 __global__ void embed_k(const uint8_t* __restrict__ table, size_t row_bytes, const int32_t* __restrict__ tokens, int64_t n_embd, float* __restrict__ out) {
@@ -258,11 +284,12 @@ int ns_nh_to_half(ns_gpu* g, const float* x, void* y, int64_t n) {
 
 size_t ns_nh_row_bytes(int type, int64_t n) {
     if (type == BF16) return (size_t) n * 2;
+    if (ns_nh_ait_type(type)) return ns_nh_ait_row_bytes(type, n);
     const int2 f = nsq::fmt_of(type);
     return f.x ? (size_t) (n / f.x) * f.y : 0;
 }
 
-int ns_nh_mmvq_supported(int type) { return known(type) ? 1 : 0; }
+int ns_nh_mmvq_supported(int type) { return known(type) || ns_nh_ait_type(type) ? 1 : 0; }
 
 int ns_nh_dequant_f32(ns_gpu* g, int type, const void* src, int64_t n, float* dst) {
     NS_TRY
@@ -289,10 +316,12 @@ int ns_nh_dequant_f16(ns_gpu* g, int type, const void* src, int64_t n, void* dst
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (n <= 0) return 0;
+    if (ns_nh_ait_type(type)) return ns_fail("ns_nh_dequant_f16: an AI+ type's rows come 16 together: ns_nh_dequant_f16_2d");
     if (!known(type) || n % nsq::fmt_of(type).x != 0) return ns_fail("ns_nh_dequant_f16: type " + std::to_string(type) + " is not one read here, or n not whole blocks");
     const int64_t nsub = n / 32;
     switch (type) {
-#define NH_EXP(T) case T: expand_k<T, __half><<<blocks_for(nsub, 128), 128, 0, g->q>>>((const uint8_t*) src, nsub, (__half*) dst); break;
+#define NH_EXP(T) case T: if (((uintptr_t) dst & 15) == 0) expand_h_k<T><<<blocks_for(nsub, 128), 128, 0, g->q>>>((const uint8_t*) src, nsub, (__half*) dst); \
+                                 else expand_k<T, __half><<<blocks_for(nsub, 128), 128, 0, g->q>>>((const uint8_t*) src, nsub, (__half*) dst); break;
         NSQ_TYPES(NH_EXP)
 #undef NH_EXP
     }
@@ -317,6 +346,7 @@ int ns_nh_quantize(ns_gpu* g, const float* x, int64_t T, int64_t C, void* out) {
 }
 
 int ns_nh_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols) {
+    if (ns_nh_ait_type(type)) return ns_nh_ait_mmvq(g, type, w, xq, y, n_in, n_out, ncols);
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (!known(type)) return ns_fail("ns_nh_mmvq: type " + std::to_string(type) + " is not one the products take");
@@ -335,6 +365,7 @@ int ns_nh_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, int
 }
 
 int ns_nh_mmvq_ptrs(ns_gpu* g, int type, const void* wptrs, const int32_t* xrow, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t n_entries) {
+    if (ns_nh_ait_type(type)) return ns_nh_ait_mmvq_ptrs(g, type, wptrs, xrow, xq, y, n_in, n_out, n_entries);
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (n_entries <= 0) return 0;

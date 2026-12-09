@@ -55,6 +55,7 @@ int ns_await(ns_gpu* g, int64_t ticket);
 int ns_capture_begin(ns_gpu* g);
 int ns_capture_launch(ns_gpu* g);
 int ns_capture_abort(ns_gpu* g);
+int ns_graph_launch(ns_gpu* g, void* exec);   /* a kept graph (ns_capture_launch_keep) launched again as it is */
 /* the host waits until the work before ticket is done */
 int ns_ticket_wait(ns_gpu* g, int64_t ticket);
 int ns_stream_copy_batch(ns_gpu* g, void* const* dsts, const void* const* srcs, const size_t* sizes, size_t n, const int64_t* after, int ndeps, int lane, int64_t* ticket);
