@@ -396,5 +396,7 @@ cache (SJ-KVaRN 4/4) there, a format port.
 
 ## Carrying over
 
+The portable, impact-ordered summary for other engines and MoE models is `moe-decode-playbook.md`.
+
 ### Other models in nextcuda
 ### nextsycl (Intel)
