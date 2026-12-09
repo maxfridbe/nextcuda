@@ -1746,15 +1746,19 @@ impl<'g> Qwen4<'g> {
             };
             return Ok((mixed, inj));
         }
+        self.time.mark(&self.gpu, "hc norm");
         let low = a.f32(t * g.hc_rank)?;
         self.mm(&h.down, nrm.fp(), t, low.fp())?;
+        self.time.mark(&self.gpu, "hc down");
         // SAFETY: t x rank floats: silu(x / hc).
         ffi::check(unsafe { (k.act)(self.raw(), low.fp(), (t * g.hc_rank) as i64, 0, 1.0 / g.hc as f32) }, "hc gate")?;
         let up = a.f32(t * hd)?;
         self.mm(&h.up, low.fp(), t, up.fp())?;
+        self.time.mark(&self.gpu, "hc up");
         let mixed = a.f32(t * d)?;
         // SAFETY: up and nrm [t][hc][d], mixed [t][d].
         ffi::check(unsafe { (k.hc_mix)(self.raw(), up.fp(), nrm.fp(), mixed.fp(), t as i64, g.hc as i64, d as i64) }, "hc mix")?;
+        self.time.mark(&self.gpu, "hc mix");
         let inj = match &h.inject {
             Some(w) => {
                 let inj = a.f32(t * g.hc)?;
@@ -1811,6 +1815,7 @@ impl<'g> Qwen4<'g> {
         let (al, be) = (a.f32(t * hv)?, a.f32(t * hv)?);
         self.mm(&m.alpha, x.fp(), t, al.fp())?;
         self.mm(&m.beta, x.fp(), t, be.fp())?;
+        self.time.mark(&self.gpu, "gdn proj");
         let cv = a.f32(t * ch)?;
         let (qx, kx, vx, eg, o) = (a.f32(t * vd)?, a.f32(t * vd)?, a.f32(t * vd)?, a.f32(t * vd)?, a.f32(t * vd)?);
         let raw = self.raw();
@@ -1824,8 +1829,10 @@ impl<'g> Qwen4<'g> {
             ffi::check((k.l2_norm)(raw, qx.fp(), (t * hv) as i64, dd as i64, 1e-6), "l2 q")?;
             ffi::check((k.l2_norm)(raw, kx.fp(), (t * hv) as i64, dd as i64, 1e-6), "l2 k")?;
             ffi::check((k.gdn_gates)(raw, al.fp(), be.fp(), m.dt.fp(), m.a.fp(), eg.fp(), t as i64, hv as i64, dd as i64), "gates")?;
+            self.time.mark(&self.gpu, "gdn conv+prep");
             ffi::check((k.kda_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), be.fp(), st.0.fp(), o.fp(), t as i64, hv as i64, dd as i64,
                                     snap.map_or(std::ptr::null_mut(), |x| x.0.fp())), "scan")?;
+            self.time.mark(&self.gpu, "gdn scan");
             ffi::check((k.gdn_out)(raw, o.fp(), z.fp(), vd as i64, m.norm.fp(), qx.fp(), t as i64, hv as i64, dd as i64, g.eps, g.gdn_sigmoid as c_int), "gdn out")?;
         }
         self.mm(&m.out, qx.fp(), t, out.fp())
@@ -2137,9 +2144,37 @@ impl<'g> Qwen4<'g> {
         // SAFETY: arithmetic only.
         let (xp, ap) = unsafe { (a.bytes((k.ait_prep_bytes)(d as i64, t as i64))?, a.bytes((k.ait_prep_bytes)(ff as i64, pairs as i64))?) };
         let code = GType::AIT3U.code() as c_int;
+        // the layer's host experts from the staging (copied while the layer before computed; read in place over PCIe
+        // a tile at a time they cost more than all the products), the next layer's copy started now: the routes'
+        // table with the staged experts pointing at their copies
+        let staging = ex.stage.as_ref().filter(|_| l < ex.host.len());
+        let mut table = None;
+        if let Some(st) = staging {
+            self.stage_layer(l)?;
+            let staged = {
+                let pf = ex.pf.lock().unwrap();
+                if let Some(tk) = pf.ready[l % 2] {
+                    self.gpu.await_ticket(tk)?;
+                }
+                pf.staged[l % 2].clone()
+            };
+            self.stage_layer(l + 1)?;
+            let c = ex.cache.lock().unwrap();
+            let mut addr = c.table_host[l].clone();
+            for (xx, slot) in staged {
+                if c.slot_of[l * e + xx].is_none() {
+                    addr[xx] = st.ptr() as u64 + (slot * ex.blob) as u64;
+                }
+            }
+            drop(c);
+            let tb = a.bytes(e * 8)?;
+            tb.write(0, &addr.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+            table = Some(tb);
+        }
+        let tptr: *const u64 = table.as_ref().map_or(ex.table[l].ptr().cast(), |b| b.ptr().cast());
         // SAFETY: the buffers above and the caller's (pairs entries each), the layer's table [E], the blobs' layout.
         unsafe {
-            ffi::check((k.moe_pairs)(raw, ids.ptr().cast(), ex.table[l].ptr().cast(), pg.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), tok.ptr().cast(),
+            ffi::check((k.moe_pairs)(raw, ids.ptr().cast(), tptr, pg.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), tok.ptr().cast(),
                                      slot.ptr().cast(), t as i64, kk as i64, ex.counts.ptr().cast::<i32>().add(l * e)), "pairs")?;
             ffi::check((k.ptr_offset)(raw, pg.ptr().cast(), pd.ptr().cast(), pairs as i64, ex.lq[l].down_off as i64), "down table")?;
             ffi::check((k.ait_moe_tiles)(raw, ids.ptr().cast(), pairs as i64, e as i64, order.ptr().cast(), tiles.ptr().cast(), nt.ptr().cast(), max_tiles as i64),
@@ -2155,6 +2190,10 @@ impl<'g> Qwen4<'g> {
             ffi::check((k.ait_prep)(raw, yg.fp(), pairs as i64, ff as i64, ap.ptr()), "experts prep act")?;
             ffi::check((k.ait_moe_gemm)(raw, code, 0, pd.ptr(), 0, order.ptr().cast(), tiles.ptr().cast(), nt.ptr().cast(), max_tiles as i64, 0,
                                         ap.ptr(), pairs as i64, eo.fp(), ff as i64, d as i64), "experts down (grouped)")?;
+        }
+        if staging.is_some() {
+            // the half is free for the layer after next once these kernels are done
+            ex.pf.lock().unwrap().done[l % 2] = self.gpu.ticket()?;
         }
         a.rewind(mark);
         Ok(true)

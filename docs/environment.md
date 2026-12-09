@@ -239,6 +239,7 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_AUX` | 1 | The shared expert on a second work stream beside the routed experts (llamAmpere's aux stream; two graph branches); 0: in line | llm qwen4 |
 | `NS_QW4_AIT_GEMM` | 1 | Prompt passes' routed experts (AIT3_U) as one grouped int8 tensor-core GEMM a matrix, the routes tiled by expert on the device; 0: per-expert half dequant + cuBLAS | llm qwen4 |
 | `NS_QW4_AIT_GEMM_CHECK` | 0 | 1: each prompt layer's grouped-GEMM expert rows compared with the half-precision path (relative RMS printed; slow) | llm qwen4 |
+| `NS_AIT_GEMM_V` | 1 | The prompt experts' grouped GEMM: 1 each warp reads the activations; 2 staged in shared memory, 8 warps a block (slower at 1,024-row chunks) | llm qwen4 |
 | `NS_QW4_SPARSE_MMA` | 1 | Prompt rows' sparse attention as masked tensor-core flash attention over the selected keys; 0: the gather kernel | llm qwen4 |
 | `NS_WARM_PREFILL` | 1 | After a chat reply, read the next request's known start (the reply as the template renders it, without its thinking) while the server is idle, so the next turn finds it cached; a request stops it at a chunk's end; 0: off | llm serve |
 | `NS_QW4_DRAFT_MIN` | 3 | llamAmpere's adaptive draft depth: the floor (the ceiling is `NS_QW4_DRAFTS`); climbs after full accepts, drops after misses; 0: always the ceiling | llm qwen4 |

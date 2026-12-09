@@ -654,6 +654,123 @@ __global__ void __launch_bounds__(128) ait3_moe_gemm_k(const unsigned long long*
     }
 }
 
+// the grouped GEMM, version 2: W warps a block (16 W output rows), each 128-column unit of the tile's activations (64
+// rows x 128 int8, rows padded to 144 B against bank conflicts) and their scales staged once in shared memory for all
+// the warps (version 1: each warp read them from global memory)
+constexpr int GB_ST = 144;
+template<bool GLU, int K, int W>
+__global__ void __launch_bounds__(W * 32) ait3_moe_gemm2_k(const unsigned long long* __restrict__ wp, int64_t up_off, const int32_t* __restrict__ order,
+                                                           const int32_t* __restrict__ tiles, const int32_t* __restrict__ ntiles, int kk,
+                                                           const int8_t* __restrict__ xq, const float* __restrict__ xs, float* __restrict__ y, int M) {
+    constexpr int NU = K / 128, NB = GLU ? 2 : 1;
+    const int tile = blockIdx.y;
+    if (tile >= *ntiles) return;
+    const int beg = tiles[2 * tile], cnt = tiles[2 * tile + 1];
+    __shared__ int pr[GT_BN], xr[GT_BN];
+    if (threadIdx.x < GT_BN) {
+        const int p = threadIdx.x < cnt ? order[beg + threadIdx.x] : -1;
+        pr[threadIdx.x] = p;
+        xr[threadIdx.x] = p < 0 ? 0 : (kk > 0 ? p / kk : p);
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, slab = blockIdx.x * W + warp;
+    const bool on = slab * 16 < M;   // (a warp past M still helps load and meets the barriers)
+    const int g = lane >> 2, t = lane & 3, NT = (cnt + 7) >> 3;
+    const uint8_t* wg = (const uint8_t*) wp[pr[0]] + (size_t) (on ? slab : 0) * NU * U3;
+    const Win wa = k3_win(g), wb = k3_win(g + 8);
+    extern __shared__ __align__(16) uint8_t gsm[];
+    // [2 stages]: the warps' weight units, then the activations [64][GB_ST] and their scales [64]
+    constexpr int WST = W * NB * ST3, XST = GT_BN * GB_ST, SST = WST + XST + GT_BN * 4;
+    auto load = [&](int i) {
+        uint8_t* st = gsm + (i & 1) * SST;
+        uint8_t* mine = st + warp * NB * ST3;
+        const uint8_t* u = wg + (size_t) i * U3;
+        for (int c = lane; c < ST3 / 16; c += 32) cp_async16(mine + c * 16, (c < CH3 / 16 ? u + 32 + c * 16 : u + (c - CH3 / 16) * 16));
+        if (GLU)
+            for (int c = lane; c < ST3 / 16; c += 32)
+                cp_async16(mine + ST3 + c * 16, (c < CH3 / 16 ? u + up_off + 32 + c * 16 : u + up_off + (c - CH3 / 16) * 16));
+        uint8_t* xd = st + WST;
+        for (int c = threadIdx.x; c < GT_BN * 8; c += W * 32) {
+            const int r = c >> 3, q = c & 7;
+            cp_async16(xd + r * GB_ST + q * 16, xq + (int64_t) xr[r] * K + i * 128 + q * 16);
+        }
+        if (threadIdx.x < GT_BN) ((float*) (xd + XST))[threadIdx.x] = xs[(int64_t) xr[threadIdx.x] * (K / 256) + (i >> 1)];
+        cp_commit();
+    };
+    auto mma_unit = [&](const uint8_t* stw, const uint8_t* xd, const float* xsd, float (&acc)[8][4]) {
+        const uint32_t* tw = (const uint32_t*) stw;
+        const __half* sd = (const __half*) (stw + CH3);
+        uint32_t a[4][4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t* tl = tw + (4 * j + t) * 12;
+            levels8_k3(tl, wa, a[j][0], a[j][2]);
+            levels8_k3(tl, wb, a[j][1], a[j][3]);
+        }
+        const float d0 = __half2float(sd[g]), d1 = __half2float(sd[g + 8]);
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            if (nt >= NT) break;
+            const uint8_t* xp = xd + (nt * 8 + g) * GB_ST + 8 * t;
+            int p4[4] = {0, 0, 0, 0};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint2 v = *(const uint2*) (xp + 32 * j);
+                mma_s8(p4, a[j], v.x, v.y);
+            }
+            const float x0 = xsd[nt * 8 + 2 * t], x1 = xsd[nt * 8 + 2 * t + 1];
+            acc[nt][0] += (float) p4[0] * d0 * x0;
+            acc[nt][1] += (float) p4[1] * d0 * x1;
+            acc[nt][2] += (float) p4[2] * d1 * x0;
+            acc[nt][3] += (float) p4[3] * d1 * x1;
+        }
+    };
+    float ag[8][4], au[GLU ? 8 : 1][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            ag[nt][q] = 0.f;
+            if (GLU) au[GLU ? nt : 0][q] = 0.f;
+        }
+    load(0);
+#pragma unroll 1
+    for (int i = 0; i < NU; ++i) {
+        if (i + 1 < NU) {
+            load(i + 1);
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncthreads();
+        const uint8_t* st = gsm + (i & 1) * SST;
+        if (on) {
+            const uint8_t* stw = st + warp * NB * ST3;
+            const float* xsd = (const float*) (st + WST + XST);
+            mma_unit(stw, st + WST, xsd, ag);
+            if constexpr (GLU) mma_unit(stw + ST3, st + WST, xsd, *reinterpret_cast<float(*)[8][4]>(&au[0][0]));
+        }
+        __syncthreads();
+    }
+    if (!on) return;
+    const int r = slab * 16 + g;
+    auto out = [&](float gv, float uv) { return GLU ? uv * (gv / (1.f + __expf(-gv))) : gv; };
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        if (nt >= NT) break;
+        const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
+        const int u = GLU ? nt : 0;
+        if (c0 < cnt) {
+            y[(int64_t) pr[c0] * M + r] = out(ag[nt][0], GLU ? au[u][0] : 0.f);
+            y[(int64_t) pr[c0] * M + r + 8] = out(ag[nt][2], GLU ? au[u][2] : 0.f);
+        }
+        if (c1 < cnt) {
+            y[(int64_t) pr[c1] * M + r] = out(ag[nt][1], GLU ? au[u][1] : 0.f);
+            y[(int64_t) pr[c1] * M + r + 8] = out(ag[nt][3], GLU ? au[u][3] : 0.f);
+        }
+    }
+}
+
 // the experts' down product (K = 512) without split-K, llamAmpere's DGROUP_M4 (ai4-exp-dgroup.cu
 // exp_turbo_dgroup_nosplit_s8): each warp owns a whole 16-row slab across the 4 units of K, two in flight through its
 // cp.async ring, and writes its rows itself - no block reduction, no __syncthreads. ait3_moe_mma_k split K over its
@@ -1392,6 +1509,30 @@ int ns_nh_ait_moe_gemm(ns_gpu* g, int type, int glu, const void* wptrs, int64_t 
     const float* sc = (const float*) (((uintptr_t) xp + (size_t) (x_rows * n_in) + 15) & ~(uintptr_t) 15);
     const dim3 grid((unsigned) (n_out / 64), (unsigned) max_tiles), block(128);
     const auto* wp = (const unsigned long long*) wptrs;
+    // NS_AIT_GEMM_V (default 1): 2 = the activations staged in shared memory, 8 warps a block (measured slower at
+    // 1,024-row chunks: 10K prompt experts 1,255 against 901 ms; equal at 2,048); 1 = each warp reads them itself
+    static const int ver = getenv("NS_AIT_GEMM_V") ? atoi(getenv("NS_AIT_GEMM_V")) : 1;
+    if (ver == 2 && n_out % 128 == 0) {
+        constexpr int W = 8;
+        const int sm2 = 2 * (W * (glu ? 2 : 1) * ST3 + GT_BN * GB_ST + GT_BN * 4);
+        const dim3 g2((unsigned) (n_out / (16 * W)), (unsigned) max_tiles), b2(W * 32);
+#define NS_GEMM2_RUN(GL, KK)                                                                                              \
+    do {                                                                                                                  \
+        static bool raised = false;                                                                                       \
+        if (!raised) {                                                                                                    \
+            NS_CU(cudaFuncSetAttribute(ait3_moe_gemm2_k<GL, KK, W>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm2));   \
+            raised = true;                                                                                                \
+        }                                                                                                                 \
+        ait3_moe_gemm2_k<GL, KK, W><<<g2, b2, sm2, g->q>>>(wp, GL ? up_off : 0, order, tiles, ntiles, (int) kk, q, sc, y, (int) n_out); \
+    } while (0)
+        if (glu && n_in == 2048) NS_GEMM2_RUN(true, 2048);
+        else if (glu) NS_GEMM2_RUN(true, 512);
+        else if (n_in == 2048) NS_GEMM2_RUN(false, 2048);
+        else NS_GEMM2_RUN(false, 512);
+#undef NS_GEMM2_RUN
+        NS_LAUNCH_CHECK();
+        return 0;
+    }
     const int smem = 4 * 2 * (glu ? 2 : 1) * ST3;
     if (glu && n_in == 2048) ait3_moe_gemm_k<true, 2048><<<grid, block, smem, g->q>>>(wp, up_off, order, tiles, ntiles, (int) kk, q, sc, y, (int) n_out);
     else if (glu) ait3_moe_gemm_k<true, 512><<<grid, block, smem, g->q>>>(wp, up_off, order, tiles, ntiles, (int) kk, q, sc, y, (int) n_out);
