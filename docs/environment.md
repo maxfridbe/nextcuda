@@ -247,6 +247,19 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_GRAPHS_KEPT` | 16 | The most CUDA graphs kept of each kind (verify passes, draft steps); a new context bucket re-captures into the same graph (`cudaGraphExecUpdate`), the oldest dropped past this | llm qwen4 |
 | `NS_QW4_KV_BUCKET` | 256 | The context bucket (tokens) a pass's graph is captured for | llm qwen4 |
 | `NS_QW4_SELECT_OLD` | unset | 1: the indexer's top-k by 32-step bisection (the radix select it was replaced by, a check) | llm qwen4 |
+| `NS_QW4_SELECT_SPLIT` | 1 | 0: the indexer's top-k a block a row; 1: llamAmpere's two-stage split (chunks keep their top k in parallel, one block a row picks from the candidates; exact) once a row has 16 k groups | llm qwen4 |
+| `NS_QW4_IDX_MMA` | 1 | 0: the indexer's scores on the float cores (a warp a row and group); 1: on the tensor cores (prompt rows 32 x 64 groups a block, decode rows 8 x 128) | llm qwen4 |
+| `NS_QW4_KV` | f16 | The attention cache: f16 half rows, or sjk4 (also sjkvarn4, 4) llamAmpere's SJ-KVaRN 4/4 sealed records (~6 KiB a token against 28). The Ampere card preset sets sjk4 | llm qwen4 |
+| `NS_QW4_SJ_TAIL` | 4096 | sjk4: the newest positions kept as f16 rows, never sealed (llamAmpere's staging tail; at least 16) | llm qwen4 |
+| `NS_QW4_SJ_RING` | tail + chunk + 384 | sjk4: the f16 ring's rows (at least the tail, a prompt pass and three groups) | llm qwen4 |
+| `NS_QW4_SJ_DRAFT` | f16 up to 128K | sjk4: the MTP layer's cache: 0 always f16 rows, 1 always sealed; unset: f16 for sessions up to 131,072 tokens (sealed, drafts lose ~10% of their acceptance) | llm qwen4 |
+| `NS_QW4_SJ_ITERS` | 16 | sjk4: the sealing's balancing iterations | llm qwen4 |
+| `NS_QW4_SJ_ROWS` | 1 | sjk4 prompt rows: 1 a block a (row, KV head) over the row's own keys on the tensor cores; 0 the masked kernel over the 16-row blocks' unions (slower past ~8K) | llm qwen4 |
+| `NS_QW4_SJ_UNION` | 1 | sjk4 prompt rows: the chunk's selected positions packed and decoded once (needed by NS_QW4_SJ_ROWS); 0: the selected 32-key tiles decoded, the masked kernel | llm qwen4 |
+| `NS_QW4_SJ_INKERNEL` | 0 | sjk4 check: 1 = the masked prompt attention decodes the records itself (no packed buffer) | llm qwen4 |
+| `NS_QW4_SJ_DEBUG` | unset | Debug: prints each sjk4 prompt pass's union size and live tiles (with NS_QW4_SJ_ROWS=0) | llm qwen4 |
+| `NS_QW4_SJ_ROWS_CHECK` | unset | Check: each sjk4 prompt pass's per-row attention against the float kernel (rel RMS, max abs) | llm qwen4 |
+| `NS_QW4_MTP_ROWS` | the pass | The MTP layer's cache rows a piece behind a prompt pass (was 64) | llm qwen4 |
 | `NS_QW4_TIME_MTP` | unset | 1 with `NS_QW4_TIME`: the MTP draft step's parts timed too | llm qwen4 |
 | `NS_QW4_PIPESTOP_SURV` | 0.70 | ... or once the survival estimate prod(0.25 + 0.75 q) falls below this | llm qwen4 |
 | `NS_QW4_PROF` | unset | Prints the wall time per step: verify pass by rows and the draft call, every 64 steps | llm qwen4 |
@@ -276,6 +289,17 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_STAGE` | 64 (NVFP4), 192 (GGUF) | Experts' room in VRAM for a prompt pass's host experts. NVFP4: copied in once a layer (0: read in place by every group of 16 rows). GGUF on a fast link: two halves, the next layer's host experts copied on the copy lane while a layer computes (0: read in place) | llm qwen4 |
 | `NS_QW4_SPARSE_V1` | 0 | 1: QSA's sparse attention a block a query head (the first kernel) instead of a block a KV head shared by its query heads (8x less of the cache read; 99 -> 55 ms a layer for a 2,048-row chunk on the A5000) | kernels:llm (qwen4) |
 | `NS_QW4_SPARSE_CHECK` | 0 | Check: 1 = the sparse attention through both kernels, the largest difference printed a pass (2.4e-6 of values up to 4 measured) | kernels:llm (qwen4) |
+| `NS_QW4_SPARSE_DEC_MMA` | 1 | Decode / verify rows' sparse attention (8 query heads a key head) on the tensor cores: the selected keys of each split staged to half (sealed records decoded there), scores and values as m16n8k16 products; 0: the CUDA-core split kernel. 5 rows a pass 18.49 -> 17.77 ms; prose ~10K +6% | kernels:llm (qwen4) |
+| `NS_QW4_HC_SPLIT` | 2 | The hyper-connection read's newer kernels, a bit mask: 1 the gate product split over K (512-column chunks, slower in the graphs), 2 the up-mix a warp a column (8 lanes a stream; 5 rows 19.0 -> 18.1 ms a pass) | kernels:llm (qwen4) |
+| `NS_QW4_HC_SPLIT_MIN_T` | 2 | The fewest rows a pass that takes NS_QW4_HC_SPLIT's kernels (one row: the old ones, 0.1 ms a pass faster) | kernels:llm (qwen4) |
+| `NS_QW4_HC_CHECK` | unset | Check: 1 = each of NS_QW4_HC_SPLIT's kernels against the old one (max abs, rel RMS; ~1e-7 measured). Syncs: not under a graph capture | kernels:llm (qwen4) |
+| `NS_QW4_HC_FUSE` | 0 | 1: the hyper-connection read in two launches, the streams' RMS norm folded into the gate (llamAmpere's atomic-arrival finish). Faster under NS_QW4_TIME, 0.1-0.5 ms a pass slower in the graphs | llm qwen4 |
+| `NS_QW4_HC_SL` | 1 | Verify rows (t > 1): the gate's rows written [t][rank] then [t][hc], so the injection weights need no copy (80 copy nodes a pass gone); 0: one row after another and a copy | llm qwen4 |
+| `NS_QW4_SJ_HOST` | past 64K context | The sjk4 sealed records in pinned host memory, read by the GPU over the bus (VRAM for experts; the ring and sink stay on the card). 494K: 6,418 -> 9,032 experts in VRAM, decode 48.6 -> 85.8 tok/s, prompt -5%; 128K: decode +5%, prompt -3.5%. 1 always, 0 never | llm qwen4 |
+| `NS_QW4_SKIP` | unset | Timing ablation only (wrong output): parts of a pass of at most 8 rows left out, comma-separated - hcr, hcw, gdn, qsa, moe | llm qwen4 |
+| `NS_GRAPH_COUNT` | unset | 1: each captured graph's node count by kind (the first 12); 1n: and its kernels by name | kernels:ns |
+| `NS_ARENA_TRACE` | unset | 1: a backtrace at each arena spill (an allocation past the arena, made in plain device memory) | core |
+| `NS_ROWS_BENCH` | 1..8 | `--rows-bench`: the row counts timed, comma-separated (e.g. 1,2,5) | cli |
 | `NS_QW4_SWAPS` | 128 (4 on a link under 4 GB/s) | Experts copied into VRAM at most each time the routing counts are read | llm qwen4 |
 | `NS_GGUF_SIDECAR` | - | further GGUF files (paths split by `:`) whose tensors join a language model's own, the metadata staying the model's: llamAmpere's Qwen4 files keep the per-layer embedding table in a file of their own (a card lists it under `files` and passes `{key}`) | llm |
 | `NS_QW4_TIME` | 0 | Debug: 1 syncs the GPU between a pass's parts and prints each part's time with the report | llm qwen4 |

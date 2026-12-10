@@ -784,6 +784,10 @@ impl Arena {
         let at = off.next_multiple_of(256);
         if at + n > buf.len {
             self.spills.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // NS_ARENA_TRACE: where a buffer past the arena comes from
+            if std::env::var("NS_ARENA_TRACE").is_ok() {
+                eprintln!("[arena spill: {n} bytes at offset {at} of {}]\n{}", buf.len, std::backtrace::Backtrace::force_capture());
+            }
             return DevBuf::new(&buf.gpu, n);
         }
         *off = at + n;

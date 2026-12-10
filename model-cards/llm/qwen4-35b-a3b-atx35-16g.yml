@@ -24,6 +24,19 @@ env:
   # vocabulary rows (acceptance unchanged, the head's read ~4x smaller)
   NS_QW4_DRAFTS: '3'
   NS_QW4_DRAFT_VOCAB: '65536'
+# the attention cache: f16 half rows, or llamAmpere's SJ-KVaRN 4/4 sealed records (a quarter of the memory: room for
+# more experts in VRAM and for long context). The loader takes NS_PRESET if given, else the preset recommended for
+# the GPUs (a silo variant's match rule), else `recommended`.
+presets:
+  f16:
+    env:
+      NS_QW4_KV: f16
+  sjk4:
+    env:
+      NS_QW4_KV: sjk4
+    # Ampere (sm_80 / sm_86 / sm_87), the cards llamAmpere ships SJ-KVaRN 4/4 on
+    recommended_for: {cc_min: 80, cc_max: 87}
+recommended: f16
 files:
   model:
     key: qwen4-35b-a3b-atx35

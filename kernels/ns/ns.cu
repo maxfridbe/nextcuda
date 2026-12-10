@@ -4,7 +4,9 @@
 #include "ns_internal.hpp"
 
 #include <cuda.h>
+#include <algorithm>
 #include <map>
+#include <string>
 #include <mutex>
 #include <vector>
 #include <unordered_map>
@@ -417,6 +419,39 @@ int ns_capture_launch_keep(ns_gpu* g, void** exec) {
     NS_CU(cudaStreamEndCapture(g->q, &graph));
     static const bool fp = getenv("NS_GRAPH_FP") && getenv("NS_GRAPH_FP")[0] == '1';
     if (fp) fp_graph(*exec, graph);
+    // NS_GRAPH_COUNT=1: each captured graph's node count, by kind (stderr; the first 12 graphs)
+    static const bool cnt = getenv("NS_GRAPH_COUNT") && getenv("NS_GRAPH_COUNT")[0] == '1';
+    if (cnt) {
+        static int shown = 0;
+        size_t n = 0;
+        cudaGraphGetNodes(graph, nullptr, &n);
+        if (shown++ < 12 && n > 0) {
+            cudaGraphNode_t* nodes = (cudaGraphNode_t*) malloc(n * sizeof(cudaGraphNode_t));
+            cudaGraphGetNodes(graph, nodes, &n);
+            int kinds[16] = {0};
+            std::map<std::string, int> names;
+            for (size_t i = 0; i < n; ++i) {
+                cudaGraphNodeType ty;
+                cudaGraphNodeGetType(nodes[i], &ty);
+                if ((int) ty < 16) kinds[(int) ty]++;
+                if (ty == cudaGraphNodeTypeKernel) {
+                    cudaKernelNodeParams kp;
+                    const char* nm = nullptr;
+                    if (cudaGraphKernelNodeGetParams(nodes[i], &kp) == cudaSuccess && cudaFuncGetName(&nm, kp.func) == cudaSuccess && nm) names[nm]++;
+                    else { cudaGetLastError(); names["?"]++; }
+                }
+            }
+            if (getenv("NS_GRAPH_COUNT")[1] == 'n') {
+                std::vector<std::pair<int, std::string>> v;
+                for (auto& kv : names) v.push_back({kv.second, kv.first});
+                std::sort(v.rbegin(), v.rend());
+                for (auto& x : v) fprintf(stderr, "[graph kernels] %5d %.110s\n", x.first, x.second.c_str());
+            }
+            free(nodes);
+            fprintf(stderr, "[graph count] %zu nodes: kernel %d, memcpy %d, memset %d, other %zu\n", n, kinds[cudaGraphNodeTypeKernel], kinds[cudaGraphNodeTypeMemcpy],
+                    kinds[cudaGraphNodeTypeMemset], n - kinds[cudaGraphNodeTypeKernel] - kinds[cudaGraphNodeTypeMemcpy] - kinds[cudaGraphNodeTypeMemset]);
+        }
+    }
     cudaGraphExec_t ex = (cudaGraphExec_t) *exec;
     if (ex) {
         cudaGraphExecUpdateResultInfo info;

@@ -164,6 +164,14 @@ int64_t ns_q35_dsp_attn_scratch(int64_t T, int64_t Hq, int64_t Hkv, int64_t pa);
 int ns_q35_dsp_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap,
                     int64_t pa, float* out, float* scratch);
 
+int ns_q35_attn_masked_sj(ns_gpu* g, const float* q, int64_t qs, int64_t T, int64_t Hq, int64_t Hkv, int64_t p0, float* out, const uint32_t* mask, int64_t mw,
+                          const int32_t* live, const int32_t* nlive, int64_t lstride, const void* rec, const void* rk, const void* rv, const void* sk,
+                          const void* sv, const int32_t* sealed, int64_t R);
+int ns_q35_attn_masked_packed(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D,
+                              int64_t cap, int64_t p0, float* out, const uint32_t* mask, int64_t mw, const int32_t* live, const int32_t* nlive, int64_t lstride);
+int ns_q35_attn_masked_map(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D,
+                           int64_t cap, int64_t p0, float* out, const uint32_t* mask, int64_t mw, const int32_t* live, const int32_t* nlive, int64_t lstride,
+                           const int32_t* kmap);
 #ifdef __cplusplus
 }
 #endif

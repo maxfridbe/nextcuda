@@ -444,9 +444,91 @@ only up to where the reply began: every turn re-read the whole previous answer (
 right after answering, while the user is reading. It costs idle GPU time only and turns each follow-up's prompt read
 into a few tokens.
 
+## Sixth round: the 4-bit attention cache and long context (494K)
+
+nextcuda kept the attention cache in f16 (26-28 KiB a token) all along; llamAmpere keeps SJ-KVaRN 4/4 records
+(`sjkvarn4`). At a 32K session the f16 cache pushed ~1,100 experts out of VRAM, and 494K did not fit at all. The port:
+`NS_QW4_KV=sjk4` (the Ampere card preset turns it on): groups of 128 tokens sealed into 4-bit records (K per channel with
+token scales, V per token with channel scales, 16 balancing iterations, a 256-point Hadamard rotation; 35,072 bytes a
+group and KV head), the first 128 tokens f16, attention reading the records in place.
+
+| 32K card, 10K prompt | f16 cache | 4-bit, first port | 4-bit now |
+|---|---|---|---|
+| cache a token | 28 KiB | 14 KiB | **6 KiB** (llamAmpere ~6) |
+| experts in host memory | 1,194 | 847 | **774** |
+| prompt | 2,087 tok/s | 1,704 | **2,089** |
+| decode | 149.0 | 127.6 | **148.5-152** |
+| perplexity (9.4K tokens) | 5.701 | - | 5.699-5.705 |
+
+| 494K prompt (needle at the start) | nextcuda first run | nextcuda now | llamAmpere |
+|---|---|---|---|
+| fits | crashed at 393K | yes | yes |
+| prompt | ~420 tok/s | **1,466 tok/s** (337 s) | 1,976 (250 s) |
+| decode | - | 55-64 tok/s | 65 |
+| needle | - | correct | correct |
+
+What made the difference, each measured before and after:
+
+- **A 4,096-token f16 tail** (`NS_QW4_SJ_TAIL`). llamAmpere seals only positions older than its staging tail; sealing
+  everything past a 16-token margin put the recent context (what attention leans on most) through 4 bits. 10K decode
+  127.6 -> 134.5.
+- **The draft (MTP) layer's cache stays f16 up to 128K** (`NS_QW4_SJ_DRAFT`). llamAmpere never puts its draft cache in
+  SJ-KVaRN (per-token tq5_0 K / turbo4 V). Sealed, drafts were accepted 147/197 against 162/199 with the same perplexity.
+  10K decode 134.5 -> 148.5 (f16: 149.0). Past 128K it is still sealed: porting tq5/turbo4 is open.
+- **f16 indexer group keys** (were f32): 1.4 -> 0.7 KiB a token over the 11 layers, perplexity unchanged.
+- **Tensor-core indexer scores**: prompt rows 32 x 64 groups a block, decode rows 8 x 128 (each group key read once for
+  all the pass's rows). Was a warp a (row, group) on the float cores: 34% of a 128K prompt. 128K prompt 888 -> 1,447.
+- **Two-stage split selection** (llamAmpere's `QSA_TOPK_SPLIT`): a decode pass has ~5 rows, so a block a row left most
+  SMs idle over 123K groups. Chunks keep their top 512 in parallel, then one block a row picks from the candidates; exact
+  (identical output). 128K decode 98.7 -> 102.6.
+- **Per-row tensor-core sparse attention for prompts** (`sparse_rows_mma_k`). The masked kernel ran a block of 16 rows
+  over the union of the keys its rows selected; neighbouring rows pick different groups, so a block walked 8-20x a row's
+  2,051 keys, growing with the context (measured: 2.6K keys a block at 2K context, 21K at 32K). Packing the union in
+  position order (llamAmpere's compact step) did not help on its own: the inflation is the rows' disagreement, not the
+  tile size. Now: the chunk's selected positions packed and decoded once (`sj_union`, `sj_gather_union`), then a block a
+  (row, KV head), the 8 query heads one m16 operand, only the row's own keys. Rel RMS 1e-4 against the float kernel.
+  128K sparse attention 23.6 s -> 7.4 s; 494K prompt 918 -> 1,466 tok/s. llamAmpere's own prompt speed is nearly flat
+  with context (2,521 tok/s at 53K, 1,714 at 446K, from its log): **if an engine's prompt speed falls with context, look
+  for work that scales with something other than a row's selection.**
+- **The MTP layer fed whole passes** (was 64-row pieces: 16 indexer + MoE calls a chunk). 128K 4.9 s -> 3.0 s.
+- **Long mask rows**: a row's selection mask in shared memory capped it at 393K positions; built in global memory past it.
+
+Tried and not taken:
+
+- **Prompt chunks of 2,048** (llamAmpere reads 4,096): +7-10% prompt speed, but the arena grows 684 -> 1,225 MiB on a 32K
+  card and decode loses 13% (484 more experts in host memory). llamAmpere lends the prompt arena to the expert cache once
+  the prompt is read (`CACHELOAN`); without that, 1,024 stays.
+
+Still open at long context: the indexer selection over 123K groups in prompt passes (8.7 ms a layer-chunk at 494K),
+host paging of cold records (llamAmpere keeps 32K positions on the card and pages the rest from pinned memory, so VRAM
+goes to experts), and the draft cache past 128K.
+
+**Lesson about the process:** the 4-bit cache was the largest single item in the gap and was deferred as "a format port"
+without computing what the f16 cache cost in experts. Price a deferred item in the engine's own currency (here: experts
+in VRAM) before ranking it. And when porting a format, port its policies too (the staging tail, the draft cache's own
+format): the bits were right, the rules around them were not.
+
 ## Carrying over
 
 The portable, impact-ordered summary for other engines and MoE models is `moe-decode-playbook.md`.
 
 ### Other models in nextcuda
 ### nextsycl (Intel)
+
+## Seventh round: verify rows and long-context decode
+
+| Change | Measure | Before | After |
+|---|---|---|---|
+| Decode/verify sparse attention on the tensor cores (`sparse_split_mma_k`, `NS_QW4_SPARSE_DEC_MMA`) | ms a pass, 1 / 5 rows | 11.28 / 18.49 | 11.17 / 17.77 |
+| same | clibench prose ~2.8K / ~10K / chat x3 (tok/s, same drafts accepted) | 146.2 / 140.7 / 167.2 | 151.6 / 148.1 / 167.3 |
+| HC up-mix a warp a column (`NS_QW4_HC_SPLIT=2`) | ms a pass, 5 rows | 19.0 | 18.1 |
+| sjk4 records in pinned host memory past 64K (`NS_QW4_SJ_HOST`) | 494K: experts in VRAM / decode tok/s / prompt tok/s | 6,418 / 48.6 / ~1,490 | 9,032 / **85.8** / 1,416 (llamAmpere: 65 decode) |
+| same | 128K decode / prompt | 83.4 / 1,840 | 87.6 / 1,776 |
+
+- A 1-row pass is 11.2 ms against a 6.3 ms bandwidth floor (2.0 GB of dense weights + 0.4 GB of experts + DeltaNet state). The pass has 1,428 kernels, but removing 160 trivial ones (`ptr_offset`, the injection copies) changed nothing measurable: the overhead is in the mid-size products running at 120-280 GB/s (HC read, shared expert, routed experts at one row), not in launch count.
+- The old decode sparse attention was issue-bound (one warp a key, a shuffle reduction a head a key): 54 us a layer at one row for ~1 MB of cache, +27 us each extra row.
+- The draft cache past 128K stays sjk4: at 494K it accepted 39 of 45 drafts, llamAmpere's tq5_0/turbo4 40 of 46 - no port.
+
+Tried and not taken: the HC gate split over K (slower in the graphs at every row count); the HC read fused with its norm and an atomic-arrival finish (`NS_QW4_HC_FUSE=1`: faster under the timing marks, 0.1-0.5 ms a pass slower in the graphs - the norm launch is nearly free in a graph, the finishing block's serial tail is not).
+
+Process: the rows-bench's head shows +0.28 ms a row that real decoding does not pay (it reads every row's logits to the host; greedy decoding takes the argmax on the GPU). Sampled decoding (temperature > 0) does pay it: device-side sampling is the fix, not yet done.

@@ -6,6 +6,7 @@
 #include "ns.h"
 #include "ns_internal.hpp"
 #include "q35.h"
+#include "sjkv.cuh"
 
 #include <cuda_fp16.h>
 #include <cfloat>
@@ -424,7 +425,7 @@ __global__ void __launch_bounds__(G * 32, 1) attn_mma_k(const float* __restrict_
                                                         int64_t p0, int64_t ns, int64_t KB, float* __restrict__ out, float* __restrict__ part,
                                                         int64_t gfull = G, int nh = 1, const uint32_t* __restrict__ mask = nullptr, int64_t mw = 0,
                                                         const int32_t* __restrict__ live = nullptr, const int32_t* __restrict__ nlive = nullptr,
-                                                        int64_t lstride = 0) {
+                                                        int64_t lstride = 0, SjView sj = {}, const int32_t* __restrict__ kmap = nullptr) {
     // the queries in registers (each warp its head's 16 rows as the products' A fragments); the key and value tiles in
     // two stages, the next read (cp.async) while this one is multiplied. q8: the raw rows in the stages, widened to the
     // half tiles once they are in
@@ -443,15 +444,43 @@ __global__ void __launch_bounds__(G * 32, 1) attn_mma_k(const float* __restrict_
     const int64_t kv_end = p0 + r0 + rows;           // the last row's keys
     const int64_t j0 = sp * KB, j1 = min(kv_end, ns > 1 ? (sp + 1) * KB : kv_end);
     const float scale = rsqrtf((float) MD);
+    const int64_t se = sj.rec ? sj_end(sj) : 0;
     // the tile at k0 into stage st (keys past j1 zero)
     auto load = [&](int st, int64_t k0) {
         if constexpr (!QZ) {
             __half* kd = Kh + st * TB;
+            if (sj.rec) {
+                // a sealed cache (sjkv.cuh): the rows decoded into the stage here (rotated, as the queries)
+                __half* vd = Vh + st * TB;
+                for (int idx = tid; idx < BKT * (MD / 8); idx += nth) {
+                    const int j = idx / (MD / 8), c = idx % (MD / 8);
+                    float fk[8], fv[8];
+                    if (k0 + j < j1) {
+                        sj_row8<false>(sj, hk, k0 + j, c, se, fk);
+                        sj_row8<true>(sj, hk, k0 + j, c, se, fv);
+                    } else {
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) fk[e] = fv[e] = 0.0f;
+                    }
+                    __half2 a[4], b[4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        a[e] = __floats2half2_rn(fk[2 * e], fk[2 * e + 1]);
+                        b[e] = __floats2half2_rn(fv[2 * e], fv[2 * e + 1]);
+                    }
+                    *reinterpret_cast<uint4*>(kd + j * QSTR + c * 8) = *reinterpret_cast<const uint4*>(a);
+                    *reinterpret_cast<uint4*>(vd + j * QSTR + c * 8) = *reinterpret_cast<const uint4*>(b);
+                }
+                cp_async_commit();
+                return;
+            }
             __half* vd = Vh + st * TB;
+            // kmap: the keys in a compact buffer, tile k0 / BKT at slot kmap[k0 / BKT]
+            const int64_t kb0 = kmap ? (int64_t) kmap[k0 / BKT] * BKT : k0;
             for (int idx = tid; idx < BKT * (MD / 8); idx += nth) {
                 const int j = idx / (MD / 8), c = idx % (MD / 8);
                 const bool ok = k0 + j < j1;
-                const int64_t row = hk * cap + (ok ? k0 + j : j0);
+                const int64_t row = hk * cap + (ok ? kb0 + j : (kmap ? kb0 : j0));
                 cp_async16(kd + j * QSTR + c * 8, reinterpret_cast<const __half*>(kc) + row * MD + c * 8, ok);
                 cp_async16(vd + j * QSTR + c * 8, reinterpret_cast<const __half*>(vc) + row * MD + c * 8, ok);
             }
@@ -1172,12 +1201,13 @@ int ns_q35_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const voi
 // prompt rows of a sparse attention (Qwen4's QSA) on the tensor cores: the f16 cache, 8 query heads a key head, each
 // row only the keys set in its mask row (mask [T][mw] words, a bit a key), each block of 16 rows reading only the key
 // tiles listed for it (live [T/16][lstride] tile numbers, nlive [T/16]; ns_qw4_qsa_mask makes both)
-int ns_q35_attn_masked(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D,
-                       int64_t cap, int64_t p0, float* out, const uint32_t* mask, int64_t mw, const int32_t* live, const int32_t* nlive, int64_t lstride) {
+static int attn_masked_any(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D,
+                           int64_t cap, int64_t p0, float* out, const uint32_t* mask, int64_t mw, const int32_t* live, const int32_t* nlive, int64_t lstride,
+                           SjView sj, const int32_t* kmap = nullptr, bool packed = false) {
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (T <= 0) return 0;
-    if (D != 256 || Hkv <= 0 || Hq != 8 * Hkv || p0 + T > cap) return ns_fail("ns_q35_attn_masked: head 256, 8 query heads a key head, within the cache");
+    if (D != 256 || Hkv <= 0 || Hq != 8 * Hkv || (!sj.rec && !kmap && !packed && p0 + T > cap)) return ns_fail("ns_q35_attn_masked: head 256, 8 query heads a key head, within the cache");
     constexpr size_t sm = mma_smem<4, 0>();
     static std::mutex mu;
     static bool raised[64] = {};
@@ -1190,10 +1220,37 @@ int ns_q35_attn_masked(ns_gpu* g, const float* q, int64_t qs, const void* kc, co
         }
     }
     const dim3 grid((unsigned) ((T + MR - 1) / MR), (unsigned) Hkv, 2u);
-    attn_mma_k<4, 0><<<grid, 4 * 32, sm, g->q>>>(q, qs, kc, vc, T, Hq, Hkv, cap, p0, 1, p0 + T, out, nullptr, 8, 2, mask, mw, live, nlive, lstride);
+    attn_mma_k<4, 0><<<grid, 4 * 32, sm, g->q>>>(q, qs, kc, vc, T, Hq, Hkv, cap, p0, 1, p0 + T, out, nullptr, 8, 2, mask, mw, live, nlive, lstride, sj, kmap);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
+}
+
+int ns_q35_attn_masked(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D,
+                       int64_t cap, int64_t p0, float* out, const uint32_t* mask, int64_t mw, const int32_t* live, const int32_t* nlive, int64_t lstride) {
+    return attn_masked_any(g, q, qs, kc, vc, T, Hq, Hkv, D, cap, p0, out, mask, mw, live, nlive, lstride, SjView{});
+}
+
+// the masked prompt attention over keys in a compact buffer: tile i's keys at slot kmap[i] (cap: the buffer's rows)
+int ns_q35_attn_masked_map(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D,
+                           int64_t cap, int64_t p0, float* out, const uint32_t* mask, int64_t mw, const int32_t* live, const int32_t* nlive, int64_t lstride,
+                           const int32_t* kmap) {
+    return attn_masked_any(g, q, qs, kc, vc, T, Hq, Hkv, D, cap, p0, out, mask, mw, live, nlive, lstride, SjView{}, kmap);
+}
+
+// the masked prompt attention over packed keys (the union of the rows' selections, in position order: a key's slot is at
+// most its position, so the causal test holds; the masks in slots; cap: the buffer's rows, a multiple of 32)
+int ns_q35_attn_masked_packed(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D,
+                              int64_t cap, int64_t p0, float* out, const uint32_t* mask, int64_t mw, const int32_t* live, const int32_t* nlive, int64_t lstride) {
+    return attn_masked_any(g, q, qs, kc, vc, T, Hq, Hkv, D, cap, p0, out, mask, mw, live, nlive, lstride, SjView{}, nullptr, true);
+}
+
+// the masked prompt attention over a sealed cache (sjkv.cuh; the queries and the output in the rotated domain)
+int ns_q35_attn_masked_sj(ns_gpu* g, const float* q, int64_t qs, int64_t T, int64_t Hq, int64_t Hkv, int64_t p0, float* out, const uint32_t* mask, int64_t mw,
+                          const int32_t* live, const int32_t* nlive, int64_t lstride, const void* rec, const void* rk, const void* rv, const void* sk,
+                          const void* sv, const int32_t* sealed, int64_t R) {
+    const SjView sj{(const uint8_t*) rec, (const __half*) rk, (const __half*) rv, (const __half*) sk, (const __half*) sv, sealed, R, (int) Hkv};
+    return attn_masked_any(g, q, qs, nullptr, nullptr, T, Hq, Hkv, SJ_D, 0, p0, out, mask, mw, live, nlive, lstride, sj);
 }
 
 // the f16 cache's decode attention (T rows, at most DECODE_ROWS, not the tensor-core pass) at the device position *p0d,
