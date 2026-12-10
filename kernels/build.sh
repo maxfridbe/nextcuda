@@ -30,7 +30,8 @@ GEN=()
 last=
 for a in $ARCHS; do GEN+=(-gencode "arch=compute_$a,code=sm_$a"); last=$a; done
 GEN+=(-gencode "arch=compute_$last,code=compute_$last")      # PTX of the newest: a newer card JITs it
-if [ -n "$WIN" ]; then HOSTF=(-Xcompiler -MD -Xcompiler -Zc:__cplusplus -Xcompiler -permissive-)  # (dashes: Git Bash rewrites /MD into a path); else HOSTF=(-Xcompiler -fPIC); fi
+# (MSVC's options with dashes: Git Bash rewrites /MD into a path)
+if [ -n "$WIN" ]; then HOSTF=(-Xcompiler -MD -Xcompiler -Zc:__cplusplus -Xcompiler -permissive-); else HOSTF=(-Xcompiler -fPIC); fi
 FLAGS=(-std=c++17 -O3 --use_fast_math "${HOSTF[@]}" -lineinfo "${GEN[@]}" -Ins -Ins -Idiffusion -Illm/nemotronh -Illm/qwen35)
 # --use_fast_math is not on for the numerics that must match a reference: a source names its own flags below
 # (MOSS-Image's silo too: it was built a card at a time without it until 2026-11-22, and its outputs stay as they were)
