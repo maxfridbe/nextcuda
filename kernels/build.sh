@@ -30,7 +30,7 @@ GEN=()
 last=
 for a in $ARCHS; do GEN+=(-gencode "arch=compute_$a,code=sm_$a"); last=$a; done
 GEN+=(-gencode "arch=compute_$last,code=compute_$last")      # PTX of the newest: a newer card JITs it
-if [ -n "$WIN" ]; then HOSTF=(-Xcompiler /MD -Xcompiler /Zc:__cplusplus -Xcompiler /permissive-); else HOSTF=(-Xcompiler -fPIC); fi
+if [ -n "$WIN" ]; then HOSTF=(-Xcompiler -MD -Xcompiler -Zc:__cplusplus -Xcompiler -permissive-)  # (dashes: Git Bash rewrites /MD into a path); else HOSTF=(-Xcompiler -fPIC); fi
 FLAGS=(-std=c++17 -O3 --use_fast_math "${HOSTF[@]}" -lineinfo "${GEN[@]}" -Ins -Ins -Idiffusion -Illm/nemotronh -Illm/qwen35)
 # --use_fast_math is not on for the numerics that must match a reference: a source names its own flags below
 # (MOSS-Image's silo too: it was built a card at a time without it until 2026-11-22, and its outputs stay as they were)
@@ -122,7 +122,7 @@ for k in $KINDS; do
   echo "==> linking $lib"
   if [ -n "$WIN" ]; then
     # (no version script on Windows: the exports are the C names, listed from the objects)
-    extra=(-Xlinker "/DEF:$(exports_def "$OBJ/nextcuda-$k.def" $objs)")
+    extra=(-Xlinker "-DEF:$(exports_def "$OBJ/nextcuda-$k.def" $objs)")
     "$NVCC" -shared "${GEN[@]}" $objs "${extra[@]}" -lcublas -lcublasLt -o "$OUT/$lib"
   else
     "$NVCC" -shared "${GEN[@]}" $objs "${extra[@]}" -lcublas -lcublasLt -o "$OUT/.$lib.new"
@@ -141,7 +141,7 @@ for d in $(ls -d */*/silo 2>/dev/null); do
   if [ -n "$WIN" ]; then
     # its calls into the shared part through the kind's import library (the kind: the silo's directory's parent's)
     kind=$(echo "$d" | cut -d/ -f1)
-    "$NVCC" -shared "${GEN[@]}" $objs -Xlinker "/DEF:$(exports_def "$OBJ/nextcuda-$arch.def" $objs)" "$OUT/nextcuda-$kind.lib" -o "$OUT/silo/$lib"
+    "$NVCC" -shared "${GEN[@]}" $objs -Xlinker "-DEF:$(exports_def "$OBJ/nextcuda-$arch.def" $objs)" "$OUT/nextcuda-$kind.lib" -o "$OUT/silo/$lib"
   else
     "$NVCC" -shared "${GEN[@]}" $objs -o "$OUT/silo/.$lib.new"
     mv -f "$OUT/silo/.$lib.new" "$OUT/silo/$lib"
