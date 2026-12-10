@@ -256,6 +256,7 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_ROWS` | off | Check: N = forward_rows reads its rows in passes of at most N (1: the decode path for every row) | llm qwen4 |
 | `NS_QW4_STAGE` | 64 | Experts' room in VRAM for a prompt pass's host experts, copied in once a layer (0: read in place by every group of 16 rows) | llm qwen4 |
 | `NS_QW4_SWAPS` | 32 (4 on a link under 4 GB/s) | Experts copied into VRAM at most each time the routing counts are read | llm qwen4 |
+| `NS_QW4_FP4_ROWS` | 512 | Passes of this many rows or more run the NVFP4 pack's routed experts on the qwen4 silo's FP4 tensor cores (Blackwell, W4A4; `NS_SILO=0` turns the silo off) | llm qwen4 |
 | `NS_QW4_TIME` | 0 | Debug: 1 syncs the GPU between a pass's parts and prints each part's time with the report | llm qwen4 |
 
 ### qwen35

@@ -189,3 +189,53 @@ pub fn check(rc: c_int, what: &str) -> nextcuda_core::Result<()> {
     let why = nextcuda_core::api().map(|a| a.error()).unwrap_or_default();
     Err(nextcuda_core::Error(format!("{what}: {why}")))
 }
+
+/// The qwen4 silo (kernels/llm/qwen4/silo/silo.h, dist/silo/libnextcuda-qwen4.so): a prompt pass's routed NVFP4 experts
+/// on Blackwell's FP4 tensor cores
+pub struct Silo {
+    pub path: std::path::PathBuf,
+    /// (gpu) 1 when this GPU runs them
+    pub fp4_ok: unsafe extern "C" fn(G) -> c_int,
+    /// (T, R, n, d, ff) the scratch bytes
+    pub fp4_scratch: unsafe extern "C" fn(i64, i64, i64, i64, i64) -> usize,
+    /// (gpu, blobs [n], bounds [n + 1], tok [R], slot [R], n, R, x [T][d], T, d, ff, down_off, tail_off, scratch, act [R][ff], eo)
+    #[allow(clippy::type_complexity)]
+    pub fp4_moe: unsafe extern "C" fn(G, P, P, P, P, i64, i64, *const f32, i64, i64, i64, usize, usize, M, *mut f32, *mut f32) -> c_int,
+}
+
+pub const SILO: &str = "qwen4";
+
+/// GPU `gpu`'s silo when it has one and the GPU runs its FP4 products (None: this engine's own kernels for everything)
+pub fn silo_on(gpu: &nextcuda_core::Gpu) -> nextcuda_core::Result<Option<&'static Silo>> {
+    static BOUND: std::sync::Mutex<Vec<(usize, &'static Silo)>> = std::sync::Mutex::new(Vec::new());
+    let Some(lib) = nextcuda_core::silo_for(SILO, gpu.index)? else { return Ok(None) };
+    let key = lib as *const _ as usize;
+    let s = {
+        let mut m = BOUND.lock().unwrap();
+        match m.iter().find(|(k, _)| *k == key) {
+            Some((_, s)) => *s,
+            None => {
+                let symbol = |n: &str| lib.symbol(n);
+                macro_rules! sym {
+                    ($name:literal) => {{
+                        let p = symbol($name);
+                        if p.is_null() {
+                            return Err(nextcuda_core::Error(format!("{}: no {} (rebuild it: kernels/build.sh)", lib.path.display(), $name)));
+                        }
+                        // SAFETY: the symbol is declared in silo.h with the field's signature.
+                        #[allow(clippy::missing_transmute_annotations)]
+                        unsafe {
+                            std::mem::transmute::<*mut c_void, _>(p)
+                        }
+                    }};
+                }
+                let s: &'static Silo = Box::leak(Box::new(Silo { path: lib.path.clone(), fp4_ok: sym!("ns_qw4s_fp4_ok"), fp4_scratch: sym!("ns_qw4s_fp4_scratch"),
+                                                                  fp4_moe: sym!("ns_qw4s_fp4_moe") }));
+                m.push((key, s));
+                s
+            }
+        }
+    };
+    // SAFETY: the GPU's handle.
+    Ok((unsafe { (s.fp4_ok)(gpu.raw()) } == 1).then_some(s))
+}

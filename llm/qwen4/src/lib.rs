@@ -540,6 +540,10 @@ pub struct Qwen4<'g> {
     load_bytes: u64,
     fit: usize,
     time: Timing,
+    /// the silo's FP4 tensor-core prompt experts, when this GPU runs them (NVFP4 experts on Blackwell; NS_SILO=0: none)
+    silo: Option<&'static ffi::Silo>,
+    /// the passes of this many rows or more take the silo's FP4 experts (NS_QW4_FP4_ROWS; W4A4 costs a little accuracy)
+    fp4_rows: usize,
     exact: bool,
     /// NS_QW4_INK_MV=1: the decode products of F32 / BF16 / Q8_0 through inkling2's kernel, not this engine's
     ink_mv: bool,
@@ -1227,8 +1231,22 @@ impl<'g> Qwen4<'g> {
             _ => None,
         };
         let image_token = image_token.unwrap_or(0);
+        let silo = match experts.fmt {
+            ExpertFmt::Nvfp4 => match ffi::silo_on(&gpu) {
+                Ok(Some(s)) => {
+                    log(format!("qwen4: the prompt's experts on the FP4 tensor cores ({})", s.path.display()));
+                    Some(s)
+                }
+                Ok(None) => None,
+                Err(x) => {
+                    log(format!("qwen4: the silo: {}; the engine's own kernels", x.0));
+                    None
+                }
+            },
+            ExpertFmt::Quant { .. } => None,
+        };
         Ok(Qwen4 { load_bytes: (total + experts.n_vram * experts.blob) as u64, g, file: f, gpu, k, _slab: slab, _embd_host: embd_host, embd_ty: et.ty, layers,
-                   out_hc, head, experts, hash, ple_table, arena, chunk, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), fit, time: Timing::new(),
+                   out_hc, head, experts, hash, ple_table, arena, chunk, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), fit, time: Timing::new(), silo, fp4_rows: env_usize("NS_QW4_FP4_ROWS").unwrap_or(512),
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
                    prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
                    io, stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
@@ -1891,6 +1909,51 @@ impl<'g> Qwen4<'g> {
                 if let Some(tk) = last {
                     self.gpu.await_ticket(tk)?;
                 }
+            }
+            // the silo's FP4 tensor-core products (Blackwell): the rows grouped by expert, every expert of the layer in two
+            // launches, reading each blob where it is (VRAM, a staging slot or host memory)
+            if let Some(s) = self.silo.filter(|_| t >= self.fp4_rows) {
+                let (mut blobs, mut bounds, mut rt, mut rs) = (Vec::new(), vec![0i32], Vec::with_capacity(pairs), Vec::with_capacity(pairs));
+                for (x, v) in by.iter().enumerate() {
+                    if v.is_empty() {
+                        continue;
+                    }
+                    blobs.extend(addr[x].to_le_bytes());
+                    for p in v {
+                        rt.push((p / kk) as i32);
+                        rs.push(*p as i32);
+                    }
+                    bounds.push(rt.len() as i32);
+                }
+                drop(cache);
+                let n = blobs.len() / 8;
+                let mut all = blobs;
+                let o_bounds = all.len();
+                all.extend(bounds.iter().flat_map(|v| v.to_le_bytes()));
+                let o_tok = all.len();
+                all.extend(rt.iter().flat_map(|v| v.to_le_bytes()));
+                let o_slot = all.len();
+                all.extend(rs.iter().flat_map(|v| v.to_le_bytes()));
+                let up = a.bytes(all.len())?;
+                up.write(0, &all)?;
+                self.time.mark(&self.gpu, "moe entries");
+                // SAFETY: arithmetic only.
+                let scratch = a.bytes(unsafe { (s.fp4_scratch)(t as i64, pairs as i64, n as i64, d as i64, g.ff as i64) })?;
+                let (act, eo) = (a.f32(pairs * g.ff)?, a.f32(pairs * d)?);
+                let b = up.ptr().cast::<u8>();
+                // SAFETY: the uploaded tables (n blob addresses, n + 1 bounds, the rows' tokens and slots), x [t][d], act [pairs][ff],
+                // eo [pairs][d]; the blobs' layout from the load.
+                unsafe {
+                    ffi::check((s.fp4_moe)(raw, b.cast(), b.add(o_bounds).cast(), b.add(o_tok).cast(), b.add(o_slot).cast(), n as i64, pairs as i64, x.fp(), t as i64,
+                                           d as i64, g.ff as i64, ex.down_off, ex.scale_off, scratch.ptr(), act.fp(), eo.fp()), "experts (silo, FP4)")?;
+                    ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), std::ptr::null(), std::ptr::null(), t as i64, kk as i64,
+                                              g.hc as i64, d as i64), "moe finish")?;
+                }
+                if ex.stage.is_some() {
+                    *ex.stage_done.lock().unwrap() = self.gpu.ticket()?;
+                }
+                self.time.mark(&self.gpu, "moe experts");
+                return Ok(());
             }
             let (mut hp, mut hb, mut hc, mut ht, mut hs) = (Vec::new(), Vec::new(), Vec::new(), Vec::with_capacity(pairs), Vec::with_capacity(pairs));
             for (x, v) in by.iter().enumerate() {

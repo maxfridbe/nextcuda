@@ -37,10 +37,23 @@ silo_sources() { for k in $KINDS; do ls $k/*/silo/*.cu $k/*/silo/variants/*/*.cu
 compile() {
   f=$1; o="$OBJ/$(echo "$f" | tr / _).o"
   fl=()
+  # a source named *_sm120a.cu uses Blackwell's arch-specific instructions (the FP4 MMA): sm_120a in place of sm_120 and
+  # no PTX (an "a" target's code runs on that compute capability alone); its other cards get code that only traps
+  a120=0; case "$f" in *_sm120a.cu) a120=1 ;; esac
+  skip=0
   for a in "${FLAGS[@]}"; do
     precise "$f" && [ "$a" = "--use_fast_math" ] && continue
+    if [ "$a120" = 1 ]; then
+      [ "$skip" = 1 ] && { skip=0; continue; }
+      [ "$a" = "-gencode" ] && { skip=1; continue; }
+    fi
     fl+=("$a")
   done
+  if [ "$a120" = 1 ]; then
+    for a in $ARCHS; do
+      if [ "$a" = 120 ]; then fl+=(-gencode "arch=compute_120a,code=sm_120a"); else fl+=(-gencode "arch=compute_$a,code=sm_$a"); fi
+    done
+  fi
   # an LLM source also when a header of the LLM kernels changed (nh_blocks.cuh is the block reader of both engines); any
   # source when a header or included part beside it changed (nsd.cu's .inc files: a changed one was not rebuilt before)
   hdr=
@@ -51,7 +64,7 @@ compile() {
   else echo "cached $f"; fi
 }
 export -f compile precise
-export NVCC OBJ
+export NVCC OBJ ARCHS
 export FLAGS_STR="${FLAGS[*]}"
 fail=0
 for f in $(sources) $(silo_sources); do compile "$f" || fail=1; done

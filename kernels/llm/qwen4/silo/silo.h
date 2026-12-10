@@ -1,0 +1,42 @@
+/* silo.h: the qwen4 engine's silo - kernels tuned for Qwen4-35B-A3B (dist/silo/libnextcuda-qwen4.so, one library for
+ * every card, opened by the engine at load for each GPU; without it, or on a card it does not cover, the engine runs on
+ * its own kernels in the kind's library, qw4.h).
+ *
+ * What it covers: a prompt pass's routed NVFP4 experts on Blackwell's block-scaled FP4 tensor cores (compute capability
+ * 12.x; the file is built for sm_120a). The pack's experts are read in place (each expert's blob: gate rows, up rows,
+ * down rows in NVFP4 blocks of 64 values - four UE4M3 scales, then 32 bytes of E2M1 codes - and a 16-byte FP32 tail
+ * {s_gate, s_up, s_down, -}); the activations are rounded to the same format, a UE4M3 scale per 16 values and an FP32
+ * scale per row (W4A4). Origin: Basalt's prompt-path FP4 products (jesdga95/basalt, src/prefill/moe_fp4.cu, MIT),
+ * themselves after Infernix's grouped NVFP4 GEMM (Apache-2.0); see fp4moe_sm120a.cu. */
+#ifndef NS_QW4S_SILO_H
+#define NS_QW4S_SILO_H
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ns_gpu ns_gpu;
+
+/* 1 when this GPU runs the FP4 tensor-core experts (compute capability 12.x and the silo holds sm_120a code), else 0 */
+int ns_qw4s_fp4_ok(ns_gpu* g);
+
+/* the scratch ns_qw4s_fp4_moe needs: T tokens of width d, R rows (token, expert pairs) over n experts of width ff */
+size_t ns_qw4s_fp4_scratch(int64_t T, int64_t R, int64_t n, int64_t d, int64_t ff);
+
+/* A prompt pass's routed experts, every expert of the layer in two launches (gate/up with the SwiGLU, then down):
+ *   blobs [n]     each expert's blob (device address: VRAM, or host memory the GPU reads in place)
+ *   bounds [n+1]  rows grouped by expert: expert j's rows are [bounds[j], bounds[j+1]); bounds[n] = R
+ *   tok [R]       each row's token (a row of x)
+ *   slot [R]      each row's output row in eo
+ *   x [T][d]      the layer's MoE input; act [R][ff] the SwiGLU rows (scratch the caller owns); eo [*][d] the rows' outputs
+ *   down_off, tail_off: the down matrix and the 16-byte scale tail inside a blob (the gate matrix at 0, up right after it)
+ * d and ff multiples of 512; n <= 1024. Every value on the device; the work on the GPU's stream. */
+int ns_qw4s_fp4_moe(ns_gpu* g, const uint64_t* blobs, const int32_t* bounds, const int32_t* tok, const int32_t* slot, int64_t n, int64_t R,
+                    const float* x, int64_t T, int64_t d, int64_t ff, size_t down_off, size_t tail_off, void* scratch, float* act, float* eo);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
