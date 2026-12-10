@@ -78,6 +78,15 @@ pub enum GType {
     NVFP4,
     /// GSQ-RCO's 2-bit type (Qwen3.8-Flash-Next's files): 64 values, an f16 scale and 2-bit codes
     Q2_0,
+    /// llamAmpere's AI+ types (its own numbering, `general.type_space` "local"): 16 rows stored together in a rotated
+    /// basis (kernels/llm/nemotronh/nh_ait.cu). AITk_U: trellis-coded k-bit levels in 16-row x 128-K units (114 k=5,
+    /// 116 k=3); AITk_U2_512: the same with one scale a row per 512 K (129 k=3, 130 k=4); AI65NL (131): paired
+    /// non-linear 6.5-bit levels. Sizes are a row's share of its 16-row unit, so only whole 16-row slabs are addressable.
+    AIT5U,
+    AIT3U,
+    AIT3U2_512,
+    AIT4U2_512,
+    AI65NL,
 }
 
 impl GType {
@@ -118,6 +127,11 @@ impl GType {
             39 => MXFP4,
             40 => NVFP4,
             42 => Q2_0,
+            114 => AIT5U,
+            116 => AIT3U,
+            129 => AIT3U2_512,
+            130 => AIT4U2_512,
+            131 => AI65NL,
             _ => return None,
         })
     }
@@ -160,7 +174,18 @@ impl GType {
             MXFP4 => 39,
             NVFP4 => 40,
             Q2_0 => 42,
+            AIT5U => 114,
+            AIT3U => 116,
+            AIT3U2_512 => 129,
+            AIT4U2_512 => 130,
+            AI65NL => 131,
         }
+    }
+
+    /// Whether the type stores its matrices in llamAmpere's rotated basis, 16 rows together (an AI+ type): a product
+    /// takes the activation rotated, and a matrix is cut only at multiples of 16 rows.
+    pub fn rotated(self) -> bool {
+        matches!(self, GType::AIT5U | GType::AIT3U | GType::AIT3U2_512 | GType::AIT4U2_512 | GType::AI65NL)
     }
 
     /// (values per block, bytes per block).
@@ -197,6 +222,11 @@ impl GType {
             IQ4XS => (256, 136),
             TQ1_0 => (256, 54),
             TQ2_0 => (256, 66),
+            AIT5U => (128, 82),
+            AIT3U => (128, 50),
+            AIT3U2_512 => (512, 194),
+            AIT4U2_512 => (512, 258),
+            AI65NL => (128, 106),
         }
     }
 
@@ -249,6 +279,11 @@ impl GType {
             MXFP4 => "MXFP4",
             NVFP4 => "NVFP4",
             Q2_0 => "Q2_0",
+            AIT5U => "AIT5_U",
+            AIT3U => "AIT3_U",
+            AIT3U2_512 => "AIT3_U2_512",
+            AIT4U2_512 => "AIT4_U2_512",
+            AI65NL => "AI65NL",
         }
     }
 }

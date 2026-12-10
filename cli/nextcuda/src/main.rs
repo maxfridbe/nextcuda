@@ -108,6 +108,8 @@ language models (nextcuda llm ...; the names without `llm` still work):
   nextcuda llm generate <model.gguf> --prompt TEXT | --prompt-file PATH | --ids FILE [--ignore-eos] [--ctx N]
                  [--effort low|high|max] [--max N] [--temp T] [--top-p P] [--seed S] [--gpu N[,M]] [--no-mtp] [--top N] [--rows-bench] [--ids-out FILE]
                  [--score TEXT_FILE | --score-ids IDS_FILE [--score-max N] [--dump OUT] [--ref OUT]]
+                 [--prompt-files A,B,... [--maxes N,M,...]]   several prompts in one load, a fresh session each (the experts'
+                                VRAM placement warm from one to the next, as a server's), a summary line each
   nextcuda llm info <model.gguf>      the architecture and geometry, every tensor checked by role, bytes by group
   nextcuda llm tokenize <model.gguf> <text>
   nextcuda llm check <model.gguf> <dump dir> [--gpu N[,M]]    the forward pass against a reference dump
@@ -185,12 +187,68 @@ fn load_engine<'g>(f: &'g Gguf, gpus: &[std::sync::Arc<nextcuda_core::Gpu>], o: 
         log(format!("option {var}={v}"));
         std::env::set_var(var, v);
     }
-    // the silo variant's settings for these GPUs: below everything set above (CONTRIBUTING rule 5)
     let on: Vec<usize> = gpus.iter().map(|g| g.index).collect();
+    // the model card's preset for these GPUs (NS_PRESETS from the registry; NS_PRESET picks one): below the card's own
+    // settings, --opt and the environment, above the silo variant's
+    for line in card_preset(&on)? {
+        log(line);
+    }
+    // the silo variant's settings for these GPUs: below everything set above (CONTRIBUTING rule 5)
     for line in nextcuda_core::apply_variant_settings(k.archs, &on, &llm_options(k)).map_err(|e| e.0)? {
         log(line);
     }
     (k.load)(f, gpus, &o, log).map_err(|e| e.0)
+}
+
+/// A model card's presets, as its registry entry passes them (NS_PRESETS, JSON: {"presets": {NAME: {"env": {VAR: VALUE},
+/// "recommended_for": a silo variant's match rule - cc_min, cc_max, vram_mb_min, vram_mb_max, units_min, units_max,
+/// name}}, "recommended": NAME}): the one NS_PRESET names, else the first recommended for every GPU of the load, else
+/// "recommended"; each of its variables the environment does not already have set. The log's lines.
+fn card_preset(gpus: &[usize]) -> Result<Vec<String>, String> {
+    let Some(text) = std::env::var("NS_PRESETS").ok().filter(|t| !t.trim().is_empty()) else { return Ok(Vec::new()) };
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("NS_PRESETS: {e}"))?;
+    let presets = v["presets"].as_object().cloned().unwrap_or_default();
+    let devices: Vec<nextcuda_core::variant::DeviceInfo> = match nextcuda_core::api() {
+        Ok(a) => gpus.iter().filter_map(|g| a.device_info(*g).ok()).collect(),
+        Err(_) => Vec::new(),
+    };
+    let fits = |m: &serde_json::Value| -> bool {
+        let Some(o) = m.as_object() else { return false };
+        let n = |k: &str| o.get(k).and_then(|x| x.as_u64());
+        let rule = nextcuda_core::variant::Match {
+            vram_mb_min: n("vram_mb_min"), vram_mb_max: n("vram_mb_max"),
+            units_min: n("units_min").map(|x| x as u32), units_max: n("units_max").map(|x| x as u32),
+            mhz_min: n("mhz_min").map(|x| x as u32), mhz_max: n("mhz_max").map(|x| x as u32),
+            cc_min: n("cc_min").map(|x| x as u32), cc_max: n("cc_max").map(|x| x as u32),
+            name: o.get("name").and_then(|x| x.as_str()).map(str::to_string),
+        };
+        !devices.is_empty() && devices.iter().all(|d| rule.matches(d))
+    };
+    let (name, why) = if let Some(n) = std::env::var("NS_PRESET").ok().filter(|n| !n.trim().is_empty()) {
+        (n, "chosen (NS_PRESET)".to_string())
+    } else if let Some((n, _)) = presets.iter().find(|(_, p)| fits(&p["recommended_for"])) {
+        let card = devices.first().map_or(String::new(), |d| d.card_id());
+        (n.clone(), format!("recommended for {card}"))
+    } else if let Some(n) = v["recommended"].as_str() {
+        (n.to_string(), "the card's recommended".to_string())
+    } else {
+        return Ok(Vec::new());
+    };
+    let Some(p) = presets.get(&name) else {
+        return Err(format!("preset {name}: not one of the card's ({})", presets.keys().cloned().collect::<Vec<_>>().join(", ")));
+    };
+    let mut log = vec![format!("preset {name}: {why}")];
+    for (var, val) in p["env"].as_object().into_iter().flatten() {
+        let val = val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string());
+        match std::env::var(var) {
+            Ok(given) => log.push(format!("preset {name}: {var}={val} not applied - {var}={given} is given")),
+            Err(_) => {
+                log.push(format!("preset {name}: {var}={val}"));
+                std::env::set_var(var, &val);
+            }
+        }
+    }
+    Ok(log)
 }
 
 /// The chat template of the engine serving `f`
@@ -518,6 +576,14 @@ impl nextcuda_llm::Sampler for TempSampler<'_> {
 }
 
 /// `nextcuda generate <model.gguf> --prompt TEXT [--effort low|high|max] [--max N] [--temp T] [--top-p P] [--gpu N]`
+/// A language model's file, and NS_GGUF_SIDECAR's (paths split by ':'): further files whose tensors join the model's -
+/// e.g. llamAmpere's Qwen4 files keep the per-layer embedding table in a file of its own (a card names it as a file
+/// and passes `{key}`). The metadata stays the model's.
+fn open_llm(path: &Path) -> Result<Gguf, nextcuda_gguf::Error> {
+    let extra: Vec<std::path::PathBuf> = std::env::var("NS_GGUF_SIDECAR").map(|v| v.split(':').filter(|p| !p.is_empty()).map(Into::into).collect()).unwrap_or_default();
+    Gguf::open_with(path, &extra)
+}
+
 fn generate(args: &[String]) -> Result<(), String> {
     use std::io::Write;
     let e = |x: nextcuda_core::Error| x.0;
@@ -527,7 +593,10 @@ fn generate(args: &[String]) -> Result<(), String> {
     let ids_file = opt("--ids");
     // --ignore-eos: the full --max tokens whatever is generated (a bench's fixed output length)
     let ignore_eos = args.iter().any(|a| a == "--ignore-eos");
-    let prompt = match (opt("--prompt-file"), &ids_file) {
+    // --prompt-files A,B,...: each file's prompt in turn in one load (a fresh session each; the experts' VRAM placement
+    // carried from one to the next, as a server's), a summary line each
+    let multi: Option<Vec<String>> = opt("--prompt-files").map(|v| v.split(',').map(String::from).collect());
+    let prompt = match (opt("--prompt-file").or_else(|| multi.as_ref().map(|m| m[0].clone())), &ids_file) {
         (_, Some(_)) => String::new(),
         (Some(f), None) => std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?,
         (None, None) => opt("--prompt").ok_or("--prompt TEXT, --prompt-file PATH or --ids FILE")?,
@@ -537,7 +606,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     let temp: f32 = opt("--temp").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let top_p: f32 = opt("--top-p").and_then(|v| v.parse().ok()).unwrap_or(0.95);
     let gpus: Vec<usize> = opt("--gpu").unwrap_or_else(|| "0".into()).split(',').map(|v| v.trim().parse().map_err(|_| format!("--gpu {v}: a GPU number"))).collect::<Result<_, _>>()?;
-    let f = Gguf::open(Path::new(model)).map_err(|e| e.0)?;
+    let f = open_llm(Path::new(model)).map_err(|e| e.0)?;
     let tok = nextcuda_tok::Tokenizer::from_gguf(&f)?;
     let ids = match &ids_file {
         Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?
@@ -553,20 +622,64 @@ fn generate(args: &[String]) -> Result<(), String> {
     let mtp = !args.iter().any(|a| a == "--no-mtp");
     // --ctx N: the session's context (default the prompt and --max: the server's sessions are larger)
     let ctx = opt("--ctx").and_then(|v| v.parse().ok()).unwrap_or(ids.len() + max + 1).max(ids.len() + max + 1);
+    let chat = chat_of(&f)?;
+    let multi_ids: Vec<Vec<u32>> = match &multi {
+        Some(m) => m.iter().map(|p| std::fs::read_to_string(p).map_err(|x| format!("{p}: {x}"))
+            .map(|t| tok.encode(&chat(&[nextcuda_tok::Message { role: "user", content: &t, ..Default::default() }], effort, &[]))))
+            .collect::<Result<Vec<_>, String>>()?,
+        None => Vec::new(),
+    };
+    // (--maxes N,M,...: each prompt's own --max)
+    let maxes: Vec<usize> = opt("--maxes").map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+    let ctx = multi_ids.iter().enumerate().map(|(i, v)| v.len() + maxes.get(i).copied().unwrap_or(max) + 1).fold(ctx, usize::max);
     let eng = load_engine(&f, &gs, LoadOptions { expert_bytes: expert_gib.map(|x| (x * (1u64 << 30) as f64) as usize),
                                                  mirror_bytes: mirror_gib.map(|x| (x * (1u64 << 30) as f64) as usize), draft: mtp,
                                                  kv: (ctx, 1) }, &mut log)?;
     eprintln!("[{} on {}, {} prompt tokens, loaded in {:.1} s]", f.meta("general.name").and_then(|v| v.as_str()).unwrap_or("?"),
               gs.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(" + "), ids.len(), eng.load_seconds());
-    let mut sess = eng.session(ctx).map_err(e)?;
     let mut none = |_: &str, _: &nextcuda_core::DevBuf| -> nextcuda_core::Result<()> { Ok(()) };
+    if !multi_ids.is_empty() {
+        let mut rng = Rng(0x9E3779B97F4A7C15);
+        for (pi, ids) in multi_ids.iter().enumerate() {
+            let mut sess = eng.session(ctx).map_err(e)?;
+            let t0 = std::time::Instant::now();
+            let logits = eng.feed(&mut sess, ids, &mut none).map_err(e)?;
+            let prefill = t0.elapsed().as_secs_f64();
+            let mut draw = TempSampler { temp, top_p, rng: &mut rng, seed: 1, top: 0 };
+            let mut dec = eng.decoder(logits, mtp);
+            dec.set_context(ids);
+            let t1 = std::time::Instant::now();
+            let mut gen: Vec<u32> = Vec::new();
+            let max = maxes.get(pi).copied().unwrap_or(max);
+            'mg: while gen.len() < max {
+                for next in eng.step(&mut sess, &mut dec, &mut draw, &mut none).map_err(e)? {
+                    if (!ignore_eos && tok.stop.contains(&next)) || gen.len() >= max {
+                        break 'mg;
+                    }
+                    gen.push(next);
+                }
+            }
+            let dt = t1.elapsed().as_secs_f64();
+            println!("=== {} ===\n{}", multi.as_ref().unwrap()[pi], String::from_utf8_lossy(&tok.decode_bytes(&gen)));
+            let (drafted, accepted) = dec.drafts();
+            eprintln!("[prompt {} tokens in {prefill:.1} s ({:.1} tok/s); {} generated in {dt:.1} s ({:.2} tok/s); drafts {accepted} of {drafted} accepted]",
+                      ids.len(), ids.len() as f64 / prefill, gen.len(), gen.len() as f64 / dt.max(1e-9));
+        }
+        return Ok(());
+    }
+    let mut sess = eng.session(ctx).map_err(e)?;
     let t0 = std::time::Instant::now();
     let logits = eng.feed(&mut sess, &ids, &mut none).map_err(e)?;
     let prefill = t0.elapsed().as_secs_f64();
     // --rows-bench: after the prompt, passes of 1..8 rows (the prompt's tokens again; the session moves on), each timed -
     // what a verify pass of that many rows costs
     if args.iter().any(|a| a == "--rows-bench") {
+        // (NS_ROWS_BENCH: only these row counts, e.g. "1,2")
+        let only: Option<Vec<usize>> = std::env::var("NS_ROWS_BENCH").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
         for t in 1..=8usize {
+            if only.as_ref().is_some_and(|o| !o.contains(&t)) {
+                continue;
+            }
             let rows: Vec<u32> = ids.iter().cycle().take(t).copied().collect();
             let mut ms = Vec::new();
             for i in 0..8 {
@@ -578,6 +691,9 @@ fn generate(args: &[String]) -> Result<(), String> {
             }
             ms.sort_by(f64::total_cmp);
             eprintln!("[rows-bench: {t} rows a pass: {:.2} ms (median of {}; min {:.2})]", ms[ms.len() / 2], ms.len(), ms[0]);
+        }
+        for line in eng.report(0) {
+            eprintln!("{line}");
         }
         return Ok(());
     }
@@ -718,7 +834,7 @@ fn batch_check(args: &[String]) -> Result<(), String> {
         .split('|').map(String::from).collect();
     let n: usize = opt("--n").and_then(|v| v.parse().ok()).unwrap_or(32);
     let gpus: Vec<usize> = opt("--gpu").unwrap_or_else(|| "1,0".into()).split(',').map(|v| v.trim().parse().map_err(|_| format!("--gpu {v}"))).collect::<Result<_, _>>()?;
-    let f = Gguf::open(Path::new(model)).map_err(|e| e.0)?;
+    let f = open_llm(Path::new(model)).map_err(|e| e.0)?;
     let tok = nextcuda_tok::Tokenizer::from_gguf(&f)?;
     let chat = chat_of(&f)?;
     let ids: Vec<Vec<u32>> = prompts.iter()
@@ -804,7 +920,7 @@ fn spec_check(args: &[String]) -> Result<(), String> {
     };
     let n: usize = opt("--n").and_then(|v| v.parse().ok()).unwrap_or(32);
     let gpus: Vec<usize> = opt("--gpu").unwrap_or_else(|| "0,1".into()).split(',').map(|v| v.trim().parse().map_err(|_| format!("--gpu {v}"))).collect::<Result<_, _>>()?;
-    let f = Gguf::open(Path::new(model)).map_err(|e| e.0)?;
+    let f = open_llm(Path::new(model)).map_err(|e| e.0)?;
     let tok = nextcuda_tok::Tokenizer::from_gguf(&f)?;
     let ids = tok.encode(&chat_of(&f)?(&[nextcuda_tok::Message { role: "user", content: &prompt, ..Default::default() }], nextcuda_tok::Effort::Default, &[]));
     let gs: Vec<std::sync::Arc<nextcuda_core::Gpu>> = gpus.iter().map(|i| nextcuda_core::Gpu::open(*i)).collect::<Result<_, _>>().map_err(e)?;
@@ -929,7 +1045,7 @@ fn serve_cmd(args: &[String]) -> Result<(), String> {
     let effort = nextcuda_tok::Effort::parse(&opt("--effort").unwrap_or_else(|| "default".into())).ok_or("--effort none|low|medium|high|max (default: the template's own)")?;
     let gib_opt = |k: &str| opt(k).and_then(|v| v.parse::<f64>().ok()).map(|x| (x * (1u64 << 30) as f64) as usize);
     // the model's file lives as long as the server
-    let f: &'static Gguf = Box::leak(Box::new(Gguf::open(Path::new(model)).map_err(|e| e.0)?));
+    let f: &'static Gguf = Box::leak(Box::new(open_llm(Path::new(model)).map_err(|e| e.0)?));
     let name = opt("--name").unwrap_or_else(|| Path::new(model).file_stem().map_or("model".into(), |s| s.to_string_lossy().to_lowercase()));
     let tok = nextcuda_tok::Tokenizer::from_gguf(f)?;
     let gs: Vec<std::sync::Arc<nextcuda_core::Gpu>> = gpus.iter().map(|i| nextcuda_core::Gpu::open(*i)).collect::<Result<_, _>>().map_err(e)?;

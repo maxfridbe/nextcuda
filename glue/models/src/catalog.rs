@@ -537,6 +537,26 @@ fn entry(m: &Value, paths: &BTreeMap<String, PathBuf>, local: &BTreeMap<String, 
             env.insert(k.clone(), Value::String(x));
         }
     }
+    // the card's presets (each a set of settings, perhaps recommended for some GPUs; the loader picks one: NS_PRESET, else
+    // the one recommended for its GPUs, else `recommended`), their values' parts resolved as the card's own settings
+    if let Some(ps) = m["presets"].as_object() {
+        let mut out = Map::new();
+        for (name, p) in ps {
+            let mut pe = Map::new();
+            for (k, v) in p["env"].as_object().into_iter().flatten() {
+                if let Some(x) = v.as_str().and_then(sub) {
+                    pe.insert(k.clone(), Value::String(x));
+                }
+            }
+            let mut q = json!({"env": pe});
+            if p.get("recommended_for").is_some() {
+                q["recommended_for"] = p["recommended_for"].clone();
+            }
+            out.insert(name.clone(), q);
+        }
+        let all = json!({"presets": out, "recommended": m.get("recommended").cloned().unwrap_or(Value::Null)});
+        env.insert("NS_PRESETS".into(), Value::String(all.to_string()));
+    }
     // the card's silo as the settings the kernel loader reads: `none` the shared kernels only, another name that silo,
     // `required` no load without it, `variant` one of its variants on every GPU (or `none`)
     if m["silo"] == "none" {
@@ -561,7 +581,7 @@ fn entry(m: &Value, paths: &BTreeMap<String, PathBuf>, local: &BTreeMap<String, 
         "files": files, "gpus": m.get("gpus").cloned().unwrap_or(json!("0")), "env": env, "enabled": true,
         "catalog": m["id"],
     });
-    for k in ["ctx", "tools", "tasks", "base", "defaults", "speech", "annotations", "annotations_note", "controls", "does", "silo", "vram_gib", "headroom_gib", "streams", "split", "split_vram_gib", "concurrency", "coexistence", "resident"].iter().chain(LICENSE_KEYS) {
+    for k in ["ctx", "tools", "tasks", "base", "presets", "recommended", "defaults", "speech", "annotations", "annotations_note", "controls", "does", "silo", "vram_gib", "headroom_gib", "streams", "split", "split_vram_gib", "concurrency", "coexistence", "resident"].iter().chain(LICENSE_KEYS) {
         if let Some(v) = m.get(k) {
             e[k] = v.clone();
         }

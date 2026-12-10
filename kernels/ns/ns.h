@@ -52,9 +52,14 @@ int ns_mark(ns_gpu* g, int64_t* ticket);
 int ns_stream_copy(ns_gpu* g, void* dst, const void* src, size_t bytes, const int64_t* after, int ndeps, int lane, int64_t* ticket);
 int ns_await(ns_gpu* g, int64_t ticket);
 /* the work queued between begin and launch recorded, then launched as one graph (ns.cu); abort: a failed capture ended */
+int ns_aux_begin(ns_gpu* g);   /* launches go to a second work stream (independent work), until ns_aux_end */
+int ns_aux_end(ns_gpu* g);
+int ns_aux_wait(ns_gpu* g);    /* the work stream waits for the aux stream's work */
 int ns_capture_begin(ns_gpu* g);
 int ns_capture_launch(ns_gpu* g);
 int ns_capture_abort(ns_gpu* g);
+int ns_capture_launch_keep_drop(ns_gpu* g, void** exec, void* drop);   /* as ns_capture_launch_keep, `drop` (a kept exec, or 0) destroyed after the capture ends and before the instantiation */
+int ns_graph_launch(ns_gpu* g, void* exec);   /* a kept graph (ns_capture_launch_keep) launched again as it is */
 /* the host waits until the work before ticket is done */
 int ns_ticket_wait(ns_gpu* g, int64_t ticket);
 int ns_stream_copy_batch(ns_gpu* g, void* const* dsts, const void* const* srcs, const size_t* sizes, size_t n, const int64_t* after, int ndeps, int lane, int64_t* ticket);

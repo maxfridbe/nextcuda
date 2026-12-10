@@ -74,6 +74,17 @@ int ns_nh_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, int
 /* the experts of a layer in one launch: entry j multiplies the weights at wptrs[j] (a device array of addresses; each [n_out][n_in]
  * in `type`'s blocks) by Q8_1 row xrow[j] of xq: y [n_entries][n_out] */
 int ns_nh_mmvq_ptrs(ns_gpu* g, int type, const void* wptrs, const int32_t* xrow, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t n_entries);
+/* llamAmpere's AI+ types (nh_ait.cu: 114, 116, 129, 130, 131): 16-row slabs in a rotated basis. The products above take
+ * them (activations through ns_nh_quantize_for); a matrix to half through ns_nh_dequant_f16_2d */
+int ns_nh_ait_type(int type);
+size_t ns_nh_ait_row_bytes(int type, int64_t n);
+int ns_nh_ait_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols);
+int ns_nh_ait_mmvq_ptrs(ns_gpu* g, int type, const void* wptrs, const int32_t* xrow, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t n_entries);
+/* W [rows][K] of any type the products take to half in the model's basis (an AI+ type turned back from its rotation) */
+int ns_nh_dequant_f16_2d(ns_gpu* g, int type, const void* src, int64_t rows, int64_t K, void* dst);
+int ns_nh_dequant_f32_2d(ns_gpu* g, int type, const void* src, int64_t rows, int64_t K, float* dst);
+/* x [T][C] made Q8_1 for a product with `type`: rotated first for an AI+ type, else ns_nh_quantize */
+int ns_nh_quantize_for(ns_gpu* g, int type, const float* x, int64_t T, int64_t C, void* out);
 /* rows of a token embedding table (device or mapped host memory) as float32 */
 int ns_nh_embed(ns_gpu* g, int type, const void* table, int64_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd, float* out);
 

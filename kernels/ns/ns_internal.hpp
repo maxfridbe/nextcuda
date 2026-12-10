@@ -10,6 +10,9 @@ struct ns_gpu {
     cudaStream_t q = nullptr;  // the work stream (in order)
     cudaStream_t cq = nullptr; // copies that overlap q's work (ns_stream_copy); ordered against q on the device only
     cudaStream_t cq2 = nullptr;// a second copy lane: the other PCIe direction runs beside the first
+    cudaStream_t aux = nullptr;   // a second work stream (ns_aux_begin .. ns_aux_wait): independent work beside q's
+    cudaStream_t main_q = nullptr;// q while the aux stream stands in for it
+    cudaEvent_t aux_fork = nullptr, aux_join = nullptr;
     std::vector<cudaEvent_t> ev;   // tickets (ns_mark, ns_stream_copy, ns_stamp), % size
     int64_t next_ev = 0;
     bool stamps = false;       // NS_PROFILE=gpu: events keep timing
