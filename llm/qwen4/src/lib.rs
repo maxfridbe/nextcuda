@@ -3006,12 +3006,14 @@ impl<'g> Qwen4<'g> {
 
     /// One forward pass of `tokens` at the session's position: the last `n_out` rows' logits
     fn pass(&self, s: &mut QSession, tokens: &[u32], n_out: usize) -> Result<Vec<Vec<f32>>> {
-        self.pass_x(s, tokens, n_out, false).map(|x| x.0)
+        self.pass_x(s, tokens, n_out, false, None).map(|x| x.0)
     }
 
     /// A pass; with `pick` (a greedy sampler, nothing reading the logits) each output row's argmax taken on the GPU and
     /// only the token ids read back (the logits stay in VRAM: 1 MB a row less over PCIe, no host scan of 248K floats)
-    fn pass_x(&self, s: &mut QSession, tokens: &[u32], n_out: usize, pick: bool) -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
+    /// (`draw`, with pick: each row's token drawn on the GPU - the temperature and top-p, a uniform a position from the
+    /// seed - instead of its argmax; nothing reads the logits either way)
+    fn pass_x(&self, s: &mut QSession, tokens: &[u32], n_out: usize, pick: bool, draw: Option<nextcuda_llm::DeviceSampling>) -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
         let t_in = Instant::now();
         let _w = self.work.lock().unwrap();
         let t = tokens.len();
@@ -3280,8 +3282,13 @@ impl<'g> Qwen4<'g> {
             self.mm(&self.head, unsafe { mixed.fp().add(r * d) }, m, logits.fp())?;
             tm.mark(&self.gpu, "head mm");
             if let Some(b) = &best {
-                // SAFETY: logits [m][vocab], b [m] ints.
-                ffi::check(unsafe { (k.argmax)(raw, logits.fp(), m as i64, g.vocab as i64, b.ptr().cast()) }, "argmax")?;
+                match draw {
+                    // SAFETY: logits [m][vocab], b [m] ints; row i drawn at its position (the token it predicts follows it).
+                    Some(ds) => ffi::check(unsafe { (k.sample)(raw, logits.fp(), b.ptr().cast(), m as i64, g.vocab as i64, ds.temperature, ds.top_p, ds.seed,
+                                                               (p0 + t - n_out + r) as i64) }, "sample")?,
+                    // SAFETY: logits [m][vocab], b [m] ints.
+                    None => ffi::check(unsafe { (k.argmax)(raw, logits.fp(), m as i64, g.vocab as i64, b.ptr().cast()) }, "argmax")?,
+                }
                 tm.mark(&self.gpu, "head argmax");
                 let mut v = vec![0u8; m * 4];
                 b.read(0, &mut v)?;
@@ -3877,14 +3884,18 @@ impl Engine for Qwen4<'_> {
                     rows.extend(d.drafts.iter().take(s.max_ctx.saturating_sub(s.pos + 1)));
                 }
                 d.drafts.clear();
+                // greedy: the argmax on the GPU; a sampler that allows it (no logprobs): the draws there too, each verify row's
+                // logits never copied to the host (~0.3 ms a row); NS_QW4_DEVICE_SAMPLE=0: drawn on the host
                 let greedy = smp.greedy();
+                let draw = if greedy || std::env::var("NS_QW4_DEVICE_SAMPLE").is_ok_and(|v| v == "0") { None } else { smp.device() };
+                let pick = greedy || draw.is_some();
                 let t0 = Instant::now();
-                let (logits, picks) = self.pass_x(s, &rows, rows.len(), greedy)?;
+                let (logits, picks) = self.pass_x(s, &rows, rows.len(), pick, draw)?;
                 prof(0, rows.len(), t0);
-                let n = if greedy { picks.len() } else { logits.len() };
+                let n = if pick { picks.len() } else { logits.len() };
                 let mut out = Vec::with_capacity(rows.len());
                 for i in 0..n {
-                    let y = if greedy { picks[i] } else { smp.sample(&logits[i]) };
+                    let y = if pick { picks[i] } else { smp.sample(&logits[i]) };
                     out.push(y);
                     if i + 1 < rows.len() {
                         d.drafted += 1;

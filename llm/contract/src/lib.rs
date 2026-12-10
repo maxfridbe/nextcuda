@@ -37,7 +37,7 @@ pub trait Sampler {
         false
     }
     /// Some: the draws may be made on the GPU instead of from `sample` - the chain with this temperature and top-p,
-    /// one uniform a position from `seed` (Philox), and nothing reads the logits (no logprobs). Same distribution,
+    /// one uniform a position from `seed` (splitmix64 of the seed and the position), and nothing reads the logits (no logprobs). Same distribution,
     /// other random numbers; an engine that does it can couple its drafts to the draws
     fn device(&self) -> Option<DeviceSampling> {
         None

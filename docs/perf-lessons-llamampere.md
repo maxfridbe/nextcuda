@@ -552,3 +552,15 @@ Tried and not taken:
 - HC up-mix with its weights staged in shared memory (16-byte coalesced loads, a lane a weight block): 24 us with bank conflicts, 9.5 conflict-free - the same as `hc_upmix8_k` (9.5-10 us back to back, ~4.7 of it work: DRAM rate for 2.2 MB).
 - Routed experts' gate+up at one row with 8 warps a block (half the units each): +0.13 ms a pass.
 - The dp4a expert products at one row (`NS_QW4_AIT_MMA=0`): 13.1 against 10.95 ms a pass.
+
+## Ninth round: sampled requests drawn on the GPU
+
+| Change | Measure | Before | After |
+|---|---|---|---|
+| Verify rows drawn on the GPU (`Sampler::device`, `NS_QW4_DEVICE_SAMPLE`), inkling2's `ns_ink2_sample` | prose ~2.8K tok/s, temp 1.0 / top-p 0.95 | 129-130 (host draws) | 134-136 |
+| The draw's row passes over 64 blocks a row (`ns_qw4_sample`) | us a launch, 2-5 rows (picks identical to `ns_ink2_sample`'s on the same logits) | 500-1130 | 57-98 (argmax 57) |
+| both | prose ~2.8K tok/s, temp 1.0 / top-p 0.95 ; 0.7 / 0.8 (seed 7, 512 tokens) | 131.4 ; 148.0 | 150.5 ; 155.4 |
+
+- Host draws copy each verify row's 248K logits back (1 MB, ~0.3 ms a row) and scan them; greedy already took the argmax on the GPU (157 tok/s on the same prompt), so a sampled request at temperature 1.0 ran 16% under greedy. Now 4%: the rest is fewer drafts accepted (~72% at temperature 1.0).
+- `ns_ink2_sample` was one block of 1024 threads a row through five full-row passes and a 32-step bit search of block reductions: 500 us at 1-4 rows, 1.1 ms whenever one row was flat (the 256th largest under its windows). `ns_qw4_sample`: the blocks' maxima; each value's distance under the row's largest binned into 69 windows (halves to 32, then 40, 48, 64, 90, all) by arithmetic, a shared histogram a block; the narrowest window holding 256 (typically 260-330 values, at most 8192) listed with atomics; one block a row radix-selects the 256th key over the list in shared memory, sorts, and a warp draws (running sums by scan). The fixed sqrt-2 windows of `sample_k` left the flat rows 15K-200K wide (their counts jump from hundreds to most of the row between 16 and 22.6 under the largest) - the half-unit windows were the fix.
+- Two serial loops cost more than the passes: one thread summing 64 blocks x 69 windows (27 -> 12 us in the list kernel, ~13 in the tail) and every thread reading 64 block maxima in turn.

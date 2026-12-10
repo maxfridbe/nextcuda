@@ -246,6 +246,7 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_AIT_DOWN_NS` | 2 | The experts' down product for verify passes without split-K (llamAmpere's DGROUP_M4), 2 warps a block; 4: 4 warps; 0: split-K always | llm qwen4 |
 | `NS_QW4_GRAPHS_KEPT` | 16 | The most CUDA graphs kept of each kind (verify passes, draft steps); a new context bucket re-captures into the same graph (`cudaGraphExecUpdate`), the oldest dropped past this | llm qwen4 |
 | `NS_QW4_GRAPH_SPLIT` | 1 | 0: a decode / verify pass one CUDA graph. Default: two, split at the n-gram layer - the layers before it launched while the host joins the n-gram rows, then the rest (0.25 ms of host time before each launch hidden; -0.13 ms a pass) | llm qwen4 |
+| `NS_QW4_DEVICE_SAMPLE` | 1 | 0: a sampled request's (temperature > 0, no logprobs) verify rows drawn on the host from their logits. Default: drawn on the GPU (`ns_qw4_sample`: temperature, top-p, a splitmix uniform a position from the request's seed), only the token ids read back (+14% at temperature 1.0 / top-p 0.95, +5% at 0.7 / 0.8) | llm qwen4 |
 | `NS_QW4_KV_BUCKET` | 256 | The context bucket (tokens) a pass's graph is captured for | llm qwen4 |
 | `NS_QW4_SELECT_OLD` | unset | 1: the indexer's top-k by 32-step bisection (the radix select it was replaced by, a check) | llm qwen4 |
 | `NS_QW4_SELECT_SPLIT` | 1 | 0: the indexer's top-k a block a row; 1: llamAmpere's two-stage split (chunks keep their top k in parallel, one block a row picks from the candidates; exact) once a row has 16 k groups | llm qwen4 |

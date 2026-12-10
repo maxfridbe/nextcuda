@@ -2498,6 +2498,303 @@ int ns_qw4_q4_0_cols(ns_gpu* g, const float* cols, int64_t n_rows, const int* id
     return 0;
 }
 
+// ---- the verify rows' draws on the GPU (Sampler::device): inkling2's sample_k's draw (the 256 largest - ties to the
+// lower index - sorted, the temperature, top-p, a splitmix uniform from the seed and the row's position) with the row's
+// passes spread over SMP_NB blocks a row: the blocks' maxima, their counts within 69 windows under the row's largest
+// (smp_win), the (key, index) pairs inside the narrowest window holding 256 into a list,
+// then a block a row: an 8-bit radix select of the 256th key over the list in shared memory, the sort and the draw. A
+// window over SMP_CAP (a flat row) or none holding 256: that row's select over the whole row (slow, rare). sample_k
+// itself was one block a row for every pass: ~500 us for 2 rows of 248K, this ~60 (argmax ~57)
+#define SMP_NB 64
+#define SMP_K 256
+#define SMP_CAP 8192
+#define SMP_ND 69
+#define SMP_MAXT 16
+#define SMP_TIES 1024
+static __device__ uint32_t g_smp_bmax[SMP_MAXT * SMP_NB];
+static __device__ int g_smp_bcnt[SMP_MAXT * SMP_NB * SMP_ND];
+static __device__ int g_smp_n[SMP_MAXT];
+static __device__ uint32_t g_smp_key[SMP_MAXT * SMP_CAP];
+static __device__ int g_smp_idx[SMP_MAXT * SMP_CAP];
+__device__ __forceinline__ uint32_t smp_key(float v) { const uint32_t b = __float_as_uint(v); return (b & 0x80000000u) ? ~b : (b | 0x80000000u); }
+__device__ __forceinline__ float smp_val(uint32_t k) { return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k); }
+// the windows (how far under the row's largest): 0.5 .. 32 by halves (a row's bulk lies 10-25 under its largest, its
+// counts climbing from hundreds to most of the row within a few units), 40, 48, 64, 90, then the whole row; a value's
+// window from its distance d at once (2 d exact in float, so the same test as d <= smp_win)
+__device__ __forceinline__ float smp_win(int j) {
+    return j < 64 ? 0.5f * (float) (j + 1) : j == 64 ? 40.0f : j == 65 ? 48.0f : j == 66 ? 64.0f : j == 67 ? 90.0f : INFINITY;
+}
+__device__ __forceinline__ int smp_bin(float d) {
+    if (d <= 32.0f) return d <= 0.5f ? 0 : (int) ceilf(2.0f * d) - 1;
+    return d <= 40.0f ? 64 : d <= 48.0f ? 65 : d <= 64.0f ? 66 : d <= 90.0f ? 67 : 68;
+}
+__device__ __forceinline__ void smp_chunk(int64_t n, int b, int64_t& i0, int64_t& i1) {
+    const int64_t ch = (n + SMP_NB - 1) / SMP_NB;
+    i0 = b * ch;
+    i1 = i0 + ch < n ? i0 + ch : n;
+}
+__global__ void smp_max_k(const float* __restrict__ x, int64_t n) {
+    __shared__ uint32_t sh[8];
+    const int b = blockIdx.x, r = blockIdx.y;
+    int64_t i0, i1;
+    smp_chunk(n, b, i0, i1);
+    uint32_t m = 0;
+    for (int64_t i = i0 + threadIdx.x; i < i1; i += blockDim.x) m = max(m, smp_key(x[r * n + i]));
+    for (int o = 16; o > 0; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = m;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < (int) (blockDim.x >> 5); ++w) m = max(m, sh[w]);
+        g_smp_bmax[r * SMP_NB + b] = m;
+    }
+}
+// (each warp alike: its lanes read the blocks' maxima, a shuffle reduction)
+__device__ __forceinline__ float smp_rowmax(int r) {
+    uint32_t m = 0;
+    for (int b = threadIdx.x & 31; b < SMP_NB; b += 32) m = max(m, g_smp_bmax[r * SMP_NB + b]);
+    for (int o = 16; o > 0; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, o));
+    return smp_val(m);
+}
+__global__ void smp_count_k(const float* __restrict__ x, int64_t n) {
+    __shared__ int sh[SMP_ND];
+    const int b = blockIdx.x, r = blockIdx.y;
+    for (int j = threadIdx.x; j < SMP_ND; j += blockDim.x) sh[j] = 0;
+    __syncthreads();
+    const float mx = smp_rowmax(r);
+    int64_t i0, i1;
+    smp_chunk(n, b, i0, i1);
+    // (a warp's lanes in one window add once: most of a row lands in a few windows)
+    const int64_t span = (i1 - i0 + blockDim.x - 1) / blockDim.x * blockDim.x;
+    for (int64_t o = threadIdx.x; o < span; o += blockDim.x) {
+        const int64_t i = i0 + o;
+        const int j = i < i1 ? smp_bin(mx - x[r * n + i]) : -1;
+        const unsigned same = __match_any_sync(0xffffffffu, j);
+        if (j >= 0 && (threadIdx.x & 31) == __ffs(same) - 1) atomicAdd(&sh[j], __popc(same));
+    }
+    __syncthreads();
+    for (int j = threadIdx.x; j < SMP_ND; j += blockDim.x) g_smp_bcnt[(r * SMP_NB + b) * SMP_ND + j] = sh[j];
+    if (b == 0 && threadIdx.x == 0) g_smp_n[r] = 0;
+}
+// the narrowest window holding SMP_K (its index, or -1) and its count, into dsel and cnt, by the whole block (at least
+// SMP_ND threads): thread j sums window j's own counts over the blocks, thread 0 the running sums (the blocks' counts
+// are a window's own: values in it and not in the one before; summed up to j, those in window j)
+__device__ __forceinline__ void smp_window(int r, int& dsel, int& cnt) {
+    __shared__ int own[SMP_ND];
+    if (threadIdx.x < SMP_ND) {
+        int c = 0;
+        for (int b = 0; b < SMP_NB; ++b) c += g_smp_bcnt[(r * SMP_NB + b) * SMP_ND + threadIdx.x];
+        own[threadIdx.x] = c;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int c = 0, d = -1;
+        for (int j = 0; j < SMP_ND; ++j) {
+            c += own[j];
+            if (c >= SMP_K) {
+                d = j;
+                break;
+            }
+        }
+        dsel = d;
+        cnt = d < 0 ? 0 : c;
+    }
+    __syncthreads();
+}
+__global__ void smp_collect_k(const float* __restrict__ x, int64_t n) {
+    __shared__ int dsel, cnt;
+    const int b = blockIdx.x, r = blockIdx.y;
+    smp_window(r, dsel, cnt);
+    if (dsel < 0 || cnt > SMP_CAP) return;
+    // (the counting's own test: the same values, an upper set of the row)
+    const float mx = smp_rowmax(r), w = smp_win(dsel);
+    int64_t i0, i1;
+    smp_chunk(n, b, i0, i1);
+    for (int64_t i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
+        const float v = x[r * n + i];
+        if (mx - v <= w) {
+            const int at = atomicAdd(&g_smp_n[r], 1);
+            if (at < SMP_CAP) {
+                g_smp_key[r * SMP_CAP + at] = smp_key(v);
+                g_smp_idx[r * SMP_CAP + at] = (int) i;
+            }
+        }
+    }
+}
+// a block a row (SMP_K threads); dynamic shared memory: the list's keys and indices (SMP_CAP each)
+__global__ void __launch_bounds__(256) smp_tail_k(const float* __restrict__ x, int64_t n, int32_t* __restrict__ out, float temp, float top_p, uint64_t seed,
+                                                   int64_t pos0) {
+    extern __shared__ __align__(16) uint32_t sk[];
+    int* si = (int*) (sk + SMP_CAP);
+    __shared__ int hist[256];
+    __shared__ float cv[SMP_K];
+    __shared__ int ci[SMP_K];
+    __shared__ int tie_i[SMP_TIES];
+    __shared__ int dsel, cnt, digit, need, ngt, ntie;
+    __shared__ uint32_t prefix, mask;
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const float* xr = x + r * n;
+    smp_window(r, dsel, cnt);
+    if (tid == 0) {
+        prefix = 0;
+        mask = 0;
+        need = SMP_K;
+        ngt = 0;
+        ntie = 0;
+    }
+    __syncthreads();
+    const bool list = dsel >= 0 && cnt <= SMP_CAP && g_smp_n[r] == cnt;
+    const int64_t nn = list ? (int64_t) cnt : n;
+    if (list)
+        for (int i = tid; i < cnt; i += blockDim.x) {
+            sk[i] = g_smp_key[r * SMP_CAP + i];
+            si[i] = g_smp_idx[r * SMP_CAP + i];
+        }
+    __syncthreads();
+    auto key_at = [&](int64_t i) { return list ? sk[i] : smp_key(xr[i]); };
+    auto idx_at = [&](int64_t i) { return list ? si[i] : (int) i; };
+    // the SMP_K-th largest key, 8 bits at a time from the top
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        const uint32_t pf = prefix, mk = mask;
+        for (int64_t i = tid; i < nn; i += blockDim.x) {
+            const uint32_t k = key_at(i);
+            if ((k & mk) == pf) atomicAdd(&hist[(k >> sh) & 255], 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int cum = 0;
+            for (int d = 255; d >= 0; --d) {
+                if (cum + hist[d] >= need) {
+                    digit = d;
+                    need -= cum;
+                    break;
+                }
+                cum += hist[d];
+            }
+            prefix |= (uint32_t) digit << sh;
+            mask |= 255u << sh;
+        }
+        __syncthreads();
+    }
+    // the keys above it, then (of those equal to it) the lowest indices: SMP_K in all
+    const uint32_t kth = prefix;
+    for (int64_t i = tid; i < nn; i += blockDim.x) {
+        const uint32_t k = key_at(i);
+        if (k > kth) {
+            const int at = atomicAdd(&ngt, 1);
+            cv[at] = smp_val(k);
+            ci[at] = idx_at(i);
+        } else if (k == kth) {
+            const int at = atomicAdd(&ntie, 1);
+            if (at < SMP_TIES) tie_i[at] = idx_at(i);
+        }
+    }
+    __syncthreads();
+    const int nt = ntie < SMP_TIES ? ntie : SMP_TIES, take = SMP_K - ngt;
+    const float kv = smp_val(kth);
+    // (over SMP_TIES ties - a degenerate row - the slots left unfilled weigh nothing)
+    for (int a = ngt + nt + tid; a < SMP_K; a += blockDim.x) {
+        cv[a] = -INFINITY;
+        ci[a] = 0;
+    }
+    for (int a = tid; a < nt; a += blockDim.x) {
+        int rank = 0;
+        for (int b2 = 0; b2 < nt; ++b2) rank += tie_i[b2] < tie_i[a];
+        if (rank < take) {
+            cv[ngt + rank] = kv;
+            ci[ngt + rank] = tie_i[a];
+        }
+    }
+    __syncthreads();
+    for (int size = 2; size <= SMP_K; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            if (tid < SMP_K) {
+                const int partner = tid ^ stride;
+                if (partner > tid) {
+                    const bool up = (tid & size) == 0;
+                    const float va = cv[tid], vb = cv[partner];
+                    const int ia = ci[tid], ib = ci[partner];
+                    const bool a_first = va > vb || (va == vb && ia < ib);
+                    if (a_first != up) {
+                        cv[tid] = vb;
+                        cv[partner] = va;
+                        ci[tid] = ib;
+                        ci[partner] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    // the draw: the probabilities' running sums by one warp (8 a lane, then a scan of the lanes' sums): the nucleus is
+    // the shortest prefix reaching top_p, the draw the first of it whose running sum reaches u of the nucleus's mass
+    // (sample_k's chain; its sums in another order)
+    if (tid < 32) {
+        const float m0 = cv[0];
+        float e[8], c[8];
+        float run = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            e[q] = expf((cv[tid * 8 + q] - m0) / temp);
+            run += e[q];
+            c[q] = run;
+        }
+        float pre = run;
+        for (int o = 1; o < 32; o <<= 1) {
+            const float v = __shfl_up_sync(0xffffffffu, pre, o);
+            if (tid >= o) pre += v;
+        }
+        const float before = pre - run, sum = __shfl_sync(0xffffffffu, pre, 31);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) c[q] += before;
+        // the nucleus: the first k with c[k] >= top_p sum (all of them if none)
+        int first = 8;
+#pragma unroll
+        for (int q = 7; q >= 0; --q)
+            if (c[q] >= top_p * sum) first = q;
+        const unsigned hit = __ballot_sync(0xffffffffu, first < 8);
+        const int kl = hit ? __ffs(hit) - 1 : 31;
+        const int keep = hit ? kl * 8 + __shfl_sync(0xffffffffu, first, kl) + 1 : SMP_K;
+        const float total = __shfl_sync(0xffffffffu, c[(keep - 1) & 7], (keep - 1) >> 3);
+        uint64_t z = (uint64_t) seed + (uint64_t) (pos0 + r) * 0x9E3779B97F4A7C15ull;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z ^= z >> 31;
+        const float u = (float) (z >> 40) / (float) (1u << 24);
+        int dq = 8;
+#pragma unroll
+        for (int q = 7; q >= 0; --q)
+            if (tid * 8 + q < keep && c[q] >= u * total) dq = q;
+        const unsigned dh = __ballot_sync(0xffffffffu, dq < 8);
+        const int dl = dh ? __ffs(dh) - 1 : -1;
+        const int dqs = __shfl_sync(0xffffffffu, dq, dl < 0 ? 0 : dl);
+        if (tid == 0) out[r] = ci[dl < 0 ? keep - 1 : dl * 8 + dqs];
+    }
+}
+
+int ns_qw4_sample(ns_gpu* g, const float* x, int32_t* out, int64_t T, int64_t n, float temp, float top_p, uint64_t seed, int64_t pos0) {
+    if (T <= 0) return 0;
+    if (n < SMP_K) return ns_fail("ns_qw4_sample: fewer than 256 values a row");
+    SETDEV(g);
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(smp_tail_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * SMP_CAP * 4);
+        attr = true;
+    }
+    for (int64_t r0 = 0; r0 < T; r0 += SMP_MAXT) {
+        const int64_t m = T - r0 < SMP_MAXT ? T - r0 : SMP_MAXT;
+        const float* xr = x + r0 * n;
+        const dim3 grid(SMP_NB, (unsigned) m);
+        smp_max_k<<<grid, 256, 0, Q(g)>>>(xr, n);
+        smp_count_k<<<grid, 256, 0, Q(g)>>>(xr, n);
+        smp_collect_k<<<grid, 256, 0, Q(g)>>>(xr, n);
+        smp_tail_k<<<(unsigned) m, SMP_K, 2 * SMP_CAP * 4, Q(g)>>>(xr, n, out + r0, temp, top_p, seed, pos0 + r0);
+    }
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
 int ns_qw4_argmax(ns_gpu* g, const float* x, int64_t T, int64_t n, int* out) {
     if (T <= 0) return 0;
     SETDEV(g);

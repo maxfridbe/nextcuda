@@ -94,6 +94,8 @@ int ns_qw4_ple_gate(ns_gpu* g, const float* kn, const float* qn, const float* v,
  * w [D][k] */
 int ns_qw4_ple_state(ns_gpu* g, const float* gvn, const float* old, float* state, int64_t T, int64_t D, int64_t L);
 int ns_qw4_add_bcast(ns_gpu* g, float* x, const float* e, int64_t T, int64_t G, int64_t C);
+/* each row's draw (temperature, top-p, a uniform a position from the seed: inkling2's ns_ink2_sample's), the row passes over many blocks */
+int ns_qw4_sample(ns_gpu* g, const float* x, int32_t* out, int64_t T, int64_t n, float temp, float top_p, uint64_t seed, int64_t pos0);
 int ns_qw4_argmax(ns_gpu* g, const float* x, int64_t T, int64_t n, int* out);
 int ns_qw4_ple_conv(ns_gpu* g, float* x, const float* gv, const float* gvn, float* state, float* old, const float* w, int64_t T, int64_t D, int k,
                     int dil);

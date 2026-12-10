@@ -52,6 +52,8 @@ pub struct Api {
     pub ple_state: unsafe extern "C" fn(G, F, F, FM, i64, i64, i64) -> c_int,
     pub add_bcast: unsafe extern "C" fn(G, FM, F, i64, i64, i64) -> c_int,
     pub argmax: unsafe extern "C" fn(G, F, i64, i64, IM) -> c_int,
+    /// each row's draw: temperature, top-p, a uniform a position from the seed (inkling2's ns_ink2_sample's draw, its row passes over many blocks)
+    pub sample: unsafe extern "C" fn(G, F, IM, i64, i64, f32, f32, u64, i64) -> c_int,
     pub argmax_p: unsafe extern "C" fn(G, F, i64, IM) -> c_int,
     pub eh_concat: unsafe extern "C" fn(G, F, F, FM, i64, i64, i64, c_int) -> c_int,
     pub q4_0_cols: unsafe extern "C" fn(G, F, i64, *const i32, i64, *mut c_void, i64, i64) -> c_int,
@@ -198,6 +200,7 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             ple_state: sym!("ns_qw4_ple_state"),
             add_bcast: sym!("ns_qw4_add_bcast"),
             argmax: sym!("ns_qw4_argmax"),
+            sample: sym!("ns_qw4_sample"),
             argmax_p: sym!("ns_qw4_argmax_p"),
             eh_concat: sym!("ns_qw4_eh_concat"),
             q4_0_cols: sym!("ns_qw4_q4_0_cols"),
