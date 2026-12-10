@@ -245,6 +245,7 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_DRAFT_MIN` | 3 | llamAmpere's adaptive draft depth: the floor (the ceiling is `NS_QW4_DRAFTS`); climbs after full accepts, drops after misses; 0: always the ceiling | llm qwen4 |
 | `NS_AIT_DOWN_NS` | 2 | The experts' down product for verify passes without split-K (llamAmpere's DGROUP_M4), 2 warps a block; 4: 4 warps; 0: split-K always | llm qwen4 |
 | `NS_QW4_GRAPHS_KEPT` | 16 | The most CUDA graphs kept of each kind (verify passes, draft steps); a new context bucket re-captures into the same graph (`cudaGraphExecUpdate`), the oldest dropped past this | llm qwen4 |
+| `NS_QW4_GRAPH_SPLIT` | 1 | 0: a decode / verify pass one CUDA graph. Default: two, split at the n-gram layer - the layers before it launched while the host joins the n-gram rows, then the rest (0.25 ms of host time before each launch hidden; -0.13 ms a pass) | llm qwen4 |
 | `NS_QW4_KV_BUCKET` | 256 | The context bucket (tokens) a pass's graph is captured for | llm qwen4 |
 | `NS_QW4_SELECT_OLD` | unset | 1: the indexer's top-k by 32-step bisection (the radix select it was replaced by, a check) | llm qwen4 |
 | `NS_QW4_SELECT_SPLIT` | 1 | 0: the indexer's top-k a block a row; 1: llamAmpere's two-stage split (chunks keep their top k in parallel, one block a row picks from the candidates; exact) once a row has 16 k groups | llm qwen4 |
@@ -265,7 +266,9 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_PROF` | unset | Prints the wall time per step: verify pass by rows and the draft call, every 64 steps | llm qwen4 |
 | `NS_QW4_REPLAY` | 1 | 0: a decode / verify pass re-captures its graph each time instead of replaying the kept one | llm qwen4 |
 | `NS_QW4_TIME_PROMPT` | unset | With NS_QW4_TIME: count prompt passes too | llm qwen4 |
-| `NS_QW4_MV_RO` | 2 | Output rows per block of the short decode products at T 2..4 (1: one) | llm qwen4 |
+| `NS_QW4_MV_RO` | unset | Output rows per block of the short decode products (1: one; 2: two; 4: four). Unset: two at T 2..4, four at T 5..8: HC gate at 5 rows 17.62 -> 17.36-17.52 ms a pass | llm qwen4 |
+| `NS_QW4_EXACT5` | 1 | 0: the 5-row verify pass (four drafts) through the 8-row kernels (short products, warp products, HC up-mix) instead of exact 5-row ones (17.36 -> 17.04 ms a pass) | llm qwen4 |
+| `NS_QW4_HC_Q8` | 0 | N > 0: the HC gate at N rows and more on Q8_1 (int8) activations with dp4a (`hc_q8_k`): 0.15-0.3 ms a pass faster at 3-5 rows, 0.3-0.5% relative difference on the gate; off because chat x3 accepted fewer drafts (812 -> 769 of ~1030) | llm qwen4 |
 | `NS_GRAPH_FP` | unset | 1: fingerprint captured graphs' kernel parameters and print what changes between captures (turns replay off) | ns |
 | `NS_QW4_ADAPT` | 1 | 0: the experts' VRAM slots stay as the load filled them (by the profile) instead of following what decode routes to | llm qwen4 |
 | `NS_QW4_ADAPT_EVERY` | 1 (16 on a link under 4 GB/s) | Decode passes between two reads of the routing counts (each may copy experts into VRAM) | llm qwen4 |

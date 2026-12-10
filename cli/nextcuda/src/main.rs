@@ -108,6 +108,8 @@ language models (nextcuda llm ...; the names without `llm` still work):
   nextcuda llm generate <model.gguf> --prompt TEXT | --prompt-file PATH | --ids FILE [--ignore-eos] [--ctx N]
                  [--effort low|high|max] [--max N] [--temp T] [--top-p P] [--seed S] [--gpu N[,M]] [--no-mtp] [--top N] [--rows-bench] [--ids-out FILE]
                  [--score TEXT_FILE | --score-ids IDS_FILE [--score-max N] [--dump OUT] [--ref OUT]]
+                 [--prompt-files A,B,... [--maxes N,M,...]]   several prompts in one load, a fresh session each (the experts'
+                                VRAM placement warm from one to the next, as a server's), a summary line each
   nextcuda llm info <model.gguf>      the architecture and geometry, every tensor checked by role, bytes by group
   nextcuda llm tokenize <model.gguf> <text>
   nextcuda llm check <model.gguf> <dump dir> [--gpu N[,M]]    the forward pass against a reference dump
@@ -591,7 +593,10 @@ fn generate(args: &[String]) -> Result<(), String> {
     let ids_file = opt("--ids");
     // --ignore-eos: the full --max tokens whatever is generated (a bench's fixed output length)
     let ignore_eos = args.iter().any(|a| a == "--ignore-eos");
-    let prompt = match (opt("--prompt-file"), &ids_file) {
+    // --prompt-files A,B,...: each file's prompt in turn in one load (a fresh session each; the experts' VRAM placement
+    // carried from one to the next, as a server's), a summary line each
+    let multi: Option<Vec<String>> = opt("--prompt-files").map(|v| v.split(',').map(String::from).collect());
+    let prompt = match (opt("--prompt-file").or_else(|| multi.as_ref().map(|m| m[0].clone())), &ids_file) {
         (_, Some(_)) => String::new(),
         (Some(f), None) => std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?,
         (None, None) => opt("--prompt").ok_or("--prompt TEXT, --prompt-file PATH or --ids FILE")?,
@@ -617,13 +622,52 @@ fn generate(args: &[String]) -> Result<(), String> {
     let mtp = !args.iter().any(|a| a == "--no-mtp");
     // --ctx N: the session's context (default the prompt and --max: the server's sessions are larger)
     let ctx = opt("--ctx").and_then(|v| v.parse().ok()).unwrap_or(ids.len() + max + 1).max(ids.len() + max + 1);
+    let chat = chat_of(&f)?;
+    let multi_ids: Vec<Vec<u32>> = match &multi {
+        Some(m) => m.iter().map(|p| std::fs::read_to_string(p).map_err(|x| format!("{p}: {x}"))
+            .map(|t| tok.encode(&chat(&[nextcuda_tok::Message { role: "user", content: &t, ..Default::default() }], effort, &[]))))
+            .collect::<Result<Vec<_>, String>>()?,
+        None => Vec::new(),
+    };
+    // (--maxes N,M,...: each prompt's own --max)
+    let maxes: Vec<usize> = opt("--maxes").map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+    let ctx = multi_ids.iter().enumerate().map(|(i, v)| v.len() + maxes.get(i).copied().unwrap_or(max) + 1).fold(ctx, usize::max);
     let eng = load_engine(&f, &gs, LoadOptions { expert_bytes: expert_gib.map(|x| (x * (1u64 << 30) as f64) as usize),
                                                  mirror_bytes: mirror_gib.map(|x| (x * (1u64 << 30) as f64) as usize), draft: mtp,
                                                  kv: (ctx, 1) }, &mut log)?;
     eprintln!("[{} on {}, {} prompt tokens, loaded in {:.1} s]", f.meta("general.name").and_then(|v| v.as_str()).unwrap_or("?"),
               gs.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(" + "), ids.len(), eng.load_seconds());
-    let mut sess = eng.session(ctx).map_err(e)?;
     let mut none = |_: &str, _: &nextcuda_core::DevBuf| -> nextcuda_core::Result<()> { Ok(()) };
+    if !multi_ids.is_empty() {
+        let mut rng = Rng(0x9E3779B97F4A7C15);
+        for (pi, ids) in multi_ids.iter().enumerate() {
+            let mut sess = eng.session(ctx).map_err(e)?;
+            let t0 = std::time::Instant::now();
+            let logits = eng.feed(&mut sess, ids, &mut none).map_err(e)?;
+            let prefill = t0.elapsed().as_secs_f64();
+            let mut draw = TempSampler { temp, top_p, rng: &mut rng, seed: 1, top: 0 };
+            let mut dec = eng.decoder(logits, mtp);
+            dec.set_context(ids);
+            let t1 = std::time::Instant::now();
+            let mut gen: Vec<u32> = Vec::new();
+            let max = maxes.get(pi).copied().unwrap_or(max);
+            'mg: while gen.len() < max {
+                for next in eng.step(&mut sess, &mut dec, &mut draw, &mut none).map_err(e)? {
+                    if (!ignore_eos && tok.stop.contains(&next)) || gen.len() >= max {
+                        break 'mg;
+                    }
+                    gen.push(next);
+                }
+            }
+            let dt = t1.elapsed().as_secs_f64();
+            println!("=== {} ===\n{}", multi.as_ref().unwrap()[pi], String::from_utf8_lossy(&tok.decode_bytes(&gen)));
+            let (drafted, accepted) = dec.drafts();
+            eprintln!("[prompt {} tokens in {prefill:.1} s ({:.1} tok/s); {} generated in {dt:.1} s ({:.2} tok/s); drafts {accepted} of {drafted} accepted]",
+                      ids.len(), ids.len() as f64 / prefill, gen.len(), gen.len() as f64 / dt.max(1e-9));
+        }
+        return Ok(());
+    }
+    let mut sess = eng.session(ctx).map_err(e)?;
     let t0 = std::time::Instant::now();
     let logits = eng.feed(&mut sess, &ids, &mut none).map_err(e)?;
     let prefill = t0.elapsed().as_secs_f64();

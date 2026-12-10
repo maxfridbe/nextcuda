@@ -2942,6 +2942,43 @@ impl<'g> Qwen4<'g> {
         Ok(())
     }
 
+    /// The capture under way ended: its exec kept under `gkey` (updated in place if one is kept already) and launched;
+    /// aborted if `ok` is false
+    fn keep_graph(&self, raw: *mut c_void, gkey: (usize, usize, bool), kvb: usize, ok: bool, dbg: bool, t_cap: Instant) -> Result<()> {
+        let k = self.k;
+        let mut gs = self.graphs.lock().unwrap();
+        let i = match gs.0.iter().position(|x| x.0 == gkey) {
+            Some(i) => i,
+            None => {
+                if gs.0.len() >= graphs_kept() * if graph_split() { 2 } else { 1 } {
+                    let old = gs.0.remove(0);
+                    // SAFETY: an exec of ours, no longer launched (the work lock; the stream orders its last launch).
+                    unsafe { (k.capture_drop)(raw, old.1 as *mut c_void) };
+                }
+                gs.0.push((gkey, 0, kvb));
+                gs.0.len() - 1
+            }
+        };
+        let gs = &mut gs.0;
+        gs[i].2 = kvb;
+        // SAFETY: the capture begun by the caller; the slot holds this key's exec (or 0).
+        unsafe {
+            if !ok {
+                (k.capture_abort)(raw);
+            } else {
+                let mut ex_ptr = gs[i].1 as *mut c_void;
+                let tl = Instant::now();
+                let r = (k.capture_launch_keep)(raw, &mut ex_ptr);
+                if dbg {
+                    eprintln!("[graph] loop {:.2} ms, end+update+launch {:.2} ms", (tl - t_cap).as_secs_f64() * 1e3, tl.elapsed().as_secs_f64() * 1e3);
+                }
+                gs[i].1 = ex_ptr as usize;
+                ffi::check(r, "graph launch")?;
+            }
+        }
+        Ok(())
+    }
+
     /// One forward pass of `tokens` at the session's position: the last `n_out` rows' logits
     fn pass(&self, s: &mut QSession, tokens: &[u32], n_out: usize) -> Result<Vec<Vec<f32>>> {
         self.pass_x(s, tokens, n_out, false).map(|x| x.0)
@@ -3049,19 +3086,36 @@ impl<'g> Qwen4<'g> {
                 false
             }
         };
+        // the graph in two at the n-gram layer (NS_QW4_GRAPH_SPLIT=0: one): the layers before it launched while the host
+        // joins the n-gram reads (0.2-0.5 ms a pass the GPU sat idle for), then the rest; part A kept under its own key
+        let ple_l = self.layers.iter().position(|ly| ly.ple.is_some()).filter(|l| *l > 0 && graph_split());
+        let gkey_a = (t | 1 << 40, sess_key, dense);
         // a kept graph for this key: launched as it is (the n-gram rows staged first: its copy reads the staging)
-        let kept = if graph && self.replay && !tm.on {
+        let (kept, kept_a) = if graph && self.replay && !tm.on {
             let gs = self.graphs.lock().unwrap();
-            gs.0.iter().find(|x| x.0 == gkey && x.2 == kvb).map(|x| x.1).filter(|x| *x != 0)
+            let find = |key| gs.0.iter().find(|x| x.0 == key && x.2 == kvb).map(|x| x.1).filter(|x| *x != 0);
+            let a = ple_l.and_then(|_| find(gkey_a));
+            match (find(gkey), ple_l) {
+                (Some(b), Some(_)) if a.is_some() => (Some(b), a),
+                (Some(b), None) => (Some(b), None),
+                _ => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         if let Some(exec) = kept {
+            if let Some(ea) = kept_a {
+                prof(2, 0, t_in);
+                // SAFETY: part A kept for this key, its arguments the same this pass.
+                ffi::check(unsafe { (k.graph_launch)(raw, ea as *mut c_void) }, "graph replay")?;
+            }
             if self.layers.iter().any(|ly| ly.ple.is_some()) {
                 let vals = ple_job.take().ok_or_else(|| e("no n-gram rows"))?.join().map_err(|_| e("the n-gram reader panicked"))?.map_err(e)?;
                 self.ple_stage(&vals, t);
             }
-            prof(2, 0, t_in);
+            if kept_a.is_none() {
+                prof(2, 0, t_in);
+            }
             // SAFETY: the graph kept for this key; every argument it holds is the same this pass (the position on the device).
             ffi::check(unsafe { (k.graph_launch)(raw, exec as *mut c_void) }, "graph replay")?;
         }
@@ -3087,6 +3141,12 @@ impl<'g> Qwen4<'g> {
         }
         for (l, ly) in self.layers.iter().enumerate() {
             let mark = a.mark();
+            if graph && ple_l == Some(l) {
+                // part A ends here: kept and launched; part B's capture begun
+                self.keep_graph(raw, gkey_a, kvb, true, dbg, t_cap)?;
+                // SAFETY: as the capture's begin above.
+                ffi::check(unsafe { (k.capture_begin)(raw) }, "graph capture")?;
+            }
             if let Some(p) = &ly.ple {
                 let vals = ple_job.take().ok_or_else(|| e("a second n-gram layer"))?.join().map_err(|_| e("the n-gram reader panicked"))?.map_err(e)?;
                 let snap = s.draft.as_ref().filter(|_| snapping).map(|ds| (&ds.ple_old, &ds.ple_rows));
@@ -3132,36 +3192,7 @@ impl<'g> Qwen4<'g> {
         Ok(())
         })();
         if graph {
-            let mut gs = self.graphs.lock().unwrap();
-            let i = match gs.0.iter().position(|x| x.0 == gkey) {
-                Some(i) => i,
-                None => {
-                    if gs.0.len() >= graphs_kept() {
-                        let old = gs.0.remove(0);
-                        // SAFETY: an exec of ours, no longer launched (the work lock; the stream orders its last launch).
-                        unsafe { (k.capture_drop)(raw, old.1 as *mut c_void) };
-                    }
-                    gs.0.push((gkey, 0, kvb));
-                    gs.0.len() - 1
-                }
-            };
-            let gs = &mut gs.0;
-            gs[i].2 = kvb;
-            // SAFETY: the capture begun above; the slot holds this key's exec (or 0).
-            unsafe {
-                if layers_res.is_err() {
-                    (k.capture_abort)(raw);
-                } else {
-                    let mut ex_ptr = gs[i].1 as *mut c_void;
-                    let tl = Instant::now();
-                    let r = (k.capture_launch_keep)(raw, &mut ex_ptr);
-                    if dbg {
-                        eprintln!("[graph] loop {:.2} ms, end+update+launch {:.2} ms", (tl - t_cap).as_secs_f64() * 1e3, tl.elapsed().as_secs_f64() * 1e3);
-                    }
-                    gs[i].1 = ex_ptr as usize;
-                    ffi::check(r, "graph launch")?;
-                }
-            }
+            self.keep_graph(raw, gkey, kvb, layers_res.is_ok(), dbg, t_cap)?;
         }
         layers_res?;
         if std::env::var("NS_QW4_GRAPH_DEBUG").is_ok() {
@@ -3959,6 +3990,11 @@ fn sparse_mma_on() -> bool {
 fn aux_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("NS_QW4_AUX").map_or(true, |v| v != "0"))
+}
+
+fn graph_split() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("NS_QW4_GRAPH_SPLIT").is_ok_and(|v| v == "0"))
 }
 
 fn graphs_kept() -> usize {

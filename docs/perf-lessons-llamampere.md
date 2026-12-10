@@ -532,3 +532,23 @@ The portable, impact-ordered summary for other engines and MoE models is `moe-de
 Tried and not taken: the HC gate split over K (slower in the graphs at every row count); the HC read fused with its norm and an atomic-arrival finish (`NS_QW4_HC_FUSE=1`: faster under the timing marks, 0.1-0.5 ms a pass slower in the graphs - the norm launch is nearly free in a graph, the finishing block's serial tail is not).
 
 Process: the rows-bench's head shows +0.28 ms a row that real decoding does not pay (it reads every row's logits to the host; greedy decoding takes the argmax on the GPU). Sampled decoding (temperature > 0) does pay it: device-side sampling is the fix, not yet done.
+
+## Eighth round: the 5-row verify pass, the n-gram join, a fair benchmark
+
+| Change | Measure | Before | After |
+|---|---|---|---|
+| Short decode products at 5-8 rows four output rows a block (`NS_QW4_MV_RO`) | ms a pass, 5 rows | 17.62 | 17.36-17.52 |
+| Exact 5-row kernels (short and warp products, HC up-mix; `NS_QW4_EXACT5`) | ms a pass, 5 rows | 17.36 | 17.04 |
+| The graph split at the n-gram layer: layer 0 launched while the host joins the n-gram reads (`NS_QW4_GRAPH_SPLIT`) | host time before a verify pass's launch / ms a pass | 0.25 / - | 0.02 / -0.13 (greedy text byte-identical) |
+| all three | clibench prose ~750 / ~2.8K / ~10K / chat x3 (same drafts accepted) | 144.4 / 152.1 / 148.2 / 168.1 | 145.8 / 154.0 / 150.0 / 170.1 |
+
+- The clibench numbers start a process a prompt; llamAmpere's are one warm server. `generate --prompt-files` runs the same 12 prompts in one load (`clibench_warm.py`): 148.6 / 158.4 / 151.4 / 171.8 against llamAmpere's 149.9 / 166.5 / 151.7 / 164.3-170.0 - every row within 5% (prose ~2.8K 95.1%). The ~2.8K gap is one prompt (#3: ours 152.4 warm, llamAmpere 173.3 warm but 137.8 from a fresh server - its rate on that prompt depends on what ran before).
+- In-graph costs measured by launching a kernel twice (the second reads its weights from L2 where they fit): HC norm 3 us a call, HC gate 5.4, HC up-mix 9; routed experts at one row gate+up 22 us a layer (6.5 MB, ~300 GB/s), down 11 (3.3 MB).
+- Verify passes are ~85% of a 2.8K generation; half of them verify one draft (t=2). The draft policy (llamAmpere's adaptive depth, copy-first, PIPESTOP 0.88 / 0.70) is at its best: 0.80, 0.75, 0.93 and off were all slower.
+
+Tried and not taken:
+- HC gate on int8 activations (`hc_q8_k`, `NS_QW4_HC_Q8=N`, kept opt-in): 0.15-0.3 ms a pass faster at 3-5 rows, 0.3-0.5% relative difference on the gate; chat x3 accepted fewer drafts (812 -> 769 of ~1030). On int16 activations (dp2a, 2e-5 relative) and on float ones in the same layout: no faster than `mv_split_ro_k` - the int8 gain was the activations' bytes.
+- HC norm folded into the gate (each gate block's 4 steps of 8 values are the 4 streams: a partial dot and a sum of squares a stream, no atomics; the up-mix taking the raw streams and the scales): equal at 1-2 rows, +0.8 / +1.3 ms at 4 / 5 rows (registers).
+- HC up-mix with its weights staged in shared memory (16-byte coalesced loads, a lane a weight block): 24 us with bank conflicts, 9.5 conflict-free - the same as `hc_upmix8_k` (9.5-10 us back to back, ~4.7 of it work: DRAM rate for 2.2 MB).
+- Routed experts' gate+up at one row with 8 warps a block (half the units each): +0.13 ms a pass.
+- The dp4a expert products at one row (`NS_QW4_AIT_MMA=0`): 13.1 against 10.95 ms a pass.

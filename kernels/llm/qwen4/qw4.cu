@@ -1454,24 +1454,32 @@ __global__ void mv_split_ro_k(const uint8_t* w, const float* x, float* y, int64_
     }
 }
 
+// 5 rows (four drafts and the token) the common verify pass: exact-size templates there, not the 8-row ones
+// (NS_QW4_EXACT5=0: the 8-row ones)
+static bool ex5() { static const bool on = [] { const char* e = getenv("NS_QW4_EXACT5"); return !e || atoi(e) != 0; }(); return on; }
+
 template <int TY>
 int mv_launch(ns_gpu* g, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t T, int64_t split = -1, float es = 1.0f, int sl = 0) {
     const uint8_t* wb = (const uint8_t*) w;
     const int t = (int) T;
     // few rows, long ones: a block a row; else a warp a row
     if (n_out < 2048 && n_in >= 2048) {
-        static const int ro = getenv("NS_QW4_MV_RO") ? atoi(getenv("NS_QW4_MV_RO")) : 2;
+        static const int ro = getenv("NS_QW4_MV_RO") ? atoi(getenv("NS_QW4_MV_RO")) : 0;
         if (T == 1) mv_split_k<TY, 1><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
+        else if (T <= 4 && ro == 1) mv_split_k<TY, 4><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
         else if (T <= 4 && ro == 4) mv_split_ro_k<TY, 4, 4><<<(unsigned) ((n_out + 3) / 4), 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
-        else if (T <= 4 && ro == 2) mv_split_ro_k<TY, 4, 2><<<(unsigned) ((n_out + 1) / 2), 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
-        else if (T <= 4) mv_split_k<TY, 4><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
+        else if (T <= 4) mv_split_ro_k<TY, 4, 2><<<(unsigned) ((n_out + 1) / 2), 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
+        // 5-8 rows: four output rows a block halve the activations' L2 reads (HC gate at 5 rows: 0.15-0.25 ms a pass)
+        else if (T <= 8 && ro == 1) mv_split_k<TY, 8><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
         else if (T <= 8 && ro == 2) mv_split_ro_k<TY, 8, 2><<<(unsigned) ((n_out + 1) / 2), 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
-        else if (T <= 8) mv_split_k<TY, 8><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
+        else if (T == 5 && ex5()) mv_split_ro_k<TY, 5, 4><<<(unsigned) ((n_out + 3) / 4), 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
+        else if (T <= 8) mv_split_ro_k<TY, 8, 4><<<(unsigned) ((n_out + 3) / 4), 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
         else mv_split_k<TY, 16><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
     } else {
         const unsigned nb = blocks(n_out, 8);
         if (T == 1) mv_warp_k<TY, 1><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
         else if (T <= 4) mv_warp_k<TY, 4><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
+        else if (T == 5 && ex5()) mv_warp_k<TY, 5><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
         else if (T <= 8) mv_warp_k<TY, 8><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
         else mv_warp_k<TY, 16><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
     }
@@ -1809,6 +1817,50 @@ __global__ void mv_ep_k(float* y, int64_t n_out, int64_t n, int64_t split, float
     if (i < n) y[i] = mv_ep(y[i], i % n_out, split, s);
 }
 
+// a Q8_0 epilogue product (the hyper-connection gate) on Q8_1 activations (nemotronh's layout: half2 (d, sum), 32
+// int8): a block an output row, its 4 warps splitting K, a lane a whole 34-byte weight block at a time (8 dp4a a
+// column); the epilogue and the split layout as mv_split_ro_k's
+struct HcQ81 { __half2 ds; int8_t qs[32]; };
+template <int NC>
+__global__ void __launch_bounds__(128) hc_q8_k(const uint8_t* __restrict__ w, const HcQ81* __restrict__ x, float* __restrict__ y, int n_in, int n_out, int T,
+                                               int64_t split, float s, int sl) {
+    __shared__ float part[4][NC];
+    const int row = blockIdx.x, ks = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nsub = n_in / 32;
+    const uint8_t* wr = w + (size_t) row * nsub * 34;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    for (int j = lane + 32 * ks; j < nsub; j += 128) {
+        const uint16_t* b = (const uint16_t*) (wr + (size_t) j * 34);
+        const float d = __half2float(__ushort_as_half(__ldg(b)));
+        int v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = (int) ((uint32_t) __ldg(b + 1 + 2 * i) | ((uint32_t) __ldg(b + 2 + 2 * i) << 16));
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c >= T) break;
+            const HcQ81* xb = x + (size_t) c * nsub + j;
+            const int* xq = (const int*) xb->qs;
+            int si = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) si = __dp4a(v[i], __ldg(xq + i), si);
+            acc[c] += d * __low2float(xb->ds) * (float) si;
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = warp_sum(acc[c]);
+        if (lane == 0) part[ks][c] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < (unsigned) T) {
+        const int c = threadIdx.x;
+        const float v = part[0][c] + part[1][c] + part[2][c] + part[3][c];
+        y[ep_at(c, row, n_out, split, T, sl)] = mv_ep(v, row, split, s);
+    }
+}
+
 }  // namespace
 
 
@@ -1866,6 +1918,7 @@ int ns_nh_ait_prep(ns_gpu* g, const float* x, int64_t T, int64_t C, void* out);
 int ns_nh_ait_prep_frag(ns_gpu* g, const float* x, int64_t T, int64_t C, void* out);
 int ns_nh_ait_mma(ns_gpu* g, int type, const void* w, const void* xp, float* y, int64_t n_in, int64_t n_out, int64_t T);
 size_t ns_nh_q8_1_bytes(int64_t C, int64_t T);
+int ns_nh_quantize(ns_gpu* g, const float* x, int64_t T, int64_t C, void* out);
 }
 
 namespace {
@@ -1886,6 +1939,37 @@ void* decode_scratch(ns_gpu* g, int k) {
         if (cs != cudaStreamCaptureStatusNone || cudaMalloc(&scr[g->dev][k], SCR_BYTES[k]) != cudaSuccess) return nullptr;
     }
     return scr[g->dev][k];
+}
+// NS_QW4_HC_Q8=N (N rows and more): a Q8_0 epilogue product (the hyper-connection gate) on Q8_1 activations
+// (hc_q8_k). Off by default: 0.15-0.3 ms a pass faster at 3-5 rows, but the activations' int8 rounding (0.3-0.5% relative
+// on the gate) cost chat drafts (812 -> 769 of ~1030 accepted). Int16 activations (dp2a, 2e-5) and float ones in this
+// layout were no faster than mv_split_ro_k. A return of -1: not taken
+static int hc_q8_min() { static const int m = [] { const char* e = getenv("NS_QW4_HC_Q8"); return e ? atoi(e) : 0; }(); return m; }
+int mv_ep_q8(ns_gpu* g, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t T, int64_t split, float s, int sl) {
+    if (hc_q8_min() <= 0 || T < hc_q8_min() || n_in % 32 != 0 || T > 8 || hc_force_old) return -1;
+    uint8_t* scratch = (uint8_t*) decode_scratch(g, 0);
+    const size_t qb = (ns_nh_q8_1_bytes(n_in, T) + 255) / 256 * 256;
+    if (!scratch || qb > SCR_BYTES[0]) return -1;
+    if (int r = ns_nh_quantize(g, x, T, n_in, scratch)) return r;
+    {
+        const HcQ81* xq = (const HcQ81*) scratch;
+        const int ni = (int) n_in, no = (int) n_out, t = (int) T;
+        switch (T) {
+            case 1: hc_q8_k<1><<<no, 128, 0, Q(g)>>>((const uint8_t*) w, xq, y, ni, no, t, split, s, sl); break;
+            case 2: hc_q8_k<2><<<no, 128, 0, Q(g)>>>((const uint8_t*) w, xq, y, ni, no, t, split, s, sl); break;
+            case 3: hc_q8_k<3><<<no, 128, 0, Q(g)>>>((const uint8_t*) w, xq, y, ni, no, t, split, s, sl); break;
+            case 4: hc_q8_k<4><<<no, 128, 0, Q(g)>>>((const uint8_t*) w, xq, y, ni, no, t, split, s, sl); break;
+            case 5: hc_q8_k<5><<<no, 128, 0, Q(g)>>>((const uint8_t*) w, xq, y, ni, no, t, split, s, sl); break;
+            default: hc_q8_k<8><<<no, 128, 0, Q(g)>>>((const uint8_t*) w, xq, y, ni, no, t, split, s, sl); break;
+        }
+    }
+    NS_LAUNCH_CHECK();
+    if (hc_check_on()) {
+        float* ref; cudaMalloc(&ref, T * n_out * sizeof(float));
+        hc_force_old = true; mv_launch<8>(g, w, x, ref, n_in, n_out, T, split, s, sl); hc_force_old = false;
+        hc_compare("gate q8", y, ref, 1, T * n_out, 0); cudaFree(ref);
+    }
+    return 0;
 }
 int mv_ait(ns_gpu* g, int type, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t T) {
     void* scratch = decode_scratch(g, 0);
@@ -1963,7 +2047,9 @@ int ns_qw4_mv_ep(ns_gpu* g, int type, const void* w, const float* x, float* y, i
         case 30: return mv_launch<30>(g, w, x, y, n_in, n_out, T, split, s);
         case 14: return mv_launch<14>(g, w, x, y, n_in, n_out, T, split, s);
         case 2: return mv_launch<2>(g, w, x, y, n_in, n_out, T, split, s);
-        default: return mv_launch<8>(g, w, x, y, n_in, n_out, T, split, s);
+        default:
+            if (split >= 0) { const int r = mv_ep_q8(g, w, x, y, n_in, n_out, T, split, s, 0); if (r >= 0) return r; }
+            return mv_launch<8>(g, w, x, y, n_in, n_out, T, split, s);
     }
 }
 
@@ -1978,7 +2064,8 @@ int ns_qw4_mv_ep_sl(ns_gpu* g, int type, const void* w, const float* x, float* y
         case 30: return mv_launch<30>(g, w, x, y, n_in, n_out, T, split, s, 1);
         case 14: return mv_launch<14>(g, w, x, y, n_in, n_out, T, split, s, 1);
         case 2: return mv_launch<2>(g, w, x, y, n_in, n_out, T, split, s, 1);
-        default: return mv_launch<8>(g, w, x, y, n_in, n_out, T, split, s, 1);
+        default: { const int r = mv_ep_q8(g, w, x, y, n_in, n_out, T, split, s, 1); if (r >= 0) return r; }
+            return mv_launch<8>(g, w, x, y, n_in, n_out, T, split, s, 1);
     }
 }
 
@@ -2000,6 +2087,7 @@ int ns_qw4_hc_upmix_rows(ns_gpu* g, int type, const void* w, const float* low, i
         const unsigned nb8 = (unsigned) (C / 8);
         if (T == 1) hc_upmix8_k<1><<<nb8, 256, 0, Q(g)>>>((const uint8_t*) w, low, ls, nrm, ns, out, os, C, (int) T);
         else if (T <= 4) hc_upmix8_k<4><<<nb8, 256, 0, Q(g)>>>((const uint8_t*) w, low, ls, nrm, ns, out, os, C, (int) T);
+        else if (T == 5 && ex5()) hc_upmix8_k<5><<<nb8, 256, 0, Q(g)>>>((const uint8_t*) w, low, ls, nrm, ns, out, os, C, (int) T);
         else hc_upmix8_k<8><<<nb8, 256, 0, Q(g)>>>((const uint8_t*) w, low, ls, nrm, ns, out, os, C, (int) T);
         NS_LAUNCH_CHECK();
         if (hc_check_on()) {
