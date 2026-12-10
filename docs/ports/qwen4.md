@@ -362,3 +362,25 @@ as unsloth's B200 numbers say - but here a verify pass of 2-4 rows costs 1.3-2.6
 second draft pays only where nearly every draft is taken (the 3060 on code). One draft stays the default; the pack's card
 leaves the drafter off (`NS_QW4_DRAFTS: '0'`: it costs 0.5 GiB of expert slots and gave -9 .. +2%). (Three drafts with two
 sessions failed to load before the plan counted drafting's room; every row here loaded with it.)
+
+## The NVFP4 pack on the 5070: the FP4 silo and sjk4 (2026-12-10)
+
+The silo (`kernels/llm/qwen4/silo/fp4moe_sm120a.cu`, after Basalt's `moe_fp4.cu`) runs a prompt pass's routed experts on
+Blackwell's block-scaled FP4 tensor cores (W4A4) for passes of `NS_QW4_FP4_ROWS` rows or more (512); `NS_SILO=0` turns it
+off. Teacher-forced against transformers at 2,900 tokens: KL 0.0089 without it, 0.0205 with it.
+
+The card's preset is sjk4 (llamAmpere's SJ-KVaRN 4/4): 0.62 KiB a token on the card and 5.35 KiB in pinned host memory
+past 64K, so the card keeps more experts. A 128K window, `--parallel 1`, tok/s (prompt read / decode):
+
+| prompt tokens | f16 | sjk4 |
+|---|---|---|
+| 3,135 | 531 / 57.4 | 871 / 75.5 |
+| 28,075 | 549 / 59.7 | 971 / 74.4 |
+| 58,589 | 527 / 59.0 | 943 / 72.0 |
+| 91,375 | 551 / 59.2 | 1,003 / 72.0 |
+| 115,142 | 561 / 58.6 | 1,023 / 72.3 |
+| experts in VRAM | 2,642 | 4,461 |
+| room | 130,533 tokens | 105,113 tokens |
+
+Quality at length: an 83,347-token prompt, then 512 tokens scored, sjk4 against f16's distributions: KL mean 0.017
+(max 0.22), the same top token 96.1%, perplexity 3.1673 against 3.1641.
