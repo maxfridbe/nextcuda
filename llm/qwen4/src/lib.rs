@@ -1362,7 +1362,9 @@ impl<'g> Qwen4<'g> {
         };
         // ---- the sessions' room, then the experts in what is left
         let free = gpu.free_or_guess()? as usize;
-        let reserve = env_usize("NS_QW4_RESERVE_MIB").unwrap_or(600) << 20;
+        // (and the kept CUDA graphs' execs: ~16 MiB a pass's pair of halves, ~2 its draft graph - measured; nothing else
+        // held room for them, and at a 1M context the arena took what had been spare: cudaGraphInstantiate out of memory)
+        let reserve = (env_usize("NS_QW4_RESERVE_MIB").unwrap_or(600) + graphs_kept() * 20) << 20;
         let (want_tokens, sessions) = (o.kv.0, o.kv.1.max(1));
         let want_tokens = if want_tokens == usize::MAX || want_tokens == 0 { 32768 } else { want_tokens };
         let state = want_tokens * g.kv_per_token(want_tokens) + sessions * g.fixed_state();
@@ -4042,7 +4044,7 @@ fn graph_split() -> bool {
 
 fn graphs_kept() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_usize("NS_QW4_GRAPHS_KEPT").unwrap_or(16).max(1))
+    *V.get_or_init(|| env_usize("NS_QW4_GRAPHS_KEPT").unwrap_or(8).max(1))
 }
 
 fn kv_bucket() -> usize {
