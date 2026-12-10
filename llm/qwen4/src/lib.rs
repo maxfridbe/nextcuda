@@ -22,6 +22,7 @@
 mod ffi;
 pub mod cpu;
 pub mod ple;
+pub mod vision;
 
 use std::any::Any;
 use std::ffi::{c_int, c_void};
@@ -30,14 +31,17 @@ use std::time::Instant;
 
 use nextcuda_core::{Arena, DevBuf, Error, Gpu, HostBuf};
 use nextcuda_gguf::{GType, Gguf, Tensor};
-use nextcuda_llm::{At, EngineOption};
+use nextcuda_llm::{At, EngineOption, PICTURE_INDEX_BITS, PICTURE_TOKEN};
 use nextcuda_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, EngineKind, ExpertStats, GpuInfo, LoadOptions, Result, Sampler, Session,
                    SessionState, Tap};
 
 pub const ARCH: &str = "qwen4exp";
 
 pub const OPTIONS: &[EngineOption] = &[
-    EngineOption { name: "drafts", env: "NS_QW4_DRAFTS", value: "N", help: "tokens the GGUF's MTP layer drafts a step (default 1, at most 3; 0: none)", at: At::Load },
+    EngineOption { name: "drafts", env: "NS_QW4_DRAFTS", value: "N", help: "tokens the MTP layer drafts a step (default 1, at most 3; 0: none)", at: At::Load },
+    EngineOption { name: "mtp-file", env: "NS_QW4_MTP_FILE", value: "PATH", help: "the MTP layer for a model without one (default: mtp-*.gguf beside the model)", at: At::Load },
+    EngineOption { name: "vision", env: "NS_QW4_VISION", value: "PATH|0", help: "the vision tower (default: mmproj*.gguf beside the model; 0: none)", at: At::Load },
+    EngineOption { name: "vision-idle-s", env: "NS_QW4_VISION_IDLE_S", value: "SECONDS", help: "how long the vision tower's weights stay in host memory after a picture (default 300; 0: read for each picture)", at: At::Load },
     EngineOption { name: "chunk", env: "NS_QW4_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 512)", at: At::Load },
     EngineOption { name: "reserve-mib", env: "NS_QW4_RESERVE_MIB", value: "MIB", help: "VRAM left free after the experts are placed (default 600)", at: At::Load },
     EngineOption { name: "experts-vram", env: "NS_QW4_EXPERTS_VRAM", value: "N", help: "experts in VRAM at most (default: as many as fit)", at: At::Load },
@@ -179,6 +183,14 @@ impl Geometry {
         let conv_ch = 2 * self.gdn_k_heads * self.gdn_dim + self.gdn_v_heads * self.gdn_dim;
         let gdn = self.recurrent.iter().filter(|r| **r).count() * (self.gdn_v_heads * self.gdn_dim * self.gdn_dim + (self.gdn_conv - 1) * conv_ch) * 4;
         gdn + (self.ple_conv - 1) * self.ple_dil * self.hc_dim() * 4
+    }
+    /// What drafting adds to a session: (bytes a token: the MTP layer's own QSA cache; bytes a session: each DeltaNet's
+    /// state and convolution rows once a draft for the rollback, the n-gram state's copy, the pass's streams)
+    fn draft_state(&self, drafts: usize) -> (usize, usize) {
+        let conv_ch = 2 * self.gdn_k_heads * self.gdn_dim + self.gdn_v_heads * self.gdn_dim;
+        let gdn = self.recurrent.iter().filter(|r| **r).count() * (self.gdn_v_heads * self.gdn_dim * self.gdn_dim + (self.gdn_conv - 1) * conv_ch) * 4;
+        let ple = (self.ple_conv - 1) * self.ple_dil * self.hc_dim() * 4;
+        (self.kv_per_token() / self.qsa_layers().max(1), drafts * gdn + ple + (2 * (drafts + 1) + 2) * self.hc_dim() * 4)
     }
 }
 
@@ -545,6 +557,123 @@ pub struct Qwen4<'g> {
     mtp: Option<Mtp>,
     /// tokens drafted a step (NS_QW4_DRAFTS)
     drafts: usize,
+    /// the vision tower (a projector beside the model), its weights read on demand
+    vision: Option<Vision>,
+    /// the pictures prompts name (`add_picture`), by key: the tower's rows
+    pictures: Mutex<std::collections::HashMap<u32, Arc<Pic>>>,
+    /// the id a picture's cell hashes as in the n-gram embedding (`ple.image_token_id`, `<|image_pad|>`)
+    image_token: u32,
+}
+
+/// What the vision tower made of a picture: its cells' rows [nx * ny][n_embd] (float32, host) and its grid
+struct Pic {
+    rows: Vec<f32>,
+    nx: usize,
+    ny: usize,
+}
+
+/// The vision tower's file and its weights in host memory while pictures come (dropped after `idle` without one by a
+/// watcher thread)
+struct Vision {
+    path: std::path::PathBuf,
+    held: Arc<Mutex<Option<(Arc<vision::Tower>, Instant)>>>,
+    idle: std::time::Duration,
+}
+
+impl Vision {
+    fn new(path: std::path::PathBuf) -> Vision {
+        let idle = std::time::Duration::from_secs(env_usize("NS_QW4_VISION_IDLE_S").unwrap_or(300) as u64);
+        let held: Arc<Mutex<Option<(Arc<vision::Tower>, Instant)>>> = Arc::new(Mutex::new(None));
+        let watch = Arc::downgrade(&held);
+        if !idle.is_zero() {
+            let _ = std::thread::Builder::new().name("qwen4-vision-idle".into()).spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let Some(h) = watch.upgrade() else { return };
+                let mut h = h.lock().unwrap();
+                if h.as_ref().is_some_and(|(_, at)| at.elapsed() >= idle) {
+                    *h = None;
+                }
+            });
+        }
+        Vision { path, held, idle }
+    }
+
+    /// The tower's weights, read from the file when they are not held
+    fn tower(&self, log: &mut dyn FnMut(String)) -> Result<Arc<vision::Tower>> {
+        let mut h = self.held.lock().unwrap();
+        if let Some((t, at)) = h.as_mut() {
+            *at = Instant::now();
+            return Ok(t.clone());
+        }
+        let t0 = Instant::now();
+        let t = Arc::new(vision::Tower::load(&self.path)?);
+        log(format!("qwen4 vision: {} blocks, {:.2} GiB read from {} in {:.2} s", t.blocks(), t.bytes as f64 / (1u64 << 30) as f64, self.path.display(),
+                    t0.elapsed().as_secs_f64()));
+        if !self.idle.is_zero() {
+            *h = Some((t.clone(), Instant::now()));
+        }
+        Ok(t)
+    }
+}
+
+/// The projector beside the model (NS_QW4_VISION, else the first `mmproj*.gguf` in its folder; NS_QW4_VISION=0: none)
+fn vision_path(f: &Gguf) -> Option<std::path::PathBuf> {
+    match std::env::var("NS_QW4_VISION") {
+        Ok(v) if v == "0" => return None,
+        Ok(v) if !v.is_empty() => return Some(v.into()),
+        _ => {}
+    }
+    let dir = f.paths.first()?.parent()?;
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("mmproj") && n.ends_with(".gguf"))).collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+/// A picture token's (key, index)
+fn picture_of(id: u32) -> Option<(u32, usize)> {
+    let mask = (1u32 << PICTURE_INDEX_BITS) - 1;
+    (id & PICTURE_TOKEN != 0).then(|| (id & !PICTURE_TOKEN & !mask, (id & mask) as usize))
+}
+
+/// A picture's cells in a session: from cell `start`, `cols` x `rows` of them. Its M-RoPE positions are (base, base +
+/// row, base + column), base its first cell's text position; the text after it goes on from base + max(cols, rows)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Span {
+    start: usize,
+    cols: usize,
+    rows: usize,
+}
+
+impl Span {
+    fn len(&self) -> usize {
+        self.cols * self.rows
+    }
+}
+
+/// A cell's M-RoPE position (t, h, w) with the session's pictures (llama.cpp's for Qwen-VL: a text cell's three equal)
+fn rope_pos(spans: &[Span], cell: usize) -> [i32; 3] {
+    let mut shift = 0;
+    for sp in spans {
+        if cell < sp.start {
+            break;
+        }
+        if cell < sp.start + sp.len() {
+            let base = (sp.start - shift) as i32;
+            let i = cell - sp.start;
+            return [base, base + (i / sp.cols) as i32, base + (i % sp.cols) as i32];
+        }
+        shift += sp.len() - sp.cols.max(sp.rows);
+    }
+    let p = (cell - shift) as i32;
+    [p, p, p]
+}
+
+/// A pass's rotary positions when its session holds pictures: the rows' [3][t] and the indexer groups' first cells'
+/// [3][g1 - g0] (groups g0 = p0 / group .. g1 = (p0 + t) / group), int32 on the card
+struct RopeRows {
+    pos3: DevBuf,
+    gpos: DevBuf,
 }
 
 /// A QSA layer's caches: K and V [kv heads][cap][head] half, the indexer's raw keys [cap][d] and its groups' compressed
@@ -567,6 +696,8 @@ pub struct QSession {
     hist: Vec<u32>,
     last_rows: usize,
     draft: Option<DraftState>,
+    /// the pictures' cells read, in order (none: every position is its cell, the text-only path)
+    spans: Vec<Span>,
 }
 
 impl SessionState for QSession {
@@ -611,9 +742,12 @@ struct QCheckpoint {
     hist: Vec<u32>,
     bufs: Vec<Vec<u8>>,
     bytes: usize,
+    spans: Vec<Span>,
 }
 
 const MAGIC: &[u8; 8] = b"NSQWEN41";
+/// a checkpoint with pictures: the spans after the tokens (one without keeps the first form, so the disk cache stays valid)
+const MAGIC2: &[u8; 8] = b"NSQWEN42";
 
 impl CheckpointState for QCheckpoint {
     fn pos(&self) -> usize {
@@ -623,11 +757,19 @@ impl CheckpointState for QCheckpoint {
         self.bytes
     }
     fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
-        w.write_all(MAGIC)?;
+        w.write_all(if self.spans.is_empty() { MAGIC } else { MAGIC2 })?;
         w.write_all(&(self.pos as u64).to_le_bytes())?;
         w.write_all(&(self.hist.len() as u64).to_le_bytes())?;
         for t in &self.hist {
             w.write_all(&t.to_le_bytes())?;
+        }
+        if !self.spans.is_empty() {
+            w.write_all(&(self.spans.len() as u64).to_le_bytes())?;
+            for sp in &self.spans {
+                for v in [sp.start, sp.cols, sp.rows] {
+                    w.write_all(&(v as u64).to_le_bytes())?;
+                }
+            }
         }
         w.write_all(&(self.bufs.len() as u64).to_le_bytes())?;
         for b in &self.bufs {
@@ -649,7 +791,7 @@ fn read_checkpoint(r: &mut dyn std::io::Read) -> std::io::Result<QCheckpoint> {
     };
     let mut m = [0u8; 8];
     r.read_exact(&mut m)?;
-    if &m != MAGIC {
+    if &m != MAGIC && &m != MAGIC2 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a qwen4 checkpoint"));
     }
     let pos = u(r)?;
@@ -659,6 +801,12 @@ fn read_checkpoint(r: &mut dyn std::io::Read) -> std::io::Result<QCheckpoint> {
         let mut b = [0u8; 4];
         r.read_exact(&mut b)?;
         hist.push(u32::from_le_bytes(b));
+    }
+    let mut spans = Vec::new();
+    if &m == MAGIC2 {
+        for _ in 0..u(r)? {
+            spans.push(Span { start: u(r)?, cols: u(r)?, rows: u(r)? });
+        }
     }
     let n = u(r)?;
     let mut bufs = Vec::with_capacity(n);
@@ -670,7 +818,7 @@ fn read_checkpoint(r: &mut dyn std::io::Read) -> std::io::Result<QCheckpoint> {
         bytes += len;
         bufs.push(v);
     }
-    Ok(QCheckpoint { pos, hist, bufs, bytes })
+    Ok(QCheckpoint { pos, hist, bufs, bytes, spans })
 }
 
 fn sess(s: &Session) -> Result<&QSession> {
@@ -704,6 +852,19 @@ fn resolve<'f>(f: &'f Gguf, g: &Geometry, name: &str) -> Option<(&'f Tensor, usi
     };
     let t = f.tensor(&format!("{blk}.{merged}.weight"))?;
     (t.shape.len() == 2 && r0 + rows <= t.shape[0] as usize).then_some((t, r0, rows))
+}
+
+/// The MTP file beside a model that has no MTP layer of its own: NS_QW4_MTP_FILE, else the first `mtp-*.gguf` in the
+/// model's folder (unsloth's standalone MTP layers: `mtp-Qwen4-35B-A3B-Q5_K.gguf` ...)
+fn mtp_path(f: &Gguf) -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("NS_QW4_MTP_FILE") {
+        return (!p.is_empty()).then(|| p.into());
+    }
+    let dir = f.paths.first()?.parent()?;
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("mtp-") && n.ends_with(".gguf"))).collect();
+    found.sort();
+    found.into_iter().next()
 }
 
 /// The expert profile (Basalt's format): `1, layers, experts, n, n` (u32), then n (layer, expert) pairs (u16) hottest
@@ -763,7 +924,40 @@ impl<'g> Qwen4<'g> {
         if gpus.len() > 1 {
             log(format!("qwen4: one card - {} (the others unused)", gpu.name));
         }
-        let get = |name: &str| f.tensor(name).ok_or_else(|| e(format!("{name} missing")));
+        // the MTP layer from a file beside the model when the model has none (the NVFP4 pack: unsloth's standalone
+        // `mtp-Qwen4-35B-A3B-*.gguf`, blk.40 alone taken from it), unless drafting is off
+        let drafts = env_usize("NS_QW4_DRAFTS").unwrap_or(1).min(3);
+        let ml = g.layers;
+        let side: Option<Gguf> = if o.draft && drafts > 0 && f.tensor(&format!("blk.{ml}.nextn.eh_proj.weight")).is_none() {
+            match mtp_path(f) {
+                Some(p) => match Gguf::open(&p) {
+                    Ok(m) if m.architecture() == ARCH && m.tensor(&format!("blk.{ml}.nextn.eh_proj.weight")).is_some() => {
+                        log(format!("qwen4: the MTP layer from {}", p.display()));
+                        Some(m)
+                    }
+                    Ok(_) => {
+                        log(format!("qwen4: {} holds no blk.{ml} MTP layer of {ARCH}; no drafts", p.display()));
+                        None
+                    }
+                    Err(x) => {
+                        log(format!("qwen4: {}: {} - no drafts", p.display(), x.0));
+                        None
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        // a tensor of the model, else of the MTP file (only its blk.{ml} rows are asked for there)
+        let get = |name: &str| f.tensor(name).or_else(|| side.as_ref().and_then(|m| m.tensor(name))).ok_or_else(|| e(format!("{name} missing")));
+        // the file a tensor of `get` is in
+        let file_of = |t: &Tensor| -> &Gguf {
+            match &side {
+                Some(m) if f.tensor(&t.name).is_none_or(|x| !std::ptr::eq(x, t)) => m,
+                _ => f,
+            }
+        };
         // ---- the dense weights: one VRAM slab, each tensor at a 256-byte boundary (F16 convolution taps widened)
         let mut names: Vec<String> = vec!["output.weight".into(), "output_hc_norm.weight".into(), "output_hc_down.weight".into(), "output_hc_up.weight".into()];
         for l in 0..g.layers {
@@ -786,10 +980,8 @@ impl<'g> Qwen4<'g> {
                 names.push(format!("blk.{l}.ssm_dt.bias"));
             }
         }
-        // the MTP layer (a GGUF's last block), unless drafting is off
-        let drafts = env_usize("NS_QW4_DRAFTS").unwrap_or(1).min(3);
-        let ml = g.layers;
-        let want_mtp = o.draft && drafts > 0 && f.tensor(&format!("blk.{ml}.nextn.eh_proj.weight")).is_some();
+        // the MTP layer (a GGUF's last block, or the file beside the model), unless drafting is off
+        let want_mtp = o.draft && drafts > 0 && get(&format!("blk.{ml}.nextn.eh_proj.weight")).is_ok();
         if want_mtp {
             for p in ["hc_attn_norm", "hc_attn_down", "hc_attn_inject", "hc_attn_up", "hc_ffn_norm", "hc_ffn_down", "hc_ffn_inject", "hc_ffn_up", "ffn_gate_inp",
                       "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ffn_gate_inp_shexp", "attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm",
@@ -800,7 +992,9 @@ impl<'g> Qwen4<'g> {
         }
         let widen = |t: &Tensor| t.ty == GType::F16 && t.shape.len() <= 2 && t.name.contains("conv1d");
         // each name to the tensor that stores it and its rows: itself, or (llama.cpp's GGUFs) rows of a merged weight
-        let src = |name: &str| -> Result<(&Tensor, usize, usize)> { resolve(f, &g, name).ok_or_else(|| e(format!("{name} missing"))) };
+        let src = |name: &str| -> Result<(&Tensor, usize, usize)> {
+            resolve(f, &g, name).or_else(|| side.as_ref().and_then(|m| resolve(m, &g, name))).ok_or_else(|| e(format!("{name} missing")))
+        };
         let mut stored: Vec<String> = Vec::new();
         for n in &names {
             let s = src(n)?.0.name.clone();
@@ -821,7 +1015,7 @@ impl<'g> Qwen4<'g> {
         for (n, off) in stored.iter().zip(&at) {
             let t = get(n)?;
             buf.resize(t.bytes as usize, 0);
-            f.read_into(t, 0, &mut buf).map_err(|x| e(x.0))?;
+            file_of(t).read_into(t, 0, &mut buf).map_err(|x| e(x.0))?;
             if widen(t) {
                 let w: Vec<u8> = buf.chunks(2).flat_map(|c| ple::f16(u16::from_le_bytes([c[0], c[1]])).to_le_bytes()).collect();
                 slab.write(*off, &w)?;
@@ -947,7 +1141,7 @@ impl<'g> Qwen4<'g> {
             // llama.cpp's eh_proj reads [embedding | hidden] (NS_QW4_MTP_SWAP=1: the other way round)
             let (a0, a1) = (half(0)?, half(g.n_embd)?);
             let (eh_e, eh_h) = if std::env::var("NS_QW4_MTP_SWAP").is_ok_and(|v| v == "1") { (a1, a0) } else { (a0, a1) };
-            let ty = |r: &str| f.tensor(&format!("blk.{ml}.ffn_{r}_exps.weight")).map(|t| t.ty).ok_or_else(|| e(format!("blk.{ml}.ffn_{r}_exps.weight missing")));
+            let ty = |r: &str| get(&format!("blk.{ml}.ffn_{r}_exps.weight")).map(|t| t.ty);
             let types = (ty("gate")?, ty("up")?, ty("down")?);
             let mb = |t: GType, rows: usize, cols: usize| t.bytes((rows * cols) as u64).map(|b| b as usize).ok_or_else(|| e(format!("{}: not whole blocks", t.name())));
             let (gb, ub, db) = (mb(types.0, g.ff, g.n_embd)?, mb(types.1, g.ff, g.n_embd)?, mb(types.2, g.n_embd, g.ff)?);
@@ -962,7 +1156,7 @@ impl<'g> Qwen4<'g> {
                     return Err(e(format!("{name}: {} bytes, {} expected", t.bytes, ne * len)));
                 }
                 let mut m = vec![0u8; t.bytes as usize];
-                f.read_into(t, 0, &mut m).map_err(|y| e(y.0))?;
+                file_of(t).read_into(t, 0, &mut m).map_err(|y| e(y.0))?;
                 for x in 0..ne {
                     hb[x * blob + off..x * blob + off + len].copy_from_slice(&m[x * len..(x + 1) * len]);
                 }
@@ -984,10 +1178,12 @@ impl<'g> Qwen4<'g> {
         let reserve = env_usize("NS_QW4_RESERVE_MIB").unwrap_or(600) << 20;
         let (want_tokens, sessions) = (o.kv.0, o.kv.1.max(1));
         let want_tokens = if want_tokens == usize::MAX || want_tokens == 0 { 32768 } else { want_tokens };
-        let state = want_tokens * g.kv_per_token() + sessions * g.fixed_state();
+        // drafting's own room a session (the snapshots and the MTP layer's cache) counted with the context's
+        let (d_tok, d_fixed) = if mtp.is_some() { g.draft_state(drafts) } else { (0, 0) };
+        let state = want_tokens * (g.kv_per_token() + d_tok) + sessions * (g.fixed_state() + d_fixed);
         let experts = Self::load_experts(f, &g, &gpu, free.saturating_sub(reserve + state), log)?;
         let free_after = gpu.free_or_guess()? as usize;
-        let fit = free_after.saturating_sub(reserve + sessions * g.fixed_state()) / g.kv_per_token().max(1);
+        let fit = free_after.saturating_sub(reserve + sessions * (g.fixed_state() + d_fixed)) / (g.kv_per_token() + d_tok).max(1);
         log(format!(
             "qwen4: {:.2} GiB of dense weights on {}, {} of {} experts in VRAM ({:.2} GiB), {} in host memory ({:.2} GiB), arena {} MiB, room for {fit} tokens of context \
              ({} KiB a token, {} MiB a session's state)",
@@ -1004,11 +1200,39 @@ impl<'g> Qwen4<'g> {
         let local_ids = DevBuf::new(&gpu, rows_max * 4)?;
         local_ids.write(0, &(0..rows_max as i32).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         let io = cpu::Pool::new(env_usize("NS_QW4_IO_THREADS").unwrap_or(16).max(1));
+        // ---- pictures: the projector beside the model, read on the first picture; a picture's cell hashes as the image
+        // token (the model's `ple.image_token_id`, else the tokenizer's `<|image_pad|>`)
+        let image_token = f.arch_meta("ple.image_token_id").and_then(|v| v.as_u64()).map(|v| v as u32).or_else(|| {
+            f.meta("tokenizer.ggml.tokens").and_then(|v| v.as_array()).and_then(|a| a.iter().position(|t| t.as_str() == Some("<|image_pad|>"))).map(|i| i as u32)
+        });
+        let vision = match (vision_path(f), image_token) {
+            (Some(p), Some(_)) => match Gguf::open(&p) {
+                Ok(m) if m.meta("clip.projector_type").and_then(|v| v.as_str()) == Some("qwen3vl_merger") => {
+                    log(format!("qwen4: pictures through {} (its weights read on the first picture)", p.display()));
+                    Some(Vision::new(p))
+                }
+                Ok(_) => {
+                    log(format!("qwen4: {} is not a Qwen3-VL projector; no pictures", p.display()));
+                    None
+                }
+                Err(x) => {
+                    log(format!("qwen4: {}: {}; no pictures", p.display(), x.0));
+                    None
+                }
+            },
+            (Some(p), None) => {
+                log(format!("qwen4: {} beside the model, but the model names no image token; no pictures", p.display()));
+                None
+            }
+            _ => None,
+        };
+        let image_token = image_token.unwrap_or(0);
         Ok(Qwen4 { load_bytes: (total + experts.n_vram * experts.blob) as u64, g, file: f, gpu, k, _slab: slab, _embd_host: embd_host, embd_ty: et.ty, layers,
                    out_hc, head, experts, hash, ple_table, arena, chunk, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), fit, time: Timing::new(),
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
                    prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
-                   io, stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts })
+                   io, stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
+                   image_token })
     }
 
     /// The arena a pass of `chunk` rows needs at a context of `ctx` (the indexer's scores are [rows][ctx / group])
@@ -1492,7 +1716,8 @@ impl<'g> Qwen4<'g> {
 
     /// The QSA attention of rows x [t][n_embd] at the session's position into out [t][n_embd]
     #[allow(clippy::too_many_arguments)]
-    fn qsa(&self, m: &Qsa, c: &QsaCache, p0: usize, cap: usize, x: &DevBuf, t: usize, out: &DevBuf) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn qsa(&self, m: &Qsa, c: &QsaCache, p0: usize, cap: usize, x: &DevBuf, t: usize, out: &DevBuf, rp: Option<&RopeRows>) -> Result<()> {
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let (h, hk, hd) = (g.heads, g.heads_kv, g.head);
         let (qw, kvw) = (h * hd * 2, hk * hd);
@@ -1511,14 +1736,28 @@ impl<'g> Qwen4<'g> {
         let (g0, g1) = (p0 / gs, (p0 + t) / gs);
         // SAFETY: rows sized above; the caches hold cap positions.
         unsafe {
-            ffi::check((k.qk_norm_rope)(raw, qf.fp(), qw as i64, (2 * hd) as i64, qn.fp(), (h * hd) as i64, t as i64, h as i64, hd as i64, m.q_norm.fp(), g.eps,
-                                        g.n_rot as i64, g.theta, p0 as i64), "q norm rope")?;
-            ffi::check((k.qk_norm_rope)(raw, kf.fp(), kvw as i64, hd as i64, kn.fp(), kvw as i64, t as i64, hk as i64, hd as i64, m.k_norm.fp(), g.eps,
-                                        g.n_rot as i64, g.theta, p0 as i64), "k norm rope")?;
+            match rp {
+                None => {
+                    ffi::check((k.qk_norm_rope)(raw, qf.fp(), qw as i64, (2 * hd) as i64, qn.fp(), (h * hd) as i64, t as i64, h as i64, hd as i64, m.q_norm.fp(),
+                                                g.eps, g.n_rot as i64, g.theta, p0 as i64), "q norm rope")?;
+                    ffi::check((k.qk_norm_rope)(raw, kf.fp(), kvw as i64, hd as i64, kn.fp(), kvw as i64, t as i64, hk as i64, hd as i64, m.k_norm.fp(), g.eps,
+                                                g.n_rot as i64, g.theta, p0 as i64), "k norm rope")?;
+                }
+                Some(r) => {
+                    ffi::check((k.qk_norm_mrope)(raw, qf.fp(), qw as i64, (2 * hd) as i64, qn.fp(), (h * hd) as i64, t as i64, h as i64, hd as i64, m.q_norm.fp(),
+                                                 g.eps, g.n_rot as i64, g.theta, r.pos3.ptr().cast()), "q norm m-rope")?;
+                    ffi::check((k.qk_norm_mrope)(raw, kf.fp(), kvw as i64, hd as i64, kn.fp(), kvw as i64, t as i64, hk as i64, hd as i64, m.k_norm.fp(), g.eps,
+                                                 g.n_rot as i64, g.theta, r.pos3.ptr().cast()), "k norm m-rope")?;
+                }
+            }
             ffi::check((k.kv_store)(raw, kn.fp(), kvw as i64, vf.fp(), kvw as i64, t as i64, hk as i64, hd as i64, cap as i64, p0 as i64, c.k.ptr(), c.v.ptr()),
                        "kv store")?;
-            ffi::check((k.idx_compress)(raw, c.iraw.fp(), c.ick.fp(), m.idx_k_norm.fp(), g0 as i64, g1 as i64, gs as i64, id as i64, g.eps, g.n_rot as i64,
-                                        g.theta), "indexer keys")?;
+            match rp {
+                None => ffi::check((k.idx_compress)(raw, c.iraw.fp(), c.ick.fp(), m.idx_k_norm.fp(), g0 as i64, g1 as i64, gs as i64, id as i64, g.eps,
+                                                    g.n_rot as i64, g.theta), "indexer keys")?,
+                Some(r) => ffi::check((k.idx_compress_pos)(raw, c.iraw.fp(), c.ick.fp(), m.idx_k_norm.fp(), g0 as i64, g1 as i64, gs as i64, id as i64, g.eps,
+                                                           g.n_rot as i64, g.theta, r.gpos.ptr().cast()), "indexer keys")?,
+            }
         }
         let att = a.f32(t * h * hd)?;
         let budget_groups = g.idx_budget / gs;
@@ -1538,8 +1777,12 @@ impl<'g> Qwen4<'g> {
             let (sc, idx, nsel) = (a.f32(t * ng)?, a.bytes(t * cap_idx * 4)?, a.bytes(t * 4)?);
             // SAFETY: rows sized above.
             unsafe {
-                ffi::check((k.qk_norm_rope)(raw, iq.fp(), (ih * id) as i64, id as i64, iqn.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64,
-                                            m.idx_q_norm.fp(), g.eps, g.n_rot as i64, g.theta, p0 as i64), "indexer q")?;
+                match rp {
+                    None => ffi::check((k.qk_norm_rope)(raw, iq.fp(), (ih * id) as i64, id as i64, iqn.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64,
+                                                        m.idx_q_norm.fp(), g.eps, g.n_rot as i64, g.theta, p0 as i64), "indexer q")?,
+                    Some(r) => ffi::check((k.qk_norm_mrope)(raw, iq.fp(), (ih * id) as i64, id as i64, iqn.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64,
+                                                            m.idx_q_norm.fp(), g.eps, g.n_rot as i64, g.theta, r.pos3.ptr().cast()), "indexer q")?,
+                }
                 ffi::check((k.idx_scores)(raw, iqn.fp(), (ih * id) as i64, c.ick.fp(), sc.fp(), t as i64, ih as i64, id as i64, ng as i64, p0 as i64, gs as i64),
                            "indexer scores")?;
                 ffi::check((k.idx_select)(raw, sc.fp(), idx.ptr().cast(), nsel.ptr().cast(), t as i64, ng as i64, budget_groups as i64, p0 as i64, gs as i64,
@@ -1973,16 +2216,37 @@ impl<'g> Qwen4<'g> {
             return Err(e(format!("the session's context is full ({} + {t} tokens of {})", s.pos, s.max_ctx)));
         }
         let (g, k, a) = (&self.g, self.k, &self.arena);
-        if let Some(bad) = tokens.iter().find(|x| **x as usize >= g.vocab) {
+        if let Some(bad) = tokens.iter().find(|x| **x & PICTURE_TOKEN == 0 && **x as usize >= g.vocab) {
             return Err(e(format!("token {bad} past the vocabulary ({})", g.vocab)));
         }
+        // a picture's first cell: its span from here (its cells' positions); the n-gram hashes and the history take its
+        // cells as the image token
+        let pictured = tokens.iter().any(|x| x & PICTURE_TOKEN != 0);
+        let mapped: Vec<u32> = if pictured {
+            let pics = self.pictures.lock().unwrap();
+            for (j, x) in tokens.iter().enumerate() {
+                if let Some((key, i)) = picture_of(*x) {
+                    let p = pics.get(&key).ok_or_else(|| e(format!("picture {key:#x}: not given to the engine")))?;
+                    if i >= p.nx * p.ny {
+                        return Err(e(format!("picture token {i} of {}", p.nx * p.ny)));
+                    }
+                    if i == 0 {
+                        s.spans.push(Span { start: s.pos + j, cols: p.nx, rows: p.ny });
+                    }
+                }
+            }
+            tokens.iter().map(|x| if x & PICTURE_TOKEN != 0 { self.image_token } else { *x }).collect()
+        } else {
+            tokens.to_vec()
+        };
         let n_out = n_out.clamp(1, t);
         a.reset();
+        let rp = self.rope_rows(&s.spans, s.pos, t)?;
         let (d, hd) = (g.n_embd, g.hc_dim());
         let raw = self.raw();
         // the n-gram rows (the second layer's): read from the file on the reader threads from now, while the token rows
         // and the first layer run
-        let ple_rows = self.hash.as_ref().map(|h| h.rows(&s.hist, tokens));
+        let ple_rows = self.hash.as_ref().map(|h| h.rows(&s.hist, &mapped));
         std::thread::scope(|sc| -> Result<Vec<Vec<f32>>> {
         let mut ple_job = ple_rows.map(|rows| {
             let (file, table, dim, io) = (self.file, self.ple_table.as_ref().unwrap(), g.ple_dim, &self.io);
@@ -2039,7 +2303,7 @@ impl<'g> Qwen4<'g> {
                     tm.mark(&self.gpu, "deltanet");
                 }
                 Mixer::Qsa(m) => {
-                    self.qsa(m, &s.qsa[qi], p0, s.max_ctx, &mixed, t, &out)?;
+                    self.qsa(m, &s.qsa[qi], p0, s.max_ctx, &mixed, t, &out, rp.as_ref())?;
                     qi += 1;
                     tm.mark(&self.gpu, "qsa");
                 }
@@ -2071,7 +2335,8 @@ impl<'g> Qwen4<'g> {
                 } else {
                     h.copy_within(0, &xs, (r0 - 1) * hd * 4, n * hd * 4)?;
                 }
-                self.mtp_rows(ds, &tokens[r0..r0 + n], &h, p0 + r0, s.max_ctx, false)?;
+                let rpm = self.rope_rows(&s.spans, p0 + r0, n)?;
+                self.mtp_rows(ds, &tokens[r0..r0 + n], &h, p0 + r0, s.max_ctx, false, rpm.as_ref())?;
                 a.rewind(mark);
                 r0 += n;
             }
@@ -2083,7 +2348,7 @@ impl<'g> Qwen4<'g> {
         }
         s.pos += t;
         s.last_rows = t;
-        s.hist.extend_from_slice(tokens);
+        s.hist.extend_from_slice(&mapped);
         // the final mix and the head, a few rows at a time
         let last = xs.view((t - n_out) * hd * 4, n_out * hd * 4)?;
         let (mixed, _) = self.hc_read(&self.out_hc, &last, n_out)?;
@@ -2113,6 +2378,33 @@ impl<'g> Qwen4<'g> {
     /// Tokens' rows [t][n_embd]: the raw rows copied out of the pinned table into the staging, one copy up, the kernel
     /// reading them from VRAM (in place over a PCIe x1 link it took ~1 ms a token)
     fn token_rows(&self, tokens: &[u32]) -> Result<DevBuf> {
+        if tokens.iter().any(|x| x & PICTURE_TOKEN != 0) {
+            // the text's rows from the table (a picture's cells as token 0), then each run of a picture's cells written
+            // over with the tower's rows
+            let plain: Vec<u32> = tokens.iter().map(|x| if x & PICTURE_TOKEN != 0 { 0 } else { *x }).collect();
+            let x0 = self.token_rows(&plain)?;
+            let d = self.g.n_embd;
+            let pics = self.pictures.lock().unwrap();
+            let mut j = 0;
+            while j < tokens.len() {
+                let Some((key, i)) = picture_of(tokens[j]) else {
+                    j += 1;
+                    continue;
+                };
+                let p = pics.get(&key).ok_or_else(|| e(format!("picture {key:#x}: not given to the engine")))?;
+                let mut n = 1;
+                while j + n < tokens.len() && picture_of(tokens[j + n]) == Some((key, i + n)) {
+                    n += 1;
+                }
+                if i + n > p.nx * p.ny {
+                    return Err(e(format!("picture token {} of {}", i + n - 1, p.nx * p.ny)));
+                }
+                let rows: Vec<u8> = p.rows[i * d..(i + n) * d].iter().flat_map(|v| v.to_le_bytes()).collect();
+                x0.write(j * d * 4, &rows)?;
+                j += n;
+            }
+            return Ok(x0);
+        }
         let (k, a, d, t) = (self.k, &self.arena, self.g.n_embd, tokens.len());
         let row_bytes = self.embd_ty.bytes(d as u64).ok_or_else(|| e("the embedding's row size"))? as usize;
         let rows = a.bytes(t * row_bytes)?;
@@ -2136,7 +2428,8 @@ impl<'g> Qwen4<'g> {
     /// The MTP layer over t rows at p0: tokens with the final streams h [t][hc][d] before each. Its cache gets the rows'
     /// keys and values; with `head` (one row) the rest of the layer and the head too, its streams kept for the next step
     /// (`chain`), and the drafted token
-    fn mtp_rows(&self, ds: &DraftState, tokens: &[u32], h: &DevBuf, p0: usize, cap: usize, head: bool) -> Result<Option<u32>> {
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_rows(&self, ds: &DraftState, tokens: &[u32], h: &DevBuf, p0: usize, cap: usize, head: bool, rp: Option<&RopeRows>) -> Result<Option<u32>> {
         let Some(m) = &self.mtp else { return Ok(None) };
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let (d, hd, t) = (g.n_embd, g.hc_dim(), tokens.len());
@@ -2157,7 +2450,7 @@ impl<'g> Qwen4<'g> {
         let (mixed, inj) = self.hc_read(&ly.hc_attn, &r, t)?;
         let out = a.f32(t * d)?;
         let Mixer::Qsa(q) = &ly.mixer else { return Err(e("the MTP layer is not a QSA layer")) };
-        self.qsa(q, &ds.cache, p0, cap, &mixed, t, &out)?;
+        self.qsa(q, &ds.cache, p0, cap, &mixed, t, &out, rp)?;
         if !head {
             return Ok(None);
         }
@@ -2231,7 +2524,8 @@ impl<'g> Qwen4<'g> {
         for i in 0..n {
             self.arena.reset();
             let h = if i == 0 { &ds.pend } else { &ds.chain };
-            let Some(y) = self.mtp_rows(ds, &[tok], h, s.pos + i, s.max_ctx, true)? else { break };
+            let rp = self.rope_rows(&s.spans, s.pos + i, 1)?;
+            let Some(y) = self.mtp_rows(ds, &[tok], h, s.pos + i, s.max_ctx, true, rp.as_ref())? else { break };
             tok = y;
             out.push(y);
         }
@@ -2270,9 +2564,86 @@ impl<'g> Qwen4<'g> {
         ds.pend.copy_within(0, &ds.rows, (keep - 1) * hd * 4, hd * 4)?;
         ds.of = None;
         s.hist.truncate(s.hist.len() - (rows - keep));
+        s.spans.retain(|sp| sp.start < p0 + keep);
         s.pos = p0 + keep;
         s.last_rows = keep;
         Ok(())
+    }
+
+    /// The rotary positions of t rows from cell p0 when the session holds pictures (None: none, every position its cell)
+    fn rope_rows(&self, spans: &[Span], p0: usize, t: usize) -> Result<Option<RopeRows>> {
+        if spans.is_empty() {
+            return Ok(None);
+        }
+        let gs = self.g.idx_group;
+        let (g0, g1) = (p0 / gs, (p0 + t) / gs);
+        let ng = g1 - g0;
+        let mut pos3 = vec![0i32; 3 * t];
+        for j in 0..t {
+            let p = rope_pos(spans, p0 + j);
+            for (s, v) in p.iter().enumerate() {
+                pos3[s * t + j] = *v;
+            }
+        }
+        let mut gpos = vec![0i32; 3 * ng.max(1)];
+        for gi in 0..ng {
+            let p = rope_pos(spans, (g0 + gi) * gs);
+            for (s, v) in p.iter().enumerate() {
+                gpos[s * ng + gi] = *v;
+            }
+        }
+        let up = |v: &[i32]| -> Result<DevBuf> {
+            let b = self.arena.bytes(v.len() * 4)?;
+            b.write(0, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+            Ok(b)
+        };
+        Ok(Some(RopeRows { pos3: up(&pos3)?, gpos: up(&gpos)? }))
+    }
+
+    /// A picture (RGB8 rows, w x h) through the vision tower, kept under `key` for the prompts that name its cells:
+    /// sized as llama.cpp's mtmd sizes it, smaller when the arena cannot hold its work
+    pub fn add_picture_rgb(&self, key: u32, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize)> {
+        let v = self.vision.as_ref().ok_or_else(|| e("this model has no vision tower (no mmproj beside it)"))?;
+        if rgb.len() != w * h * 3 || w == 0 || h == 0 {
+            return Err(e(format!("a {w}x{h} picture of {} bytes (RGB: {})", rgb.len(), w * h * 3)));
+        }
+        let kk = key & !PICTURE_TOKEN & !((1 << PICTURE_INDEX_BITS) - 1);
+        if let Some(p) = self.pictures.lock().unwrap().get(&kk) {
+            return Ok((p.nx, p.ny));
+        }
+        let t0 = Instant::now();
+        let tower = v.tower(&mut |l| eprintln!("{l}"))?;
+        let _w = self.work.lock().unwrap();
+        let arena = &self.arena;
+        let (mut tw, mut th) = vision::target_size(w, h);
+        while tower.work_bytes((tw / vision::PATCH) * (th / vision::PATCH)) > arena.len() && tw * th > vision::MIN_TOKENS * vision::ALIGN * vision::ALIGN {
+            let a = vision::ALIGN;
+            (tw, th) = (((tw * 9 / 10) / a).max(1) * a, ((th * 9 / 10) / a).max(1) * a);
+        }
+        let pic = nextcuda_diffusion::picture::Picture { width: w as u32, height: h as u32, channels: 3, data: rgb.to_vec() };
+        let sized = if (tw, th) == (w, h) { pic } else { pic.resize_bicubic(tw as u32, th as u32) };
+        let f: Vec<f32> = sized.data.iter().map(|b| *b as f32).collect();
+        arena.reset();
+        let nsd = nextcuda_diffusion::kernels::Nsd::new(&self.gpu)?;
+        let seen = tower.see(&nsd, arena, &f, th, tw);
+        drop(nsd);
+        arena.reset();
+        let (rows, (nx, ny)) = seen?;
+        if tower.out != self.g.n_embd {
+            return Err(e(format!("the vision tower gives {} wide rows; the model takes {}", tower.out, self.g.n_embd)));
+        }
+        if nx * ny > 1 << PICTURE_INDEX_BITS {
+            return Err(e(format!("a picture of {nx} x {ny} cells (at most {})", 1 << PICTURE_INDEX_BITS)));
+        }
+        eprintln!("qwen4 vision: a {w}x{h} picture as {tw}x{th}, {nx} x {ny} cells, in {:.2} s", t0.elapsed().as_secs_f64());
+        let mut m = self.pictures.lock().unwrap();
+        // the most recent ones kept (a picture is n x 8 KiB of host memory)
+        while m.len() >= 8 {
+            let Some(k0) = m.keys().next().copied() else { break };
+            m.remove(&k0);
+        }
+        m.insert(kk, Arc::new(Pic { rows, nx, ny }));
+        Ok((nx, ny))
     }
 
     fn feed_until(&self, s: &mut QSession, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync)) -> Result<(usize, Vec<f32>)> {
@@ -2325,7 +2696,7 @@ impl<'g> Qwen4<'g> {
         } else {
             None
         };
-        Ok(QSession { pos: 0, max_ctx, gdn, qsa, ple, hist: Vec::new(), last_rows: 0, draft })
+        Ok(QSession { pos: 0, max_ctx, gdn, qsa, ple, hist: Vec::new(), last_rows: 0, draft, spans: Vec::new() })
     }
 
     /// Every buffer of a session with its live bytes (a checkpoint's order)
@@ -2398,6 +2769,7 @@ impl Engine for Qwen4<'_> {
         s.pos = 0;
         s.last_rows = 0;
         s.hist.clear();
+        s.spans.clear();
         if let Some(ds) = s.draft.as_mut() {
             ds.pend.fill(0)?;
             ds.of = None;
@@ -2499,7 +2871,7 @@ impl Engine for Qwen4<'_> {
             bufs.push(v);
         }
         let bytes = bufs.iter().map(|b| b.len()).sum::<usize>() + s.hist.len() * 4;
-        Ok(Checkpoint::new(QCheckpoint { pos: s.pos, hist: s.hist.clone(), bufs, bytes }))
+        Ok(Checkpoint::new(QCheckpoint { pos: s.pos, hist: s.hist.clone(), bufs, bytes, spans: s.spans.clone() }))
     }
     fn restore(&self, s: &mut Session, ck: &Checkpoint) -> Result<()> {
         let ck = ck.get::<QCheckpoint>().ok_or_else(|| e("a checkpoint of another engine"))?;
@@ -2518,6 +2890,7 @@ impl Engine for Qwen4<'_> {
         }
         s.pos = ck.pos;
         s.hist = ck.hist.clone();
+        s.spans = ck.spans.iter().filter(|sp| sp.start < ck.pos).copied().collect();
         s.last_rows = 0;
         // (the MTP layer's cache is not in a checkpoint: drafts after a restore are poorer until it fills again)
         if let Some(ds) = s.draft.as_mut() {
@@ -2528,6 +2901,12 @@ impl Engine for Qwen4<'_> {
     }
     fn read_checkpoint(&self, r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
         Ok(Checkpoint::new(read_checkpoint(r)?))
+    }
+    fn sees(&self) -> bool {
+        self.vision.is_some()
+    }
+    fn add_picture(&self, key: u32, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize)> {
+        self.add_picture_rgb(key, rgb, w, h)
     }
     fn gpu_info(&self) -> Vec<GpuInfo> {
         let (total, free) = self.gpu.memory().unwrap_or((0, None));

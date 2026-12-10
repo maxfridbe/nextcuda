@@ -11,8 +11,8 @@ arch: qwen4exp
 license: apache-2.0
 commercial: true
 title: Qwen4-35B-A3B UD-IQ4_XS (the RTX 3060 + host memory; 32K)
-about: 'Qwen''s first Qwen4 (2026-12): a 35B mixture of experts with 3B active - 40 layers of gated DeltaNet and QSA sparse attention, four hyper-connection streams, a 20B-parameter n-gram embedding, 256 experts of 512 (8 a token) and a shared one. unsloth''s dynamic UD-IQ4_XS GGUF (IQ4_XS / Q4_K experts, Q8_0 / Q6_K dense, the engram table IQ4_NL). On the RTX 3060: dense weights and about 5,200 of the 10,240 experts in VRAM, the rest computed on the CPU from host memory (the card''s x1 link is too slow to read them); the table read from the file. Thinks before it answers. Text only here (no vision tower, no drafter yet). 32K of context. 32 GB on disk, 17.4 GiB of host memory.'
-summary: 'Qwen4-35B-A3B, a 35B mixture of experts with 3B active, in unsloth''s UD-IQ4_XS GGUF on the RTX 3060, the experts that do not fit VRAM computed on the CPU. About 34 tok/s decode, thinking before it answers; text only.'
+about: 'Qwen''s first Qwen4 (2026-12): a 35B mixture of experts with 3B active - 40 layers of gated DeltaNet and QSA sparse attention, four hyper-connection streams, a 20B-parameter n-gram embedding, 256 experts of 512 (8 a token) and a shared one. unsloth''s dynamic UD-IQ4_XS GGUF (IQ4_XS / Q4_K experts, Q8_0 / Q6_K dense, the engram table IQ4_NL). On the RTX 3060: dense weights and about 5,200 of the 10,240 experts in VRAM, the rest computed on the CPU from host memory (the card''s x1 link is too slow to read them); the table read from the file. Thinks before it answers. Pictures in (Qwen3-VL's tower from the mmproj beside it, its weights read on the first picture and never kept on the card); one token drafted a step by its MTP layer (Qwen's 2026-12-07 weights). 32K of context. 32 GB on disk, 17.4 GiB of host memory.'
+summary: 'Qwen4-35B-A3B, a 35B mixture of experts with 3B active, in unsloth''s UD-IQ4_XS GGUF on the RTX 3060, the experts that do not fit VRAM computed on the CPU. About 45-60 tok/s decode with its drafter, thinking before it answers; text and pictures.'
 gpus: '1'
 vram_gib: 11.4
 ctx: '32768'
@@ -24,9 +24,9 @@ env:
 files:
   model:
     key: qwen4-35b-a3b-ud-iq4xs-1
-    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
-    size: 20516282464
-    sha256: 513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c
+    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+    size: 20516282464              # Qwen's MTP update (2026-12-07): blk.40 (the MTP layer) changed, the rest byte for byte the first upload's
+    sha256: 9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832
     path: qwen4-35b-a3b-gguf/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
   engram:                          # the GGUF's second part: the n-gram table alone (IQ4_NL), read a row at a time
     key: qwen4-35b-a3b-ud-iq4xs-2
@@ -34,4 +34,10 @@ files:
     size: 11520258240
     sha256: 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
     path: qwen4-35b-a3b-gguf/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+  mmproj:                          # the vision tower (Qwen3-VL's), found beside the model; its weights read on the first picture
+    key: qwen4-35b-a3b-gguf-mmproj-f16
+    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/mmproj-F16.gguf
+    size: 899283200
+    sha256: 3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6
+    path: qwen4-35b-a3b-gguf/mmproj-F16.gguf
 guide: guides/chat.md

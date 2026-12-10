@@ -99,6 +99,10 @@ int ns_qw4_ple_conv(ns_gpu* g, float* x, const float* gv, const float* gvn, floa
  * first position; raw [pos][d] float32; rotate-half over the first n_rot features (theta) */
 int ns_qw4_idx_compress(ns_gpu* g, const float* raw, float* ck, const float* w, int64_t g0, int64_t g1, int64_t gsz, int64_t d, float eps,
                         int64_t n_rot, float theta);
+/* As ns_qw4_idx_compress with each group's rotation at its first cell's M-RoPE position (a picture's cells): ppos
+ * [3][g1 - g0] int32 on the GPU, pair k by section k % 3 (Qwen4's interleaved sections 11 / 11 / 10) */
+int ns_qw4_idx_compress_pos(ns_gpu* g, const float* raw, float* ck, const float* w, int64_t g0, int64_t g1, int64_t gsz, int64_t d, float eps,
+                            int64_t n_rot, float theta, const int32_t* ppos);
 /* the scores of rows q [T][Hi][d] (qs floats apart) against the compressed keys ck [ng][d]: s [T][ng] = sum over heads
  * of relu(q . ck) / sqrt(d), the groups row t cannot see (complete groups only: g < (p0 + t + 1) / gsz) -inf */
 int ns_qw4_idx_scores(ns_gpu* g, const float* q, int64_t qs, const float* ck, float* s, int64_t T, int64_t Hi, int64_t d, int64_t ng, int64_t p0,

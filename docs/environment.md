@@ -244,7 +244,10 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_IO_THREADS` | 16 | Threads reading a pass's n-gram rows from the file at once (a decode token's 16 rows mostly miss the page cache) | llm qwen4 |
 | `NS_QW4_INK_MV` | 0 | Experiment: 1 = the F32 / BF16 / Q8_0 decode products through inkling2's kernel instead of this engine's | llm qwen4 |
 | `NS_QW4_PROMPT_INT8` | 0 | Experiment: 1 = a prompt's dense products on qwen35's int8 tiles (activations rounded to 8 bits: +6% perplexity at 3K tokens) instead of half GEMMs | llm qwen4 |
-| `NS_QW4_DRAFTS` | qwen4 (GGUF): tokens the MTP layer drafts a step (default 1, at most 3; 0: none). `NS_QW4_MTP_SWAP=1` reads `eh_proj` the other way round (a check) |
+| `NS_QW4_DRAFTS` | 1 | Tokens the MTP layer drafts a step (at most 3; 0: none) (--opt-drafts). `NS_QW4_MTP_SWAP=1` reads `eh_proj` the other way round (a check) | llm qwen4 |
+| `NS_QW4_MTP_FILE` | the first `mtp-*.gguf` beside the model | The MTP layer for a model without one (the NVFP4 pack): unsloth's standalone `mtp-Qwen4-35B-A3B-*.gguf`, its `blk.40` taken (--opt-mtp-file) | llm qwen4 |
+| `NS_QW4_VISION` | the first `mmproj*.gguf` beside the model | The vision tower (Qwen3-VL's, unsloth's `mmproj-F16.gguf`); 0: no pictures (--opt-vision) | llm qwen4 |
+| `NS_QW4_VISION_IDLE_S` | 300 | Seconds the tower's weights (0.84 GiB, host memory) stay after a picture before they are dropped; 0: read from the file for each picture. They are never kept on the card: each picture uploads them a block at a time into the arena (--opt-vision-idle-s) | llm qwen4 |
 | `CLOCK_THREADS` | qwen4 test only (cpu.rs, the ignored expert-product clock): threads in the pool (default 8) |
 | `CLOCK_ARM` | qwen4 test only (cpu.rs clock): 1 arms the pool before each call |
 | `NS_QW4_RING` | 1 | A decode pass's CPU experts through a ring (Basalt's doorbell: the GPU posts each layer to pinned memory, a host thread answers, one GPU thread waits; the host launches the whole pass without stopping); 0: the oldest path, a blocking read and upload a layer. Exact; nsys: the GPU's idle 11.5 -> 3.8 ms a token, wall-clock within noise of the per-layer pinned wait it replaced (53.1 vs 54.2 tok/s, 4 prompts) | llm qwen4 |

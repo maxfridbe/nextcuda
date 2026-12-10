@@ -250,8 +250,7 @@ host thread lost its core: prompts 195 -> 130 tok/s, decode unchanged); the int8
 - The RTX 3080 itself: its numbers above are a calculation from the 3060's.
 - A tensor-core prompt path for the NVFP4 experts; an int8 NVFP4 decode kernel; CUDA graphs for decode (~800
   launches a token after fusion). The CPU path's types beyond IQ4_XS / Q4_K (other unsloth quants: Q5_K, Q6_K experts).
-- The MTP drafter (`mtp/*` sections: a QSA layer with Q2_0 experts), the DFlash 2 drafter, the vision tower
-  (`vision/mmproj`).
+- The DFlash 2 drafter (unsloth's `MTP/dflash-*.gguf`). (The MTP drafter and the vision tower: below.)
 - Contexts beyond the card's 32K: the indexer path is checked to 3K tokens. Its selection is a search per row over
   all complete groups (fine at 32K: 8,192 groups); KV is half (26 KiB a token).
 
@@ -298,3 +297,68 @@ no drift along the text. The GGUF's expert products round their inputs to Q8_1 (
 difference in summation order into whole rounding steps; the pack's take float inputs. So a verify pass gives the GGUF
 slightly different greedy text than plain decoding, as any change of batch would.
 
+
+## Pictures (2026-12-09)
+
+unsloth's `mmproj-F16.gguf` beside the model (899,283,200 bytes; `clip.projector_type qwen3vl_merger`): Qwen3-VL's tower,
+the one `crates/qwen35/src/vision.rs` runs for Qwen3.8 - 27 blocks of 1,152, no deepstack mergers - its merger out to
+2,048. `llm/qwen4/src/vision.rs` is this engine's copy of it, changed for a card the experts fill:
+
+- **The weights never stay on the card.** They are read from the file on the first picture (half matrices, float32
+  vectors: 0.84 GiB of host memory), kept while pictures come (`NS_QW4_VISION_IDLE_S`, 300 s; a watcher thread drops
+  them), and each picture uploads them a block at a time into the engine's arena beside its activations (the patch
+  embedding and the merger for the whole picture, one block's 30 MB at a time). The arena (429 MiB) bounds a picture:
+  larger ones are scaled down until their work fits (~2,900 cells). No expert slot is given up.
+- **In the prompt** (serve's `<|vision_start|><|image_pad|><|vision_end|>`, the pad replaced by the picture's cells,
+  `PICTURE_TOKEN | key | i`): a cell's row is the tower's (`token_rows` writes each run over the table's rows); the n-gram
+  hashes and the history take a cell as `ple.image_token_id` (248056); the MTP layer reads the same rows.
+- **M-RoPE** (`rope.dimension_sections [11, 11, 10, 0]`, interleaved): a session keeps its pictures' spans (start, cols,
+  rows). A cell's position is (base, base + row, base + col), the text after a picture goes on from base + max(cols,
+  rows); qwen35's `ns_q35_qk_norm_mrope` rotates q and k and the indexer's q, and the indexer's pooled keys turn at their
+  group's first cell's position (`ns_qw4_idx_compress_pos`, new). A session without pictures takes the old kernels:
+  text-only runs are unchanged. Spans are in checkpoints (`NSQWEN42`; one without pictures keeps the `NSQWEN41` form, so
+  the disk cache stays valid), cut back by a rollback, cleared by a reset.
+
+Answers (greedy, thinking off, 1 draft): both cards read the test pictures right - the bar chart's four values and its
+title, the harbour notice's berths (4 to 7), dates (23 March - 3 April 2026), VHF channel (12) and contact, a detailed
+and correct description of a generated album cover (a violin on fire over a neon grid).
+
+| picture (cells) | 3060, GGUF: tower | prompt read | tg | 5070, NVFP4 pack: tower | prompt read | tg |
+|---|---|---|---|---|---|---|
+| chart 1024 x 640 (640) | 2.04 s (the weights read) | 677 tokens, 6.5 s | 56.7 | 1.03 s (the weights read) | 677 tokens, 1.8 s | 59.2 |
+| page 1088 x 1408 (1,496) | 2.41 s | 1,546 tokens, 14.2 s | 55.7 | 0.81 s | 1,546 tokens, 3.2 s | 60.9 |
+| cover 1024 x 1024 (1,024) | 1.65 s | 1,055 tokens, 12.2 s | 47.7 | 0.47 s | 1,055 tokens, 2.4 s | 65.5 |
+
+(The tower's time includes the upload of its 0.84 GiB: ~0.5 s over the 3060's x1 link, ~0.03 s on the 5070. The prompt
+column includes the tower.) Host memory serving with a picture: the box kept >= 8.6 GiB available.
+
+## Qwen's MTP update (2026-12-07), and the drafter for the NVFP4 pack (2026-12-09)
+
+Qwen updated the MTP layer ("to improve generation speed; main weights unchanged"). unsloth's `MTP/graft_mtp.py` patched
+our UD-IQ4_XS shard 1 in place (0.59 GB of `blk.40` downloaded, sha256 checked before and after: now
+`9ac1d6d2...`, the card's revision 252c8a4e). The NVFP4 pack has no MTP layer of its own: the engine now takes one from a
+file beside the model (`NS_QW4_MTP_FILE`, else `mtp-*.gguf`), unsloth's standalone `mtp-Qwen4-35B-A3B-Q5_K.gguf` - the same
+30 tensors as the GGUF's built-in layer, Q5_K experts - its `blk.40` read beside the pack's tensors. The memory plan now
+counts drafting's own room a session (the DeltaNet snapshots a draft, the MTP layer's cache): three drafts with two
+sessions ran out of VRAM before.
+
+Speed (`nextcuda llm serve`, one session, 32K, greedy, thinking off, 256 tokens, a warm-up request first; tg, drafts
+accepted / made; one run a cell, +-4% is noise):
+
+| card, weights | prompt | no drafts | old, 1 | old, 2 | new, 1 | new, 2 | new, 3 |
+|---|---|---|---|---|---|---|---|
+| 3060, GGUF | explanation | 47.4 | 50.0 (116/139) | 46.5 (149/199) | 48.5 (113/142) | 47.3 (150/188) | 42.4 (164/223) |
+| 3060, GGUF | Python code | 53.1 | 62.7 (125/130) | 58.0 (152/193) | 59.2 (117/139) | **63.0** (158/184) | 58.5 (175/212) |
+| 3060, GGUF | short story | 48.0 | 43.9 (95/160) | 38.8 (121/220) | 44.1 (93/162) | 36.4 (115/215) | 29.2 (119/247) |
+| 5070, GGUF | explanation | 75.3 | 82.7 | 77.5 | **83.8** (113/143) | 78.4 (148/196) | 72.9 (165/219) |
+| 5070, GGUF | Python code | 61.2 | 57.8 | 51.4 | 58.8 (123/132) | 55.0 (161/184) | 51.2 (178/207) |
+| 5070, GGUF | short story | 67.9 | 70.6 | 64.8 | 69.6 (91/164) | 64.9 (115/218) | 57.3 (123/240) |
+| 5070, NVFP4 pack | explanation | 68.1 | | | 69.3 (113/143) | 61.0 (146/197) | 52.2 (161/222) |
+| 5070, NVFP4 pack | Python code | 55.7 | | | 54.6 (122/133) | 49.0 (158/185) | 45.6 (179/207) |
+| 5070, NVFP4 pack | short story | 62.0 | | | 56.2 (90/165) | 49.9 (117/216) | 42.9 (122/240) |
+
+The new weights' gain is in the later drafts (code, two drafts: 152/193 -> 158/184; three drafts now reach 175/212),
+as unsloth's B200 numbers say - but here a verify pass of 2-4 rows costs 1.3-2.6x a one-row pass (the table above), so a
+second draft pays only where nearly every draft is taken (the 3060 on code). One draft stays the default; the pack's card
+leaves the drafter off (`NS_QW4_DRAFTS: '0'`: it costs 0.5 GiB of expert slots and gave -9 .. +2%). (Three drafts with two
+sessions failed to load before the plan counted drafting's room; every row here loaded with it.)
