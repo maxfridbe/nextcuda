@@ -384,3 +384,25 @@ past 64K, so the card keeps more experts. A 128K window, `--parallel 1`, tok/s (
 
 Quality at length: an 83,347-token prompt, then 512 tokens scored, sjk4 against f16's distributions: KL mean 0.017
 (max 0.22), the same top token 96.1%, perplexity 3.1673 against 3.1641.
+
+### Prompt reads: the staging, the lent slots, the precise tail (2026-12-10)
+
+A 14K-token prompt on the 5070 (sjk4, the silo on) spent 51% of its time in the routed experts and 13% grouping and
+staging them: 37% of the routes went to experts in host memory, read in place over PCIe by every 128-row tile (64 staging
+slots took a layer's hottest only). In steps, prompt read / decode tok/s at a 32K window:
+
+| | 14,114 tokens | 24,967 tokens | decode | experts in VRAM |
+|---|---|---|---|---|
+| 512-row passes, 64 staging slots (before) | 706 | 688 | 75-78 | 4,423 |
+| 2,048-row passes, 320 slots (two halves on the copy lane), arena of its own | 2,107 | 2,098 | 68-69 | 3,664 |
+| the same in 1,047 lent slots (NS_QW4_LEND) | 2,076 | 2,081 | 75-77 | 4,605 |
+| and the last 511 tokens precise (NS_QW4_FP4_TAIL) | 1,933 | 2,046 | 75-76 | 4,605 |
+
+Lending: the slab's coldest slots hold experts during decode; a pass of more than 64 rows (or a picture) evicts them -
+their table rows to host memory - and runs its 1.2 GiB arena and the staging there; the next short pass copies them back
+on the copy lane (~0.1 s) and the arena of its own (176 MiB, 64 rows) returns. A prompt is then bound by the copies: each
+2,048-row pass streams the ~10 GB of a pass's host experts at ~15 GB/s (larger passes: 4,096 rows 2,499 tok/s, 8,192
+2,642 with the arenas of their own).
+
+Teacher-forced at 2,900 tokens against transformers: the silo off 0.0077; every pass in FP4 0.036; the last 511 tokens
+precise 0.025.

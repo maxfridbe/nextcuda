@@ -273,7 +273,8 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_GRAPH_FP` | unset | 1: fingerprint captured graphs' kernel parameters and print what changes between captures (turns replay off) | ns |
 | `NS_QW4_ADAPT` | 1 | 0: the experts' VRAM slots stay as the load filled them (by the profile) instead of following what decode routes to | llm qwen4 |
 | `NS_QW4_ADAPT_EVERY` | 1 (16 on a link under 4 GB/s) | Decode passes between two reads of the routing counts (each may copy experts into VRAM) | llm qwen4 |
-| `NS_QW4_CHUNK` | 512 | A prompt pass's rows (32..2048) (--opt-chunk) | llm qwen4 |
+| `NS_QW4_CHUNK` | 2048 (NVFP4 lending), else 512 | A prompt pass's rows (32..16384) (--opt-chunk) | llm qwen4 |
+| `NS_QW4_LEND` | 1 | NVFP4: prompt passes past 64 rows run in the experts' coldest VRAM slots (their arena and staging), the experts copied back when decode resumes; 0: an arena and staging of their own (fewer experts in VRAM) | llm qwen4 |
 | `NS_QW4_EXACT` | 0 | Check: 1 = no product rounds its activations (float32-row kernels, else the matrix expanded to float32 and cuBLAS): the engine against the reference without the Q8_1 / int8 rows | llm qwen4 |
 | `NS_QW4_EXPERTS_VRAM` | as many as fit | Experts in VRAM slots at most (0: every expert read from host memory: a measurement) (--opt-experts-vram) | llm qwen4 |
 | `NS_QW4_FUSE` | 1 | 0: one-row passes through the separate launches (7 a hyper-connection read, 14 a DeltaNet) instead of the fused ones (3, 8) | llm qwen4 |
@@ -293,7 +294,7 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_PROFILE` | `NS_EXPERT_PROFILE`, else expert-profile.qw4, else the pack's `.prof` beside the model | The expert profile that decides which experts the load puts in VRAM (Basalt's format) (--opt-profile) | llm qwen4 |
 | `NS_QW4_RESERVE_MIB` | 600 | VRAM left free after the context and the experts are placed (--opt-reserve-mib), besides the kept graphs' room (`NS_QW4_GRAPHS_KEPT`) | llm qwen4 |
 | `NS_QW4_ROWS` | off | Check: N = forward_rows reads its rows in passes of at most N (1: the decode path for every row) | llm qwen4 |
-| `NS_QW4_STAGE` | 64 (NVFP4), 192 (GGUF) | Experts' room in VRAM for a prompt pass's host experts. NVFP4: copied in once a layer (0: read in place by every group of 16 rows). GGUF on a fast link: two halves, the next layer's host experts copied on the copy lane while a layer computes (0: read in place) | llm qwen4 |
+| `NS_QW4_STAGE` | 320 (NVFP4), 192 (GGUF) | Experts' room in VRAM for a prompt pass's host experts: two halves, the next layer's host experts copied on the copy lane while a layer computes (0: read in place). NVFP4: in the lent slots (NS_QW4_LEND) | llm qwen4 |
 | `NS_QW4_SPARSE_V1` | 0 | 1: QSA's sparse attention a block a query head (the first kernel) instead of a block a KV head shared by its query heads (8x less of the cache read; 99 -> 55 ms a layer for a 2,048-row chunk on the A5000) | kernels:llm (qwen4) |
 | `NS_QW4_SPARSE_CHECK` | 0 | Check: 1 = the sparse attention through both kernels, the largest difference printed a pass (2.4e-6 of values up to 4 measured) | kernels:llm (qwen4) |
 | `NS_QW4_SPARSE_DEC_MMA` | 1 | Decode / verify rows' sparse attention (8 query heads a key head) on the tensor cores: the selected keys of each split staged to half (sealed records decoded there), scores and values as m16n8k16 products; 0: the CUDA-core split kernel. 5 rows a pass 18.49 -> 17.77 ms; prose ~10K +6% | kernels:llm (qwen4) |
@@ -314,6 +315,7 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_AIT_MMA` | 1 | 0: an ATX file's AIT3U experts of a decode pass (at most 64 pairs) through the per-pair kernel, not the tensor-core one | llm qwen4 |
 | `NS_PRESETS` | set by the catalog | A model card's presets as JSON (`{"presets": {NAME: {"env": {...}, "recommended_for": a match rule}}, "recommended": NAME}`), passed to the engine process, which applies one | cli |
 | `NS_PRESET` | unset | The card preset to apply by name (else the first recommended for every GPU of the load, else the card's `recommended`) | cli |
+| `NS_QW4_FP4_TAIL` | 511 | With the FP4 silo: a prompt's last this-many tokens a pass of their own under NS_QW4_FP4_ROWS, not rounded to FP4 (0: every pass of the prompt in FP4) | llm qwen4 |
 | `NS_QW4_FP4_ROWS` | 512 | Passes of this many rows or more run the NVFP4 pack's routed experts on the qwen4 silo's FP4 tensor cores (Blackwell, W4A4; `NS_SILO=0` turns the silo off) | llm qwen4 |
 | `NS_QW4_TIME` | 0 | Debug: 1 syncs the GPU between a pass's parts and prints each part's time with the report | llm qwen4 |
 

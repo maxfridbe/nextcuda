@@ -772,6 +772,11 @@ impl Arena {
         *self.buf.lock().unwrap() = buf;
         *self.off.lock().unwrap() = 0;
     }
+    /// another buffer under the arena (emptied), the one it had given back
+    pub fn swap(&self, buf: DevBuf) -> DevBuf {
+        *self.off.lock().unwrap() = 0;
+        std::mem::replace(&mut *self.buf.lock().unwrap(), buf)
+    }
     pub fn len(&self) -> usize {
         self.buf.lock().unwrap().len
     }
