@@ -327,7 +327,13 @@ const DISK_KEEP: u64 = 8 << 30;
 
 /// Bytes free to an unprivileged writer on the drive of `p` (statvfs; None when it cannot tell)
 fn avail_bytes(p: &std::path::Path) -> Option<u64> {
-    crate::drives::space(p).map(|(_, avail)| avail)
+    #[cfg(feature = "front-door")]
+    return crate::drives::space(p).map(|(_, avail)| avail);
+    #[cfg(not(feature = "front-door"))]
+    {
+        let _ = p;
+        None
+    }
 }
 
 impl Disk {

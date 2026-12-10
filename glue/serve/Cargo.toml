@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["front-door"]
+# the platform's front door and studio apps (home, drives, https, the video daemon ...): Unix; a single-model program
+# (cli/solo) is the language model's server alone
+front-door = []
+
 [dependencies]
 nextcuda-core.workspace = true
 backplane-scheduler.workspace = true

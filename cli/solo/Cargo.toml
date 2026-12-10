@@ -1,0 +1,29 @@
+[package]
+name = "nextcuda-solo"
+description = "One model's server in one program: its card, its engine and its kernels inside (tooling/solo.sh builds one a card)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nextcuda-solo"
+path = "src/main.rs"
+
+[features]
+default = ["qwen4"]
+# the engine a card's architecture runs on (tooling/solo-targets.txt names it a card)
+qwen4 = ["dep:nextcuda-llm-qwen4"]
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-gguf.workspace = true
+nextcuda-llm.workspace = true
+nextcuda-tok.workspace = true
+nextcuda-serve = { path = "../../glue/serve", default-features = false }
+nextcuda-llm-qwen4 = { workspace = true, optional = true }
+serde_json.workspace = true
+sha2 = "0.10"
+
+[build-dependencies]
+serde_yaml = "0.9"
+serde_json.workspace = true

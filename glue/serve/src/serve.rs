@@ -57,6 +57,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::mpsc;
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -578,6 +579,7 @@ impl Server {
         }
         let l = TcpListener::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
         l.set_nonblocking(true).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
         let u = match &socket {
             Some(p) => {
                 let _ = std::fs::remove_file(p); // one from a server before
@@ -625,6 +627,7 @@ impl Server {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(_) => {}
             }
+            #[cfg(unix)]
             if let Some(u) = &u {
                 if let Ok((c, _)) = u.accept() {
                     let _ = c.set_nonblocking(false);

@@ -14,6 +14,7 @@ pub mod options;
 
 pub use nextcuda_sys::variant;
 pub use nextcuda_sys::Api;
+pub use nextcuda_sys::sync_env;
 pub use options::{At, EngineOption};
 
 #[derive(Debug)]

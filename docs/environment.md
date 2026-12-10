@@ -57,6 +57,17 @@ nextsycl's, kept until phase 2 replaces it.)
 | `ARCHS` | 86 120 | the GPU architectures kernels are built for (the 3060, the 5070; PTX of the newest) | build (kernels) |
 | `OUT` | ../dist | where the libraries go | build (kernels) |
 | `OBJ` | ../target/kernels | the object files | build (kernels) |
+| `KINDS` | llm image video audio model3d | only these kinds' kernel libraries (a single-model build: its kind's) | build (kernels) |
+| `SILOS` | all | only these architectures' silos, e.g. `qwen4` | build (kernels) |
+| `NS_WINDOWS` | from uname (MINGW/MSYS: 1) | `1`: the Windows build of the kernels - `nextcuda-<kind>.dll` and its import library, the silos linked against it, the shared C runtime, the exports listed by dumpbin | build (kernels) |
+| `NS_LIB_KINDS` | every kind | the kinds whose kernel libraries the binary embeds (`crates/sys/build.rs`) | build |
+| `NS_LIB_SILOS` | none | silos the binary embeds too (`silo/libnextcuda-<arch>.so`; a single-model program's) | build |
+| `CARGO_CFG_WINDOWS` | set by cargo for a Windows target | the embedded libraries' names: `nextcuda-<kind>.dll` | build |
+| `NS_SOLO_CARD` | llm/qwen4-35b-a3b-nvfp4 | the model card (under model-cards/, no .yml) a single-model program serves (`cli/solo`, `tooling/solo.sh`) | build (cli/solo) |
+| `SOLO_ARCHS` | 80 86 89 90 120 | the GPU architectures the single-model programs' kernels are built for (`tooling/solo.sh`) | build (solo) |
+| `CARGO_TARGET_DIR` | target-solo | where `tooling/solo.sh` has cargo build | build (solo) |
+| `LOCALAPPDATA` | set by Windows | where a Windows program writes the kernel libraries it carries (`nextcuda\lib\<hash>`), to open them | runtime (Windows) |
+| `APPDATA` | set by Windows | where a single-model program saves its settings on Windows (`nextcuda\<card id>.json`; `$XDG_CONFIG_HOME/nextcuda` elsewhere) | solo |
 | `NEXTCUDA_HOST` | none | the GPU host `tooling/deploy.sh` puts it on, when not given as its argument | deploy |
 | `SKIP_BUILD` | unset | 1: deploy `dist/` as it is | deploy |
 | `SKIP_KERNELS` | unset | 1: do not rebuild the CUDA libraries on the host | deploy |

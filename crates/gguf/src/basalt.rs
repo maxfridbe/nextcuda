@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use crate::rat::ReadAt;
 use std::path::Path;
 
 use crate::{io, Error, GType, Gguf, Result, Tensor, Value};

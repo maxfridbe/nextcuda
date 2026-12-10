@@ -14,12 +14,14 @@ pub mod pthst;
 pub mod quant;
 pub mod safetensors;
 pub mod writer;
+pub mod rat;
+pub use rat::ReadAt;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
+use crate::rat::ReadAt as _;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]

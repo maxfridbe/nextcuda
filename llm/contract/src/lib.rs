@@ -6,6 +6,7 @@
 //! a new model brings its own engine rather than parameters for a generic one.
 
 pub mod sampling;
+pub mod load;
 
 use std::any::Any;
 use std::sync::Arc;

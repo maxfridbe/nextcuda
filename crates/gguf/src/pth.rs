@@ -17,7 +17,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use crate::rat::ReadAt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
