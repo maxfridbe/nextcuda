@@ -20,10 +20,16 @@ env:
   NS_PARALLEL: '1'
   NS_QW4_CHUNK: '1024'
   NS_GGUF_SIDECAR: '{ple}'
-  # llamAmpere's drafting: 3 MTP drafts (verify rows share one weight pass), the draft scored over the first 65,536
-  # vocabulary rows (acceptance unchanged, the head's read ~4x smaller)
-  NS_QW4_DRAFTS: '3'
+  # llamAmpere's drafting: up to 4 MTP drafts (its adaptive depth: verify rows share one weight pass), the draft scored
+  # over 65,536 vocabulary rows - llamAmpere's flash_next shortlist where found, else the first 65,536 (acceptance
+  # unchanged, the head's read ~4x smaller)
+  NS_QW4_DRAFTS: '4'
   NS_QW4_DRAFT_VOCAB: '65536'
+  NS_QW4_DRAFT_MAP: '{draft_map}'
+# made on the machine, not downloaded: found by pull in nextcuda.conf (NS_QW4_DRAFT_MAP) or another registry entry's
+# setting; left out when not found
+local:
+  draft_map: "llamAmpere's MTP draft vocabulary shortlist (its docs/mtp-vocab/flash_next_65536.txt, llama-mtp-vocab-v1): set NS_QW4_DRAFT_MAP in nextcuda.conf to its path"
 # the attention cache: f16 half rows, or llamAmpere's SJ-KVaRN 4/4 sealed records (a quarter of the memory: room for
 # more experts in VRAM and for long context). The loader takes NS_PRESET if given, else the preset recommended for
 # the GPUs (a silo variant's match rule), else `recommended`.
