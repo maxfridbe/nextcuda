@@ -103,6 +103,7 @@ pub struct Api {
     /// the decode kernels' scratch, made at load
     pub decode_scratch: unsafe extern "C" fn(G) -> c_int,
     pub capture_launch_keep: unsafe extern "C" fn(G, *mut *mut c_void) -> c_int,
+    pub capture_launch_keep_drop: unsafe extern "C" fn(G, *mut *mut c_void, *mut c_void) -> c_int,
     pub capture_drop: unsafe extern "C" fn(G, *mut c_void) -> c_int,
     pub aux_begin: unsafe extern "C" fn(G) -> c_int,
     pub aux_end: unsafe extern "C" fn(G) -> c_int,
@@ -242,6 +243,7 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             capture_begin: sym!("ns_capture_begin"),
             decode_scratch: sym!("ns_qw4_decode_scratch"),
             capture_launch_keep: sym!("ns_capture_launch_keep"),
+            capture_launch_keep_drop: sym!("ns_capture_launch_keep_drop"),
             capture_drop: sym!("ns_capture_drop"),
             aux_begin: sym!("ns_aux_begin"),
             aux_end: sym!("ns_aux_end"),

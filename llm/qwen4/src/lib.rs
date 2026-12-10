@@ -2972,13 +2972,15 @@ impl<'g> Qwen4<'g> {
     fn keep_graph(&self, raw: *mut c_void, gkey: (usize, usize, bool), kvb: usize, ok: bool, dbg: bool, t_cap: Instant) -> Result<()> {
         let k = self.k;
         let mut gs = self.graphs.lock().unwrap();
+        // (an evicted exec is destroyed once the capture has ended - cudaGraphExecDestroy on the capturing thread
+        // invalidates the capture - and before the new one is instantiated: at a large context the card has no room for
+        // both. Each pass after the cache first filled failed)
+        let mut evicted = 0usize;
         let i = match gs.0.iter().position(|x| x.0 == gkey) {
             Some(i) => i,
             None => {
                 if gs.0.len() >= graphs_kept() * if graph_split() { 2 } else { 1 } {
-                    let old = gs.0.remove(0);
-                    // SAFETY: an exec of ours, no longer launched (the work lock; the stream orders its last launch).
-                    unsafe { (k.capture_drop)(raw, old.1 as *mut c_void) };
+                    evicted = gs.0.remove(0).1;
                 }
                 gs.0.push((gkey, 0, kvb));
                 gs.0.len() - 1
@@ -2986,19 +2988,24 @@ impl<'g> Qwen4<'g> {
         };
         let gs = &mut gs.0;
         gs[i].2 = kvb;
-        // SAFETY: the capture begun by the caller; the slot holds this key's exec (or 0).
+        // SAFETY: the capture begun by the caller; the slot holds this key's exec (or 0); an evicted exec is ours and no
+        // longer launched (the work lock; the stream orders its last launch), destroyed after the capture ends.
         unsafe {
             if !ok {
                 (k.capture_abort)(raw);
             } else {
                 let mut ex_ptr = gs[i].1 as *mut c_void;
                 let tl = Instant::now();
-                let r = (k.capture_launch_keep)(raw, &mut ex_ptr);
+                let r = (k.capture_launch_keep_drop)(raw, &mut ex_ptr, evicted as *mut c_void);
                 if dbg {
                     eprintln!("[graph] loop {:.2} ms, end+update+launch {:.2} ms", (tl - t_cap).as_secs_f64() * 1e3, tl.elapsed().as_secs_f64() * 1e3);
                 }
                 gs[i].1 = ex_ptr as usize;
                 ffi::check(r, "graph launch")?;
+                return Ok(());
+            }
+            if evicted != 0 {
+                (k.capture_drop)(raw, evicted as *mut c_void);
             }
         }
         Ok(())

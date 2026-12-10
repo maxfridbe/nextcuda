@@ -58,6 +58,7 @@ int ns_aux_wait(ns_gpu* g);    /* the work stream waits for the aux stream's wor
 int ns_capture_begin(ns_gpu* g);
 int ns_capture_launch(ns_gpu* g);
 int ns_capture_abort(ns_gpu* g);
+int ns_capture_launch_keep_drop(ns_gpu* g, void** exec, void* drop);   /* as ns_capture_launch_keep, `drop` (a kept exec, or 0) destroyed after the capture ends and before the instantiation */
 int ns_graph_launch(ns_gpu* g, void* exec);   /* a kept graph (ns_capture_launch_keep) launched again as it is */
 /* the host waits until the work before ticket is done */
 int ns_ticket_wait(ns_gpu* g, int64_t ticket);

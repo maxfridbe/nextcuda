@@ -413,10 +413,22 @@ static void fp_graph(void* key, cudaGraph_t graph) {
     }
 }
 
+// as ns_capture_launch_keep, another kept exec (`drop`, or 0) destroyed once the capture has ended and before this one
+// is instantiated: a cache's eviction (cudaGraphExecDestroy during the capture invalidates it; after the instantiation,
+// both execs' memory is wanted at once - out of memory where the context took the card's room)
+static int capture_launch_keep(ns_gpu* g, void** exec, void* drop);
 int ns_capture_launch_keep(ns_gpu* g, void** exec) {
+    return capture_launch_keep(g, exec, nullptr);
+}
+int ns_capture_launch_keep_drop(ns_gpu* g, void** exec, void* drop) {
+    return capture_launch_keep(g, exec, drop);
+}
+static int capture_launch_keep(ns_gpu* g, void** exec, void* drop) {
     NS_CU(use(g));
     cudaGraph_t graph = nullptr;
-    NS_CU(cudaStreamEndCapture(g->q, &graph));
+    const cudaError_t ec = cudaStreamEndCapture(g->q, &graph);
+    if (drop) cudaGraphExecDestroy((cudaGraphExec_t) drop);
+    NS_CU(ec);
     static const bool fp = getenv("NS_GRAPH_FP") && getenv("NS_GRAPH_FP")[0] == '1';
     if (fp) fp_graph(*exec, graph);
     // NS_GRAPH_COUNT=1: each captured graph's node count, by kind (stderr; the first 12 graphs)
