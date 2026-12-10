@@ -184,6 +184,14 @@ impl Geometry {
         let draft = if !self.mtp { 0 } else if sj_on() && !sj_draft_half(ctx) { sealed } else { half };
         self.qsa_layers() * sealed + draft
     }
+    /// pinned host memory a token (sj_host: the sealed records of every QSA layer, and the draft cache's when it is
+    /// sealed too)
+    fn host_per_token(&self, ctx: usize) -> usize {
+        if !(sj_on() && sj_host(ctx)) {
+            return 0;
+        }
+        (self.qsa_layers() + usize::from(self.mtp && !sj_draft_half(ctx))) * self.heads_kv * SJ_REC / SJ_G
+    }
     /// a QSA layer's bytes a token: K and V (half rows, or NS_QW4_KV=sjk4's records), the indexer's keys
     fn qsa_per_token(&self) -> usize {
         let ick = self.idx_dim * 2 / self.idx_group;
@@ -668,6 +676,8 @@ pub struct Qwen4<'g> {
     load_s: f64,
     load_bytes: u64,
     fit: usize,
+    /// the load planned the sealed records in host memory (sj_host at its context): every session keeps them there
+    sj_host_plan: bool,
     time: Timing,
     exact: bool,
     /// NS_QW4_INK_MV=1: the decode products of F32 / BF16 / Q8_0 through inkling2's kernel, not this engine's
@@ -753,6 +763,12 @@ fn skip(part: &str) -> bool {
 /// the sealed records in pinned host memory, read by the GPU over the bus (llamAmpere's host KV paging, without its hot
 /// pool): NS_QW4_SJ_HOST=1 always, 0 never; default past 64K of context, where VRAM for experts is short (494K: 6,418
 /// -> 9,032 experts in VRAM, decode 48.6 -> 85.8 tok/s, prompt -5%; 128K: decode +5%, prompt -3.5%)
+/// MemAvailable, bytes (0 unknown)
+fn mem_available() -> usize {
+    std::fs::read_to_string("/proc/meminfo").ok()
+        .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<usize>().ok())
+        .map_or(0, |kb| kb * 1024)
+}
 fn sj_host(ctx: usize) -> bool {
     sj_on() && match std::env::var("NS_QW4_SJ_HOST").as_deref() {
         Ok("1") => true,
@@ -1352,15 +1368,24 @@ impl<'g> Qwen4<'g> {
         let state = want_tokens * g.kv_per_token(want_tokens) + sessions * g.fixed_state();
         // SAFETY: the GPU's handle; 9 MiB of decode scratch (graph captures never allocate)
         ffi::check(unsafe { (k.decode_scratch)(gpu.raw()) }, "decode scratch")?;
-        let experts = Self::load_experts(f, &g, &gpu, free.saturating_sub(reserve + state), log)?;
+        // (32 MiB of slack: ~10 MiB is allocated between the experts' fill and the room counted below, which left the room
+        // short of the context planned - 479,744 of 494,000 tokens, 6,966 of 8,192)
+        let experts = Self::load_experts(f, &g, &gpu, free.saturating_sub(reserve + state + (32 << 20)), log)?;
         let free_after = gpu.free_or_guess()? as usize;
-        let fit = free_after.saturating_sub(reserve + sessions * g.fixed_state()) / g.kv_per_token(want_tokens).max(1);
+        let mut fit = free_after.saturating_sub(reserve + sessions * g.fixed_state()) / g.kv_per_token(want_tokens).max(1);
+        // records in host memory (planned for a long context): every session of this load keeps them there (the VRAM
+        // above has no room for them), and the context is capped by half the host's available memory
+        let host_tok = g.host_per_token(want_tokens);
+        if host_tok > 0 {
+            fit = fit.min(mem_available() / 2 / sessions / host_tok);
+        }
         log(format!(
             "qwen4: {:.2} GiB of dense weights on {}, {} of {} experts in VRAM ({:.2} GiB), {} in host memory ({:.2} GiB), arena {} MiB, room for {fit} tokens of context \
-             ({} KiB a token, {} MiB a session's state)",
+             ({:.2} KiB a token on the card{}, {} MiB a session's state)",
             total as f64 / (1u64 << 30) as f64, gpu.name, experts.n_vram, g.layers * g.experts, (experts.n_vram * experts.blob) as f64 / (1u64 << 30) as f64,
             g.layers * g.experts - experts.n_vram, ((g.layers * g.experts - experts.n_vram) * experts.blob) as f64 / (1u64 << 30) as f64, arena_bytes >> 20,
-            g.kv_per_token(want_tokens) >> 10, g.fixed_state() >> 20
+            g.kv_per_token(want_tokens) as f64 / 1024.0,
+            if host_tok > 0 { format!(" + {:.2} KiB in pinned host memory", host_tok as f64 / 1024.0) } else { String::new() }, g.fixed_state() >> 20
         ));
         // the pass's staging (pinned) and the local ids
         let erb = et.ty.bytes(g.n_embd as u64).ok_or_else(|| e("the embedding's row size"))? as usize;
@@ -1388,7 +1413,7 @@ impl<'g> Qwen4<'g> {
                        }
                    }, head, experts, hash, ple_table, arena, chunk, work: Mutex::new(()), graphs: Mutex::new((Vec::new(), Vec::new())), graph_on: !std::env::var("NS_QW4_GRAPH").is_ok_and(|v| v == "0"),
                    replay: !std::env::var("NS_QW4_REPLAY").is_ok_and(|v| v == "0") && !std::env::var("NS_GRAPH_FP").is_ok_and(|v| v == "1"),
-                   posd, load_s: t0.elapsed().as_secs_f64(), fit, time: Timing::new(),
+                   posd, load_s: t0.elapsed().as_secs_f64(), fit, sj_host_plan: host_tok > 0, time: Timing::new(),
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
                    prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
                    hc_cnt,
@@ -3652,7 +3677,7 @@ impl<'g> Qwen4<'g> {
             };
             let rlen = (ngmax * g.heads_kv * SJ_REC).max(16);
             // the records in pinned host memory (sj_host: a long session), the ring and sink stay on the card
-            let (rec, host) = if sj_host(max_ctx) {
+            let (rec, host) = if sj_host(max_ctx) || self.sj_host_plan {
                 let mut hb = nextcuda_core::HostBuf::new(&self.gpu, rlen)?;
                 if hb.pinned() { (hb.device_view(0, rlen)?, Some(hb)) } else { (DevBuf::new(&self.gpu, rlen)?, None) }
             } else {
