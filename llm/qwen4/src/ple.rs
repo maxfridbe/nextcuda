@@ -6,6 +6,10 @@
 
 use nextcuda_gguf::{GType, Gguf, Tensor};
 
+/// A silo variant's reader of table rows (silo.h, `ns_qw4s_rows_read`): (path, the table's offset in the file, a row's
+/// bytes, ids [n], n, dst [n][row bytes]) -> 0 when read
+pub type RowsRead = unsafe extern "C" fn(*const std::ffi::c_char, u64, u64, *const u64, i64, *mut u8) -> std::ffi::c_int;
+
 /// The hashing constants of one table (the pack's `qwen4exp.ple.*`)
 #[derive(Clone, Debug)]
 pub struct Hash {
@@ -84,7 +88,10 @@ fn halves_by_their_bits() {
 
 /// The rows `ids` of the table `t` (Q8_0 or F32 rows of `dim`) as float32, read from the file on as many threads as
 /// help: [ids.len()][dim]
-pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize, io: Option<&crate::cpu::Pool>) -> Result<Vec<f32>, String> {
+///
+/// `reader`: a silo variant's way to read the rows (`ns_qw4s_rows_read`, silo.h: threads and file handles of its own),
+/// taken when the variant on this GPU has one; None, or a read it gives up on: this engine's reads, as ever.
+pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize, io: Option<&crate::cpu::Pool>, reader: Option<RowsRead>) -> Result<Vec<f32>, String> {
     let row_bytes = t.ty.bytes(dim as u64).ok_or("the n-gram table's row size")? as usize;
     let rows = t.shape[0];
     if let Some(bad) = ids.iter().find(|r| **r >= rows) {
@@ -94,9 +101,24 @@ pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize, io: Option<&crate::
         return Err(format!("the n-gram table is {} (Q8_0, IQ4_NL, F16 or F32 here)", t.ty.name()));
     }
     let mut out = vec![0f32; ids.len() * dim];
-    let one = |id: u64, dst: &mut [f32]| -> Result<(), String> {
-        let mut raw = vec![0u8; row_bytes];
-        f.read_into(t, id * row_bytes as u64, &mut raw).map_err(|e| e.0)?;
+    // the rows' bytes read ahead by the variant's reader, when there is one and it reads them
+    let ahead: Option<Vec<u8>> = reader.and_then(|rd| {
+        let path = std::ffi::CString::new(f.paths.get(t.shard)?.to_str()?).ok()?;
+        let mut raw = vec![0u8; ids.len() * row_bytes];
+        // SAFETY: the path NUL-terminated, ids [n], raw [n][row_bytes]; the rows are inside the tensor (checked above).
+        let rc = unsafe { rd(path.as_ptr(), t.offset, row_bytes as u64, ids.as_ptr(), ids.len() as i64, raw.as_mut_ptr()) };
+        (rc == 0).then_some(raw)
+    });
+    let one = |i: usize, id: u64, dst: &mut [f32]| -> Result<(), String> {
+        let mut own = Vec::new();
+        let raw: &[u8] = match &ahead {
+            Some(a) => &a[i * row_bytes..(i + 1) * row_bytes],
+            None => {
+                own.resize(row_bytes, 0u8);
+                f.read_into(t, id * row_bytes as u64, &mut own).map_err(|e| e.0)?;
+                &own
+            }
+        };
         match t.ty {
             GType::Q8_0 => {
                 for (b, chunk) in raw.chunks(34).enumerate() {
@@ -137,7 +159,7 @@ pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize, io: Option<&crate::
         let fail: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         io.run(ids.len(), &|i| {
             let mut dst = parts[i].lock().unwrap();
-            if let Err(x) = one(ids[i], &mut dst) {
+            if let Err(x) = one(i, ids[i], &mut dst) {
                 *fail.lock().unwrap() = Some(x);
             }
         });
@@ -151,17 +173,18 @@ pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize, io: Option<&crate::
     let threads = if ids.len() < 64 { 1 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16) };
     if threads == 1 {
         for (i, id) in ids.iter().enumerate() {
-            one(*id, &mut out[i * dim..(i + 1) * dim])?;
+            one(i, *id, &mut out[i * dim..(i + 1) * dim])?;
         }
         return Ok(out);
     }
     let per = ids.len().div_ceil(threads);
     std::thread::scope(|s| -> Result<(), String> {
         let mut hs = Vec::new();
-        for (ids_c, out_c) in ids.chunks(per).zip(out.chunks_mut(per * dim)) {
+        let one = &one;
+        for (c, (ids_c, out_c)) in ids.chunks(per).zip(out.chunks_mut(per * dim)).enumerate() {
             hs.push(s.spawn(move || -> Result<(), String> {
                 for (i, id) in ids_c.iter().enumerate() {
-                    one(*id, &mut out_c[i * dim..(i + 1) * dim])?;
+                    one(c * per + i, *id, &mut out_c[i * dim..(i + 1) * dim])?;
                 }
                 Ok(())
             }));
