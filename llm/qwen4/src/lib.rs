@@ -969,7 +969,7 @@ fn sj_inkernel() -> bool {
 }
 fn adapt_decay() -> f32 {
     static D: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *D.get_or_init(|| std::env::var("NS_QW4_ADAPT_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.99f32).clamp(0.0, 1.0))
+    *D.get_or_init(|| std::env::var("NS_QW4_ADAPT_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.9f32).clamp(0.0, 1.0))
 }
 
 /// NS_QW4_RINGPROF: the ring thread's layers - the experts it computed, its time on them, its wait for the post - every
