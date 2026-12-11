@@ -85,16 +85,7 @@ void* nsd_open_gpu(int index) {
         cuda_fail(e, "nsd_open_gpu: cudaStreamCreate (copies)");
         cudaStreamDestroy(c->s); delete c; return nullptr;
     }
-    if (cublasCreate(&c->cb) != CUBLAS_STATUS_SUCCESS) {
-        fail("nsd_open_gpu: cublasCreate failed");
-        cudaStreamDestroy(c->cq); cudaStreamDestroy(c->s); delete c; return nullptr;
-    }
-    cublasSetStream(c->cb, c->s);
-    cublasSetMathMode(c->cb, CUBLAS_DEFAULT_MATH);
-    if (cublasLtCreate(&c->lt) != CUBLAS_STATUS_SUCCESS) {
-        fail("nsd_open_gpu: cublasLtCreate failed");
-        cublasDestroy(c->cb); cudaStreamDestroy(c->cq); cudaStreamDestroy(c->s); delete c; return nullptr;
-    }
+    blas_open(c);
     {
         std::lock_guard<std::mutex> l(c->mu);
         nsd_mem_init_locked(c);

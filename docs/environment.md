@@ -340,6 +340,9 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_RINGPROF` | unset | Debug: the CPU ring's experts and time a layer, every 4,096 layers | llm qwen4 |
 | `NS_QW4_MATS` | unset | Debug: the dense matrices' types and sizes at load (layers 0 and 3, the head) | llm qwen4 |
 | `NS_QW4_Q6_DP4A` | 0 (the NVFP4 card: 1) | 1: Q6_K decode / verify products (8 rows or fewer) on int8 activations with dp4a (5070: 110.9 -> 116.8 tok/s; KL to transformers 0.0221 -> 0.0270) | llm qwen4 |
+| `NS_HGEMM` | cuBLAS when it is there | `own`: the half prompt products (and nsd's, without cuBLAS) on this library's own tensor-core GEMM (kernels/ns/ns_hgemm.cu: on the 5070's prompts as fast as cuBLAS, bit for bit the same on the large products) | llm, kernels |
+| `NS_HGEMM_CHECK` | unset | Debug: each half prompt product's shape once, our GEMM against cuBLAS's (the largest difference) | kernels |
+| `NS_NO_CUBLAS` | unset | 1: the kernels act as if cuBLAS were not installed (what a single-model program packed without it meets: ns_cublas_lazy.cu) | kernels |
 | `NS_QW4_DEC_SILO` | 1 | With the qwen4 silo: decode's and verify's NVFP4 experts on its integer kernels (int8 activations, dp4a; decmoe.cu); 0: the engine's float kernels | llm qwen4 |
 | `NS_SCORE_STEP` | 64 | `llm generate --score`: the rows a scoring pass (16 or fewer: the decode / verify kernels) | cli |
 | `NS_QW4_FP4_TAIL` | 511 | With the FP4 silo: a prompt's last this-many tokens a pass of their own under NS_QW4_FP4_ROWS, not rounded to FP4 (0: every pass of the prompt in FP4) | llm qwen4 |
