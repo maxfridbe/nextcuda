@@ -100,9 +100,10 @@ WINLINK=(-Xcompiler -MD -Xlinker -NODEFAULTLIB:LIBCMT -lmsvcrt -lucrt -lvcruntim
 # Windows: a .def of the objects' defined C functions (ns_*, nsd_*: what the Rust side and the silos look up by name)
 exports_def() {
   local def=$1; shift
-  # (the name right after "|": a C function's own name; a C++ symbol's is mangled - ?... - with its demangled form after it)
+  # (the name right after "|": a C function's own name; a C++ symbol's is mangled - ?... - with its demangled form after
+  # it: the shared part's C++ helpers the silos call, ns_fail and ns_cuda, by their decorated names ?ns_...@@)
   { echo "EXPORTS"; for o in "$@"; do dumpbin //SYMBOLS "$o" | awk '/External/ && !/UNDEF/ && $3 ~ /^SECT/ { i = index($0, "| "); if (i) { split(substr($0, i + 2), w, " "); print w[1] } }'; done \
-      | grep -E '^(ns|nsd)_[A-Za-z0-9_]*$' | sort -u; } > "$def"
+      | grep -E '^(ns|nsd)_[A-Za-z0-9_]*$|^\?ns_[A-Za-z0-9_]*@@' | sort -u; } > "$def"
   echo "$def"
 }
 for k in $KINDS; do
