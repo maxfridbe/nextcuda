@@ -4570,12 +4570,22 @@ impl<'g> Qwen4<'g> {
     /// with unit rows (8 columns a product, a 32-column block at a time), and drafts map back through the ids. A
     /// curated 65,536 instead of the first 65,536 ids, and 18 bytes per 32 values instead of the head's 6.5 bits
     fn draft_map(&mut self, log: &mut dyn FnMut(String)) -> Result<()> {
-        let Some(path) = std::env::var("NS_QW4_DRAFT_MAP").ok().filter(|v| !v.is_empty()) else { return Ok(()) };
-        if self.mtp.is_none() {
+        // (unset: the built-in shortlist for Qwen4's 248,320-token vocabulary - Basalt's, data/qwen4-mtp-vocab.txt: the
+        // draft head reads 106K of the rows, ~1 ms a step less on the 5070; 0: the whole head)
+        const BUILT_IN: &str = include_str!("../data/qwen4-mtp-vocab.txt");
+        let path = std::env::var("NS_QW4_DRAFT_MAP").ok().filter(|v| !v.is_empty());
+        if path.as_deref() == Some("0") || self.mtp.is_none() {
+            return Ok(());
+        }
+        if path.is_none() && self.head.rows != 248_320 {
             return Ok(());
         }
         let t0 = Instant::now();
-        let text = std::fs::read_to_string(&path).map_err(|x| e(format!("NS_QW4_DRAFT_MAP {path}: {x}")))?;
+        let text = match &path {
+            Some(p) => std::fs::read_to_string(p).map_err(|x| e(format!("NS_QW4_DRAFT_MAP {p}: {x}")))?,
+            None => BUILT_IN.to_string(),
+        };
+        let path = path.unwrap_or_else(|| "(built in)".into());
         let mut it = text.split_ascii_whitespace();
         let (magic, nv, cnt) = (it.next(), it.next().and_then(|v| v.parse::<usize>().ok()), it.next().and_then(|v| v.parse::<usize>().ok()));
         let head = &self.head;

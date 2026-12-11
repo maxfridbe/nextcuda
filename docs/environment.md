@@ -244,7 +244,7 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
 | `NS_QW4_DRAFT_GRAPH` | 1 | 0: a draft step runs its kernels plainly instead of replaying one CUDA graph | llm qwen4 |
-| `NS_QW4_DRAFT_MAP` | unset | A llamAmpere `llama-mtp-vocab-v1` shortlist (e.g. its `docs/mtp-vocab/flash_next_65536.txt`): the MTP draft head becomes those rows of the head as Q4_0, built at load | llm qwen4 |
+| `NS_QW4_DRAFT_MAP` | built in (a 248,320-token model) | A `llama-mtp-vocab-v1` shortlist the MTP draft head scores (its rows as Q4_0, built at load). Default: Basalt's Qwen4 list built into the engine (`llm/qwen4/data/qwen4-mtp-vocab.txt`, 106,056 ids: 5070 8K ~+2%, 3060 +4%); a path: that list (e.g. llamAmpere's `docs/mtp-vocab/flash_next_65536.txt`); `0`: the whole head | llm qwen4 |
 | `NS_QW4_PIPESTOP` | 0.88 | Stop drafting once the drafter's top-1 probability falls below this (llamAmpere's PIPESTOP); 0: always NS_QW4_DRAFTS drafts | llm qwen4 |
 | `NS_QW4_COPY_FIRST` | 4 | llamAmpere's copy-first: when the last `NS_QW4_COPY_FIRST_MIN` (8) tokens repeat an earlier stretch of the session, verify up to this many tokens copied from it instead of drafting (span starts at `NS_QW4_COPY_FIRST_START` 3, doubles on a full accept; `NS_QW4_COPY_FIRST_COOL` 2 rounds off after a poor one); 0: off | llm qwen4 |
 | `NS_QW4_AUX` | 1 | The shared expert on a second work stream beside the routed experts (llamAmpere's aux stream; two graph branches); 0: in line | llm qwen4 |
