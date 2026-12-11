@@ -4483,7 +4483,7 @@ impl<'g> Qwen4<'g> {
                 let mut v = vec![0u8; m * 4];
                 let tr = Instant::now();
                 b.read(0, &mut v)?;
-                if t == 1 {
+                if t <= MV_ROWS {
                     hprof(2, tr);
                 }
                 picks.extend(v.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
@@ -4501,7 +4501,7 @@ impl<'g> Qwen4<'g> {
         }
         let ta = Instant::now();
         self.adapt(t > MV_ROWS)?;
-        if t == 1 {
+        if t <= MV_ROWS {
             hprof(3, ta);
             hprof(4, t_in);
         }

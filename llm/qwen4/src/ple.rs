@@ -91,6 +91,43 @@ fn halves_by_their_bits() {
 ///
 /// `reader`: a silo variant's way to read the rows (`ns_qw4s_rows_read`, silo.h: threads and file handles of its own),
 /// taken when the variant on this GPU has one; None, or a read it gives up on: this engine's reads, as ever.
+/// The n-gram table's rows read lately, raw (Basalt's --ple-row-cache: a decode token's rows read from the file each
+/// pass held its second layer ~1 ms; a prompt's rows and the text's repeats are read again often): NS_QW4_PLE_CACHE
+/// rows at most (default 1,048,576, ~90 MB of IQ4_NL rows; 0: none), in shards by key, a shard emptied when full
+pub struct RowCache {
+    shards: Vec<std::sync::Mutex<std::collections::HashMap<u64, (u64, Box<[u8]>)>>>,
+    per: usize,
+}
+
+impl RowCache {
+    fn get(&self, key: u64, id: u64) -> Option<Vec<u8>> {
+        if self.per == 0 {
+            return None;
+        }
+        let m = self.shards[(key % self.shards.len() as u64) as usize].lock().unwrap();
+        m.get(&key).filter(|(i, _)| *i == id).map(|(_, r)| r.to_vec())
+    }
+    fn put(&self, key: u64, id: u64, row: &[u8]) {
+        if self.per == 0 {
+            return;
+        }
+        let mut m = self.shards[(key % self.shards.len() as u64) as usize].lock().unwrap();
+        if m.len() >= self.per {
+            m.clear();
+        }
+        m.insert(key, (id, row.into()));
+    }
+}
+
+fn row_cache() -> &'static RowCache {
+    static C: std::sync::OnceLock<RowCache> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let rows = std::env::var("NS_QW4_PLE_CACHE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 20);
+        let n = 64;
+        RowCache { shards: (0..n).map(|_| std::sync::Mutex::new(std::collections::HashMap::new())).collect(), per: rows / n }
+    })
+}
+
 pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize, io: Option<&crate::cpu::Pool>, reader: Option<RowsRead>) -> Result<Vec<f32>, String> {
     let row_bytes = t.ty.bytes(dim as u64).ok_or("the n-gram table's row size")? as usize;
     let rows = t.shape[0];
@@ -114,8 +151,14 @@ pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize, io: Option<&crate::
         let raw: &[u8] = match &ahead {
             Some(a) => &a[i * row_bytes..(i + 1) * row_bytes],
             None => {
-                own.resize(row_bytes, 0u8);
-                f.read_into(t, id * row_bytes as u64, &mut own).map_err(|e| e.0)?;
+                let key = t.offset ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                if let Some(r) = row_cache().get(key, id) {
+                    own = r;
+                } else {
+                    own.resize(row_bytes, 0u8);
+                    f.read_into(t, id * row_bytes as u64, &mut own).map_err(|e| e.0)?;
+                    row_cache().put(key, id, &own);
+                }
                 &own
             }
         };

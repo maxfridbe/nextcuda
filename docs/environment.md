@@ -314,6 +314,7 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_ROWS_SILO` | 1 | 0: the n-gram rows read by the engine even where the silo's variant has its own reader (`ns_qw4s_rows_read`) | llm qwen4 |
 | `NS_QW4_CPU_CHECK` | 0 | Check: 1 = with the GPU computing every expert, the CPU's products for every pair too, the largest difference printed a layer | llm qwen4 |
 | `NS_QW4_CPU_THREADS` | half the CPU's threads | Threads for the CPU's experts (they spin through a decode layer: more than half starves the thread driving the GPU) | llm qwen4 |
+| `NS_QW4_PLE_CACHE` | 1048576 | The n-gram table's rows kept in RAM once read (raw, ~90 B each: ~90 MB; Basalt's row cache): a decode pass waited ~1 ms for its rows from the file; 0: none | llm qwen4 |
 | `NS_QW4_IO_THREADS` | 16 | Threads reading a pass's n-gram rows from the file at once (a decode token's 16 rows mostly miss the page cache) | llm qwen4 |
 | `NS_QW4_INK_MV` | 0 | Experiment: 1 = the F32 / BF16 / Q8_0 decode products through inkling2's kernel instead of this engine's | llm qwen4 |
 | `NS_QW4_PROMPT_INT8` | 0 | Experiment: q8 = only the Q8_0 matrices on the int8 tiles (+3%); 1 = a prompt's dense products on qwen35's int8 tiles (activations rounded to 8 bits: +6% perplexity at 3K tokens) instead of half GEMMs | llm qwen4 |
