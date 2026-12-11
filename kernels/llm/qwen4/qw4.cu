@@ -4068,6 +4068,249 @@ int ns_qw4_sj_gather(ns_gpu* g, const void* rec, const void* rk, const void* rv,
 
 }  // extern "C"
 
+// ---- the hyper-connection read in two launches, for decode and verify rows (Q8_0 gate [n_out][4 x 2048] and up
+// [4 x 2048][256]; n_out = 256 or 260 with the injection rows)
+// hc2_gate_k: grid (row blocks of 8, 8192 / CHK chunks); a warp its own row's CHK columns, copied (cp.async) in 4
+// groups each computed as it lands; the chunk's activations x * norm weight staged once a block (loaded before the
+// weights are asked for). Writes part [T][nch][n_out] (the chunk's dot, not yet scaled by the stream's rms) and,
+// row block 0, ssq [T][nch] (the chunk's sum of squares). No finish: hc2_up_k sums them.
+__device__ __forceinline__ void hc2_cp16(void* s, const void* g) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(s);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(a), "l"(g));
+}
+__device__ __forceinline__ void hc2_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N> __device__ __forceinline__ void hc2_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+// 4 Q8_0 weights at p + 2 + o (2-byte aligned) of the block at p
+__device__ __forceinline__ float4 hc2_w4(const uint8_t* p, int o) {
+    const float d = __half2float(*(const __half*) p);
+    const uint16_t v0 = *(const uint16_t*) (p + 2 + o), v1 = *(const uint16_t*) (p + 4 + o);
+    return make_float4(d * (float) (int8_t) (v0 & 0xFF), d * (float) (int8_t) (v0 >> 8), d * (float) (int8_t) (v1 & 0xFF), d * (float) (int8_t) (v1 >> 8));
+}
+__device__ unsigned hc2_cnt[64];
+template <int R, int CHK, bool FIN>
+__global__ void __launch_bounds__(256) hc2_gate_k(const uint8_t* __restrict__ w, const float* __restrict__ x, const float* __restrict__ nw, float* __restrict__ part,
+                                                  float* __restrict__ ssq, int n_out, int T, float* __restrict__ low, int ls, float* __restrict__ ip, int ni, int split, float s, float eps) {
+    constexpr int SEG = CHK / 32 * 34, RS = 8192 / 32 * 34, NJ = CHK / 128, JG = NJ / 4;
+    __shared__ __align__(16) uint8_t wsm[8 * SEG];
+    __shared__ __align__(16) float xs[R][CHK];
+    __shared__ float red[8][R];
+    const int rb = blockIdx.x, ch = blockIdx.y, nch = gridDim.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    constexpr int NV = (R * CHK / 4 + 255) / 256;
+    float4 xv[NV], nv[NV];
+#pragma unroll
+    for (int k = 0; k < NV; ++k) {
+        const int i = tid + k * 256, t = i / (CHK / 4), c4 = (i % (CHK / 4)) * 4;
+        if (t < T) { xv[k] = *(const float4*) (x + (int64_t) t * 8192 + ch * CHK + c4); nv[k] = __ldg((const float4*) (nw + ch * CHK + c4)); }
+    }
+    const int r = rb * 8 + warp;
+    const uint8_t* src = w + (int64_t) (r < n_out ? r : n_out - 1) * RS + ch * SEG;
+    uint8_t* dst = wsm + warp * SEG;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int lo = 136 * q * JG / 16, hi = (136 * (q + 1) * JG + 15) / 16;
+        for (int i = lo + lane; i < hi; i += 32) hc2_cp16(dst + i * 16, src + i * 16);
+        hc2_commit();
+    }
+    float ss[R];
+#pragma unroll
+    for (int t = 0; t < R; ++t) ss[t] = 0.0f;
+#pragma unroll
+    for (int k = 0; k < NV; ++k) {
+        const int i = tid + k * 256, t = i / (CHK / 4), c4 = (i % (CHK / 4)) * 4;
+        if (t < T) {
+            *(float4*) &xs[t][c4] = make_float4(xv[k].x * nv[k].x, xv[k].y * nv[k].y, xv[k].z * nv[k].z, xv[k].w * nv[k].w);
+            const float q = xv[k].x * xv[k].x + xv[k].y * xv[k].y + xv[k].z * xv[k].z + xv[k].w * xv[k].w;
+#pragma unroll
+            for (int tt = 0; tt < R; ++tt)
+                if (tt == t) ss[tt] += q;
+        }
+    }
+    if (FIN || rb == 0) {
+#pragma unroll
+        for (int t = 0; t < R; ++t) {
+            const float v = warp_sum(ss[t]);
+            if (lane == 0) red[warp][t] = v;
+        }
+    }
+    __syncthreads();
+    // (FIN: every row block its own copy of the sums, so its finish need not wait for row block 0)
+    if ((FIN || rb == 0) && tid < T) {
+        float v = 0.0f;
+        for (int i = 0; i < 8; ++i) v += red[i][tid];
+        ssq[((FIN ? (int64_t) rb * T : 0) + tid) * nch + ch] = v;
+    }
+    float acc[R];
+#pragma unroll
+    for (int t = 0; t < R; ++t) acc[t] = 0.0f;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        if (q == 0) hc2_wait<3>(); else if (q == 1) hc2_wait<2>(); else if (q == 2) hc2_wait<1>(); else hc2_wait<0>();
+        __syncwarp();
+#pragma unroll
+        for (int j = q * JG; j < (q + 1) * JG; ++j) {
+            const int c = lane * 4 + 128 * j;
+            const float4 wv = hc2_w4(dst + (c >> 5) * 34, c & 31);
+#pragma unroll
+            for (int t = 0; t < R; ++t) {
+                if (t >= T) break;
+                const float4 a = *(const float4*) &xs[t][c];
+                acc[t] += wv.x * a.x + wv.y * a.y + wv.z * a.z + wv.w * a.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < R; ++t) {
+        if (t >= T) break;
+        const float v = warp_sum(acc[t]);
+        if (lane == 0 && r < n_out) part[((int64_t) t * nch + ch) * n_out + r] = v;
+    }
+    if constexpr (FIN) {
+        // the last of the row block's chunks to finish sums them (in chunk order) for its 8 rows
+        __shared__ bool last;
+        __shared__ float inv[R][4];
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) last = atomicAdd(hc2_cnt + rb, 1u) == (unsigned) nch - 1;
+        __syncthreads();
+        if (!last) return;
+        __threadfence();
+        const int cpg = nch / 4;
+        if (tid < T * 4) {
+            float v = 0.0f;
+            for (int k = 0; k < cpg; ++k) v += __ldcg(ssq + ((int64_t) rb * T + tid / 4) * nch + (tid % 4) * cpg + k);
+            inv[tid / 4][tid % 4] = rsqrtf(v / 2048.0f + eps);
+        }
+        __syncthreads();
+        if (tid < T * 8) {
+            const int t = tid / 8, rr = rb * 8 + tid % 8;
+            if (rr < n_out) {
+                float v = 0.0f;
+                for (int k = 0; k < nch; ++k) v += __ldcg(part + ((int64_t) t * nch + k) * n_out + rr) * inv[t][k / cpg];
+                const float a = rr < split ? silu(s * v) : 2.0f * sigm(s * v);
+                if (rr < 256) low[(int64_t) t * ls + rr] = a; else ip[(int64_t) t * ni + rr - 256] = a;
+            }
+        }
+        if (tid == 0) hc2_cnt[rb] = 0;
+    }
+}
+// hc2_up_k: a block 8 columns c, a warp one (its 4 streams' up rows, 8 lanes a stream, cp.async with a warp-local
+// wait); the prologue sums the gate's chunks (each scaled by its stream's rms), its silu (2 sigmoid for the injection
+// rows) into shared memory, block 0 writes them all to low [T][n_out]; then sigmoid(up . low) x the normed stream, the
+// streams' mean -> out [T][os]
+template <int R, bool FIN>
+__global__ void __launch_bounds__(256) hc2_up_k(const uint8_t* __restrict__ w, const float* __restrict__ part, const float* __restrict__ ssq, int nch,
+                                                float* __restrict__ low, int ls, float* __restrict__ ip, int ni, int n_out, const float* __restrict__ x, const float* __restrict__ nw,
+                                                float* __restrict__ out, int64_t os, int T, int split, float s, float eps) {
+    constexpr int RW = 272;
+    __shared__ __align__(16) uint8_t wsm[8 * 4 * RW];
+    __shared__ __align__(16) float lw[R][256];
+    __shared__ float inv[R][4];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, st = lane >> 3, l8 = lane & 7;
+    const int c = blockIdx.x * 8 + warp, cpg = nch / 4;
+    uint8_t* dst = wsm + warp * 4 * RW;
+    // the stream norms (ahead of the weights in the memory queues)
+    if (tid < T * 4) {
+        float v = 0.0f;
+        for (int k = 0; k < cpg; ++k) v += ssq[(tid / 4) * nch + (tid % 4) * cpg + k];   // (FIN: row block 0's copy)
+        inv[tid / 4][tid % 4] = rsqrtf(v / 2048.0f + eps);
+    }
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int i = lane + 32 * k;
+        if (i < 68) { const int gg = i / 17, o = (i % 17) * 16; hc2_cp16(dst + gg * RW + o, w + ((int64_t) gg * 2048 + c) * RW + o); }
+    }
+    hc2_commit();
+    const int r = st * 2048 + c;
+    const float nwr = __ldg(nw + r);
+    float xr[R];
+#pragma unroll
+    for (int t = 0; t < R; ++t) xr[t] = t < T ? x[(int64_t) t * 8192 + r] : 0.0f;
+    if constexpr (FIN) {
+        for (int i = tid; i < T * 64; i += 256) {
+            const int t = i / 64, c4 = (i % 64) * 4;
+            const float* lp = low + (int64_t) t * ls + c4;
+            *(float4*) &lw[t][c4] = make_float4(lp[0], lp[1], lp[2], lp[3]);
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < (FIN ? 0 : T * n_out); i += 256) {
+        const int t = i / n_out, rr = i % n_out;
+        if (rr >= 256 && blockIdx.x != 0) continue;
+        const float* pp = part + (int64_t) t * nch * n_out + rr;
+        float v = 0.0f;
+        for (int k = 0; k < nch; ++k) v += pp[(int64_t) k * n_out] * inv[t][k / cpg];
+        const float a = rr < split ? silu(s * v) : 2.0f * sigm(s * v);
+        if (rr < 256) lw[t][rr] = a;
+        if (blockIdx.x == 0) { if (rr < 256) low[(int64_t) t * ls + rr] = a; else ip[(int64_t) t * ni + rr - 256] = a; }
+    }
+    hc2_wait<0>();
+    __syncthreads();
+    const uint8_t* rp = dst + st * RW;
+    float acc[R];
+#pragma unroll
+    for (int t = 0; t < R; ++t) acc[t] = 0.0f;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        const float4 wv = hc2_w4(rp + m * 34, 4 * l8);
+#pragma unroll
+        for (int t = 0; t < R; ++t) {
+            if (t >= T) break;
+            const float4 a = *(const float4*) &lw[t][m * 32 + 4 * l8];
+            acc[t] += wv.x * a.x + wv.y * a.y + wv.z * a.z + wv.w * a.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < R; ++t) {
+        if (t >= T) break;
+        float v = acc[t];
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        float gv = sigm(v) * xr[t] * inv[t][st] * nwr;
+        gv += __shfl_xor_sync(0xffffffffu, gv, 8);
+        gv += __shfl_xor_sync(0xffffffffu, gv, 16);
+        if (lane == 0) out[(int64_t) t * os + c] = gv * 0.25f;
+    }
+}
+// scratch: T x nch x (n_out + 64) floats (nch 4 at T = 1, else 8)
+static int hc2_launch(cudaStream_t q, const uint8_t* gw, const uint8_t* uw, const float* x, const float* nw, float* low, int ls, float* ip, int ni, float* out,
+                      int64_t os, float* scratch, int n_out, int T, int split, float s, float eps, int chk_force = 0, int fin_force = -1) {
+    // (A5000, 80 reads: 1 row best with 2048 columns and the sum in the up-mix; 2 to 4 rows with 1024 and the gate's
+    // own finish - the up-mix's prologue reading every chunk's sums grows as rows x chunks)
+    const int chk = chk_force ? chk_force : T == 1 ? 2048 : 1024;
+    const bool fin = fin_force >= 0 ? fin_force : T > 1;
+    const int nch = 8192 / chk, nrb = (n_out + 7) / 8;
+    float* part = scratch;
+    float* ssq = part + (int64_t) T * nch * n_out;   // [nrb][T][nch] with fin, else [T][nch]
+    const dim3 ga((unsigned) nrb, (unsigned) nch);
+#define HC2G(RR, CK, F) hc2_gate_k<RR, CK, F><<<ga, 256, 0, q>>>(gw, x, nw, part, ssq, n_out, T, low, ls, ip, ni, split, s, eps)
+#define HC2GF(RR, CK) do { if (fin) HC2G(RR, CK, true); else HC2G(RR, CK, false); } while (0)
+    if (chk == 2048) HC2GF(1, 2048);
+    else if (chk == 1024) { if (T <= 2) HC2GF(2, 1024); else if (T <= 4) HC2GF(4, 1024); else HC2GF(8, 1024); }
+    else { if (T <= 4) HC2GF(4, 512); else HC2GF(8, 512); }
+#undef HC2GF
+#undef HC2G
+#define HC2U(RR) do { if (fin) hc2_up_k<RR, true><<<256, 256, 0, q>>>(uw, part, ssq, nch, low, ls, ip, ni, n_out, x, nw, out, os, T, split, s, eps); \
+                      else hc2_up_k<RR, false><<<256, 256, 0, q>>>(uw, part, ssq, nch, low, ls, ip, ni, n_out, x, nw, out, os, T, split, s, eps); } while (0)
+    if (T == 1) HC2U(1); else if (T == 2) HC2U(2); else if (T <= 4) HC2U(4); else HC2U(8);
+#undef HC2U
+    return 0;
+}
+
+// the hyper-connection read (hc2_*): x [T][4 x 2048] raw streams, nw [8192] the norm weight; gw Q8_0 [n_out][8192]
+// (n_out 256, or 260: the injection rows), uw Q8_0 [8192][256]; mixed [T][2048]; rows < 256 of the gate's output at
+// low + t ls, the injection rows at ip + t ni. T <= 4; 16-byte aligned weights and rows. scratch as hc2_launch says.
+// (A5000, 80 reads in a graph: 1 row 23.3 -> 17.9 us a read, 2 rows 26.3 -> 22.3, 3: 30.6 -> 28.4, 4: 34.4 -> 32.0)
+int ns_qw4_hc_read2(ns_gpu* g, const void* gw, const void* uw, const float* x, const float* nw, float* low, int64_t ls, float* ip, int64_t ni, float* mixed,
+                    int64_t os, float* scratch, int64_t n_out, int64_t T, int64_t split, float s, float eps) {
+    if (T < 1 || T > 4 || n_out < 256 || n_out > 512 || ((uintptr_t) gw | (uintptr_t) uw | (uintptr_t) x | (uintptr_t) nw) % 16)
+        return ns_fail("ns_qw4_hc_read2: 1 to 4 rows, 256 to 512 gate rows, 16-byte aligned");
+    SETDEV(g);
+    hc2_launch(Q(g), (const uint8_t*) gw, (const uint8_t*) uw, x, nw, low, (int) ls, ip, (int) ni, mixed, os, scratch, (int) n_out, (int) T, (int) split, s, eps);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
 // the hyper-connection read in two launches (the norm folded into the gate, see hc_gfused_k): x [T][G C] raw streams,
 // nw [G C] the norm weight, gate Q8_0 [n_out][G C] (rank + injection rows), up Q8_0 [G C][256]; low [T][n_out],
 // mixed [T][C]; scratch T (nch n_out + nch + G) floats (nch = G C / 512), cnt a zeroed u32 of this stream's

@@ -984,6 +984,11 @@ fn reps(part: &str) -> usize {
     static S: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     1 + usize::from(S.get_or_init(|| std::env::var("NS_QW4_TWICE").map(|v| v.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default()).iter().any(|x| x == part))
 }
+/// NS_QW4_HC2=0: the hyper-connection read's older kernels (norm, gate, up-mix: 3 launches) at 1 to 4 rows too
+fn hc2_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| !std::env::var("NS_QW4_HC2").is_ok_and(|v| v == "0"))
+}
 fn skip(part: &str) -> bool {
     static S: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     S.get_or_init(|| std::env::var("NS_QW4_SKIP").map(|v| v.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default()).iter().any(|x| x == part)
@@ -2325,6 +2330,24 @@ impl<'g> Qwen4<'g> {
         // one row: the gate's rank rows and the injection rows in one product with their activations, then the up rows,
         // their sigmoid and the streams' mean in one more (3 launches, not 7)
         let low_m = if h.inject.is_some() { h.down_inject.as_ref() } else { Some(&h.down) };
+        // 1 to 4 rows: the norm folded into the gate and the up-mix, 2 launches with the weights copied as they are used
+        // (ns_qw4_hc_read2; NS_QW4_HC2=0: the kernels below). The gate's rows at t > 1 in the split layout (the
+        // injection weights [t][hc] after the [t][rank] rows), as the next step reads them.
+        if let Some(lm) = low_m.filter(|lm| t <= 4 && hc2_on() && lm.ty.code() == 8 && h.up.ty.code() == 8 && g.hc == 4 && g.hc_rank == 256
+            && d == 2048 && h.up.cols == g.hc_rank && h.up.rows == hd && lm.cols == hd && (lm.rows == 256 || lm.rows == 260)
+            && (h.inject.is_some() == (lm.rows == 260))) {
+            let r = lm.rows;
+            let low = a.f32(t * r)?;
+            let mixed = a.f32(t * d)?;
+            let scratch = a.f32(t * 8 * (r + 64))?;
+            let (ls, ioff, ni) = if t == 1 { (r, g.hc_rank, r) } else { (g.hc_rank, t * g.hc_rank, r - g.hc_rank) };
+            // SAFETY: x [t][hc d], the norm's weight [hc d]; low [t r] floats (the injection rows from ioff); mixed [t][d].
+            ffi::check(unsafe { (k.hc_read2)(self.raw(), lm.buf.ptr(), h.up.buf.ptr(), x.fp(), h.norm.fp(), low.fp(), ls as i64, low.fp().add(ioff), ni as i64,
+                                             mixed.fp(), d as i64, scratch.fp(), r as i64, t as i64, g.hc_rank as i64, 1.0 / g.hc as f32, g.eps) }, "hc read")?;
+            self.time.mark(&self.gpu, "hc read2");
+            let inj = h.inject.as_ref().map(|_| low.view(ioff * 4, t * g.hc * 4)).transpose()?;
+            return Ok((mixed, inj));
+        }
         // the norm folded into the gate (2 launches): Q8_0 gate and up, 4 streams, rank 256
         if let (Some(cnt), Some(lm)) = (self.hc_cnt.as_ref(), low_m) {
             if self.fusable_rows(t, 8, &[lm, &h.up]) && lm.ty.code() == 8 && h.up.ty.code() == 8 && g.hc == 4 && g.hc_rank == 256 && d == 2048
