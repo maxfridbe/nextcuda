@@ -47,7 +47,7 @@ fn usage() -> String {
 OPTIONS (each beats the saved settings; the saved settings: {cfg})
   --models DIR        where the model's files are or go (default {models})
   --model FILE        the model file itself (another copy of it)
-  --gpu N[,M]         the GPU(s), as nvidia-smi numbers them (default the card's: {gpu})
+  --gpu N[,M]         the GPU(s), as nvidia-smi numbers them (default the card's, {gpu}, when this machine has it; else 0)
   --ctx N|max         tokens of context a session (default the card's: {ctx})
   --host H --port P   the address of the API (default 127.0.0.1:8085; 0.0.0.0: the network, no password)
   --parallel N        requests decoded together (default the card's, else 1)
@@ -234,6 +234,14 @@ fn fetch_missing(models: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The card's GPUs (its `gpus`, made for the box it was measured on), or GPU 0 when this machine has not got them all
+fn card_gpus() -> String {
+    let want = card()["gpus"].as_str().unwrap_or("0").to_string();
+    let n = gpu_list().map(|g| g.len()).unwrap_or(0);
+    let ok = want.split(',').all(|v| v.trim().parse::<usize>().is_ok_and(|i| i < n));
+    if ok { want } else { "0".into() }
+}
+
 // ---- the questions
 
 fn ask(q: &str, default: &str) -> String {
@@ -301,7 +309,7 @@ fn setup(mut s: Settings, download_ok: bool) -> Result<Settings, String> {
             for (i, name, mib, cc) in &g {
                 println!("  {i}: {name} ({:.1} GiB, compute capability {}.{})", *mib as f64 / 1024.0, cc / 10, cc % 10);
             }
-            let def = s.gpu.clone().unwrap_or_else(|| c["gpus"].as_str().unwrap_or("0").to_string());
+            let def = s.gpu.clone().unwrap_or_else(card_gpus);
             s.gpu = Some(ask("Which GPU(s) (N or N,M)", &def));
         }
         Ok(_) => println!("\nno NVIDIA GPU seen (the driver: 570 or newer)"),
@@ -358,7 +366,7 @@ fn serve_model(s: &Settings, args: &[String]) -> Result<(), String> {
         return Err(format!("{}: not there - `{} download` fetches it, `{} setup` asks where it is", model.display(), exe_name(), exe_name()));
     }
     card_env(&model, s.preset.as_deref());
-    let g = s.gpu.clone().or_else(|| c["gpus"].as_str().map(String::from)).unwrap_or_else(|| "0".into());
+    let g = s.gpu.clone().unwrap_or_else(card_gpus);
     let gpus: Vec<usize> = g.split(',').map(|v| v.trim().parse().map_err(|_| format!("--gpu {v}"))).collect::<Result<_, _>>()?;
     let addr = format!("{}:{}", s.host.as_deref().unwrap_or("127.0.0.1"), s.port.as_deref().unwrap_or("8085"));
     let ctx_s = s.ctx.clone().or_else(|| c["ctx"].as_str().map(String::from)).unwrap_or_else(|| "8192".into());

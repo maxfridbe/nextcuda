@@ -21,7 +21,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use crate::rat::ReadAt as _;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]

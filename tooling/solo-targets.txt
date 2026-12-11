@@ -4,3 +4,4 @@
 #   silos: the silos it carries ("-": none)   features: cli/solo's engine features
 # card                          binary                 kind  silos  features
 llm/qwen4-35b-a3b-nvfp4         nextcuda_qwen4_nvfp4   llm   qwen4  qwen4
+llm/qwen4-35b-a3b-iq4xs         nextcuda_qwen4_iq4xs   llm   qwen4  qwen4
