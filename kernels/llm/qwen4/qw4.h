@@ -95,6 +95,11 @@ int ns_qw4_ple_gate(ns_gpu* g, const float* kn, const float* qn, const float* v,
 int ns_qw4_ple_state(ns_gpu* g, const float* gvn, const float* old, float* state, int64_t T, int64_t D, int64_t L);
 int ns_qw4_add_bcast(ns_gpu* g, float* x, const float* e, int64_t T, int64_t G, int64_t C);
 /* each row's draw (temperature, top-p, a uniform a position from the seed: inkling2's ns_ink2_sample's), the row passes over many blocks */
+/* The DeltaNet scan of a prompt pass (ns_q35_kda_scan's contract with one decay a head - gate [T][H][d], each head's d
+ * copies - and no snapshots): the next row's operands fetched during this row, four columns' warp sums at once.
+ * S [H][d][d] value first, updated; o [T][H][d]. d 128 */
+int ns_qw4_gdn_scan(ns_gpu* g, const float* q, const float* k, const float* v, const float* eg, const float* beta, float* S, float* o,
+                     int64_t T, int64_t H, int64_t d);
 int ns_qw4_sample(ns_gpu* g, const float* x, int32_t* out, int64_t T, int64_t n, float temp, float top_p, uint64_t seed, int64_t pos0);
 int ns_qw4_argmax(ns_gpu* g, const float* x, int64_t T, int64_t n, int* out);
 int ns_qw4_ple_conv(ns_gpu* g, float* x, const float* gv, const float* gvn, float* state, float* old, const float* w, int64_t T, int64_t D, int k,

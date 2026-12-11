@@ -14,6 +14,7 @@
 #include <mma.h>
 
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cmath>
 #include <cstdint>
 
@@ -2771,6 +2772,127 @@ __global__ void __launch_bounds__(256) smp_tail_k(const float* __restrict__ x, i
         const int dqs = __shfl_sync(0xffffffffu, dq, dl < 0 ? 0 : dl);
         if (tid == 0) out[r] = ci[dl < 0 ? keep - 1 : dl * 8 + dqs];
     }
+}
+
+// ---- the DeltaNet prompt scan, row by row (ns_q35_kda_scan's recurrence) with one decay a head (eg's first copy) and the
+// next row's operands loaded while this row's state is updated: the row loop no longer waits on memory every row. A
+// warp: NC value columns of one head, its lanes 4 keys each
+}  // extern "C" (a template)
+// four columns' sums over a warp at once: halves traded at 16 and 8, then the rest - each lane ends with column
+// (lane >> 4 & 1) * 2 + (lane >> 3 & 1)'s total (6 shuffles, not 20)
+__device__ __forceinline__ float gd_sum4(const float a[4], int lane) {
+    const bool u16 = lane & 16, u8 = lane & 8;
+    float k0 = u16 ? a[2] : a[0], k1 = u16 ? a[3] : a[1];
+    k0 += __shfl_xor_sync(0xffffffffu, u16 ? a[0] : a[2], 16);
+    k1 += __shfl_xor_sync(0xffffffffu, u16 ? a[1] : a[3], 16);
+    float x = u8 ? k1 : k0;
+    x += __shfl_xor_sync(0xffffffffu, u8 ? k0 : k1, 8);
+    x += __shfl_xor_sync(0xffffffffu, x, 4);
+    x += __shfl_xor_sync(0xffffffffu, x, 2);
+    x += __shfl_xor_sync(0xffffffffu, x, 1);
+    return x;
+}
+template <int NC>
+__global__ void __launch_bounds__(256) gdn_scan_k(const float* __restrict__ qv, const float* __restrict__ kv, const float* __restrict__ vv,
+                                                  const float* __restrict__ eg, const float* __restrict__ beta, float* __restrict__ S,
+                                                  float* __restrict__ o, int64_t T, int64_t H) {
+    const int64_t c0 = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) / 32 * NC;
+    if (c0 >= H * 128) return;
+    const int64_t hd = c0 / 128;
+    const int j0 = (int) (c0 % 128), lane = threadIdx.x & 31, i0 = lane * 4;
+    float* Sh = S + hd * 128 * 128;
+    float col[NC][4];
+#pragma unroll
+    for (int n = 0; n < NC; ++n) {
+        const float4 c = *reinterpret_cast<const float4*>(Sh + (j0 + n) * 128 + i0);
+        col[n][0] = c.x, col[n][1] = c.y, col[n][2] = c.z, col[n][3] = c.w;
+    }
+    const float scale = rsqrtf(128.0f);
+    // row t's operands, then row t + 1's fetched as row t is worked
+    auto fetch = [&](int64_t t, float4& kq, float4& qq, float& gd, float& bt, float (&vx)[NC]) {
+        const int64_t base = (t * H + hd) * 128;
+        kq = *reinterpret_cast<const float4*>(kv + base + i0);
+        qq = *reinterpret_cast<const float4*>(qv + base + i0);
+        gd = eg[base];
+        bt = beta[t * H + hd];
+#pragma unroll
+        for (int n = 0; n < NC; ++n) vx[n] = vv[base + j0 + n];
+    };
+    float4 kq, qq, kq2, qq2;
+    float gd = 0.f, bt = 0.f, gd2 = 0.f, bt2 = 0.f, vx[NC], vx2[NC];
+    if (T > 0) fetch(0, kq, qq, gd, bt, vx);
+    for (int64_t t = 0; t < T; ++t) {
+        if (t + 1 < T) fetch(t + 1, kq2, qq2, gd2, bt2, vx2);
+        const float kk[4] = {kq.x, kq.y, kq.z, kq.w}, qx[4] = {qq.x, qq.y, qq.z, qq.w};
+        float dot[NC], outv[NC];
+#pragma unroll
+        for (int n = 0; n < NC; ++n) {
+            dot[n] = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                col[n][i] *= gd;
+                dot[n] += col[n][i] * kk[i];
+            }
+        }
+        if constexpr (NC == 4) {
+            const float x = gd_sum4(dot, lane);
+#pragma unroll
+            for (int n = 0; n < 4; ++n) dot[n] = __shfl_sync(0xffffffffu, x, ((n >> 1) << 4) | ((n & 1) << 3));
+        } else {
+#pragma unroll
+            for (int n = 0; n < NC; ++n) dot[n] = warp_sum(dot[n]);
+        }
+#pragma unroll
+        for (int n = 0; n < NC; ++n) {
+            const float delta = (vx[n] - dot[n]) * bt;
+            outv[n] = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                col[n][i] += kk[i] * delta;
+                outv[n] += col[n][i] * qx[i];
+            }
+        }
+        if constexpr (NC == 4) {
+            const float x = gd_sum4(outv, lane);
+            if ((lane & 7) == 0) o[(t * H + hd) * 128 + j0 + ((lane >> 4 & 1) << 1 | (lane >> 3 & 1))] = x * scale;
+        } else {
+#pragma unroll
+            for (int n = 0; n < NC; ++n) outv[n] = warp_sum(outv[n]);
+            if (lane < NC) {
+                float mine = outv[0];
+#pragma unroll
+                for (int n = 1; n < NC; ++n) mine = lane == n ? outv[n] : mine;
+                o[(t * H + hd) * 128 + j0 + lane] = mine * scale;
+            }
+        }
+        kq = kq2, qq = qq2, gd = gd2, bt = bt2;
+#pragma unroll
+        for (int n = 0; n < NC; ++n) vx[n] = vx2[n];
+    }
+#pragma unroll
+    for (int n = 0; n < NC; ++n) *reinterpret_cast<float4*>(Sh + (j0 + n) * 128 + i0) = make_float4(col[n][0], col[n][1], col[n][2], col[n][3]);
+}
+
+extern "C" {
+int ns_qw4_gdn_scan(ns_gpu* g, const float* q, const float* k, const float* v, const float* eg, const float* beta, float* S, float* o,
+                     int64_t T, int64_t H, int64_t d) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    if (d != 128) return ns_fail("ns_qw4_gdn_scan: head size 128 only");
+    // columns a warp (NS_QW4_GDN_COLS: 1, 2, 4 or 8)
+    static const int env = [] { const char* e = std::getenv("NS_QW4_GDN_COLS"); return e ? std::atoi(e) : 0; }();
+    const int nc = env ? env : 4;
+    const unsigned grid = (unsigned) ((H * 128 / nc * 32 + 255) / 256);
+    switch (nc) {
+        case 1: gdn_scan_k<1><<<grid, 256, 0, g->q>>>(q, k, v, eg, beta, S, o, T, H); break;
+        case 2: gdn_scan_k<2><<<grid, 256, 0, g->q>>>(q, k, v, eg, beta, S, o, T, H); break;
+        case 8: gdn_scan_k<8><<<grid, 256, 0, g->q>>>(q, k, v, eg, beta, S, o, T, H); break;
+        default: gdn_scan_k<4><<<grid, 256, 0, g->q>>>(q, k, v, eg, beta, S, o, T, H); break;
+    }
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
 }
 
 int ns_qw4_sample(ns_gpu* g, const float* x, int32_t* out, int64_t T, int64_t n, float temp, float top_p, uint64_t seed, int64_t pos0) {

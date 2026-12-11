@@ -2013,8 +2013,35 @@ impl<'g> Qwen4<'g> {
             ffi::check((k.l2_norm)(raw, kx.fp(), (t * hv) as i64, dd as i64, 1e-6), "l2 k")?;
             ffi::check((k.gdn_gates)(raw, al.fp(), be.fp(), m.dt.fp(), m.a.fp(), eg.fp(), t as i64, hv as i64, dd as i64), "gates")?;
             self.time.mark(&self.gpu, "gdn conv+prep");
-            ffi::check((k.kda_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), be.fp(), st.0.fp(), o.fp(), t as i64, hv as i64, dd as i64,
-                                    snap.map_or(std::ptr::null_mut(), |x| x.0.fp())), "scan")?;
+            // a prompt pass (no rows' snapshots): qwen4's own scan (one decay a head, the next row fetched early, the
+            // warp sums four columns at once: 1.67 -> 0.91 s of a 28K prompt, the same bits); NS_QW4_GDN_SCAN=0: KDA's
+            if snap.is_none() && t >= gdn_scan_min() {
+                if gdn_check() {
+                    // NS_QW4_GDN_CHECK: KDA's scan on copies of the state, the two compared
+                    let (s2, o2) = (DevBuf::new(&self.gpu, st.0.len)?, DevBuf::new(&self.gpu, t * vd * 4)?);
+                    s2.copy_within(0, &st.0, 0, st.0.len)?;
+                    ffi::check((k.kda_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), be.fp(), s2.fp(), o2.fp(), t as i64, hv as i64, dd as i64, std::ptr::null_mut()), "scan")?;
+                    ffi::check((k.gdn_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), be.fp(), st.0.fp(), o.fp(), t as i64, hv as i64, dd as i64), "gdn scan")?;
+                    let rel = |x: &DevBuf, y: &DevBuf, n: usize| -> Result<(f64, f64)> {
+                        let (x, y) = (x.view(0, n * 4)?.to_f32()?, y.view(0, n * 4)?.to_f32()?);
+                        let (mut d2, mut y2, mut mx) = (0f64, 0f64, 0f64);
+                        for (a, b) in x.iter().zip(&y) {
+                            d2 += ((a - b) as f64).powi(2);
+                            y2 += (*b as f64).powi(2);
+                            mx = mx.max((a - b).abs() as f64);
+                        }
+                        Ok(((d2 / y2.max(1e-30)).sqrt(), mx))
+                    };
+                    let (ro, mo) = rel(&o, &o2, t * vd)?;
+                    let (rs, ms) = rel(&st.0, &s2, st.0.len / 4)?;
+                    eprintln!("[gdn check: {t} rows: output rel RMS {ro:.2e} (max {mo:.2e}), state rel RMS {rs:.2e} (max {ms:.2e})]");
+                } else {
+                    ffi::check((k.gdn_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), be.fp(), st.0.fp(), o.fp(), t as i64, hv as i64, dd as i64), "gdn scan")?;
+                }
+            } else {
+                ffi::check((k.kda_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), be.fp(), st.0.fp(), o.fp(), t as i64, hv as i64, dd as i64,
+                                        snap.map_or(std::ptr::null_mut(), |x| x.0.fp())), "scan")?;
+            }
             self.time.mark(&self.gpu, "gdn scan");
             ffi::check((k.gdn_out)(raw, o.fp(), z.fp(), vd as i64, m.norm.fp(), qx.fp(), t as i64, hv as i64, dd as i64, g.eps, g.gdn_sigmoid as c_int), "gdn out")?;
         }
@@ -2026,12 +2053,15 @@ impl<'g> Qwen4<'g> {
     /// `pd`: the position read on the device from this buffer (an i64 holding p0) and kvb (the bucket's most keys, a
     /// multiple of the indexer's group): every launch's arguments and every buffer's size then the same for any p0 with
     /// p0 + t <= kvb and the same dense / sparse choice, so a decode pass's graph is replayed as it is
-    fn qsa(&self, m: &Qsa, c: &QsaCache, p0: usize, cap: usize, x: &DevBuf, t: usize, out: &DevBuf, pd: Option<(&DevBuf, usize)>) -> Result<()> {
+    /// `out` None: the rows' keys and values stored, nothing attended (the MTP layer's cache rows: their output unused)
+    fn qsa(&self, m: &Qsa, c: &QsaCache, p0: usize, cap: usize, x: &DevBuf, t: usize, out: Option<&DevBuf>, pd: Option<(&DevBuf, usize)>) -> Result<()> {
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let (h, hk, hd) = (g.heads, g.heads_kv, g.head);
         let (qw, kvw) = (h * hd * 2, hk * hd);
-        let qf = a.f32(t * qw)?;
-        self.mm(&m.q, x.fp(), t, qf.fp())?;
+        let qf = a.f32(if out.is_some() { t * qw } else { 1 })?;
+        if out.is_some() {
+            self.mm(&m.q, x.fp(), t, qf.fp())?;
+        }
         self.time.mark(&self.gpu, "qsa q");
         let (kf, vf) = (a.f32(t * kvw)?, a.f32(t * kvw)?);
         self.mm(&m.k, x.fp(), t, kf.fp())?;
@@ -2087,8 +2117,10 @@ impl<'g> Qwen4<'g> {
         let (g0, g1) = (p0 / gs, (p0 + t) / gs);
         // SAFETY: rows sized above; the caches hold cap positions.
         unsafe {
-            ffi::check((k.qk_norm_rope)(raw, qf.fp(), qw as i64, (2 * hd) as i64, qn.fp(), (h * hd) as i64, t as i64, h as i64, hd as i64, m.q_norm.fp(), g.eps,
-                                        g.n_rot as i64, g.theta, p0 as i64), "q norm rope")?;
+            if out.is_some() {
+                ffi::check((k.qk_norm_rope)(raw, qf.fp(), qw as i64, (2 * hd) as i64, qn.fp(), (h * hd) as i64, t as i64, h as i64, hd as i64, m.q_norm.fp(), g.eps,
+                                            g.n_rot as i64, g.theta, p0 as i64), "q norm rope")?;
+            }
             ffi::check((k.qk_norm_rope)(raw, kf.fp(), kvw as i64, hd as i64, kn.fp(), kvw as i64, t as i64, hk as i64, hd as i64, m.k_norm.fp(), g.eps,
                                         g.n_rot as i64, g.theta, p0 as i64), "k norm rope")?;
             if let Some(sj) = &c.sj {
@@ -2107,6 +2139,7 @@ impl<'g> Qwen4<'g> {
         }
         }
         self.time.mark(&self.gpu, "qsa proj+store");
+        let Some(out) = out else { return Ok(()) };
         let att = a.f32(t * h * hd)?;
         let budget_groups = g.idx_budget / gs;
         // the sealed cache: its rows rotated, so the queries too (the output rotated back below); the dense attention reads
@@ -3204,7 +3237,7 @@ impl<'g> Qwen4<'g> {
                     tm.mark(&self.gpu, "deltanet");
                 }
                 Mixer::Qsa(m) => {
-                    self.qsa(m, &s.qsa[qi], p0, s.max_ctx, &mixed, t, &out, pd)?;
+                    self.qsa(m, &s.qsa[qi], p0, s.max_ctx, &mixed, t, Some(&out), pd)?;
                     qi += 1;
                     probe("qsa", l);
                     tm.mark(&self.gpu, "qsa");
@@ -3490,9 +3523,14 @@ impl<'g> Qwen4<'g> {
         let (r, cat) = (a.f32(t * hd)?, a.f32(t * g.hc * 2 * d)?);
         // SAFETY: en [t][d], hn [t][hc][d] -> cat [t][hc][2 d].
         ffi::check(unsafe { (k.eh_concat)(raw, en.fp(), hn.fp(), cat.fp(), t as i64, g.hc as i64, d as i64, m.eh_swap as c_int) }, "mtp input")?;
-        // (8 rows a product: the tensor-core products take at most 8)
+        // (a prompt's rows in one product - mm picks the prompt kernels; 512 eight-row products of a 1,024-row chunk
+        // each read the whole matrix again: 26 us a prompt token. A few rows: 8 a product, the tensor-core products'
+        // most - NS_QW4_MTP_EH8=1 keeps that for every pass)
         let rows = t * g.hc;
-        let mut r0 = 0;
+        if rows > 8 && !std::env::var("NS_QW4_MTP_EH8").is_ok_and(|v| v == "1") {
+            self.mm(&m.eh, cat.fp(), rows, r.fp())?;
+        }
+        let mut r0 = if rows > 8 && !std::env::var("NS_QW4_MTP_EH8").is_ok_and(|v| v == "1") { rows } else { 0 };
         while r0 < rows {
             let n = 8.min(rows - r0);
             // SAFETY: rows r0..r0+n of cat [rows][2 d] and r [rows][d].
@@ -3505,7 +3543,9 @@ impl<'g> Qwen4<'g> {
         self.time.mark(&self.gpu, "m: hc attn");
         let out = a.f32(t * d)?;
         let Mixer::Qsa(q) = &ly.mixer else { return Err(e("the MTP layer is not a QSA layer")) };
-        self.qsa(q, &ds.cache, p0, cap, &mixed, t, &out, pd)?;
+        // (cache rows: their keys and values only - NS_QW4_MTP_ATTEND=1 attends them anyway, a check)
+        let attend = best.is_some() || std::env::var("NS_QW4_MTP_ATTEND").is_ok_and(|v| v == "1");
+        self.qsa(q, &ds.cache, p0, cap, &mixed, t, if attend { Some(&out) } else { None }, pd)?;
         self.time.mark(&self.gpu, "m: qsa");
         let Some(best) = best else { return Ok(()) };
         // SAFETY: r [t][hc][d], out [t][d], inj [t][hc].
@@ -4040,6 +4080,22 @@ fn aux_on() -> bool {
 fn graph_split() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("NS_QW4_GRAPH_SPLIT").is_ok_and(|v| v == "0"))
+}
+
+/// NS_QW4_GDN_SCAN: qwen4's DeltaNet scan for prompt passes of at least this many rows (default 64; 0: never)
+fn gdn_scan_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match env_usize("NS_QW4_GDN_SCAN") {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => 64,
+    })
+}
+
+/// NS_QW4_GDN_CHECK=1: each prompt pass's scan checked against KDA's (both run; slow)
+fn gdn_check() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_QW4_GDN_CHECK").is_ok_and(|v| v == "1"))
 }
 
 fn graphs_kept() -> usize {

@@ -267,6 +267,11 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_PROF` | unset | Prints the wall time per step: verify pass by rows and the draft call, every 64 steps | llm qwen4 |
 | `NS_QW4_REPLAY` | 1 | 0: a decode / verify pass re-captures its graph each time instead of replaying the kept one | llm qwen4 |
 | `NS_QW4_TIME_PROMPT` | unset | With NS_QW4_TIME: count prompt passes too | llm qwen4 |
+| `NS_QW4_GDN_SCAN` | 64 | Prompt passes of at least this many rows take qwen4's own DeltaNet scan (one decay a head, the next row fetched early, four columns' warp sums at once: the same bits as KDA's, 1.67 -> 0.91 s of a 28K prompt); 0: KDA's scan throughout | llm qwen4 |
+| `NS_QW4_GDN_COLS` | 4 | qwen4's DeltaNet scan: value columns a warp (1, 2, 4 or 8; 4 has the shared warp sums) | llm qwen4 |
+| `NS_QW4_GDN_CHECK` | unset | Check: 1 runs KDA's scan beside qwen4's on each prompt pass and prints the difference | llm qwen4 |
+| `NS_QW4_MTP_EH8` | unset | 1: the MTP layer's input product eight rows at a time on prompt passes too (before: 512 products a 1,024-row chunk) | llm qwen4 |
+| `NS_QW4_MTP_ATTEND` | unset | Check: 1 makes the MTP layer's cache rows attend as well (their output is unused; by default they only store their keys and values) | llm qwen4 |
 | `NS_QW4_MV_RO` | unset | Output rows per block of the short decode products (1: one; 2: two; 4: four). Unset: two at T 2..4, four at T 5..8: HC gate at 5 rows 17.62 -> 17.36-17.52 ms a pass | llm qwen4 |
 | `NS_QW4_EXACT5` | 1 | 0: the 5-row verify pass (four drafts) through the 8-row kernels (short products, warp products, HC up-mix) instead of exact 5-row ones (17.36 -> 17.04 ms a pass) | llm qwen4 |
 | `NS_QW4_HC_Q8` | 0 | N > 0: the HC gate at N rows and more on Q8_1 (int8) activations with dp4a (`hc_q8_k`): 0.15-0.3 ms a pass faster at 3-5 rows, 0.3-0.5% relative difference on the gate; off because chat x3 accepted fewer drafts (812 -> 769 of ~1030) | llm qwen4 |
