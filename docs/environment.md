@@ -293,7 +293,8 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_SWAP_BEHIND` | 1 | The expert cache's swaps: the next decode pass waits only for the tables (the evicted and incoming experts on their host copies); the copies into the slots and the slot pointers follow while it runs. 0: it waits for every copy | llm qwen4 |
 | `NS_QW4_MOE_ROWS` | 8192 | A long prompt pass's MoE rows a launch (the FFN half's input rows kept for the whole pass) | llm qwen4 |
 | `NS_QW4_GDN_CHUNK` | 1 | A prompt pass's DeltaNet on the silo's chunked kernels (Basalt's: 16-token chunks on the tensor cores; Blackwell); 0: qwen4's scan | llm qwen4 |
-| `NS_QW4_DEC_TAIL` | unset | Check: 1 = a prompt's precise tail (65+ rows under the FP4 threshold) on the silo's integer decode kernels | llm qwen4 |
+| `NS_QW4_DEC_TAIL` | 1 | A prompt's precise rows (65+ under the FP4 threshold: its tail, a short prompt) on the silo's integer kernels; 0: the float kernels (913 tokens 1.4 -> 1.1 s) | llm qwen4 |
+| `NS_QW4_TAIL_PASS` | unset | 1: the precise tail a prompt pass of its own (before: a whole pass more); default: the last pass's MoE splits there | llm qwen4 |
 | `NS_QW4_STAGE_DEBUG` | unset | Debug: each prompt layer's expert staging and MoE call printed | llm qwen4 |
 | `NS_QW4_SUB` | 2048 | The rows a layer's parts run at once within a longer prompt pass (the arena and the sealed cache's ring are sized by it) | llm qwen4 |
 | `NS_QW4_LEND_KEEP` | 16 | NVFP4 lending: expert slots a layer decode keeps at least (the lent arena and staging may take the rest of the slab) | llm qwen4 |

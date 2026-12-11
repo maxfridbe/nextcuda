@@ -740,6 +740,9 @@ pub struct Qwen4<'g> {
     ink_mv: bool,
     /// NS_QW4_PROMPT_INT8=1: a prompt's products on the int8 tiles (qwen35's), the activations rounded to 8 bits
     prompt_int8: bool,
+    /// the next prompt pass's last rows that take the precise experts (feed_until's tail, under the FP4 products' threshold):
+    /// that pass's MoE splits there instead of a pass of their own
+    tail_rows: std::sync::atomic::AtomicUsize,
     /// a prompt pass's MoE tables (the experts' addresses, bounds, rows' tokens and slots): pinned host memory the kernels
     /// read in place - an upload queued on the one host-to-device copy engine behind the next layer's expert prefetch
     /// (~340 MB, 12 ms) and every layer's MoE waited for it. Rewritten by the next MoE call only after its routing read
@@ -1920,7 +1923,7 @@ impl<'g> Qwen4<'g> {
                    replay: !std::env::var("NS_QW4_REPLAY").is_ok_and(|v| v == "0") && !std::env::var("NS_GRAPH_FP").is_ok_and(|v| v == "1"),
                    posd, load_s: t0.elapsed().as_secs_f64(), fit, sj_host_plan: host_tok > 0, time: Timing::new(), silo, fp4_rows: env_usize("NS_QW4_FP4_ROWS").unwrap_or(512), lent: Mutex::new(None), base_rows, 
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
-                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), ple_pre: Mutex::new(None), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
+                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), tail_rows: std::sync::atomic::AtomicUsize::new(0), ple_pre: Mutex::new(None), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
                    hc_cnt,
                    io, io_next, tables: Mutex::new((tables_host, tables_dev)), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
                    image_token };
@@ -3363,8 +3366,10 @@ impl<'g> Qwen4<'g> {
         let mut extra: *const f32 = std::ptr::null();
         let mut has: *const i32 = std::ptr::null();
         // a decode / verify pass's on the silo's integer kernels (int8 activations, dp4a: decmoe.cu; NS_QW4_DEC_SILO=0: these)
-        // (and NS_QW4_DEC_TAIL=1: a prompt's precise tail, 65 rows and more under the FP4 threshold - a check)
-        let dec = self.silo.filter(|_| (t <= MV_ROWS || (t > 64 && std::env::var("NS_QW4_DEC_TAIL").is_ok_and(|v| v == "1"))) && dec_silo_on());
+        // (and a prompt's precise rows, 65 and more under the FP4 threshold: its tail, a short prompt - the float kernels
+        // below took ~11 ms a layer for 400-500 rows; 913 tokens 1.4 -> 1.1 s, 6,834 2.5 -> 2.2 s, KL 0.031 -> 0.029;
+        // NS_QW4_DEC_TAIL=0: those)
+        let dec = self.silo.filter(|_| (t <= MV_ROWS || (t > 64 && std::env::var("NS_QW4_DEC_TAIL").map_or(true, |v| v != "0"))) && dec_silo_on());
         // SAFETY: the entries made above; act [pairs][ff], eo [pairs][d]; the blobs' layout from the load.
         unsafe {
             if let Some(s) = dec {
@@ -4031,6 +4036,8 @@ impl<'g> Qwen4<'g> {
         }
         let p0 = s.pos;
         let (mut gi, mut qi) = (0, 0);
+        // (this pass's precise tail rows, feed_until's: taken once)
+        let tail = if t > MV_ROWS { self.tail_rows.swap(0, std::sync::atomic::Ordering::Relaxed) } else { 0 };
         let tm = &self.time;
         // the last adapt's copies before this pass's experts are read (on the GPU)
         if let Some(t) = self.experts.adapt_done.lock().unwrap().take() {
@@ -4185,9 +4192,10 @@ impl<'g> Qwen4<'g> {
                     r0 += n;
                 }
                 let mr = moe_rows().max(g.chunk);
+                let head = t - tail.min(t);
                 let mut r0 = 0;
                 while r0 < t {
-                    let n = mr.min(t - r0);
+                    let n = if r0 < head { mr.min(head - r0) } else { t - r0 };
                     let m2 = a.mark();
                     let (mv, iv, xv) = (mx_all.view(r0 * d * 4, n * d * 4)?, inj_all.view(r0 * g.hc * 4, n * g.hc * 4)?, xs.view(r0 * hd * 4, n * hd * 4)?);
                     self.moe(l, ly, &mv, &iv, &xv, n)?;
@@ -4240,7 +4248,17 @@ impl<'g> Qwen4<'g> {
             probe("hc read", l);
             tm.mark(&self.gpu, "hc read");
             if !(t <= 8 && skip("moe")) {
-            self.moe(l, ly, &mixed, &inj.unwrap(), &xs, t)?;
+                let inj = inj.unwrap();
+                let head = t - tail.min(t);
+                if head > 0 && head < t {
+                    // the precise tail's rows apart (the head on the FP4 products when it is long enough)
+                    for (r0, n) in [(0, head), (head, t - head)] {
+                        let (mv, iv, xv) = (mixed.view(r0 * d * 4, n * d * 4)?, inj.view(r0 * g.hc * 4, n * g.hc * 4)?, xs.view(r0 * hd * 4, n * hd * 4)?);
+                        self.moe(l, ly, &mv, &iv, &xv, n)?;
+                    }
+                } else {
+                    self.moe(l, ly, &mixed, &inj, &xs, t)?;
+                }
             }
             probe("moe", l);
             a.rewind(mark);
@@ -4803,8 +4821,24 @@ impl<'g> Qwen4<'g> {
         } else {
             0
         };
+        // one set of passes (NS_QW4_TAIL_PASS=1: the tail a pass of its own, as before): the last pass's MoE takes its
+        // last `tail` rows on the precise experts (a pass of their own cost a whole pass more - 913 tokens 1.6 -> 0.8 s);
+        // the last pass at least that long
+        let own = std::env::var("NS_QW4_TAIL_PASS").is_ok_and(|v| v == "1");
         let head = tokens.len() - tail;
-        let parts: Vec<&[u32]> = tokens[..head].chunks(self.chunk).chain(tokens[head..].chunks(self.chunk)).collect();
+        let mut parts: Vec<&[u32]> = if own {
+            tokens[..head].chunks(self.chunk).chain(tokens[head..].chunks(self.chunk)).collect()
+        } else {
+            tokens.chunks(self.chunk).collect()
+        };
+        if !own && tail > 0 && parts.len() >= 2 && parts[parts.len() - 1].len() < tail {
+            let n = parts.len();
+            let cut = tokens.len() - tail;
+            let start = tokens.len() - parts[n - 1].len() - parts[n - 2].len();
+            parts[n - 2] = &tokens[start..cut];
+            parts[n - 1] = &tokens[cut..];
+        }
+        let last_i = parts.len().saturating_sub(1);
         // the next pass's n-gram rows read from the file on a thread while this one runs (Basalt's: a 16K pass waited
         // ~250 ms after its first layer for its own); not across a picture's cells
         let (file, table, dim, io) = (self.file, self.ple_table.as_ref(), self.g.ple_dim, &self.io_next);
@@ -4827,11 +4861,15 @@ impl<'g> Qwen4<'g> {
                         next = Some((s.pos + c.len(), nc.len(), sc.spawn(move || ple::gather(file, tb, &rows, dim, Some(io)))));
                     }
                 }
+                if !own && i == last_i && tail > 0 {
+                    self.tail_rows.store(tail.min(c.len()), std::sync::atomic::Ordering::Relaxed);
+                }
                 last = self.pass(s, c, 1)?.pop().unwrap_or_default();
                 read += c.len();
             }
             Ok(())
         })?;
+        self.tail_rows.store(0, std::sync::atomic::Ordering::Relaxed);
         *self.ple_pre.lock().unwrap() = None;
         Ok((read, last))
     }
