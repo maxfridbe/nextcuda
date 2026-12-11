@@ -414,7 +414,7 @@ __global__ void moe_finish_k(float* x, const float* e, const float* w, const flo
 
 // one block: ids [n] and weights [n] (4 bytes each) then the rows [nx] floats into dst (pinned, its device address),
 // then posted = seq, released to the system
-__global__ void ring_post_k(const int32_t* ids, const float* w, const float* x, uint8_t* dst, int64_t n, int64_t nx, uint32_t* posted, uint32_t seq) {
+__global__ void ring_post_k(const int32_t* ids, const float* w, const float* x, uint8_t* dst, int64_t n, int64_t nx, uint32_t* posted, const uint32_t* seqp) {
     int32_t* di = (int32_t*) dst;
     float* dw = (float*) (dst + 4 * n);
     float* dx = (float*) (dst + 8 * n);
@@ -427,13 +427,14 @@ __global__ void ring_post_k(const int32_t* ids, const float* w, const float* x, 
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
-        *(volatile uint32_t*) posted = seq;
+        *(volatile uint32_t*) posted = *(const volatile uint32_t*) seqp;
     }
 }
 
 // one thread: until done says seq (done = seq << 1 | the CPU had work), or abort, or ~10 s (a lost host thread: the
 // pass goes on and the host reports it); whether there is CPU work into has (device memory, for the finish)
-__global__ void ring_wait_k(const uint32_t* done, const uint32_t* abort, uint32_t seq, int32_t* has) {
+__global__ void ring_wait_k(const uint32_t* done, const uint32_t* abort, const uint32_t* seqp, int32_t* has) {
+    const uint32_t seq = *(const volatile uint32_t*) seqp;
     uint64_t t0;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
     for (;;) {
@@ -2286,16 +2287,16 @@ int ns_qw4_moe_finish(ns_gpu* g, float* x, const float* e, const float* w, const
     return 0;
 }
 
-int ns_qw4_ring_post(ns_gpu* g, const int32_t* ids, const float* w, const float* x, void* dst, int64_t n, int64_t nx, uint32_t* posted, uint32_t seq) {
+int ns_qw4_ring_post(ns_gpu* g, const int32_t* ids, const float* w, const float* x, void* dst, int64_t n, int64_t nx, uint32_t* posted, const uint32_t* seqp) {
     SETDEV(g);
-    ring_post_k<<<1, 256, 0, Q(g)>>>(ids, w, x, (uint8_t*) dst, n, nx, posted, seq);
+    ring_post_k<<<1, 256, 0, Q(g)>>>(ids, w, x, (uint8_t*) dst, n, nx, posted, seqp);
     NS_LAUNCH_CHECK();
     return 0;
 }
 
-int ns_qw4_ring_wait(ns_gpu* g, const uint32_t* done, const uint32_t* abort, uint32_t seq, int32_t* has) {
+int ns_qw4_ring_wait(ns_gpu* g, const uint32_t* done, const uint32_t* abort, const uint32_t* seqp, int32_t* has) {
     SETDEV(g);
-    ring_wait_k<<<1, 1, 0, Q(g)>>>(done, abort, seq, has);
+    ring_wait_k<<<1, 1, 0, Q(g)>>>(done, abort, seqp, has);
     NS_LAUNCH_CHECK();
     return 0;
 }

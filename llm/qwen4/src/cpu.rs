@@ -45,6 +45,54 @@ impl Q8 {
     }
 }
 
+/// NVFP4's codes doubled (the E2M1 values 0, 0.5, 1, 1.5, 2, 3, 4, 6 times two, bit 3 the sign): int8 for the dots
+const FP4X2: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// A UE4M3 sub-block scale as this engine reads it ((8 + m) 2^(e - 10), m 2^-9 for e 0; 0 and 0x7F as 0), halved for
+/// the doubled codes
+#[inline]
+fn ue4m3_half(x: u8) -> f32 {
+    let x = x as u32;
+    if x == 0 || x == 0x7F {
+        return 0.0;
+    }
+    let (e, m) = ((x >> 3) & 15, x & 7);
+    if e == 0 { m as f32 / 1024.0 } else { f32::from_bits(((e + 119) << 23) | (m << 20)) }
+}
+
+/// An NVFP4 row (blocks of 64 values: four UE4M3 scales, then 32 bytes of codes - a 16-value sub-block's byte j holds
+/// value j in its low nibble and j + 8 in its high one) . x, without the matrix's FP32 scale
+pub fn dot_nvfp4_scalar(row: &[u8], x: &Q8) -> f32 {
+    let mut acc = 0f32;
+    for (bi, b) in row.as_chunks::<36>().0.iter().enumerate() {
+        for k in 0..4 {
+            let d = ue4m3_half(b[k]);
+            let xb = bi * 2 + k / 2;
+            let base = bi * 64 + 16 * k;
+            let mut s = 0i32;
+            for j in 0..8 {
+                let c = b[4 + 8 * k + j];
+                s += FP4X2[(c & 15) as usize] as i32 * x.q[base + j] as i32;
+                s += FP4X2[(c >> 4) as usize] as i32 * x.q[base + j + 8] as i32;
+            }
+            acc += d * x.d[xb] * s as f32;
+        }
+    }
+    acc
+}
+
+/// row . x for an NVFP4 row, with the fastest code the CPU has
+pub fn dot_nvfp4(row: &[u8], x: &Q8) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: the features are there; row holds whole 36-byte blocks over x's values.
+            return unsafe { avx2::dot_nvfp4(row, x) };
+        }
+    }
+    dot_nvfp4_scalar(row, x)
+}
+
 /// Whether this module computes a type's rows
 pub fn supported(t: GType) -> bool {
     matches!(t, GType::IQ4XS | GType::Q4K)
@@ -128,6 +176,35 @@ mod avx2 {
     unsafe fn dot_ss(w: __m256i, x: __m256i) -> __m256i {
         let p = _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(x, w));
         _mm256_madd_epi16(p, _mm256_set1_epi16(1))
+    }
+
+    /// SAFETY: the CPU has AVX2 and FMA; row holds whole 36-byte NVFP4 blocks over x's values.
+    /// A block's 32 code bytes: the low nibbles (pshufb through the doubled codes) are each sub-block's values 0-7, the
+    /// high ones 8-15; unpacked by 64 bits they line up with the activations in their order (sub-blocks 0 and 2 against
+    /// values 0-15 and 32-47, 1 and 3 against 16-31 and 48-63), four int32 lanes a sub-block for its scale
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_nvfp4(row: &[u8], x: &Q8) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        let tbl = _mm256_broadcastsi128_si256(_mm_loadu_si128(FP4X2.as_ptr() as *const __m128i));
+        let m4 = _mm256_set1_epi8(15);
+        for (bi, b) in row.as_chunks::<36>().0.iter().enumerate() {
+            let c = _mm256_loadu_si256(b.as_ptr().add(4) as *const __m256i);
+            let lo = _mm256_shuffle_epi8(tbl, _mm256_and_si256(c, m4));
+            let hi = _mm256_shuffle_epi8(tbl, _mm256_and_si256(_mm256_srli_epi16(c, 4), m4));
+            let w02 = _mm256_unpacklo_epi64(lo, hi);
+            let w13 = _mm256_unpackhi_epi64(lo, hi);
+            let x0 = _mm256_loadu_si256(x.q.as_ptr().add(bi * 64) as *const __m256i);
+            let x1 = _mm256_loadu_si256(x.q.as_ptr().add(bi * 64 + 32) as *const __m256i);
+            let x02 = _mm256_permute2x128_si256(x0, x1, 0x20);
+            let x13 = _mm256_permute2x128_si256(x0, x1, 0x31);
+            let (d0, d1) = (x.d[bi * 2], x.d[bi * 2 + 1]);
+            let (k0, k1, k2, k3) = (ue4m3_half(b[0]) * d0, ue4m3_half(b[1]) * d0, ue4m3_half(b[2]) * d1, ue4m3_half(b[3]) * d1);
+            let sc02 = _mm256_setr_ps(k0, k0, k0, k0, k2, k2, k2, k2);
+            let sc13 = _mm256_setr_ps(k1, k1, k1, k1, k3, k3, k3, k3);
+            acc = _mm256_fmadd_ps(sc02, _mm256_cvtepi32_ps(dot_ss(w02, x02)), acc);
+            acc = _mm256_fmadd_ps(sc13, _mm256_cvtepi32_ps(dot_ss(w13, x13)), acc);
+        }
+        hsum(acc)
     }
 
     /// SAFETY: the CPU has AVX2 and FMA; row and x hold whole blocks of the same values.
@@ -337,6 +414,13 @@ impl Pool {
     }
 }
 
+/// How an expert's blob holds its matrices: a GGUF's three types, or NVFP4 (its FP32 scales at scale_off)
+#[derive(Clone, Copy, Debug)]
+pub enum Fmt {
+    Gguf(GType, GType, GType),
+    Nvfp4 { scale_off: usize },
+}
+
 /// One expert's work on the CPU: its blob and its (token, weight) pairs
 pub struct Work<'a> {
     pub blob: &'a [u8],
@@ -347,12 +431,21 @@ pub struct Work<'a> {
 /// against each pair's token row of x [tokens][h], SwiGLU, then the down rows (dt, `h` of them over `ff`). Offsets of the
 /// three matrices in a blob: 0, up_off, down_off
 #[allow(clippy::too_many_arguments)]
-pub fn experts(pool: &Pool, work: &[Work], x: &[f32], out: &mut [f32], h: usize, ff: usize, types: (GType, GType, GType), up_off: usize,
-               down_off: usize) {
-    let (gt, ut, dt) = types;
-    let rb_g = gt.bytes(h as u64).unwrap() as usize;
-    let rb_u = ut.bytes(h as u64).unwrap() as usize;
-    let rb_d = dt.bytes(ff as u64).unwrap() as usize;
+pub fn experts(pool: &Pool, work: &[Work], x: &[f32], out: &mut [f32], h: usize, ff: usize, fmt: Fmt, up_off: usize, down_off: usize) {
+    let (rb_g, rb_u, rb_d) = match fmt {
+        Fmt::Gguf(gt, ut, dt) => (gt.bytes(h as u64).unwrap() as usize, ut.bytes(h as u64).unwrap() as usize, dt.bytes(ff as u64).unwrap() as usize),
+        Fmt::Nvfp4 { .. } => (h / 64 * 36, h / 64 * 36, ff / 64 * 36),
+    };
+    // a matrix's row . x (m: 0 gate, 1 up, 2 down), the NVFP4 matrix's FP32 scale (the blob's tail) on it
+    let rdot = |blob: &[u8], m: usize, row: &[u8], x: &Q8| -> f32 {
+        match fmt {
+            Fmt::Gguf(gt, ut, dt) => dot([gt, ut, dt][m], row, x),
+            Fmt::Nvfp4 { scale_off } => {
+                let s = f32::from_le_bytes(blob[scale_off + 4 * m..scale_off + 4 * m + 4].try_into().unwrap());
+                dot_nvfp4(row, x) * s
+            }
+        }
+    };
     // the distinct token rows quantized once
     let mut tokens: Vec<usize> = work.iter().flat_map(|w| w.pairs.iter().map(|p| p.0)).collect();
     tokens.sort_unstable();
@@ -379,7 +472,7 @@ pub fn experts(pool: &Pool, work: &[Work], x: &[f32], out: &mut [f32], h: usize,
             let ur = &w.blob[up_off + r * rb_u..up_off + (r + 1) * rb_u];
             for (p, (t, _)) in w.pairs.iter().enumerate() {
                 let xq = &xq[tix(*t)];
-                let (g, u) = (dot(gt, gr, xq), dot(ut, ur, xq));
+                let (g, u) = (rdot(w.blob, 0, gr, xq), rdot(w.blob, 1, ur, xq));
                 local[p][r - s * SLICE] = g / (1.0 + (-g).exp()) * u;
             }
         }
@@ -399,7 +492,7 @@ pub fn experts(pool: &Pool, work: &[Work], x: &[f32], out: &mut [f32], h: usize,
             for r in s * SLICE..r1 {
                 let dr = &w.blob[down_off + r * rb_d..down_off + (r + 1) * rb_d];
                 for (p, (t, wt)) in w.pairs.iter().enumerate() {
-                    part[tix(*t) * width + r - s * SLICE] += wt * dot(dt, dr, &aq[offs[e] + p]);
+                    part[tix(*t) * width + r - s * SLICE] += wt * rdot(w.blob, 2, dr, &aq[offs[e] + p]);
                 }
             }
         }
@@ -429,6 +522,43 @@ mod tests {
     }
 
     /// random blocks (scales kept small and finite) against the values written out and summed in float64
+    #[test]
+    fn nvfp4_dot_matches_the_values() {
+        let mut s = 0x0bad_cafe_1234_5678u64;
+        let n = 2048;
+        let x: Vec<f32> = (0..n).map(|_| (rng(&mut s) % 2000) as f32 / 1000.0 - 1.0).collect();
+        let xq = Q8::new(&x);
+        let mut row = vec![0u8; n / 64 * 36];
+        for (i, b) in row.iter_mut().enumerate() {
+            // scale bytes: normal UE4M3 values (exponent 4-11), codes anything
+            *b = if i % 36 < 4 { (((rng(&mut s) % 8 + 4) << 3) | (rng(&mut s) % 8)) as u8 } else { rng(&mut s) as u8 };
+        }
+        // the values by the format's own rules, against the quantized x
+        let e2m1 = |c: u8| -> f64 {
+            let m = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(c & 7) as usize];
+            if c & 8 != 0 { -m } else { m }
+        };
+        let ue4m3 = |v: u8| -> f64 {
+            let (e, m) = (((v >> 3) & 15) as i32, (v & 7) as f64);
+            if e == 0 { m * 2f64.powi(-9) } else { (8.0 + m) * 2f64.powi(e - 10) }
+        };
+        let mut want = 0f64;
+        for (bi, b) in row.chunks(36).enumerate() {
+            for k in 0..4 {
+                for j in 0..8 {
+                    let c = b[4 + 8 * k + j];
+                    for (half, code) in [(0, c & 15), (8, c >> 4)] {
+                        let i = bi * 64 + 16 * k + j + half;
+                        want += ue4m3(b[k]) * e2m1(code) * xq.q[i] as f64 * xq.d[i / 32] as f64;
+                    }
+                }
+            }
+        }
+        let (got_s, got) = (dot_nvfp4_scalar(&row, &xq) as f64, dot_nvfp4(&row, &xq) as f64);
+        assert!((got_s - want).abs() <= 1e-4 * want.abs().max(1.0), "scalar {got_s} vs {want}");
+        assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "fast {got} vs {want}");
+    }
+
     #[test]
     fn dots_match_the_values() {
         let mut s = 0x1234_5678_9abc_def0u64;
@@ -546,7 +676,7 @@ mod tests {
                     }
                 }
                 let t1 = std::time::Instant::now();
-                experts(&pool, &work, &x, &mut out, h, ff, types, up_off, down_off);
+                experts(&pool, &work, &x, &mut out, h, ff, Fmt::Gguf(types.0, types.1, types.2), up_off, down_off);
                 busy += t1.elapsed().as_secs_f64();
                 if arm {
                     pool.disarm();
