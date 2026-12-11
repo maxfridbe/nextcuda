@@ -736,6 +736,11 @@ pub struct Qwen4<'g> {
     ink_mv: bool,
     /// NS_QW4_PROMPT_INT8=1: a prompt's products on the int8 tiles (qwen35's), the activations rounded to 8 bits
     prompt_int8: bool,
+    /// a prompt pass's MoE tables (the experts' addresses, bounds, rows' tokens and slots): pinned host memory the kernels
+    /// read in place - an upload queued on the one host-to-device copy engine behind the next layer's expert prefetch
+    /// (~340 MB, 12 ms) and every layer's MoE waited for it. Rewritten by the next MoE call only after its routing read
+    /// (a sync of the stream) has seen these kernels done.
+    tables: Mutex<(HostBuf, DevBuf)>,
     /// the next prompt pass's n-gram rows, read while the pass before it ran (feed_until): its position, rows, values
     ple_pre: Mutex<Option<(usize, usize, Vec<f32>)>>,
     /// a prompt's rows already in half (x's address, its floats, the half copy's address): half_rows' scope, read by mm
@@ -1836,6 +1841,8 @@ impl<'g> Qwen4<'g> {
         let erb = et.ty.bytes(g.n_embd as u64).ok_or_else(|| e("the embedding's row size"))? as usize;
         let rows_max = chunk.max(MV_ROWS);
         let stage_ple = (rows_max * erb).next_multiple_of(256);
+        let mut tables_host = HostBuf::new(&gpu, (moe_rows().max(chunk) * g.used * 40 + (64 << 10)).next_multiple_of(4096))?;
+        let tables_dev = tables_host.device_view(0, tables_host.len)?;
         let mut stage_host = HostBuf::new(&gpu, stage_ple + rows_max * g.n_embd * 4)?;
         let stage_dev = stage_host.device_view(0, stage_host.len)?;
         let local_ids = DevBuf::new(&gpu, rows_max * 4)?;
@@ -1905,7 +1912,7 @@ impl<'g> Qwen4<'g> {
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
                    prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), ple_pre: Mutex::new(None), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
                    hc_cnt,
-                   io, io_next, stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
+                   io, io_next, tables: Mutex::new((tables_host, tables_dev)), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
                    image_token };
         q.draft_map(log)?;
         Ok(q)
@@ -2462,6 +2469,23 @@ impl<'g> Qwen4<'g> {
     fn fusable_rows(&self, t: usize, max_t: usize, ms: &[&Mat]) -> bool {
         // SAFETY: arithmetic only.
         t >= 1 && t <= max_t && self.fuse && !self.exact && !self.ink_mv && ms.iter().all(|m| unsafe { (self.k.qmv_supported)(m.ty.code() as c_int, m.cols as i64) } != 0)
+    }
+
+    /// A prompt MoE's tables into the pinned mapped buffer (self.tables), its device view: no copy on the copy engine
+    fn table_rows(&self, all: &[u8]) -> Result<DevBuf> {
+        let mut t = self.tables.lock().unwrap();
+        if all.len() > t.0.len || !t.0.pinned() {
+            // (a host without pinned memory, or a pass past the planned rows: the plain upload)
+            let up = self.arena.bytes(all.len())?;
+            up.write(0, all)?;
+            return Ok(up);
+        }
+        t.0.as_mut_slice()[..all.len()].copy_from_slice(all);
+        // into VRAM on the stream (the kernels read them many times: from host memory over a bus busy with the expert
+        // prefetch the FP4 products ran 2 -> 9 ms)
+        let up = self.arena.bytes(all.len())?;
+        up.copy_within(0, &t.1, 0, all.len())?;
+        Ok(up)
     }
 
     /// A prompt pass's rows x [t][cols] in half once (an arena buffer, the caller's to rewind), for every product of the
@@ -3153,6 +3177,9 @@ impl<'g> Qwen4<'g> {
             let stb = self.stage_buf();
             let staged = match &stb {
                 Some(_) if l < ex.host.len() => {
+                    if std::env::var_os("NS_QW4_STAGE_DEBUG").is_some() {
+                        eprintln!("[stage] moe layer {l} rows {t}");
+                    }
                     self.stage_layer(l)?;
                     let s = {
                         let pf = ex.pf.lock().unwrap();
@@ -3161,7 +3188,8 @@ impl<'g> Qwen4<'g> {
                         }
                         pf.staged[l % 2].clone()
                     };
-                    self.stage_layer(l + 1)?;
+                    // (the next layer's copy started once this layer's tables are up: the one host-to-device copy
+                    // engine takes them in order, and the tables behind ~340 MB of experts held every MoE 12 ms)
                     Some(s)
                 }
                 _ => None,
@@ -3223,8 +3251,10 @@ impl<'g> Qwen4<'g> {
                 all.extend(rt.iter().flat_map(|v| v.to_le_bytes()));
                 let o_slot = all.len();
                 all.extend(rs.iter().flat_map(|v| v.to_le_bytes()));
-                let up = a.bytes(all.len())?;
-                up.write(0, &all)?;
+                let up = self.table_rows(&all)?;
+                if stb.is_some() && l < ex.host.len() {
+                    self.stage_layer(l + 1)?;
+                }
                 self.time.mark(&self.gpu, "moe entries");
                 // SAFETY: arithmetic only.
                 let scratch = a.bytes(unsafe { (s.fp4_scratch)(t as i64, pairs as i64, n as i64, d as i64, g.ff as i64) })?;
@@ -3269,8 +3299,10 @@ impl<'g> Qwen4<'g> {
             all.extend(ht.iter().flat_map(|v| v.to_le_bytes()));
             let o_slot = all.len();
             all.extend(hs.iter().flat_map(|v| v.to_le_bytes()));
-            let up = a.bytes(all.len())?;
-            up.write(0, &all)?;
+            let up = self.table_rows(&all)?;
+            if stb.is_some() && l < ex.host.len() {
+                self.stage_layer(l + 1)?;
+            }
             ptrs = up.view(0, o_beg)?;
             beg = up.view(o_beg, o_cnt - o_beg)?;
             cnt = up.view(o_cnt, o_tok - o_cnt)?;
@@ -3617,6 +3649,9 @@ impl<'g> Qwen4<'g> {
             last = Some(st.copy_from_host_async((h * half + i) * ex.blob, &ex.host[l], want[i] * ex.blob, (j - i) * ex.blob, &after)?);
             staged.extend((i..j).map(|k| (want[k], h * half + k)));
             i = j;
+        }
+        if std::env::var_os("NS_QW4_STAGE_DEBUG").is_some() {
+            eprintln!("[stage] layer {l} half {h}: {} experts in {} copies after {:?}, ready {:?}", want.len(), staged.len(), after, last);
         }
         pf.layer[h] = Some(l);
         pf.staged[h] = staged;
