@@ -643,8 +643,10 @@ fn generate(args: &[String]) -> Result<(), String> {
         let n = sc.len().min(opt("--score-max").and_then(|v| v.parse().ok()).unwrap_or(256));
         let mut rows: Vec<Vec<f32>> = vec![logits];
         let mut at = 0;
+        // NS_SCORE_STEP: the rows a scoring pass (64; 16 or fewer: decode's and verify's kernels)
+        let step = std::env::var("NS_SCORE_STEP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64).max(1);
         while at + 1 < n {
-            let end = (at + 64).min(n - 1);
+            let end = (at + step).min(n - 1);
             rows.extend(eng.forward_rows(&mut sess, &sc[at..end], end - at, &mut none).map_err(e)?);
             at = end;
         }

@@ -326,6 +326,10 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_AIT_MMA` | 1 | 0: an ATX file's AIT3U experts of a decode pass (at most 64 pairs) through the per-pair kernel, not the tensor-core one | llm qwen4 |
 | `NS_PRESETS` | set by the catalog | A model card's presets as JSON (`{"presets": {NAME: {"env": {...}, "recommended_for": a match rule}}, "recommended": NAME}`), passed to the engine process, which applies one | cli |
 | `NS_PRESET` | unset | The card preset to apply by name (else the first recommended for every GPU of the load, else the card's `recommended`) | cli |
+| `NS_QW4_ADAPT_DECAY` | 0.99 | The expert cache's memory: a decode pass's routing counts weigh decay^age in the scores that decide the swaps (0.9: thrashed - 21 swaps a token, 86 tok/s; 0.99: 9, 91.6) | llm qwen4 |
+| `NS_QW4_HOSTPROF` | unset | Debug: a decode pass's host times (before the launch, the n-gram wait, the read back, adapt), every 256 passes | llm qwen4 |
+| `NS_QW4_DEC_SILO` | 1 | With the qwen4 silo: decode's and verify's NVFP4 experts on its integer kernels (int8 activations, dp4a; decmoe.cu); 0: the engine's float kernels | llm qwen4 |
+| `NS_SCORE_STEP` | 64 | `llm generate --score`: the rows a scoring pass (16 or fewer: the decode / verify kernels) | cli |
 | `NS_QW4_FP4_TAIL` | 511 | With the FP4 silo: a prompt's last this-many tokens a pass of their own under NS_QW4_FP4_ROWS, not rounded to FP4 (0: every pass of the prompt in FP4) | llm qwen4 |
 | `NS_QW4_FP4_ROWS` | 512 | Passes of this many rows or more run the NVFP4 pack's routed experts on the qwen4 silo's FP4 tensor cores (Blackwell, W4A4; `NS_SILO=0` turns the silo off) | llm qwen4 |
 | `NS_QW4_TIME` | 0 | Debug: 1 syncs the GPU between a pass's parts and prints each part's time with the report | llm qwen4 |

@@ -36,6 +36,15 @@ size_t ns_qw4s_fp4_scratch(int64_t T, int64_t R, int64_t n, int64_t d, int64_t f
 int ns_qw4s_fp4_moe(ns_gpu* g, const uint64_t* blobs, const int32_t* bounds, const int32_t* tok, const int32_t* slot, int64_t n, int64_t R,
                     const float* x, int64_t T, int64_t d, int64_t ff, size_t down_off, size_t tail_off, void* scratch, float* act, float* eo);
 
+/* A decode / verify pass's routed NVFP4 experts on the integer units (every card): the same entries and blobs as the
+ * engine's own moe_gate_up / moe_down (qw4.h: ptrs [n_entries] the blobs, beg / cnt each entry's rows in tok / slot),
+ * x [T][H] the layer's MoE input, act [*][F] the SwiGLU rows (scratch the caller owns), y [*][H] the rows' outputs;
+ * scratch ns_qw4s_dec_scratch(T, H) bytes. H a multiple of 64, F of 64 up to 1024, at most 16 rows an entry. */
+size_t ns_qw4s_dec_scratch(int64_t T, int64_t H);
+int ns_qw4s_dec_moe(ns_gpu* g, const void* const* ptrs, const int32_t* beg, const int32_t* cnt, const int32_t* tok, const int32_t* slot,
+                    int64_t n_entries, const float* x, int64_t T, float* act, float* y, int64_t H, int64_t F, int64_t up_off,
+                    int64_t down_off, int64_t scale_off, void* scratch);
+
 #ifdef __cplusplus
 }
 #endif

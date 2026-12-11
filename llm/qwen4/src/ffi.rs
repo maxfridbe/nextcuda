@@ -315,15 +315,26 @@ pub struct Silo {
     /// (gpu, blobs [n], bounds [n + 1], tok [R], slot [R], n, R, x [T][d], T, d, ff, down_off, tail_off, scratch, act [R][ff], eo)
     #[allow(clippy::type_complexity)]
     pub fp4_moe: unsafe extern "C" fn(G, P, P, P, P, i64, i64, *const f32, i64, i64, i64, usize, usize, M, *mut f32, *mut f32) -> c_int,
+    /// whether this silo's GPU runs the FP4 products (fp4_ok)
+    pub fp4: bool,
+    /// (T, H) the decode experts' scratch bytes
+    pub dec_scratch: unsafe extern "C" fn(i64, i64) -> usize,
+    /// (gpu, ptrs, beg, cnt, tok, slot, n_entries, x [T][H], T, act, y, H, F, up_off, down_off, scale_off, scratch): the decode
+    /// pass's routed experts on the integer units (decmoe.cu)
+    #[allow(clippy::type_complexity)]
+    pub dec_moe: unsafe extern "C" fn(G, P, P, P, P, P, i64, *const f32, i64, *mut f32, *mut f32, i64, i64, i64, i64, i64, M) -> c_int,
 }
 
 pub const SILO: &str = "qwen4";
 
-/// GPU `gpu`'s silo when it has one and the GPU runs its FP4 products (None: this engine's own kernels for everything)
+/// GPU `gpu`'s silo when it has one (None: this engine's own kernels for everything); its `fp4` whether the GPU runs the FP4
+/// products (Blackwell), its decode experts on any
 pub fn silo_on(gpu: &nextcuda_core::Gpu) -> nextcuda_core::Result<Option<&'static Silo>> {
     static BOUND: std::sync::Mutex<Vec<(usize, &'static Silo)>> = std::sync::Mutex::new(Vec::new());
     let Some(lib) = nextcuda_core::silo_for(SILO, gpu.index)? else { return Ok(None) };
     let key = lib as *const _ as usize;
+    // (a silo a GPU: whether it runs the FP4 products is the GPU's)
+    let key = key ^ (gpu.index << 48);
     let s = {
         let mut m = BOUND.lock().unwrap();
         match m.iter().find(|(k, _)| *k == key) {
@@ -343,13 +354,16 @@ pub fn silo_on(gpu: &nextcuda_core::Gpu) -> nextcuda_core::Result<Option<&'stati
                         }
                     }};
                 }
-                let s: &'static Silo = Box::leak(Box::new(Silo { path: lib.path.clone(), fp4_ok: sym!("ns_qw4s_fp4_ok"), fp4_scratch: sym!("ns_qw4s_fp4_scratch"),
-                                                                  fp4_moe: sym!("ns_qw4s_fp4_moe") }));
+                let fp4_ok: unsafe extern "C" fn(G) -> c_int = sym!("ns_qw4s_fp4_ok");
+                // SAFETY: the GPU's handle.
+                let fp4 = unsafe { fp4_ok(gpu.raw()) } == 1;
+                let s: &'static Silo = Box::leak(Box::new(Silo { path: lib.path.clone(), fp4_ok, fp4_scratch: sym!("ns_qw4s_fp4_scratch"),
+                                                                  fp4_moe: sym!("ns_qw4s_fp4_moe"), fp4, dec_scratch: sym!("ns_qw4s_dec_scratch"),
+                                                                  dec_moe: sym!("ns_qw4s_dec_moe") }));
                 m.push((key, s));
                 s
             }
         }
     };
-    // SAFETY: the GPU's handle.
-    Ok((unsafe { (s.fp4_ok)(gpu.raw()) } == 1).then_some(s))
+    Ok(Some(s))
 }

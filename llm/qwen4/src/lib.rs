@@ -556,6 +556,9 @@ struct Cache {
     /// routed to VRAM / to host memory since the load, and the swaps made
     hits: u64,
     misses: u64,
+    /// decode's alone (the routing counts `adapt` reads: passes of a few rows)
+    dhits: u64,
+    dmisses: u64,
     swaps: u64,
     passes: usize,
 }
@@ -891,6 +894,16 @@ const SJ_SCRATCH: usize = 4096;
 fn sj_inkernel() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_QW4_SJ_INKERNEL").is_ok_and(|v| v == "1"))
+}
+fn adapt_decay() -> f32 {
+    static D: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var("NS_QW4_ADAPT_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.99f32).clamp(0.0, 1.0))
+}
+
+/// NS_QW4_DEC_SILO=0: decode's NVFP4 experts on this engine's own float kernels, not the silo's integer ones
+fn dec_silo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_QW4_DEC_SILO").map_or(true, |v| v != "0"))
 }
 fn chunk_env() -> usize {
     env_usize("NS_QW4_CHUNK").unwrap_or(512).clamp(32, 16384)
@@ -1661,7 +1674,8 @@ impl<'g> Qwen4<'g> {
         let silo = match experts.fmt {
             ExpertFmt::Nvfp4 => match ffi::silo_on(&gpu) {
                 Ok(Some(s)) => {
-                    log(format!("qwen4: the prompt's experts on the FP4 tensor cores ({})", s.path.display()));
+                    log(format!("qwen4: the silo ({}): decode's experts on its integer kernels{}", s.path.display(),
+                                if s.fp4 { ", the prompt's on the FP4 tensor cores" } else { "" }));
                     Some(s)
                 }
                 Ok(None) => None,
@@ -1923,7 +1937,7 @@ impl<'g> Qwen4<'g> {
         for (i, (l, x)) in ranked.iter().enumerate() {
             score[l * ne + x] = 0.5 * (1.0 - i as f32 / ranked.len() as f32);
         }
-        let cache = Cache { owner, slot_of, table_host, total: vec![0; layers * ne], score, hits: 0, misses: 0, swaps: 0, passes: 0 };
+        let cache = Cache { owner, slot_of, table_host, total: vec![0; layers * ne], score, hits: 0, misses: 0, dhits: 0, dmisses: 0, swaps: 0, passes: 0 };
         let stage = if stage_n > 0 && !host_cpu && lend.is_none() { Some(DevBuf::new(gpu, stage_n * blob)?) } else { None };
         if let Some((_, n, _)) = lend {
             log(format!("qwen4: {n} of the VRAM experts' slots lent to prompt passes (a {} MiB arena and {stage_n} experts' staging)", lend_arena >> 20));
@@ -1966,14 +1980,17 @@ impl<'g> Qwen4<'g> {
         let mut raw = vec![0u8; g.layers * ne * 4];
         ex.counts.read(0, &mut raw)?;
         ex.counts.fill(0)?;
-        let decay = 0.9f32;
+        // the scores' memory (NS_QW4_ADAPT_DECAY): a pass's counts weigh decay^age
+        let decay = adapt_decay();
         for i in 0..g.layers * ne {
             let n = i32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]) as u64;
             c.total[i] += n;
             if c.slot_of[i].is_some() {
                 c.hits += n;
+                c.dhits += n;
             } else {
                 c.misses += n;
+                c.dmisses += n;
             }
             c.score[i] = c.score[i] * decay + n as f32;
         }
@@ -2854,7 +2871,7 @@ impl<'g> Qwen4<'g> {
             }
             // the silo's FP4 tensor-core products (Blackwell): the rows grouped by expert, every expert of the layer in two
             // launches, reading each blob where it is (VRAM, a staging slot or host memory)
-            if let Some(s) = self.silo.filter(|_| t >= self.fp4_rows) {
+            if let Some(s) = self.silo.filter(|s| s.fp4 && t >= self.fp4_rows) {
                 let (mut blobs, mut bounds, mut rt, mut rs) = (Vec::new(), vec![0i32], Vec::with_capacity(pairs), Vec::with_capacity(pairs));
                 for (x, v) in by.iter().enumerate() {
                     if v.is_empty() {
@@ -2932,12 +2949,21 @@ impl<'g> Qwen4<'g> {
         }
         self.time.mark(&self.gpu, "moe entries");
         let (act, eo) = (a.f32(pairs * g.ff)?, a.f32(pairs * d)?);
+        // a decode / verify pass's on the silo's integer kernels (int8 activations, dp4a: decmoe.cu; NS_QW4_DEC_SILO=0: these)
+        let dec = self.silo.filter(|_| t <= MV_ROWS && dec_silo_on());
         // SAFETY: the entries made above; act [pairs][ff], eo [pairs][d]; the blobs' layout from the load.
         unsafe {
+            if let Some(s) = dec {
+                let scr = a.bytes((s.dec_scratch)(t as i64, d as i64))?;
+                ffi::check((s.dec_moe)(raw, ptrs.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), tok.ptr().cast(), slot.ptr().cast(), n_entries as i64, x.fp(),
+                                       t as i64, act.fp(), eo.fp(), d as i64, g.ff as i64, ex.up_off as i64, ex.down_off as i64, ex.scale_off as i64,
+                                       scr.ptr()), "experts (silo, decode)")?;
+            } else {
             ffi::check((k.moe_gate_up)(raw, ptrs.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), tok.ptr().cast(), slot.ptr().cast(), n_entries as i64, x.fp(),
                                        act.fp(), d as i64, g.ff as i64, ex.up_off as i64, ex.scale_off as i64), "experts gate/up")?;
             ffi::check((k.moe_down)(raw, ptrs.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), slot.ptr().cast(), n_entries as i64, act.fp(), eo.fp(), d as i64,
                                     g.ff as i64, ex.down_off as i64, ex.scale_off as i64), "experts down")?;
+            }
             ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), std::ptr::null(), std::ptr::null(), t as i64, kk as i64, g.hc as i64, d as i64),
                        "moe finish")?;
         }
@@ -3624,13 +3650,16 @@ impl<'g> Qwen4<'g> {
             (None, None)
         };
         if let Some(exec) = kept {
+            hprof(0, t_in);
             if let Some(ea) = kept_a {
                 prof(2, 0, t_in);
                 // SAFETY: part A kept for this key, its arguments the same this pass.
                 ffi::check(unsafe { (k.graph_launch)(raw, ea as *mut c_void) }, "graph replay")?;
             }
             if self.layers.iter().any(|ly| ly.ple.is_some()) {
+                let tj = Instant::now();
                 let vals = ple_job.take().ok_or_else(|| e("no n-gram rows"))?.join().map_err(|_| e("the n-gram reader panicked"))?.map_err(e)?;
+                hprof(1, tj);
                 self.ple_stage(&vals, t);
             }
             if kept_a.is_none() {
@@ -3785,7 +3814,11 @@ impl<'g> Qwen4<'g> {
                 }
                 tm.mark(&self.gpu, "head argmax");
                 let mut v = vec![0u8; m * 4];
+                let tr = Instant::now();
                 b.read(0, &mut v)?;
+                if t == 1 {
+                    hprof(2, tr);
+                }
                 picks.extend(v.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
             } else {
                 let all = logits.view(0, m * g.vocab * 4)?.to_f32()?;
@@ -3799,7 +3832,12 @@ impl<'g> Qwen4<'g> {
         if let Some(h) = ring_job {
             h.join().map_err(|_| e("the ring thread panicked"))?.map_err(|x| e(format!("the CPU's experts: {x}")))?;
         }
+        let ta = Instant::now();
         self.adapt(t > MV_ROWS)?;
+        if t == 1 {
+            hprof(3, ta);
+            hprof(4, t_in);
+        }
         tm.mark(&self.gpu, "adapt");
         tm.settle(&self.gpu);
         Ok((out, picks))
@@ -4242,7 +4280,7 @@ impl<'g> Qwen4<'g> {
         // the prompt's last NS_QW4_FP4_TAIL tokens (fp4_rows - 1) a pass of their own under the FP4 products' rows: the
         // rows the answer reads most closely not rounded to FP4 (W4A4 on every row of a 2,900-token prompt: KL 0.036 to
         // transformers; the last 511 kept: see docs/ports/qwen4.md)
-        let tail = if self.silo.is_some() && tokens.len() >= self.fp4_rows {
+        let tail = if self.silo.is_some_and(|s| s.fp4) && tokens.len() >= self.fp4_rows {
             env_usize("NS_QW4_FP4_TAIL").unwrap_or(self.fp4_rows - 1).min(self.fp4_rows - 1).min(tokens.len())
         } else {
             0
@@ -4625,6 +4663,13 @@ impl Engine for Qwen4<'_> {
         let (v, h, _, sw) = self.routed();
         let all = (v + h).max(1);
         let mut v = vec![format!("qwen4: experts routed since the load: {v} from VRAM, {h} read from host memory ({:.1}%); {sw} copied into VRAM", 100.0 * h as f64 / all as f64)];
+        let (dh, dm) = {
+            let c = self.experts.cache.lock().unwrap();
+            (c.dhits, c.dmisses)
+        };
+        if dh + dm > 0 {
+            v.push(format!("qwen4: decode's routes: {:.1}% in VRAM ({dh} of {})", 100.0 * dh as f64 / (dh + dm) as f64, dh + dm));
+        }
         // the arena: its peak, and the buffers that did not fit (each a device allocation, an out-of-memory risk)
         let (pk, sp) = (self.arena.peak.load(std::sync::atomic::Ordering::Relaxed), self.arena.spills.load(std::sync::atomic::Ordering::Relaxed));
         v.push(format!("qwen4: arena peak {} of {} MiB, {sp} buffers past it", pk >> 20, self.arena.len() >> 20));
@@ -4664,6 +4709,25 @@ fn kv_bucket() -> usize {
 }
 
 /// NS_QW4_PROF: wall time a step spends in the verify pass (by rows) and in drafting, printed every 64 steps
+/// NS_QW4_HOSTPROF: a decode pass's host times (0 before the launch, 1 the n-gram rows' wait, 2 the read back - the GPU's
+/// pass in it -, 3 adapt, 4 the pass), their means printed every 256 passes
+fn hprof(slot: usize, t0: Instant) {
+    use std::sync::Mutex;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ACC: Mutex<[(f64, u64); 5]> = Mutex::new([(0.0, 0); 5]);
+    if !*ON.get_or_init(|| std::env::var("NS_QW4_HOSTPROF").is_ok()) {
+        return;
+    }
+    let mut a = ACC.lock().unwrap();
+    a[slot].0 += t0.elapsed().as_secs_f64() * 1e3;
+    a[slot].1 += 1;
+    if slot == 4 && a[4].1 % 256 == 0 {
+        let names = ["before launch", "n-gram wait", "read back", "adapt", "pass"];
+        let v: Vec<String> = (0..5).filter(|i| a[*i].1 > 0).map(|i| format!("{} {:.3} ms", names[i], a[i].0 / a[i].1 as f64)).collect();
+        eprintln!("[hostprof] {}", v.join(", "));
+    }
+}
+
 fn prof(kind: usize, rows: usize, t0: Instant) {
     use std::sync::Mutex;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
