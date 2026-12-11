@@ -83,8 +83,10 @@ int ns_qw4_moe_finish(ns_gpu* g, float* x, const float* e, const float* w, const
                       int64_t K, int64_t G, int64_t C);
 /* the CPU's experts through a ring: ids [n], weights [n] and rows [nx] into pinned dst (its device address), then
  * *posted = seq; and a one-thread wait until *done >> 1 == seq (or *abort, or ~10 s), *has = done & 1 (device memory) */
-int ns_qw4_ring_post(ns_gpu* g, const int32_t* ids, const float* w, const float* x, void* dst, int64_t n, int64_t nx, uint32_t* posted, uint32_t seq);
-int ns_qw4_ring_wait(ns_gpu* g, const uint32_t* done, const uint32_t* abort, uint32_t seq, int32_t* has);
+/* seqp: the pass's number, read when the kernel runs (pinned host memory the host sets before a launch: a kept graph's
+ * replay posts the pass it runs for) */
+int ns_qw4_ring_post(ns_gpu* g, const int32_t* ids, const float* w, const float* x, void* dst, int64_t n, int64_t nx, uint32_t* posted, const uint32_t* seqp);
+int ns_qw4_ring_wait(ns_gpu* g, const uint32_t* done, const uint32_t* abort, const uint32_t* seqp, int32_t* has);
 
 /* ---- the per-layer n-gram embedding ---- */
 /* gv [T][G][C] = sigmoid(sgn(a) sqrt(max(|a|, 1e-6))) v[t] with a = (kn[t][s] . qn[t][s]) / sqrt(C) */

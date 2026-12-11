@@ -29,8 +29,9 @@ struct Ctx {
     // 3 = a slice of dequantized weights, 4 = the rotated activations, 5 = int8 activations, 6 = int32 accumulators,
     // 7 = cublasLt's workspace, 8 = gemm_nt's float32 staging (float32 inputs, a 16-bit output: cuBLAS has no such
     // product), 9 = bfloat16 activations as half for a rotation (`half_rows`)
-    void* buf[10] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-    size_t cap[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    // (without cuBLAS: 10 = x as half, 11 = w as half, 12 = the product in float32, 13 = V transposed / P padded)
+    void* buf[14] = {};
+    size_t cap[14] = {};
     // the normalized Hadamard matrix of each group size (16, 64, 256), half, on the card
     void* had[3] = {nullptr, nullptr, nullptr};
     // a context of its own (nsd_open / nsd_open_gpu, H3's way in) rather than around an ns_gpu (nsd_create): its
@@ -50,6 +51,16 @@ int cuda_fail(cudaError_t e, const char* what) {
 }
 int blas_fail(cublasStatus_t st, const char* what) {
     return fail(std::string(what) + ": cuBLAS status " + std::to_string((int) st));
+}
+// cuBLAS's handles when cuBLAS is there; none when it is not (ns_cublas_lazy.cu): the products then on ns_hgemm
+void blas_open(Ctx* c) {
+    if (cublasCreate(&c->cb) != CUBLAS_STATUS_SUCCESS) {
+        c->cb = nullptr;
+        return;
+    }
+    cublasSetStream(c->cb, c->s);
+    cublasSetMathMode(c->cb, CUBLAS_DEFAULT_MATH);
+    if (cublasLtCreate(&c->lt) != CUBLAS_STATUS_SUCCESS) c->lt = nullptr;
 }
 #define CU(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) return cuda_fail(e_, #x); } while (0)
 #define BL(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) return blas_fail(s_, #x); } while (0)
@@ -407,7 +418,65 @@ __global__ void cvt_rows_k(const void* src, int sdt, int64_t sld, void* dst, int
     if (i < n) put(dst, ddt, (i / N) * dld + i % N, get(src, sdt, (i / N) * sld + i % N));
 }
 
+// ---- without cuBLAS (a program that ships without it, NS_NO_CUBLAS=1): the products on ns_hgemm (half operands, float32
+// sums), the attention's two of them too; what is not covered here (float32 rotations, cuBLASLt's int8 product) says so
+}  // namespace
+extern "C" int ns_hgemm_ex(cudaStream_t s, const void* W, int64_t ldw, const void* X, int64_t ldx, float* Y, int64_t ldy, int64_t m, int64_t n, int64_t k,
+                           float alpha);
+extern "C" const char* ns_last_error(void);
+extern "C" int ns_hgemm_batch(cudaStream_t s, const void* W, int64_t ldw, int64_t sw, const void* X, int64_t ldx, int64_t sx, float* Y, int64_t ldy,
+                              int64_t sy, int64_t m, int64_t n, int64_t k, float alpha, int64_t batch, int64_t gq);
+namespace {
+
+__global__ void to_half_k(const void* src, int dt, __half* dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half_rn(get(src, dt, i));
+}
+// out [M][N] (row stride lo) = y [M][N] + beta out
+__global__ void out_rows_k(const float* y, void* out, int odt, int64_t lo, int64_t N, int64_t n, float beta) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t o = (i / N) * lo + i % N;
+    put(out, odt, o, y[i] + (beta != 0.0f ? beta * get(out, odt, o) : 0.0f));
+}
+// out [r][Hq][D] = y [Hq][r][D]
+__global__ void heads_out_k(const float* y, void* out, int odt, int64_t Hq, int64_t r, int64_t D) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= Hq * r * D) return;
+    const int64_t h = i / (r * D), t = (i / D) % r, d = i % D;
+    put(out, odt, (t * Hq + h) * D + d, y[i]);
+}
+// vt [D][ld] = v [S][D] (row stride vs) transposed, zeros from S to ld
+__global__ void vt_k(const __half* v, int64_t vs, __half* vt, int64_t S, int64_t D, int64_t ld) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= D * ld) return;
+    const int64_t d = i / ld, s = i % ld;
+    vt[i] = s < S ? v[s * vs + d] : __float2half_rn(0.0f);
+}
+
+const __half* as_half(Ctx* c, int slot, const void* p, int dt, int64_t n) {
+    if (dt == NSD_F16) return (const __half*) p;
+    auto* h = (__half*) scratch(c, slot, (size_t) n * 2);
+    if (!h) return nullptr;
+    to_half_k<<<nb(n), 256, 0, c->s>>>(p, dt, h, n);
+    return h;
+}
+
+int gemm_nt_own(Ctx* c, const void* x, int xdt, int64_t M, int64_t K, const void* w, int wdt, int64_t N, void* out, int odt, float beta, int64_t ldo) {
+    if (K % 8) return fail("gemm: no cuBLAS here, and this library's own product needs K a multiple of 8");
+    const __half* xh = as_half(c, 10, x, xdt, M * K);
+    const __half* wh = as_half(c, 11, w, wdt, N * K);
+    auto* y = (float*) scratch(c, 12, (size_t) M * N * 4);
+    if (!xh || !wh || !y) return fail("gemm: the half operands did not fit in memory");
+    LAUNCHED("gemm operands to half");
+    if (ns_hgemm_ex(c->s, wh, K, xh, K, y, N, M, N, K, 1.0f)) return fail(std::string("gemm: ") + ns_last_error());
+    out_rows_k<<<nb(M * N), 256, 0, c->s>>>(y, out, odt, ldo ? ldo : N, N, M * N, beta);
+    LAUNCHED("gemm out");
+    return 0;
+}
+
 int gemm_nt(Ctx* c, const void* x, int xdt, int64_t M, int64_t K, const void* w, int wdt, int64_t N, void* out, int odt, float beta, int64_t ldo = 0) {
+    if (!c->cb) return gemm_nt_own(c, x, xdt, M, K, w, wdt, N, out, odt, beta, ldo);
     const float alpha = 1.0f;
     // float32 operands give a float32 product only (CUBLAS_STATUS_NOT_SUPPORTED otherwise; oneDNN, nextsycl's, writes
     // any type): through a float32 staging buffer, converted into `out` (H3's patch projections: float32 rows, a
@@ -449,6 +518,42 @@ int attention(Ctx* c, const void* q, int64_t Sq, int64_t qs, const void* k, cons
     if (!S || !P) return fail("attention: the score table did not fit in memory (even a row of it)");
     const float one = 1.0f, zero = 0.0f;
     const size_t eq = esz(dt);
+    if (!c->cb) {
+        // without cuBLAS: every head's scores in one batched product on ns_hgemm (the scale folded in), the softmax, then
+        // out = P . V as P [r][ld] . Vt [D][ld]^T for every head in one more (V transposed, the keys padded to a multiple
+        // of 8 with zeros)
+        if (dt != NSD_F16) return fail("attention: no cuBLAS here, and this library's own path is half only");
+        if (D % 8 || qs % 8 || kvs % 8) return fail("attention: no cuBLAS here, and its own path needs D and the row strides multiples of 8");
+        const int64_t ld = (Skv + 7) / 8 * 8;
+        auto* vt = (__half*) scratch(c, 13, (size_t) (Hkv * D * ld + (ld != Skv ? Hq * R * ld : 0)) * 2);
+        auto* y = (float*) scratch(c, 12, (size_t) Hq * R * D * 4);
+        if (!vt || !y) return fail("attention: its own path's buffers did not fit in memory");
+        __half* pp = vt + Hkv * D * ld;
+        for (int64_t j = 0; j < Hkv; ++j) {
+            vt_k<<<nb(D * ld), 256, 0, c->s>>>((const __half*) ((const char*) v + (size_t) j * D * eq), kvs, vt + j * D * ld, Skv, D, ld);
+            LAUNCHED("attention V transposed");
+        }
+        for (int64_t q0 = 0; q0 < Sq; q0 += R) {
+            const int64_t r = std::min(R, Sq - q0);
+            const __half* qc = (const __half*) ((const char*) q + (size_t) q0 * qs * eq);
+            if (ns_hgemm_batch(c->s, k, kvs, D, qc, qs, D, S, Skv, r * Skv, r, Skv, D, scale, Hq, g))
+                return fail(std::string("attention scores: ") + ns_last_error());
+            softmax_k<<<(unsigned) (Hq * r), WG, 0, c->s>>>(S, P, dt, r, Skv, row0, q0, causal);
+            LAUNCHED("attention softmax");
+            const __half* ph = (const __half*) P;
+            if (ld != Skv) {
+                CU(cudaMemset2DAsync(pp, ld * 2, 0, ld * 2, Hq * r, c->s));
+                CU(cudaMemcpy2DAsync(pp, ld * 2, P, Skv * 2, Skv * 2, Hq * r, cudaMemcpyDeviceToDevice, c->s));
+                ph = pp;
+            }
+            if (ns_hgemm_batch(c->s, vt, ld, D * ld, ph, ld, r * ld, y, D, r * D, r, D, ld, 1.0f, Hq, g))
+                return fail(std::string("attention out: ") + ns_last_error());
+            // y [Hq][r][D] into out rows (q0 + i), head columns
+            heads_out_k<<<nb(Hq * r * D), 256, 0, c->s>>>(y, (char*) out + (size_t) q0 * Hq * D * esz(odt), odt, Hq, r, D);
+            LAUNCHED("attention out");
+        }
+        return 0;
+    }
     for (int64_t q0 = 0; q0 < Sq; q0 += R) {
         const int64_t r = std::min(R, Sq - q0);
         const char* qc = (const char*) q + (size_t) q0 * qs * eq;
@@ -556,10 +661,7 @@ void* nsd_create(void* gpu) {
     auto* c = new Ctx();
     c->dev = g->dev;
     c->s = g->q;
-    if (cublasCreate(&c->cb) != CUBLAS_STATUS_SUCCESS) { delete c; fail("nsd_create: cublasCreate failed"); return nullptr; }
-    cublasSetStream(c->cb, c->s);
-    cublasSetMathMode(c->cb, CUBLAS_DEFAULT_MATH);
-    if (cublasLtCreate(&c->lt) != CUBLAS_STATUS_SUCCESS) { cublasDestroy(c->cb); delete c; fail("nsd_create: cublasLtCreate failed"); return nullptr; }
+    blas_open(c);
     return c;
 }
 
@@ -567,7 +669,7 @@ int nsd_trim(void* ctx) {
     auto* c = (Ctx*) ctx;
     CU(cudaSetDevice(c->dev));
     CU(cudaStreamSynchronize(c->s));
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 14; i++) {
         if (c->buf[i]) CU(cudaFree(c->buf[i]));
         c->buf[i] = nullptr;
         c->cap[i] = 0;
@@ -582,8 +684,8 @@ void nsd_destroy(void* ctx) {
     cudaStreamSynchronize(c->s);
     for (void* b : c->buf) if (b) cudaFree(b);
     for (void* b : c->had) if (b) cudaFree(b);
-    cublasLtDestroy(c->lt);
-    cublasDestroy(c->cb);
+    if (c->lt) cublasLtDestroy(c->lt);
+    if (c->cb) cublasDestroy(c->cb);
     // what nsd_alloc / nsd_alloc_host gave out goes with the context however it was made (nextsycl's); the kernel
     // stream only when it is the context's own
     if (c->cq) cudaStreamSynchronize(c->cq);

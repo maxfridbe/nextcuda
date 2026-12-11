@@ -126,13 +126,14 @@ for k in $KINDS; do
     objs="$objs $(ls "$OBJ"/llm_*.o 2>/dev/null | grep -v '_silo_' || true)"
   fi
   lib=$(libname nextcuda-$k)
+  # (cuBLAS not linked: ns_cublas_lazy.cu opens it on first use)
   echo "==> linking $lib"
   if [ -n "$WIN" ]; then
     # (no version script on Windows: the exports are the C names, listed from the objects)
     extra=(-Xlinker "-DEF:$(exports_def "$OBJ/nextcuda-$k.def" $objs)")
-    "$NVCC" -shared "${GEN[@]}" $objs "${extra[@]}" "${WINLINK[@]}" -lcublas -lcublasLt -o "$OUT/$lib"
+    "$NVCC" -shared "${GEN[@]}" $objs "${extra[@]}" "${WINLINK[@]}" -o "$OUT/$lib"
   else
-    "$NVCC" -shared "${GEN[@]}" $objs "${extra[@]}" -lcublas -lcublasLt -o "$OUT/.$lib.new"
+    "$NVCC" -shared "${GEN[@]}" $objs "${extra[@]}" -ldl -o "$OUT/.$lib.new"
     mv -f "$OUT/.$lib.new" "$OUT/$lib"
   fi
 done

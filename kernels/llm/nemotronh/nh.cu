@@ -10,6 +10,9 @@
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
 #include <cfloat>
+#include <vector>
+#include <string>
+#include <cstdio>
 #include <cmath>
 
 namespace {
@@ -302,12 +305,24 @@ __global__ void gather_half_k(const float* x, const int32_t* rows, __half* out, 
     if (i < n * K) out[i] = __float2half_rn(x[(int64_t) rows[i / K] * K + i % K]);
 }
 
+}  // namespace
+extern "C" int ns_hgemm(ns_gpu* g, const void* W, const void* X, float* Y, int64_t m, int64_t n, int64_t k);
+namespace {
+
 cublasHandle_t cublas_for(ns_gpu* g) {
+    // NS_HGEMM=own: never cuBLAS (our half GEMM: ns_hgemm.cu); a handle that cannot be made (no cuBLAS) is not asked again
+    static const bool own = [] { const char* e = getenv("NS_HGEMM"); return e && std::string(e) == "own"; }();
+    static bool failed[16];
+    if (own) return nullptr;
     static cublasHandle_t h[16];
     if (g->dev < 0 || g->dev >= 16) return nullptr;
     if (!h[g->dev]) {
+        if (failed[g->dev]) return nullptr;
         cudaSetDevice(g->dev);
-        if (cublasCreate(&h[g->dev]) != CUBLAS_STATUS_SUCCESS) return nullptr;
+        if (cublasCreate(&h[g->dev]) != CUBLAS_STATUS_SUCCESS) {
+            failed[g->dev] = true;
+            return nullptr;
+        }
     }
     cublasSetStream(h[g->dev], g->q);
     return h[g->dev];
@@ -341,12 +356,40 @@ int ns_nh_gemm_f16(ns_gpu* g, const void* W, const void* X, float* Y, int64_t m,
     NS_CU(cudaSetDevice(g->dev));
     if (m <= 0) return 0;
     cublasHandle_t h = cublas_for(g);
-    if (!h) return ns_fail("ns_nh_gemm_f16: no cuBLAS handle");
+    // no cuBLAS (a program that ships without it) or NS_HGEMM=own: this library's own tensor-core GEMM
+    if (!h) return ns_hgemm(g, W, X, Y, m, n, k);
     const float one = 1.0f, zero = 0.0f;
     // column-major: Y^T [n][m] = W [n x k as col-major k x n]^T . X [k x m]
     const cublasStatus_t st = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) m, (int) k, &one, W, CUDA_R_16F, (int) k, X, CUDA_R_16F, (int) k, &zero, Y, CUDA_R_32F, (int) n,
                                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (st != CUBLAS_STATUS_SUCCESS) return ns_fail("ns_nh_gemm_f16: cublasGemmEx failed (" + std::to_string((int) st) + ")");
+    // NS_HGEMM_CHECK=1: our GEMM beside cuBLAS's on the same operands, the largest difference relative to the largest
+    // output, once a shape (debug: syncs)
+    static const bool chk = [] { const char* e = getenv("NS_HGEMM_CHECK"); return e && e[0] == '1'; }();
+    if (chk) {
+        float* y2 = nullptr;
+        NS_CU(cudaMalloc(&y2, (size_t) m * n * 4));
+        if (int r = ns_hgemm(g, W, X, y2, m, n, k)) return r;
+        std::vector<float> a((size_t) m * n), b((size_t) m * n);
+        NS_CU(cudaMemcpyAsync(a.data(), Y, a.size() * 4, cudaMemcpyDeviceToHost, g->q));
+        NS_CU(cudaMemcpyAsync(b.data(), y2, b.size() * 4, cudaMemcpyDeviceToHost, g->q));
+        NS_CU(cudaStreamSynchronize(g->q));
+        cudaFree(y2);
+        double big = 0, diff = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            big = fmax(big, fabs((double) a[i]));
+            diff = fmax(diff, fabs((double) a[i] - (double) b[i]));
+        }
+        static std::vector<std::string> seen;
+        const std::string key = std::to_string(n) + "x" + std::to_string(k);
+        bool first = true;
+        for (auto& x : seen) first &= x != key;
+        if (first) {
+            seen.push_back(key);
+            fprintf(stderr, "[hgemm check: m %lld, n %lld, k %lld: largest difference %.3e of outputs up to %.3e (%.2e)]\n", (long long) m, (long long) n,
+                    (long long) k, diff, big, diff / fmax(big, 1e-30));
+        }
+    }
     return 0;
     NS_CATCH
 }

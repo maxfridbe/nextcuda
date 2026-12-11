@@ -1,5 +1,5 @@
 # The single-model programs (tooling/solo-targets.txt: nextcuda_qwen4_nvfp4 ...), for Linux and Windows: each one file
-# with its model card, engine, kernel library and silo inside, packed with the cuBLAS it needs (cuda/ beside it). Built
+# with its model card, engine, kernel library and silo inside (cuBLAS not needed: kernels/ns/ns_cublas_lazy.cu). Built
 # on every push to main that touches what they are made of, by hand (Actions > solo > Run workflow), and for a tag
 # solo-* (then attached to that tag's release). The runners have no GPU: a build here is compiled and linked, not run.
 name: solo
@@ -54,9 +54,8 @@ jobs:
         run: tooling/solo.sh ${{ matrix.bin }}
       - name: pack
         run: |
-          mkdir -p pack/${{ matrix.bin }}/cuda
+          mkdir -p pack/${{ matrix.bin }}
           cp dist/solo/${{ matrix.bin }} pack/${{ matrix.bin }}/
-          cp -P /usr/local/cuda/lib64/libcublas.so.13* /usr/local/cuda/lib64/libcublasLt.so.13* pack/${{ matrix.bin }}/cuda/
           cp tooling/solo-README.txt pack/${{ matrix.bin }}/README.txt
           tar -C pack -czf ${{ matrix.bin }}-linux-x86_64.tar.gz ${{ matrix.bin }}
       - uses: actions/upload-artifact@v4
@@ -90,13 +89,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: build
         run: |
+          # Git Bash's coreutils link.exe ahead of MSVC's on PATH: rustc's linker would be the wrong one
+          mv /usr/bin/link.exe /usr/bin/link-coreutils.exe 2>/dev/null || true
           export NVCC="$(cygpath -u "$CUDA_PATH")/bin/nvcc.exe"
           tooling/solo.sh ${{ matrix.bin }}
       - name: pack
         run: |
-          mkdir -p pack/${{ matrix.bin }}/cuda
+          mkdir -p pack/${{ matrix.bin }}
           cp dist/solo/${{ matrix.bin }}.exe pack/${{ matrix.bin }}/
-          cp "$(cygpath -u "$CUDA_PATH")"/bin/x64/cublas*64_13.dll pack/${{ matrix.bin }}/cuda/ 2>/dev/null || cp "$(cygpath -u "$CUDA_PATH")"/bin/cublas*64_13.dll pack/${{ matrix.bin }}/cuda/
           cp tooling/solo-README.txt pack/${{ matrix.bin }}/README.txt
           cd pack && 7z a -bd ../${{ matrix.bin }}-windows-x86_64.zip ${{ matrix.bin }} >/dev/null
       - uses: actions/upload-artifact@v4

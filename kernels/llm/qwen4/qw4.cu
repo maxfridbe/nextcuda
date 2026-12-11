@@ -415,7 +415,7 @@ __global__ void moe_finish_k(float* x, const float* e, const float* w, const flo
 
 // one block: ids [n] and weights [n] (4 bytes each) then the rows [nx] floats into dst (pinned, its device address),
 // then posted = seq, released to the system
-__global__ void ring_post_k(const int32_t* ids, const float* w, const float* x, uint8_t* dst, int64_t n, int64_t nx, uint32_t* posted, uint32_t seq) {
+__global__ void ring_post_k(const int32_t* ids, const float* w, const float* x, uint8_t* dst, int64_t n, int64_t nx, uint32_t* posted, const uint32_t* seqp) {
     int32_t* di = (int32_t*) dst;
     float* dw = (float*) (dst + 4 * n);
     float* dx = (float*) (dst + 8 * n);
@@ -428,13 +428,14 @@ __global__ void ring_post_k(const int32_t* ids, const float* w, const float* x, 
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
-        *(volatile uint32_t*) posted = seq;
+        *(volatile uint32_t*) posted = *(const volatile uint32_t*) seqp;
     }
 }
 
 // one thread: until done says seq (done = seq << 1 | the CPU had work), or abort, or ~10 s (a lost host thread: the
 // pass goes on and the host reports it); whether there is CPU work into has (device memory, for the finish)
-__global__ void ring_wait_k(const uint32_t* done, const uint32_t* abort, uint32_t seq, int32_t* has) {
+__global__ void ring_wait_k(const uint32_t* done, const uint32_t* abort, const uint32_t* seqp, int32_t* has) {
+    const uint32_t seq = *(const volatile uint32_t*) seqp;
     uint64_t t0;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
     for (;;) {
@@ -1462,6 +1463,86 @@ __global__ void mv_split_ro_k(const uint8_t* w, const float* x, float* y, int64_
 // (NS_QW4_EXACT5=0: the 8-row ones)
 static bool ex5() { static const bool on = [] { const char* e = getenv("NS_QW4_EXACT5"); return !e || atoi(e) != 0; }(); return on; }
 
+// ---- Q6_K decode products on int8 activations (dp4a): the float path read ~5x the weights' bytes in activations a step
+// and ran at ~400 GB/s; the activations are rounded once to Q8_1 (nemotronh's quantizer) and each lane takes 8 values of
+// a 256-value super-block - one 16-value group's scale, one 32-value activation block - as two int8 words. Origin: the
+// integer dot of llama.cpp's mmvq (vec_dot_q6_K_q8_1, MIT), written here for a lane's 8 values.
+void* decode_scratch(ns_gpu* g, int k);
+}  // namespace
+// (nemotronh's quantizer, declared outside the unnamed namespace: inside it the references are hidden, and the linker
+// then hid the library's own definitions from its exports)
+extern "C" size_t ns_nh_q8_1_bytes(int64_t C, int64_t T);
+extern "C" int ns_nh_quantize(ns_gpu* g, const float* x, int64_t T, int64_t C, void* out);
+namespace {
+struct Q81 { __half2 ds; int8_t qs[32]; };
+
+__device__ __forceinline__ uint32_t ld32_2(const uint8_t* p) {   // 4 bytes from a 2-byte aligned address
+    return (uint32_t) __ldg((const uint16_t*) p) | ((uint32_t) __ldg((const uint16_t*) (p + 2)) << 16);
+}
+
+template <int R>
+__global__ void __launch_bounds__(256) mv_q6k_k(const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out, int T,
+                                                int64_t split, float es, int sl) {
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (r >= n_out) return;
+    const int nsb = n_in / 256, nsub = n_in / 32;
+    const uint8_t* row = w + (int64_t) r * nsb * 210;
+    // ggml's block_q6_K: ql[128] (low nibbles), qh[64] (two high bits), scales[16] (int8, a 16-value group), d (half).
+    // Value j: half n = j / 128, quarter q = j % 128 / 32, l = j % 32: ql[64 n + l + 32 (q & 1)] (its high nibble for q >= 2),
+    // qh[32 n + l] >> 2q, scale 8 n + l / 16 + 2q; (low | high << 4) - 32
+    const int j0 = lane * 8, n = j0 >> 7, q = (j0 & 127) >> 5, l0 = j0 & 31;
+    const int qlo = 64 * n + l0 + 32 * (q & 1), nib = (q >> 1) * 4, qho = 128 + 32 * n + l0, sh = 2 * q, sco = 192 + 8 * n + (l0 >> 4) + 2 * q;
+    float acc[R];
+#pragma unroll
+    for (int t = 0; t < R; ++t) acc[t] = 0.0f;
+    // (4 super-blocks in flight a warp: a 2,048-wide row is 8 of them, and one at a time left the loads latency-bound)
+#pragma unroll 4
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* b = row + (int64_t) sb * 210;
+        const uint32_t l_0 = ld32_2(b + qlo), l_1 = ld32_2(b + qlo + 4), h_0 = ld32_2(b + qho), h_1 = ld32_2(b + qho + 4);
+        const int v0 = (int) (((l_0 >> nib) & 0x0F0F0F0Fu) | (((h_0 >> sh) & 0x03030303u) << 4));
+        const int v1 = (int) (((l_1 >> nib) & 0x0F0F0F0Fu) | (((h_1 >> sh) & 0x03030303u) << 4));
+        const float ds = __half2float(__ushort_as_half(__ldg((const uint16_t*) (b + 208)))) * (float) (int8_t) b[sco];
+        const int xb = sb * 8 + (j0 >> 5), xo = j0 & 31;
+#pragma unroll
+        for (int t = 0; t < R; ++t) {
+            if (t >= T) break;
+            const Q81* xp = x + (int64_t) t * nsub + xb;
+            const int x0 = __ldg((const int*) (xp->qs + xo)), x1 = __ldg((const int*) (xp->qs + xo + 4));
+            const int dot = __dp4a(v1, x1, __dp4a(v0, x0, 0));
+            const int sx = __dp4a(0x01010101, x1, __dp4a(0x01010101, x0, 0));
+            acc[t] += ds * __low2float(xp->ds) * (float) (dot - 32 * sx);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < R; ++t) {
+        if (t >= T) break;
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) y[ep_at(t, r, n_out, split, T, sl)] = mv_ep(v, r, split, es);
+    }
+}
+
+// NS_QW4_Q6_DP4A=1: Q6_K decode products on int8 activations (5070, the NVFP4 pack: prose 110.9 -> 116.8 tok/s; KL to
+// transformers 0.0221 -> 0.0270 through 8-row passes). Off by default: the GGUF's drafts are sensitive to the rounding
+// (NS_QW4_HC_Q8's note); the NVFP4 card turns it on
+static bool q6_dp4a_on() { static const bool on = [] { const char* e = getenv("NS_QW4_Q6_DP4A"); return e && atoi(e) != 0; }(); return on; }
+
+// -1: not taken (the float path then)
+int mv_q6k(ns_gpu* g, const uint8_t* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t T, int64_t split, float es, int sl) {
+    if (!q6_dp4a_on() || T > 8 || n_in % 256 != 0) return -1;
+    void* scratch = decode_scratch(g, 0);
+    if (!scratch || ns_nh_q8_1_bytes(n_in, T) > (1u << 20)) return -1;
+    if (int r = ns_nh_quantize(g, x, T, n_in, scratch)) return r;
+    const Q81* xq = (const Q81*) scratch;
+    const unsigned nb = (unsigned) ((n_out + 7) / 8);
+    const int ni = (int) n_in, no = (int) n_out, t = (int) T;
+    if (T == 1) mv_q6k_k<1><<<nb, 256, 0, Q(g)>>>(w, xq, y, ni, no, t, split, es, sl);
+    else if (T <= 4) mv_q6k_k<4><<<nb, 256, 0, Q(g)>>>(w, xq, y, ni, no, t, split, es, sl);
+    else mv_q6k_k<8><<<nb, 256, 0, Q(g)>>>(w, xq, y, ni, no, t, split, es, sl);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
 template <int TY>
 int mv_launch(ns_gpu* g, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t T, int64_t split = -1, float es = 1.0f, int sl = 0) {
     const uint8_t* wb = (const uint8_t*) w;
@@ -1480,6 +1561,10 @@ int mv_launch(ns_gpu* g, const void* w, const float* x, float* y, int64_t n_in, 
         else if (T <= 8) mv_split_ro_k<TY, 8, 4><<<(unsigned) ((n_out + 3) / 4), 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
         else mv_split_k<TY, 16><<<(unsigned) n_out, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
     } else {
+        if constexpr (TY == 14) {
+            const int r = mv_q6k(g, wb, x, y, n_in, n_out, T, split, es, sl);
+            if (r >= 0) return r;
+        }
         const unsigned nb = blocks(n_out, 8);
         if (T == 1) mv_warp_k<TY, 1><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
         else if (T <= 4) mv_warp_k<TY, 4><<<nb, 256, 0, Q(g)>>>(wb, x, y, n_in, n_out, t, split, es, sl);
@@ -2287,16 +2372,16 @@ int ns_qw4_moe_finish(ns_gpu* g, float* x, const float* e, const float* w, const
     return 0;
 }
 
-int ns_qw4_ring_post(ns_gpu* g, const int32_t* ids, const float* w, const float* x, void* dst, int64_t n, int64_t nx, uint32_t* posted, uint32_t seq) {
+int ns_qw4_ring_post(ns_gpu* g, const int32_t* ids, const float* w, const float* x, void* dst, int64_t n, int64_t nx, uint32_t* posted, const uint32_t* seqp) {
     SETDEV(g);
-    ring_post_k<<<1, 256, 0, Q(g)>>>(ids, w, x, (uint8_t*) dst, n, nx, posted, seq);
+    ring_post_k<<<1, 256, 0, Q(g)>>>(ids, w, x, (uint8_t*) dst, n, nx, posted, seqp);
     NS_LAUNCH_CHECK();
     return 0;
 }
 
-int ns_qw4_ring_wait(ns_gpu* g, const uint32_t* done, const uint32_t* abort, uint32_t seq, int32_t* has) {
+int ns_qw4_ring_wait(ns_gpu* g, const uint32_t* done, const uint32_t* abort, const uint32_t* seqp, int32_t* has) {
     SETDEV(g);
-    ring_wait_k<<<1, 1, 0, Q(g)>>>(done, abort, seq, has);
+    ring_wait_k<<<1, 1, 0, Q(g)>>>(done, abort, seqp, has);
     NS_LAUNCH_CHECK();
     return 0;
 }

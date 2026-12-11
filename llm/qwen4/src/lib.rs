@@ -429,6 +429,11 @@ impl Ring {
     fn abort(&self) -> &std::sync::atomic::AtomicU32 {
         self.word(2 * self.layers)
     }
+    /// the pass's number as the GPU reads it (set before each launch: a kept graph's kernels read it, not an argument)
+    fn seqw(&self) -> *const u32 {
+        // SAFETY: word 2 layers + 1 of words (pinned, mapped).
+        unsafe { self.words.ptr().cast::<u32>().add(2 * self.layers + 1) }
+    }
 }
 
 /// Sets the ring's abort word unless disarmed: a pass that fails part way does not leave the GPU waiting for a layer
@@ -486,19 +491,27 @@ fn ring_serve(ex: &Experts, g: &Geometry, seq: u32, t: usize) -> std::result::Re
         }
         // by expert, as the CPU's sums have always been added
         by.sort_unstable_by_key(|e| e.0);
+        let tw = Instant::now();
         let mut has = 0u32;
         if !by.is_empty() {
             let xf: Vec<f32> = (0..t * d).map(|i| f32_at(2 * pairs + i)).collect();
             let host = ex.host[l].as_slice();
             let work: Vec<cpu::Work> = by.iter().map(|(x, ps)| cpu::Work { blob: &host[x * ex.blob..(x + 1) * ex.blob], pairs: ps.clone() }).collect();
             let mut part = vec![0f32; t * d];
-            let q = ex.lq[l];
-            cpu::experts(pool, &work, &xf, &mut part, d, ff, q.types, q.up_off, q.down_off);
+            let (fmt, up_off, down_off) = match ex.fmt {
+                ExpertFmt::Nvfp4 => (cpu::Fmt::Nvfp4 { scale_off: ex.scale_off }, ex.up_off, ex.down_off),
+                ExpertFmt::Quant { .. } => {
+                    let q = ex.lq[l];
+                    (cpu::Fmt::Gguf(q.types.0, q.types.1, q.types.2), q.up_off, q.down_off)
+                }
+            };
+            cpu::experts(pool, &work, &xf, &mut part, d, ff, fmt, up_off, down_off);
             // SAFETY: the layer's extra slot (t rows), read by the GPU only after done below.
             unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), r.extra.fp().add(l * r.extra_sz / 4), t * d) };
             has = 1;
         }
         r.word(r.layers + l).store(((seq & 0x7FFF_FFFF) << 1) | has, Ordering::Release);
+        ring_prof(by.len(), tw, t0);
     }
     pool.disarm();
     Ok(())
@@ -956,7 +969,45 @@ fn sj_inkernel() -> bool {
 }
 fn adapt_decay() -> f32 {
     static D: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *D.get_or_init(|| std::env::var("NS_QW4_ADAPT_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.99f32).clamp(0.0, 1.0))
+    *D.get_or_init(|| std::env::var("NS_QW4_ADAPT_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.9f32).clamp(0.0, 1.0))
+}
+
+/// NS_QW4_RINGPROF: the ring thread's layers - the experts it computed, its time on them, its wait for the post - every
+/// 4,096 layers
+fn ring_prof(n: usize, tw: Instant, t0: Instant) {
+    use std::sync::Mutex;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ACC: Mutex<(u64, u64, f64, f64, f64)> = Mutex::new((0, 0, 0.0, 0.0, 0.0));
+    if !*ON.get_or_init(|| std::env::var("NS_QW4_RINGPROF").is_ok()) {
+        return;
+    }
+    let mut a = ACC.lock().unwrap();
+    let work = tw.elapsed().as_secs_f64() * 1e6;
+    a.0 += 1;
+    a.1 += n as u64;
+    a.2 += work;
+    a.3 += (t0.elapsed().as_secs_f64() * 1e6 - work).max(0.0);
+    if n > 0 {
+        a.4 += work;
+    }
+    if a.0 % 4096 == 0 {
+        eprintln!("[ringprof] {:.2} experts a layer, {:.1} us of work a layer ({:.1} us a layer with work), {:.1} us waiting for posts",
+                  a.1 as f64 / a.0 as f64, a.2 / a.0 as f64, a.4 / a.0.max(1) as f64, a.3 / a.0 as f64);
+    }
+}
+
+/// BF16 values (rows of whole 32-value blocks) as Q8_0 blocks (nextcuda_gguf's quantizer)
+fn bf16_to_q8_0(b: &[u8]) -> Vec<u8> {
+    let v: Vec<f32> = b.chunks_exact(2).map(|c| nextcuda_gguf::quant::bf16_val(u16::from_le_bytes([c[0], c[1]]))).collect();
+    let mut out = Vec::with_capacity(v.len() / 32 * 34);
+    nextcuda_gguf::quant::q8_0(&v, &mut out);
+    out
+}
+
+/// NS_QW4_RING_GRAPH=0: a decode pass with the CPU's ring not captured or replayed as a CUDA graph
+fn ring_graph_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_QW4_RING_GRAPH").map_or(true, |v| v != "0"))
 }
 
 /// NS_QW4_DEC_SILO=0: decode's NVFP4 experts on this engine's own float kernels, not the silo's integer ones
@@ -1494,6 +1545,13 @@ impl<'g> Qwen4<'g> {
         }
         // small convolution weights the kernels read as float32: F16 (unsloth's files) or BF16 (llamAmpere's)
         let widen = |t: &Tensor| matches!(t.ty, GType::F16 | GType::BF16) && t.shape.len() <= 2 && t.name.contains("conv1d");
+        // the hyper-connections' BF16 matrices (a Basalt pack's) as Q8_0: half their bytes, which a decode token reads 40
+        // times over (0.67 GB of the token's 3.0 at BF16), on the products' Q8_0 path (Basalt reads 8-bit copies of them
+        // too: its hc8). NS_QW4_HC_BF16=1: as they are
+        let hc_bf16 = std::env::var("NS_QW4_HC_BF16").is_ok_and(|v| v == "1");
+        let narrow = |t: &Tensor| !hc_bf16 && t.ty == GType::BF16 && t.shape.len() == 2 && (t.name.contains(".hc_") || t.name.starts_with("output_hc_"))
+            && !t.name.contains("_norm") && t.shape[1] % 32 == 0;
+        let stored_bytes = |t: &Tensor| if widen(t) { t.elements() as usize * 4 } else if narrow(t) { t.elements() as usize / 32 * 34 } else { t.bytes as usize };
         // each name to the tensor that stores it and its rows: itself, or (llama.cpp's GGUFs) rows of a merged weight
         let src = |name: &str| -> Result<(&Tensor, usize, usize)> {
             resolve(f, &g, name).or_else(|| side.as_ref().and_then(|m| resolve(m, &g, name))).ok_or_else(|| e(format!("{name} missing")))
@@ -1511,7 +1569,7 @@ impl<'g> Qwen4<'g> {
             let t = get(n)?;
             total = total.next_multiple_of(256);
             at.push(total);
-            total += if widen(t) { t.elements() as usize * 4 } else { t.bytes as usize };
+            total += stored_bytes(t);
         }
         let slab = DevBuf::new(&gpu, total)?;
         let mut buf = Vec::new();
@@ -1529,6 +1587,8 @@ impl<'g> Qwen4<'g> {
                     })
                     .collect();
                 slab.write(*off, &w)?;
+            } else if narrow(t) {
+                slab.write(*off, &bf16_to_q8_0(&buf))?;
             } else {
                 slab.write(*off, &buf)?;
             }
@@ -1539,16 +1599,20 @@ impl<'g> Qwen4<'g> {
             let i = stored.iter().position(|n| *n == t.name).ok_or_else(|| e(format!("{name} not loaded")))?;
             let all_rows = if t.shape.len() >= 2 { t.shape[0] as usize } else { 1 };
             let cols = *t.shape.last().unwrap_or(&1) as usize;
-            let bytes = if widen(t) { t.elements() as usize * 4 } else { t.bytes as usize };
+            let bytes = stored_bytes(t);
             let rb = bytes / all_rows;
             if t.ty.rotated() && (r0 % 16 != 0 || rows % 16 != 0) {
                 return Err(e(format!("{name}: rows {r0}.. of {}, an AI+ type's rows come 16 together", t.name)));
             }
-            Ok((slab.view(at[i] + r0 * rb, rows * rb)?, if widen(t) { GType::F32 } else { t.ty }, rows, cols))
+            Ok((slab.view(at[i] + r0 * rb, rows * rb)?, if widen(t) { GType::F32 } else if narrow(t) { GType::Q8_0 } else { t.ty }, rows, cols))
         };
         let view = |name: &str| -> Result<DevBuf> { Ok(place(name)?.0) };
         let mat = |name: &str| -> Result<Mat> {
             let (buf, ty, rows, cols) = place(name)?;
+            // NS_QW4_MATS: each dense matrix's type and size at load (blk.0's and the head)
+            if std::env::var_os("NS_QW4_MATS").is_some() && (name.starts_with("blk.0.") || name.starts_with("blk.3.") || !name.starts_with("blk.")) {
+                eprintln!("[mat] {name}: {} {rows} x {cols}, {:.2} MB", ty.name(), buf.len as f64 / 1e6);
+            }
             Ok(Mat { buf, ty, rows, cols })
         };
         // two matrices that sit back to back in the slab, of one type and width, as one [a rows + b rows] (None: apart)
@@ -1965,7 +2029,7 @@ impl<'g> Qwen4<'g> {
         // than 4 GB/s, measured here with a 32 MiB copy (the 3060 on a PCIe x1 slot: ~1 GB/s) - on the CPU
         let cpu_ok = match fmt {
             ExpertFmt::Quant { .. } => lq.iter().all(|q| cpu::supported(q.types.0) && cpu::supported(q.types.1) && cpu::supported(q.types.2)),
-            ExpertFmt::Nvfp4 => false,
+            ExpertFmt::Nvfp4 => true,
         };
         let probe = (32usize << 20).min(host[0].len);
         let tmp = DevBuf::new(gpu, probe)?;
@@ -2030,7 +2094,7 @@ impl<'g> Qwen4<'g> {
             Some(_) if std::env::var("NS_QW4_RING").map_or(true, |v| v != "0") => {
                 let back_sz = (MV_ROWS * g.used * 8 + MV_ROWS * g.n_embd * 4).next_multiple_of(256);
                 let extra_sz = MV_ROWS * g.n_embd * 4;
-                let (mut b, mut x, mut w) = (HostBuf::new(gpu, layers * back_sz)?, HostBuf::new(gpu, layers * extra_sz)?, HostBuf::new(gpu, (2 * layers + 1) * 4)?);
+                let (mut b, mut x, mut w) = (HostBuf::new(gpu, layers * back_sz)?, HostBuf::new(gpu, layers * extra_sz)?, HostBuf::new(gpu, (2 * layers + 2) * 4)?);
                 if b.pinned() && x.pinned() && w.pinned() {
                     w.as_mut_slice().fill(0);
                     let (back, extra, words) = (b.device_view(0, b.len)?, x.device_view(0, x.len)?, w.device_view(0, w.len)?);
@@ -2899,11 +2963,11 @@ impl<'g> Qwen4<'g> {
         // a decode pass with experts on the CPU: the routing and the rows posted to the ring now (the ring thread computes
         // the CPU's share while the GPU runs the shared expert and its own)
         let ring = match (&ex.fmt, &ex.ring, &ex.pool) {
-            (ExpertFmt::Quant { .. }, Some(r), Some(_)) if t <= MV_ROWS => {
+            (_, Some(r), Some(_)) if t <= MV_ROWS => {
                 let seq = r.seq.load(std::sync::atomic::Ordering::Relaxed);
                 // SAFETY: the layer's slot of the ring (back_sz bytes: pairs ids and weights, t rows), its posted word.
                 ffi::check(unsafe { (k.ring_post)(raw, ids.ptr().cast(), wts.fp(), x.fp(), r.back.ptr().cast::<u8>().add(l * r.back_sz).cast(), (t * kk) as i64,
-                                                  (t * d) as i64, r.words.ptr().cast::<u32>().add(l), seq) }, "ring post")?;
+                                                  (t * d) as i64, r.words.ptr().cast::<u32>().add(l), r.seqw()) }, "ring post")?;
                 Some(seq)
             }
             _ => None,
@@ -3102,6 +3166,9 @@ impl<'g> Qwen4<'g> {
         }
         self.time.mark(&self.gpu, "moe entries");
         let (act, eo) = (a.f32(pairs * g.ff)?, a.f32(pairs * d)?);
+        // the CPU's experts (the ring, decode): their weighted sums for the finish once the ring thread answers
+        let mut extra: *const f32 = std::ptr::null();
+        let mut has: *const i32 = std::ptr::null();
         // a decode / verify pass's on the silo's integer kernels (int8 activations, dp4a: decmoe.cu; NS_QW4_DEC_SILO=0: these)
         let dec = self.silo.filter(|_| t <= MV_ROWS && dec_silo_on());
         // SAFETY: the entries made above; act [pairs][ff], eo [pairs][d]; the blobs' layout from the load.
@@ -3117,7 +3184,13 @@ impl<'g> Qwen4<'g> {
             ffi::check((k.moe_down)(raw, ptrs.ptr().cast(), beg.ptr().cast(), cnt.ptr().cast(), slot.ptr().cast(), n_entries as i64, act.fp(), eo.fp(), d as i64,
                                     g.ff as i64, ex.down_off as i64, ex.scale_off as i64), "experts down")?;
             }
-            ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), std::ptr::null(), std::ptr::null(), t as i64, kk as i64, g.hc as i64, d as i64),
+            if let (Some(_), Some(r)) = (ring, &ex.ring) {
+                ffi::check((k.ring_wait)(raw, r.words.ptr().cast::<u32>().add(r.layers + l), r.words.ptr().cast::<u32>().add(2 * r.layers), r.seqw(),
+                                         r.has.ptr().cast::<i32>().add(l)), "ring wait")?;
+                extra = r.extra.fp().add(l * r.extra_sz / 4);
+                has = r.has.ptr().cast::<i32>().add(l);
+            }
+            ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), extra, has, t as i64, kk as i64, g.hc as i64, d as i64),
                        "moe finish")?;
         }
         if t > MV_ROWS && (ex.stage.is_some() || self.lent.lock().unwrap().is_some()) {
@@ -3349,7 +3422,7 @@ impl<'g> Qwen4<'g> {
             for p in 0..pairs {
                 let w = [cpu::Work { blob: &host[hi[p] * ex.blob..(hi[p] + 1) * ex.blob], pairs: vec![(p / kk, 1.0)] }];
                 let mut part = vec![0f32; t * d];
-                cpu::experts(&pool, &w, &hx, &mut part, d, ff, types, ex.lq[l].up_off, ex.lq[l].down_off);
+                cpu::experts(&pool, &w, &hx, &mut part, d, ff, cpu::Fmt::Gguf(types.0, types.1, types.2), ex.lq[l].up_off, ex.lq[l].down_off);
                 let t0 = p / kk;
                 for c in 0..d {
                     worst = worst.max((part[t0 * d + c] - he[p * d + c]).abs());
@@ -3366,7 +3439,8 @@ impl<'g> Qwen4<'g> {
         if let (Some(seq), Some(r)) = (ring, &ex.ring) {
             // SAFETY: the layer's done word, the abort word, its has; its extra slot [t][d].
             unsafe {
-                ffi::check((k.ring_wait)(raw, r.words.ptr().cast::<u32>().add(r.layers + l), r.words.ptr().cast::<u32>().add(2 * r.layers), seq,
+                let _ = seq;
+                ffi::check((k.ring_wait)(raw, r.words.ptr().cast::<u32>().add(r.layers + l), r.words.ptr().cast::<u32>().add(2 * r.layers), r.seqw(),
                                          r.has.ptr().cast::<i32>().add(l)), "ring wait")?;
                 extra = r.extra.fp().add(l * r.extra_sz / 4);
                 has = r.has.ptr().cast::<i32>().add(l);
@@ -3378,7 +3452,7 @@ impl<'g> Qwen4<'g> {
             let host = ex.host[l].as_slice();
             let work: Vec<cpu::Work> = by.iter().map(|(x, ps)| cpu::Work { blob: &host[x * ex.blob..(x + 1) * ex.blob], pairs: ps.clone() }).collect();
             let mut part = vec![0f32; t * d];
-            cpu::experts(pool, &work, &xf, &mut part, d, ff, types, ex.lq[l].up_off, ex.lq[l].down_off);
+            cpu::experts(pool, &work, &xf, &mut part, d, ff, cpu::Fmt::Gguf(types.0, types.1, types.2), ex.lq[l].up_off, ex.lq[l].down_off);
             self.time.mark(&self.gpu, "moe cpu");
             let eb = a.f32(t * d)?;
             eb.write(0, &part.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
@@ -3721,12 +3795,14 @@ impl<'g> Qwen4<'g> {
         // number, never 0; the abort word set by the guard if this pass fails part way)
         let ex = &self.experts;
         let ring_job = match (&ex.ring, &ex.pool, &ex.fmt) {
-            (Some(r), Some(_), ExpertFmt::Quant { .. }) if t <= MV_ROWS => {
+            (Some(r), Some(_), _) if t <= MV_ROWS => {
                 let mut seq = r.seq.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
                 if seq & 0x7FFF_FFFF == 0 {
                     seq = seq.wrapping_add(1);
                 }
                 r.seq.store(seq, std::sync::atomic::Ordering::Relaxed);
+                // SAFETY: the mapped word the ring's kernels read; the last pass's are done (its results were read back).
+                unsafe { (*(r.seqw() as *const std::sync::atomic::AtomicU32)).store(seq, std::sync::atomic::Ordering::Release) };
                 r.abort().store(0, std::sync::atomic::Ordering::Release);
                 let g2 = &self.g;
                 Some(sc.spawn(move || ring_serve(ex, g2, seq, t)))
@@ -3781,7 +3857,10 @@ impl<'g> Qwen4<'g> {
             v.iter().fold(0xcbf2_9ce4_8422_2325usize, |h, x| (h ^ x).wrapping_mul(0x100_0000_01b3))
         };
         let gkey = (t, sess_key, dense);
-        let graph = self.graph_on && (!tm.on || tm.dev) && t <= MV_ROWS && ring_job.is_none() && ex.pool.is_none() && {
+        // (with the CPU's ring: its kernels read the pass's number from mapped memory, so a kept graph serves every pass;
+        // NS_QW4_RING_GRAPH=0: none)
+        let ring_ok = (ring_job.is_none() && ex.pool.is_none()) || ring_graph_on();
+        let graph = self.graph_on && (!tm.on || tm.dev) && t <= MV_ROWS && ring_ok && {
             let mut gs = self.graphs.lock().unwrap();
             gs.1.contains(&t) || {
                 gs.1.push(t);

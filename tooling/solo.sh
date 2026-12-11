@@ -14,6 +14,9 @@ EXE=; [ -z "$WIN" ] || EXE=.exe
 # a path for the programs that are not Git Bash's (cargo, the build scripts' include_bytes!): D:/a/... on Windows
 native() { if [ -n "$WIN" ]; then cygpath -m "$1"; else echo "$1"; fi; }
 export CARGO_TARGET_DIR=$(native "${CARGO_TARGET_DIR:-$ROOT/target-solo}")
+# a program to hand out: no debug info, symbols stripped (the workspace's release keeps line tables for the GPU host's
+# backtraces)
+export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols
 ARCHS=${SOLO_ARCHS:-"80 86 89 90 120"}
 # (no web front ends inside: a single model's server is its API)
 mkdir -p "$CARGO_TARGET_DIR/no-wfe" dist/solo

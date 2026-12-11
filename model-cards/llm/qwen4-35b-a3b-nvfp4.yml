@@ -21,6 +21,7 @@ env:
   NS_EXPERT_PROFILE: '{model}.experts'   # the experts decode asked for, written by the server when it stops; the next load fills VRAM by it
   NS_PARALLEL: '1'                       # one session: the context's VRAM is planned for one
   NS_QW4_DRAFTS: '0'                     # the drafter beside it costs 0.5 GiB of expert slots and did not pay here (docs/ports/qwen4.md)
+  NS_QW4_Q6_DP4A: '1'                    # the Q6_K decode products on int8 activations: +5% decode, KL to transformers 0.022 -> 0.027
 # the attention cache: f16 half rows, or llamAmpere's SJ-KVaRN 4/4 sealed records (a quarter of the memory: room for
 # more experts in VRAM and for long context). The loader takes NS_PRESET if given, else the preset recommended for
 # the GPUs (a silo variant's match rule), else `recommended`.

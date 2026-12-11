@@ -294,7 +294,7 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_EXACT` | 0 | Check: 1 = no product rounds its activations (float32-row kernels, else the matrix expanded to float32 and cuBLAS): the engine against the reference without the Q8_1 / int8 rows | llm qwen4 |
 | `NS_QW4_EXPERTS_VRAM` | as many as fit | Experts in VRAM slots at most (0: every expert read from host memory: a measurement) (--opt-experts-vram) | llm qwen4 |
 | `NS_QW4_FUSE` | 1 | 0: one-row passes through the separate launches (7 a hyper-connection read, 14 a DeltaNet) instead of the fused ones (3, 8) | llm qwen4 |
-| `NS_QW4_HOST_EXPERTS` | by the link | Where the experts with no VRAM slot run: `gpu` (read in place from host memory) or `cpu` (computed from their host copy: IQ4_XS / Q4_K); default `cpu` when a 32 MiB copy to the card runs under 4 GB/s (the 3060's PCIe x1 slot) | llm qwen4 |
+| `NS_QW4_HOST_EXPERTS` | by the link | Where the experts with no VRAM slot run: `gpu` (read in place from host memory) or `cpu` (computed from their host copy: IQ4_XS / Q4_K, NVFP4 - decode's through the ring, graphs kept); default `cpu` when a 32 MiB copy to the card runs under 4 GB/s (the 3060's PCIe x1 slot) | llm qwen4 |
 | `NS_QW4_CPU_CHECK` | 0 | Check: 1 = with the GPU computing every expert, the CPU's products for every pair too, the largest difference printed a layer | llm qwen4 |
 | `NS_QW4_CPU_THREADS` | half the CPU's threads | Threads for the CPU's experts (they spin through a decode layer: more than half starves the thread driving the GPU) | llm qwen4 |
 | `NS_QW4_IO_THREADS` | 16 | Threads reading a pass's n-gram rows from the file at once (a decode token's 16 rows mostly miss the page cache) | llm qwen4 |
@@ -335,8 +335,16 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_AIT_MMA` | 1 | 0: an ATX file's AIT3U experts of a decode pass (at most 64 pairs) through the per-pair kernel, not the tensor-core one | llm qwen4 |
 | `NS_PRESETS` | set by the catalog | A model card's presets as JSON (`{"presets": {NAME: {"env": {...}, "recommended_for": a match rule}}, "recommended": NAME}`), passed to the engine process, which applies one | cli |
 | `NS_PRESET` | unset | The card preset to apply by name (else the first recommended for every GPU of the load, else the card's `recommended`) | cli |
-| `NS_QW4_ADAPT_DECAY` | 0.99 | The expert cache's memory: a decode pass's routing counts weigh decay^age in the scores that decide the swaps (0.9: thrashed - 21 swaps a token, 86 tok/s; 0.99: 9, 91.6) | llm qwen4 |
+| `NS_QW4_ADAPT_DECAY` | 0.9 | The expert cache's memory: a decode pass's routing counts weigh decay^age in the scores that decide the swaps. 5070, NVFP4, a fresh load (2026-12-10): after a ~25K prompt 0.9 92.9 tok/s, 0.95 91.3, 0.99 84.2; after a short one all within 118-119; 3060, UD-IQ4_XS after ~25K: 0.9 62.0, 0.99 64.0 (deepthought's A5000, ATX: 0.99 cost 6-11%) |
 | `NS_QW4_HOSTPROF` | unset | Debug: a decode pass's host times (before the launch, the n-gram wait, the read back, adapt), every 256 passes | llm qwen4 |
+| `NS_QW4_HC_BF16` | 0 | 1: a Basalt pack's hyper-connection matrices as BF16; 0: as Q8_0 at load (half the bytes a decode token reads of them; 5070: 105.6 -> 110.8 tok/s, 181 more experts in VRAM, KL 0.0224 against 0.0250) | llm qwen4 |
+| `NS_QW4_RING_GRAPH` | 1 | 0: a decode pass with the CPU's ring not run as a CUDA graph (the ring's kernels read the pass's number from mapped memory, so a kept graph serves every pass) | llm qwen4 |
+| `NS_QW4_RINGPROF` | unset | Debug: the CPU ring's experts and time a layer, every 4,096 layers | llm qwen4 |
+| `NS_QW4_MATS` | unset | Debug: the dense matrices' types and sizes at load (layers 0 and 3, the head) | llm qwen4 |
+| `NS_QW4_Q6_DP4A` | 0 (the NVFP4 card: 1) | 1: Q6_K decode / verify products (8 rows or fewer) on int8 activations with dp4a (5070: 110.9 -> 116.8 tok/s; KL to transformers 0.0221 -> 0.0270) | llm qwen4 |
+| `NS_HGEMM` | cuBLAS when it is there | `own`: the half prompt products (and nsd's, without cuBLAS) on this library's own tensor-core GEMM (kernels/ns/ns_hgemm.cu: on the 5070's prompts as fast as cuBLAS, bit for bit the same on the large products) | llm, kernels |
+| `NS_HGEMM_CHECK` | unset | Debug: each half prompt product's shape once, our GEMM against cuBLAS's (the largest difference) | kernels |
+| `NS_NO_CUBLAS` | unset | 1: the kernels act as if cuBLAS were not installed (what a single-model program packed without it meets: ns_cublas_lazy.cu) | kernels |
 | `NS_QW4_DEC_SILO` | 1 | With the qwen4 silo: decode's and verify's NVFP4 experts on its integer kernels (int8 activations, dp4a; decmoe.cu); 0: the engine's float kernels | llm qwen4 |
 | `NS_SCORE_STEP` | 64 | `llm generate --score`: the rows a scoring pass (16 or fewer: the decode / verify kernels) | cli |
 | `NS_QW4_FP4_TAIL` | 511 | With the FP4 silo: a prompt's last this-many tokens a pass of their own under NS_QW4_FP4_ROWS, not rounded to FP4 (0: every pass of the prompt in FP4) | llm qwen4 |
