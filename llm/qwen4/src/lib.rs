@@ -1670,11 +1670,15 @@ impl<'g> Qwen4<'g> {
         let reserve = (env_usize("NS_QW4_RESERVE_MIB").unwrap_or(600) + graphs_kept() * 20) << 20;
         let (want_tokens, sessions) = (o.kv.0, o.kv.1.max(1));
         let want_tokens = if want_tokens == usize::MAX || want_tokens == 0 { 32768 } else { want_tokens };
+        // a session's own context (several slots: their total decides where the records go - in host memory past 64K in
+        // all, the most room for experts - but only a session past 64K of its own gets a hot pool: a pool works from
+        // ~32K cells, a 32K session's whole context; 4 slots of 32K with pools held 660 fewer experts, decode -10%)
+        let each = want_tokens.div_ceil(sessions);
         // drafting's own state a session (the DeltaNet snapshots, the n-gram state's copy, the pass's streams; its cache is in kv_per_token)
         let d_fixed = if mtp.is_some() { g.draft_state(drafts) } else { 0 };
         // (records in host memory: each sealed cache's hot pool)
-        let pools = if sj_on() && sj_host(want_tokens) && sj_pool_cells() > 0 {
-            (g.qsa_layers() + usize::from(g.mtp && !sj_draft_half(want_tokens))) * SjPool::bytes(sj_pool_cells(), g.heads_kv)
+        let pools = if sj_on() && sj_host(each) && sj_pool_cells() > 0 {
+            (g.qsa_layers() + usize::from(g.mtp && !sj_draft_half(each))) * SjPool::bytes(sj_pool_cells(), g.heads_kv)
         } else {
             0
         };
@@ -1688,7 +1692,7 @@ impl<'g> Qwen4<'g> {
         let chunk = if lend_req && experts.lend.is_none() { chunk.min(LEND_BASE_ROWS) } else { chunk };
         let base_rows = if experts.lend.is_some() { chunk.min(LEND_BASE_ROWS) } else { chunk };
         let free_after = gpu.free_or_guess()? as usize;
-        let mut fit = free_after.saturating_sub(reserve + sessions * (g.fixed_state() + d_fixed)) / g.kv_per_token(want_tokens).max(1);
+        let mut fit = free_after.saturating_sub(reserve + sessions * (g.fixed_state() + d_fixed + pools)) / g.kv_per_token(want_tokens).max(1);
         // records in host memory (planned for a long context): every session of this load keeps them there (the VRAM
         // above has no room for them), and the context is capped by half the host's available memory
         let host_tok = g.host_per_token(want_tokens);
@@ -4455,7 +4459,7 @@ impl<'g> Qwen4<'g> {
                 if hb.pinned() {
                     if sj_hdr_on() {
                         hdr = Some(DevBuf::new(&self.gpu, (ngmax * g.heads_kv * SJ_HDR).max(16))?);
-                        if sj_pool_cells() > 0 {
+                        if sj_pool_cells() > 0 && sj_host(max_ctx) {
                             pool = Some(SjPool::new(&self.gpu, sj_pool_cells(), g.heads_kv, SJ_S + ngmax * SJ_G)?);
                         }
                     }
