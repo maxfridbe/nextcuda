@@ -84,6 +84,9 @@ pub struct Geometry {
     pub idx_group: usize,
     /// an MTP layer (nextn_predict_layers): its drafts keep a QSA cache of their own
     pub mtp: bool,
+    /// drafts a step as loaded (0: not drafting): a session keeps that many copies of every DeltaNet state, a verify
+    /// pass's rows' rollback points
+    pub snaps: usize,
     pub experts: usize,
     pub used: usize,
     pub ff: usize,
@@ -139,6 +142,7 @@ impl Geometry {
             idx_dim: need("attention.indexer.key_length")?,
             idx_budget: need("attention.indexer.top_k")?,
             mtp: u("nextn_predict_layers").unwrap_or(0) > 0,
+            snaps: 0,
             idx_group: f
                 .arch_meta("attention.compress_ratios")
                 .and_then(|v| v.as_array())
@@ -201,7 +205,9 @@ impl Geometry {
     /// a session's fixed state: each DeltaNet's recurrent matrix and convolution rows, the PLE convolution's rows
     fn fixed_state(&self) -> usize {
         let conv_ch = 2 * self.gdn_k_heads * self.gdn_dim + self.gdn_v_heads * self.gdn_dim;
-        let gdn = self.recurrent.iter().filter(|r| **r).count() * (self.gdn_v_heads * self.gdn_dim * self.gdn_dim + (self.gdn_conv - 1) * conv_ch) * 4;
+        // (and, drafting, `snaps` copies of each: a verify pass's rollback points - 4 drafts, ~250 MiB a session that the
+        // plan did not count; a second session then found no room)
+        let gdn = (1 + self.snaps) * self.recurrent.iter().filter(|r| **r).count() * (self.gdn_v_heads * self.gdn_dim * self.gdn_dim + (self.gdn_conv - 1) * conv_ch) * 4;
         let sj = if sj_on() {
             self.qsa_layers() * (2 * self.heads_kv * (sj_ring(chunk_env()) + SJ_S) * self.head * 2 + sj_ring(chunk_env()) * self.idx_dim * 4)
                 + self.mtp as usize * (2 * self.heads_kv * (sj_ring(chunk_env()) + SJ_S) * self.head * 2 + sj_ring(chunk_env()) * self.idx_dim * 4)
@@ -1140,7 +1146,7 @@ const MV_ROWS: usize = 16;
 impl<'g> Qwen4<'g> {
     pub fn load(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Qwen4<'g>> {
         let t0 = Instant::now();
-        let g = Geometry::read(f).map_err(e)?;
+        let mut g = Geometry::read(f).map_err(e)?;
         let k = ffi::api()?;
         let gpu = gpus.last().ok_or_else(|| e("no GPU"))?.clone();
         if gpus.len() > 1 {
@@ -1173,6 +1179,7 @@ impl<'g> Qwen4<'g> {
         let drafts = env_usize("NS_QW4_DRAFTS").unwrap_or(1).min(7);
         let ml = g.layers;
         let want_mtp = o.draft && drafts > 0 && f.tensor(&format!("blk.{ml}.nextn.eh_proj.weight")).is_some();
+        g.snaps = if want_mtp { drafts } else { 0 };
         if want_mtp {
             for p in ["hc_attn_norm", "hc_attn_down", "hc_attn_inject", "hc_attn_up", "hc_ffn_norm", "hc_ffn_down", "hc_ffn_inject", "hc_ffn_up", "ffn_gate_inp",
                       "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ffn_gate_inp_shexp", "attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm",
@@ -3912,6 +3919,10 @@ impl Engine for Qwen4<'_> {
             out.push(self.pass(sess_mut(s)?, &[*t], 1)?.pop().unwrap_or_default());
         }
         Ok(out)
+    }
+    /// (a pass a session: 4 sessions decoded "together" made 75 tok/s in all, one at a time with drafts 125)
+    fn batches(&self) -> bool {
+        false
     }
     fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
         Decoder::new(QDecoder { logits: Some(logits), next: None, draft, drafts: Vec::new(), drafted: 0, accepted: 0, cf: CopyFirst::from_env(), ad: Adaptive::new(self.drafts) })

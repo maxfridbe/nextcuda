@@ -241,6 +241,11 @@ pub trait Engine: Send + Sync {
     fn rollback(&self, s: &mut Session, keep: usize) -> Result<()>;
     /// a decode step of several conversations at once: `tokens[i]` the next of `sessions[i]`, each one's logits
     fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>>;
+    /// whether `forward_batch` reads the weights once for all its sessions; false (one pass a session): a server steps
+    /// several active conversations in turn instead, each with its draft block
+    fn batches(&self) -> bool {
+        true
+    }
 
     /// generation from a prompt `feed` returned `logits` for (`draft`: with the draft model)
     fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder;

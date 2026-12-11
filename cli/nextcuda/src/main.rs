@@ -1066,7 +1066,9 @@ fn serve_cmd(args: &[String]) -> Result<(), String> {
         return Err("at most 8 sessions".into());
     }
     // the attention reserve is per token: the sessions' tokens in all (a pool row each besides)
-    let kv = if ctx_max { (usize::MAX, 1) } else { (slot_ctx.iter().sum::<usize>() + 4 * slot_ctx.len(), 1) };
+    // (each slot a session of its own: its fixed state - recurrent matrices, rings, rollback copies - counted once a
+    // slot; counted once in all, a second qwen4 session found no room)
+    let kv = if ctx_max { (usize::MAX, 1) } else { (slot_ctx.iter().sum::<usize>() + 4 * slot_ctx.len(), slot_ctx.len()) };
     let eng = load_engine(f, &gs, LoadOptions { expert_bytes: gib_opt("--expert-gib"), mirror_bytes: mirror, draft: mtp, kv }, &mut log)?;
     // --ctx max: the one session the load left room for
     let slot_ctx = if ctx_max {
