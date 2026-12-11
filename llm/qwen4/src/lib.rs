@@ -88,7 +88,8 @@ pub struct Geometry {
     pub idx_group: usize,
     /// an MTP layer (nextn_predict_layers): its drafts keep a QSA cache of their own
     pub mtp: bool,
-    /// a prompt pass's rows (the sessions' SJ ring holds one): NS_QW4_CHUNK, or the engine's default for the experts' format
+    /// the rows a layer's parts run at once (the sessions' SJ ring holds one): a prompt pass's sub-chunk (NS_QW4_SUB),
+    /// at most the pass (NS_QW4_CHUNK, or the engine's default for the experts' format)
     pub chunk: usize,
     pub experts: usize,
     pub used: usize,
@@ -1497,11 +1498,14 @@ impl<'g> Qwen4<'g> {
         if side.is_some() {
             g.mtp = true;
         }
-        // NVFP4 (NS_QW4_LEND not 0): passes of up to NS_QW4_CHUNK rows (2048) in an arena lent by the experts' slab, the
+        // NVFP4 (NS_QW4_LEND not 0): passes of up to NS_QW4_CHUNK rows (16384) in an arena lent by the experts' slab, the
         // arena of its own only for LEND_BASE_ROWS (decode, verify, a short turn); else an arena for NS_QW4_CHUNK (512)
         let lend_req = f.tensor("blk.0.ffn_exps.basalt").is_some() && std::env::var("NS_QW4_LEND").map_or(true, |v| v != "0");
-        let chunk = env_usize("NS_QW4_CHUNK").unwrap_or(if lend_req { 2048 } else { 512 }).clamp(32, 16384);
-        g.chunk = chunk;
+        let chunk = env_usize("NS_QW4_CHUNK").unwrap_or(if lend_req { 16384 } else { 512 }).clamp(32, 16384);
+        // a long pass's layers in sub-chunks (Basalt's 16K-row passes: each host expert over the bus once a pass, while
+        // only the streams are the pass's size - a layer's parts at most NS_QW4_SUB rows at a time, 2048)
+        let sub = env_usize("NS_QW4_SUB").unwrap_or(2048).clamp(MV_ROWS.max(32), 16384).min(chunk);
+        g.chunk = sub;
         // a tensor of the model, else of the MTP file (only its blk.{ml} rows are asked for there)
         let get = |name: &str| f.tensor(name).or_else(|| side.as_ref().and_then(|m| m.tensor(name))).ok_or_else(|| e(format!("{name} missing")));
         // the file a tensor of `get` is in
@@ -1694,8 +1698,8 @@ impl<'g> Qwen4<'g> {
         // SAFETY: the GPU's handle.
         ffi::check(unsafe { (k.mmq_reserve)(gpu.raw()) }, "the prompt products' room")?;
         let actx = g.ctx.min(o.kv.0.max(4096));
-        let lend_arena = if lend_req { Self::arena_bytes(&g, chunk, actx) } else { 0 };
-        let arena_bytes = Self::arena_bytes(&g, if lend_req { chunk.min(LEND_BASE_ROWS) } else { chunk }, actx);
+        let lend_arena = if lend_req { Self::arena_pass(&g, chunk, sub, actx) } else { 0 };
+        let arena_bytes = if lend_req { Self::arena_bytes(&g, chunk.min(LEND_BASE_ROWS), actx) } else { Self::arena_pass(&g, chunk, sub, actx) };
         let arena = Arena::new(&gpu, arena_bytes)?;
         // ---- the MTP layer: its weights in the slab (eh_proj in its own type), its experts in VRAM
         let mtp = if want_mtp {
@@ -1860,6 +1864,14 @@ impl<'g> Qwen4<'g> {
         Ok(q)
     }
 
+    /// The arena a pass of `chunk` rows in sub-chunks of `sub` needs: the pass's token rows and streams, a sub-chunk's parts
+    fn arena_pass(g: &Geometry, chunk: usize, sub: usize, ctx: usize) -> usize {
+        if chunk <= sub {
+            return Self::arena_bytes(g, chunk, ctx);
+        }
+        Self::arena_bytes(g, sub, ctx) + 4 * (chunk - sub) * (g.hc_dim() + g.n_embd)
+    }
+
     /// The arena a pass of `chunk` rows needs at a context of `ctx` (the indexer's scores are [rows][ctx / group])
     fn arena_bytes(g: &Geometry, chunk: usize, ctx: usize) -> usize {
         let (c, d, hd) = (chunk, g.n_embd, g.hc_dim());
@@ -1975,7 +1987,10 @@ impl<'g> Qwen4<'g> {
         let lend_bytes = lend_arena.next_multiple_of(256) + stage_bytes;
         let lend_slots = lend_bytes.div_ceil(blob);
         let all = (budget / blob).min(cap).min(layers * ne);
-        let lending = lend_arena > 0 && matches!(fmt, ExpertFmt::Nvfp4) && all >= 2 * lend_slots;
+        // (decode keeps at least NS_QW4_LEND_KEEP slots a layer, 16: a long pass's arena may take the rest - Basalt
+        // streams every expert through its 16K-row passes; the lent experts are copied back when decode resumes)
+        let keep = layers * env_usize("NS_QW4_LEND_KEEP").unwrap_or(16);
+        let lending = lend_arena > 0 && matches!(fmt, ExpertFmt::Nvfp4) && all >= lend_slots + keep;
         let n_vram = if lending { all } else { (budget.saturating_sub(stage_bytes) / blob).min(cap).min(layers * ne) };
         let lend = lending.then_some((n_vram - lend_slots, lend_slots, lend_arena.next_multiple_of(256)));
         // every expert's host copy, a layer at a time (17 GiB: page-locked, the GPU reads it in place)
@@ -3654,13 +3669,19 @@ impl<'g> Qwen4<'g> {
     }
 
     fn ple(&self, p: &Ple, state: &DevBuf, vals: &[f32], t: usize, xs: &DevBuf, snap: Option<(&DevBuf, &DevBuf)>) -> Result<()> {
+        self.ple_stage(vals, t);
+        self.ple_rows(p, state, 0, t, xs, snap)
+    }
+
+    /// The n-gram layer over rows r0..r0+t of a pass whose rows are staged (ple_stage); `xs` those rows' streams (a
+    /// sub-chunk's after the one before it: the convolution's rows carry over in `state`, as between passes)
+    fn ple_rows(&self, p: &Ple, state: &DevBuf, r0: usize, t: usize, xs: &DevBuf, snap: Option<(&DevBuf, &DevBuf)>) -> Result<()> {
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let (d, hd) = (g.n_embd, g.hc_dim());
         let emb = a.f32(t * d)?;
-        self.ple_stage(vals, t);
         {
             let st = self.stage.lock().unwrap();
-            emb.copy_within(0, &st.1, self.stage_ple, t * d * 4)?;
+            emb.copy_within(0, &st.1, self.stage_ple + r0 * d * 4, t * d * 4)?;
         }
         let (kp, kn, v, qn, gv, gvn) = (a.f32(t * hd)?, a.f32(t * hd)?, a.f32(t * d)?, a.f32(t * hd)?, a.f32(t * hd)?, a.f32(t * hd)?);
         self.mm(&p.key, emb.fp(), t, kp.fp())?;
@@ -3931,6 +3952,53 @@ impl<'g> Qwen4<'g> {
                 // SAFETY: as the capture's begin above.
                 ffi::check(unsafe { (k.capture_begin)(raw) }, "graph capture")?;
             }
+            // a pass longer than a sub-chunk (g.chunk): the layer's parts a sub-chunk at a time, in order - each the layer
+            // over its rows as a pass of them would run it (the DeltaNet's state, the caches and the n-gram convolution
+            // carrying over), the staged experts of the layer kept for all of them
+            if t > g.chunk {
+                if let Some(p) = &ly.ple {
+                    let vals = ple_job.take().ok_or_else(|| e("a second n-gram layer"))?.join().map_err(|_| e("the n-gram reader panicked"))?.map_err(e)?;
+                    self.ple_stage(&vals, t);
+                }
+                let mut r0 = 0;
+                while r0 < t {
+                    let n = g.chunk.min(t - r0);
+                    let m2 = a.mark();
+                    let xv = xs.view(r0 * hd * 4, n * hd * 4)?;
+                    if let Some(p) = &ly.ple {
+                        self.ple_rows(p, &s.ple, r0, n, &xv, None)?;
+                        tm.mark(&self.gpu, "ple");
+                    }
+                    let (mixed, inj) = self.hc_read(&ly.hc_attn, &xv, n)?;
+                    tm.mark(&self.gpu, "hc read");
+                    let out = a.f32(n * d)?;
+                    match &ly.mixer {
+                        Mixer::Gdn(m) => {
+                            self.gdn(m, &mut s.gdn[gi], &mixed, n, &out, None)?;
+                            tm.mark(&self.gpu, "deltanet");
+                        }
+                        Mixer::Qsa(m) => {
+                            let rps = if rp.is_some() { self.rope_rows(&s.spans, p0 + r0, n)? } else { None };
+                            self.qsa(m, &s.qsa[qi], p0 + r0, s.max_ctx, &mixed, n, Some(&out), None, rps.as_ref())?;
+                            tm.mark(&self.gpu, "qsa");
+                        }
+                    }
+                    let inj = inj.unwrap();
+                    // SAFETY: xv [n][hc][d], out [n][d], inj [n][hc].
+                    ffi::check(unsafe { (k.hc_add)(raw, xv.fp(), out.fp(), inj.fp(), n as i64, g.hc as i64, d as i64) }, "hc write")?;
+                    let (mixed, inj) = self.hc_read(&ly.hc_ffn, &xv, n)?;
+                    tm.mark(&self.gpu, "hc read");
+                    self.moe(l, ly, &mixed, &inj.unwrap(), &xv, n)?;
+                    a.rewind(m2);
+                    r0 += n;
+                }
+                match &ly.mixer {
+                    Mixer::Gdn(_) => gi += 1,
+                    Mixer::Qsa(_) => qi += 1,
+                }
+                a.rewind(mark);
+                continue;
+            }
             if let Some(p) = &ly.ple {
                 let vals = ple_job.take().ok_or_else(|| e("a second n-gram layer"))?.join().map_err(|_| e("the n-gram reader panicked"))?.map_err(e)?;
                 let snap = s.draft.as_ref().filter(|_| snapping).map(|ds| (&ds.ple_old, &ds.ple_rows));
@@ -4002,7 +4070,7 @@ impl<'g> Qwen4<'g> {
                 let ng = (p0 + t) / g.idx_group.max(1) + 1;
                 // (measured at 198K: ~600 KiB a row before the scores; half the room left, for the MoE's and the spare)
                 let fit = (left / 2 / (ng * 4 + (768 << 10))).max(16);
-                let n = env_usize("NS_QW4_MTP_ROWS").unwrap_or(fit).max(1).min(fit.max(16)).min(t - r0);
+                let n = env_usize("NS_QW4_MTP_ROWS").unwrap_or(fit).max(1).min(fit.max(16)).min(g.chunk).min(t - r0);
                 let mark = a.mark();
                 let h = a.f32(n * hd)?;
                 if r0 == 0 {
@@ -4565,7 +4633,7 @@ impl<'g> Qwen4<'g> {
         } else {
             None
         };
-        let ring = sj_ring(self.chunk);
+        let ring = sj_ring(self.g.chunk);
         let new_qsa = || -> Result<QsaCache> {
             // the indexer's raw keys: every position, or (the sealed cache) a ring of the newest - a group's compressed key
             // is made from them once it is complete, nothing else reads them

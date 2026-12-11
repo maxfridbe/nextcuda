@@ -546,6 +546,13 @@ fn generate(args: &[String]) -> Result<(), String> {
             .collect::<Result<Vec<u32>, String>>()?,
         None => tok.encode(&chat_of(&f)?(&[nextcuda_tok::Message { role: "user", content: &prompt, ..Default::default() }], effort, &[])),
     };
+    // --prompt-ids-out FILE: the prompt's token ids written (comma-separated) and nothing run - the same ids for another
+    // engine (Basalt's --tokens-file) or a later --ids
+    if let Some(f) = opt("--prompt-ids-out") {
+        std::fs::write(&f, ids.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")).map_err(|x| format!("{f}: {x}"))?;
+        eprintln!("[{} prompt tokens written to {f}]", ids.len());
+        return Ok(());
+    }
     let gs: Vec<std::sync::Arc<nextcuda_core::Gpu>> = gpus.iter().map(|i| nextcuda_core::Gpu::open(*i)).collect::<Result<_, _>>().map_err(e)?;
     let expert_gib: Option<f64> = opt("--expert-gib").and_then(|v| v.parse().ok());
     let mirror_gib: Option<f64> = opt("--mirror-gib").and_then(|v| v.parse().ok());

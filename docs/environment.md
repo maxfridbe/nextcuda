@@ -289,7 +289,9 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_GRAPH_FP` | unset | 1: fingerprint captured graphs' kernel parameters and print what changes between captures (turns replay off) | ns |
 | `NS_QW4_ADAPT` | 1 | 0: the experts' VRAM slots stay as the load filled them (by the profile) instead of following what decode routes to | llm qwen4 |
 | `NS_QW4_ADAPT_EVERY` | 1 (16 on a link under 4 GB/s) | Decode passes between two reads of the routing counts (each may copy experts into VRAM) | llm qwen4 |
-| `NS_QW4_CHUNK` | 2048 (NVFP4 lending), else 512 | A prompt pass's rows (32..16384) (--opt-chunk) | llm qwen4 |
+| `NS_QW4_CHUNK` | 16384 (NVFP4 lending), else 512 | A prompt pass's rows (32..16384) (--opt-chunk). A pass longer than `NS_QW4_SUB` runs each layer's parts a sub-chunk at a time, only the streams the pass's size: each host expert crosses the bus once a pass (Basalt's 16K-row passes; 5070, 24,850-token prompt: 1,941 -> 3,038 tok/s at 2048 -> 16384, the same text) | llm qwen4 |
+| `NS_QW4_SUB` | 2048 | The rows a layer's parts run at once within a longer prompt pass (the arena and the sealed cache's ring are sized by it) | llm qwen4 |
+| `NS_QW4_LEND_KEEP` | 16 | NVFP4 lending: expert slots a layer decode keeps at least (the lent arena and staging may take the rest of the slab) | llm qwen4 |
 | `NS_QW4_LEND` | 1 | NVFP4: prompt passes past 64 rows run in the experts' coldest VRAM slots (their arena and staging), the experts copied back when decode resumes; 0: an arena and staging of their own (fewer experts in VRAM) | llm qwen4 |
 | `NS_QW4_EXACT` | 0 | Check: 1 = no product rounds its activations (float32-row kernels, else the matrix expanded to float32 and cuBLAS): the engine against the reference without the Q8_1 / int8 rows | llm qwen4 |
 | `NS_QW4_EXPERTS_VRAM` | as many as fit | Experts in VRAM slots at most (0: every expert read from host memory: a measurement) (--opt-experts-vram) | llm qwen4 |
