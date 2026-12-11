@@ -1494,6 +1494,8 @@ __global__ void __launch_bounds__(256) mv_q6k_k(const uint8_t* __restrict__ w, c
     float acc[R];
 #pragma unroll
     for (int t = 0; t < R; ++t) acc[t] = 0.0f;
+    // (4 super-blocks in flight a warp: a 2,048-wide row is 8 of them, and one at a time left the loads latency-bound)
+#pragma unroll 4
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* b = row + (int64_t) sb * 210;
         const uint32_t l_0 = ld32_2(b + qlo), l_1 = ld32_2(b + qlo + 4), h_0 = ld32_2(b + qho), h_1 = ld32_2(b + qho + 4);
