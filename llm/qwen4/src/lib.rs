@@ -467,6 +467,8 @@ fn ring_serve(ex: &Experts, g: &Geometry, seq: u32, t: usize) -> std::result::Re
     let (r, pool) = (ex.ring.as_ref().ok_or("no ring")?, ex.pool.as_ref().ok_or("no pool")?);
     let (d, kk, ff) = (g.n_embd, g.used, g.ff);
     let pairs = t * kk;
+    // (NS_QW4_CPU_PIN=1: this thread on the CPU below the pool's workers)
+    cpu::pin_to(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).saturating_sub(pool.threads()));
     for l in 0..r.layers {
         pool.arm();
         let t0 = Instant::now();
