@@ -278,6 +278,11 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_PROF` | unset | Prints the wall time per step: verify pass by rows and the draft call, every 64 steps | llm qwen4 |
 | `NS_QW4_REPLAY` | 1 | 0: a decode / verify pass re-captures its graph each time instead of replaying the kept one | llm qwen4 |
 | `NS_QW4_TIME_PROMPT` | unset | With NS_QW4_TIME: count prompt passes too | llm qwen4 |
+| `NS_QW4_GDN_SCAN` | 64 | Prompt passes of at least this many rows take qwen4's own DeltaNet scan (one decay a head, the next row fetched early, four columns' warp sums at once: the same bits as KDA's, 1.67 -> 0.91 s of a 28K prompt); 0: KDA's scan throughout | llm qwen4 |
+| `NS_QW4_GDN_COLS` | 4 | qwen4's DeltaNet scan: value columns a warp (1, 2, 4 or 8; 4 has the shared warp sums) | llm qwen4 |
+| `NS_QW4_GDN_CHECK` | unset | Check: 1 runs KDA's scan beside qwen4's on each prompt pass and prints the difference | llm qwen4 |
+| `NS_QW4_MTP_EH8` | unset | 1: the MTP layer's input product eight rows at a time on prompt passes too (before: 512 products a 1,024-row chunk) | llm qwen4 |
+| `NS_QW4_MTP_ATTEND` | unset | Check: 1 makes the MTP layer's cache rows attend as well (their output is unused; by default they only store their keys and values) | llm qwen4 |
 | `NS_QW4_MV_RO` | unset | Output rows per block of the short decode products (1: one; 2: two; 4: four). Unset: two at T 2..4, four at T 5..8: HC gate at 5 rows 17.62 -> 17.36-17.52 ms a pass | llm qwen4 |
 | `NS_QW4_EXACT5` | 1 | 0: the 5-row verify pass (four drafts) through the 8-row kernels (short products, warp products, HC up-mix) instead of exact 5-row ones (17.36 -> 17.04 ms a pass) | llm qwen4 |
 | `NS_QW4_HC_Q8` | 0 | N > 0: the HC gate at N rows and more on Q8_1 (int8) activations with dp4a (`hc_q8_k`): 0.15-0.3 ms a pass faster at 3-5 rows, 0.3-0.5% relative difference on the gate; off because chat x3 accepted fewer drafts (812 -> 769 of ~1030) | llm qwen4 |
@@ -315,6 +320,8 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_HC_FUSE` | 0 | 1: the hyper-connection read in two launches, the streams' RMS norm folded into the gate (llamAmpere's atomic-arrival finish). Faster under NS_QW4_TIME, 0.1-0.5 ms a pass slower in the graphs | llm qwen4 |
 | `NS_QW4_HC_SL` | 1 | Verify rows (t > 1): the gate's rows written [t][rank] then [t][hc], so the injection weights need no copy (80 copy nodes a pass gone); 0: one row after another and a copy | llm qwen4 |
 | `NS_QW4_SJ_HOST` | past 64K context | The sjk4 sealed records in pinned host memory, read by the GPU over the bus (VRAM for experts; the ring and sink stay on the card). 494K: 6,418 -> 9,032 experts in VRAM, decode 48.6 -> 85.8 tok/s, prompt -5%; 128K: decode +5%, prompt -3.5%. 1 always, 0 never | llm qwen4 |
+| `NS_QW4_SJ_HDR` | 1 | With records in host memory, their scales mirrored in VRAM (36 bytes a token a layer), so a decode step's keys read only their codes over the bus. 256K context, 5-row pass: sparse attention 6.8 -> 4.3 ms. 0: off (the hot pool needs it) | llm qwen4 |
+| `NS_QW4_SJ_POOL` | 32768 | With records in host memory, a hot pool of their codes in VRAM (llamAmpere's QSA CLOCK paging): each decode pass's selections copied into cells once, read there while they stay selected (CLOCK hand, cells used by the pass kept). Cells a sealed cache (~16 MiB each at 32,768); 0: none. 256K context: sparse attention 320 -> 131 ms (records on the card: 95), decode 127 -> 136 tok/s, text identical | llm qwen4 |
 | `NS_QW4_SKIP` | unset | Timing ablation only (wrong output): parts of a pass of at most 8 rows left out, comma-separated - hcr, hcw, gdn, qsa, moe | llm qwen4 |
 | `NS_GRAPH_COUNT` | unset | 1: each captured graph's node count by kind (the first 12); 1n: and its kernels by name | kernels:ns |
 | `NS_ARENA_TRACE` | unset | 1: a backtrace at each arena spill (an allocation past the arena, made in plain device memory) | core |

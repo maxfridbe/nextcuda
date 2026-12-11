@@ -18,7 +18,9 @@ tasks: true
 env:
   NS_EXPERT_PROFILE: '{model}.experts'
   NS_PARALLEL: '1'
-  NS_QW4_CHUNK: '1024'
+  # 2,048-row prompt passes: each expert's group twice as tall (a 28K prompt 2,233 -> 2,440 tok/s at 32K, llamAmpere
+  # 2,445-2,515); ~450 fewer experts in VRAM, decode unchanged (4096: no faster, 1,450 fewer experts)
+  NS_QW4_CHUNK: '2048'
   NS_GGUF_SIDECAR: '{ple}'
   # llamAmpere's drafting: up to 4 MTP drafts (its adaptive depth: verify rows share one weight pass), the draft scored
   # over 65,536 vocabulary rows - llamAmpere's flash_next shortlist where found, else the first 65,536 (acceptance

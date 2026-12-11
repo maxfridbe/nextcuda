@@ -24,7 +24,21 @@ struct SjView {
     const int32_t* sealed;
     int64_t R;
     int Hkv;
+    // the records' scales mirrored in VRAM, [group][KV head] of SJ_HDR bytes (record bytes SJ_KS..SJ_REC; null: none):
+    // records in host memory read only their codes over the bus, not a group's 1.5 KB of scales again every key
+    const uint8_t* hdr = nullptr;
+    // a hot pool of the records' codes in VRAM (with hdr): cell c holds a token's K codes then V codes, [c][Hkv][SJ_D],
+    // pmap[p] position p's cell - filled for a pass's selections before the attention reads them (qw4.cu sj_pool_*)
+    const uint8_t* pool = nullptr;
+    const int32_t* pmap = nullptr;
 };
+
+constexpr int SJ_HDR = SJ_REC - SJ_KS;
+
+// where record (g, h)'s scales are read: base + SJ_KS etc., the VRAM mirror's when there is one
+__device__ __forceinline__ const uint8_t* sj_hbase(const SjView& s, const uint8_t* r, int64_t g, int64_t h) {
+    return s.hdr ? s.hdr + ((size_t) g * s.Hkv + h) * SJ_HDR - SJ_KS : r;
+}
 
 // the sealed end: positions below it and past the sink are in records
 __device__ __forceinline__ int64_t sj_end(const SjView& s) {

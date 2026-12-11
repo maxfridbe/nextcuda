@@ -97,6 +97,11 @@ int ns_qw4_ple_gate(ns_gpu* g, const float* kn, const float* qn, const float* v,
 int ns_qw4_ple_state(ns_gpu* g, const float* gvn, const float* old, float* state, int64_t T, int64_t D, int64_t L);
 int ns_qw4_add_bcast(ns_gpu* g, float* x, const float* e, int64_t T, int64_t G, int64_t C);
 /* each row's draw (temperature, top-p, a uniform a position from the seed: inkling2's ns_ink2_sample's), the row passes over many blocks */
+/* The DeltaNet scan of a prompt pass (ns_q35_kda_scan's contract with one decay a head - gate [T][H][d], each head's d
+ * copies - and no snapshots): the next row's operands fetched during this row, four columns' warp sums at once.
+ * S [H][d][d] value first, updated; o [T][H][d]. d 128 */
+int ns_qw4_gdn_scan(ns_gpu* g, const float* q, const float* k, const float* v, const float* eg, const float* beta, float* S, float* o,
+                     int64_t T, int64_t H, int64_t d);
 int ns_qw4_sample(ns_gpu* g, const float* x, int32_t* out, int64_t T, int64_t n, float temp, float top_p, uint64_t seed, int64_t pos0);
 int ns_qw4_argmax(ns_gpu* g, const float* x, int64_t T, int64_t n, int* out);
 int ns_qw4_ple_conv(ns_gpu* g, float* x, const float* gv, const float* gvn, float* state, float* old, const float* w, int64_t T, int64_t D, int k,
@@ -147,7 +152,7 @@ int ns_qw4_q4_0_cols(ns_gpu* g, const float* cols, int64_t n_rows, const int* id
 int ns_qw4_eh_concat(ns_gpu* g, const float* a, const float* b, float* out, int64_t T, int64_t G, int64_t C, int swap);
 int64_t ns_qw4_sj_rec_bytes(void);
 int ns_qw4_sj_seal(ns_gpu* g, const void* rk, const void* rv, int64_t R, void* rec, int64_t ngmax, int32_t* sealed, int64_t Hkv, int64_t p0, const int64_t* p0d,
-                   int64_t maxg, int64_t tail);
+                   int64_t maxg, int64_t tail, void* hdr, int32_t* pmap);
 int ns_qw4_sj_store(ns_gpu* g, const float* k, int64_t ks, const float* v, int64_t vs, int64_t T, int64_t Hkv, int64_t D, int64_t R, int64_t p0, const int64_t* p0d,
                     void* rk, void* rv, void* sk, void* sv);
 int ns_qw4_sj_gather(ns_gpu* g, const void* rec, const void* rk, const void* rv, int64_t R, const void* sk, const void* sv, const int32_t* sealed, int64_t Hkv,
@@ -157,7 +162,8 @@ int ns_qw4_idx_compress_ring(ns_gpu* g, const float* raw, void* ck, const float*
                              int64_t n_rot, float theta, int64_t ring, const int64_t* p0d);
 int ns_qw4_sj_rot(ns_gpu* g, float* x, int64_t rs, int64_t T, int64_t H);
 int ns_qw4_sparse_attn_sj(ns_gpu* g, const float* q, int64_t qs, const int32_t* idx, const int32_t* n, int64_t cap_idx, float* out, int64_t T, int64_t Hq,
-                          int64_t Hkv, const void* rec, const void* rk, const void* rv, const void* sk, const void* sv, const int32_t* sealed, int64_t R);
+                          int64_t Hkv, const void* rec, const void* rk, const void* rv, const void* sk, const void* sv, const int32_t* sealed, int64_t R,
+                          const void* hdr, void* pool, int32_t* pmap, int32_t* owner, int32_t* stamp, int32_t* st, int64_t P);
 int ns_qw4_sparse_rows(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, const int32_t* idx, const int32_t* n, int64_t cap_idx, float* out,
                        int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap);
 int ns_qw4_sj_union(ns_gpu* g, const int32_t* idx, const int32_t* nsel, int64_t cap_idx, int64_t T, int64_t n, uint32_t* u, int32_t* cbase, int32_t* count,

@@ -187,7 +187,9 @@ impl Geometry {
     fn kv_per_token(&self, ctx: usize) -> usize {
         let half = 2 * self.heads_kv * self.head * 2 + self.idx_dim * 4 + self.idx_dim * 2 / self.idx_group;
         // (records in host memory: only the indexer's group keys a token on the card)
-        let sealed = if sj_on() && sj_host(ctx) { self.qsa_per_token() - self.heads_kv * SJ_REC / SJ_G } else { self.qsa_per_token() };
+        // (and the records' scales mirrored on the card, sj_hdr_on)
+        let mirror = if sj_hdr_on() { self.heads_kv * SJ_HDR / SJ_G + if sj_pool_cells() > 0 { 4 } else { 0 } } else { 0 };
+        let sealed = if sj_on() && sj_host(ctx) { self.qsa_per_token() - self.heads_kv * SJ_REC / SJ_G + mirror } else { self.qsa_per_token() };
         let draft = if !self.mtp { 0 } else if sj_on() && !sj_draft_half(ctx) { sealed } else { half };
         self.qsa_layers() * sealed + draft
     }
@@ -892,11 +894,68 @@ struct Sj {
     sealed: DevBuf,
     bits: DevBuf,
     ngmax: usize,
+    /// records in host memory: their scales mirrored in VRAM, [group][KV head] of SJ_HDR bytes (the seal writes both; a
+    /// decode step's keys read only their codes over the bus)
+    hdr: Option<DevBuf>,
+    /// and a hot pool of their codes (llamAmpere's QSA CLOCK paging): a decode pass's selections copied into VRAM cells
+    /// once, read there while they stay selected
+    pool: Option<SjPool>,
+}
+
+/// cells [c][KV head][256] (K codes, V codes), the position's cell (or -1), the cell's position, the pass that last
+/// used it, (CLOCK hand, pass)
+struct SjPool {
+    cells: DevBuf,
+    map: DevBuf,
+    owner: DevBuf,
+    stamp: DevBuf,
+    st: DevBuf,
+    n: usize,
+}
+
+impl SjPool {
+    fn new(gpu: &Arc<Gpu>, n: usize, hk: usize, positions: usize) -> Result<SjPool> {
+        let p = SjPool { cells: DevBuf::new(gpu, n * hk * SJ_D_ROW)?, map: DevBuf::new(gpu, positions * 4)?, owner: DevBuf::new(gpu, n * 4)?,
+                         stamp: DevBuf::new(gpu, n * 4)?, st: DevBuf::new(gpu, 8)?, n };
+        p.stamp.fill(0)?;
+        p.st.fill(0)?;
+        p.clear()?;
+        Ok(p)
+    }
+    /// every entry dropped (the records rewritten other than by a seal)
+    fn clear(&self) -> Result<()> {
+        self.map.fill(0xff)?;
+        self.owner.fill(0xff)
+    }
+    /// bytes a session's pool of n cells, apart from its map (4 bytes a position)
+    fn bytes(n: usize, hk: usize) -> usize {
+        n * (hk * SJ_D_ROW + 8) + 8
+    }
+}
+
+/// NS_QW4_SJ_POOL: the hot pool's cells (tokens) a sealed cache in host memory (default 32,768, as llamAmpere; 0: none)
+fn sj_pool_cells() -> usize {
+    if !sj_hdr_on() {
+        return 0;
+    }
+    env_usize("NS_QW4_SJ_POOL").unwrap_or(32768)
+}
+
+impl Sj {
+    fn hdr_ptr(&self) -> *mut std::ffi::c_void {
+        self.hdr.as_ref().map_or(std::ptr::null_mut(), |h| h.ptr())
+    }
+    fn map_ptr(&self) -> *mut i32 {
+        self.pool.as_ref().map_or(std::ptr::null_mut(), |p| p.map.ptr().cast())
+    }
 }
 
 const SJ_S: usize = 128;
 const SJ_G: usize = 128;
 const SJ_REC: usize = 35072;
+/// a record's scales (its bytes past the codes, 2 x SJ_G x SJ_D / 2)
+const SJ_HDR: usize = SJ_REC - SJ_G * SJ_D_ROW;
+const SJ_D_ROW: usize = 256;
 /// a group is sealed once it ends this many positions before a pass (a draft's positions past the accepted ones stay in the ring)
 const SJ_MARGIN: usize = 16;
 /// the dense attention's scratch rows (the sealed cache): at least the indexer's budget, a group's tail and a pass
@@ -982,6 +1041,10 @@ fn mem_available() -> usize {
     std::fs::read_to_string("/proc/meminfo").ok()
         .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<usize>().ok())
         .map_or(0, |kb| kb * 1024)
+}
+/// NS_QW4_SJ_HDR=0: records in host memory read their scales over the bus too (no VRAM mirror)
+fn sj_hdr_on() -> bool {
+    std::env::var("NS_QW4_SJ_HDR").map_or(true, |v| v != "0")
 }
 fn sj_host(ctx: usize) -> bool {
     sj_on() && match std::env::var("NS_QW4_SJ_HOST").as_deref() {
@@ -1673,7 +1736,13 @@ impl<'g> Qwen4<'g> {
         let want_tokens = if want_tokens == usize::MAX || want_tokens == 0 { 32768 } else { want_tokens };
         // drafting's own state a session (the DeltaNet snapshots, the n-gram state's copy, the pass's streams; its cache is in kv_per_token)
         let d_fixed = if mtp.is_some() { g.draft_state(drafts) } else { 0 };
-        let state = want_tokens * g.kv_per_token(want_tokens) + sessions * (g.fixed_state() + d_fixed);
+        // (records in host memory: each sealed cache's hot pool)
+        let pools = if sj_on() && sj_host(want_tokens) && sj_pool_cells() > 0 {
+            (g.qsa_layers() + usize::from(g.mtp && !sj_draft_half(want_tokens))) * SjPool::bytes(sj_pool_cells(), g.heads_kv)
+        } else {
+            0
+        };
+        let state = want_tokens * g.kv_per_token(want_tokens) + sessions * (g.fixed_state() + d_fixed + pools);
         // SAFETY: the GPU's handle; 9 MiB of decode scratch (graph captures never allocate)
         ffi::check(unsafe { (k.decode_scratch)(gpu.raw()) }, "decode scratch")?;
         // (32 MiB of slack: ~10 MiB is allocated between the experts' fill and the room counted below, which left the room
@@ -2460,8 +2529,35 @@ impl<'g> Qwen4<'g> {
             ffi::check((k.l2_norm)(raw, kx.fp(), (t * hv) as i64, dd as i64, 1e-6), "l2 k")?;
             ffi::check((k.gdn_gates)(raw, al.fp(), be.fp(), m.dt.fp(), m.a.fp(), eg.fp(), t as i64, hv as i64, dd as i64), "gates")?;
             self.time.mark(&self.gpu, "gdn conv+prep");
-            ffi::check((k.kda_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), be.fp(), st.0.fp(), o.fp(), t as i64, hv as i64, dd as i64,
-                                    snap.map_or(std::ptr::null_mut(), |x| x.0.fp())), "scan")?;
+            // a prompt pass (no rows' snapshots): qwen4's own scan (one decay a head, the next row fetched early, the
+            // warp sums four columns at once: 1.67 -> 0.91 s of a 28K prompt, the same bits); NS_QW4_GDN_SCAN=0: KDA's
+            if snap.is_none() && t >= gdn_scan_min() {
+                if gdn_check() {
+                    // NS_QW4_GDN_CHECK: KDA's scan on copies of the state, the two compared
+                    let (s2, o2) = (DevBuf::new(&self.gpu, st.0.len)?, DevBuf::new(&self.gpu, t * vd * 4)?);
+                    s2.copy_within(0, &st.0, 0, st.0.len)?;
+                    ffi::check((k.kda_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), be.fp(), s2.fp(), o2.fp(), t as i64, hv as i64, dd as i64, std::ptr::null_mut()), "scan")?;
+                    ffi::check((k.gdn_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), be.fp(), st.0.fp(), o.fp(), t as i64, hv as i64, dd as i64), "gdn scan")?;
+                    let rel = |x: &DevBuf, y: &DevBuf, n: usize| -> Result<(f64, f64)> {
+                        let (x, y) = (x.view(0, n * 4)?.to_f32()?, y.view(0, n * 4)?.to_f32()?);
+                        let (mut d2, mut y2, mut mx) = (0f64, 0f64, 0f64);
+                        for (a, b) in x.iter().zip(&y) {
+                            d2 += ((a - b) as f64).powi(2);
+                            y2 += (*b as f64).powi(2);
+                            mx = mx.max((a - b).abs() as f64);
+                        }
+                        Ok(((d2 / y2.max(1e-30)).sqrt(), mx))
+                    };
+                    let (ro, mo) = rel(&o, &o2, t * vd)?;
+                    let (rs, ms) = rel(&st.0, &s2, st.0.len / 4)?;
+                    eprintln!("[gdn check: {t} rows: output rel RMS {ro:.2e} (max {mo:.2e}), state rel RMS {rs:.2e} (max {ms:.2e})]");
+                } else {
+                    ffi::check((k.gdn_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), be.fp(), st.0.fp(), o.fp(), t as i64, hv as i64, dd as i64), "gdn scan")?;
+                }
+            } else {
+                ffi::check((k.kda_scan)(raw, qx.fp(), kx.fp(), vx.fp(), eg.fp(), be.fp(), st.0.fp(), o.fp(), t as i64, hv as i64, dd as i64,
+                                        snap.map_or(std::ptr::null_mut(), |x| x.0.fp())), "scan")?;
+            }
             self.time.mark(&self.gpu, "gdn scan");
             ffi::check((k.gdn_out)(raw, o.fp(), z.fp(), vd as i64, m.norm.fp(), qx.fp(), t as i64, hv as i64, dd as i64, g.eps, g.gdn_sigmoid as c_int), "gdn out")?;
         }
@@ -2473,14 +2569,17 @@ impl<'g> Qwen4<'g> {
     /// `pd`: the position read on the device from this buffer (an i64 holding p0) and kvb (the bucket's most keys, a
     /// multiple of the indexer's group): every launch's arguments and every buffer's size then the same for any p0 with
     /// p0 + t <= kvb and the same dense / sparse choice, so a decode pass's graph is replayed as it is. `rp`: the pass's
-    /// M-RoPE positions when a picture's cells are in reach (then never a device position)
+    /// M-RoPE positions when a picture's cells are in reach (then never a device position). `out` None: the rows' keys and
+    /// values stored, nothing attended (the MTP layer's cache rows: their output unused)
     #[allow(clippy::too_many_arguments)]
-    fn qsa(&self, m: &Qsa, c: &QsaCache, p0: usize, cap: usize, x: &DevBuf, t: usize, out: &DevBuf, pd: Option<(&DevBuf, usize)>, rp: Option<&RopeRows>) -> Result<()> {
+    fn qsa(&self, m: &Qsa, c: &QsaCache, p0: usize, cap: usize, x: &DevBuf, t: usize, out: Option<&DevBuf>, pd: Option<(&DevBuf, usize)>, rp: Option<&RopeRows>) -> Result<()> {
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let (h, hk, hd) = (g.heads, g.heads_kv, g.head);
         let (qw, kvw) = (h * hd * 2, hk * hd);
-        let qf = a.f32(t * qw)?;
-        self.mm(&m.q, x.fp(), t, qf.fp())?;
+        let qf = a.f32(if out.is_some() { t * qw } else { 1 })?;
+        if out.is_some() {
+            self.mm(&m.q, x.fp(), t, qf.fp())?;
+        }
         self.time.mark(&self.gpu, "qsa q");
         let (kf, vf) = (a.f32(t * kvw)?, a.f32(t * kvw)?);
         self.mm(&m.k, x.fp(), t, kf.fp())?;
@@ -2538,14 +2637,18 @@ impl<'g> Qwen4<'g> {
         unsafe {
             match rp {
                 None => {
-                    ffi::check((k.qk_norm_rope)(raw, qf.fp(), qw as i64, (2 * hd) as i64, qn.fp(), (h * hd) as i64, t as i64, h as i64, hd as i64, m.q_norm.fp(),
-                                                g.eps, g.n_rot as i64, g.theta, p0 as i64), "q norm rope")?;
+                    if out.is_some() {
+                        ffi::check((k.qk_norm_rope)(raw, qf.fp(), qw as i64, (2 * hd) as i64, qn.fp(), (h * hd) as i64, t as i64, h as i64, hd as i64, m.q_norm.fp(),
+                                                    g.eps, g.n_rot as i64, g.theta, p0 as i64), "q norm rope")?;
+                    }
                     ffi::check((k.qk_norm_rope)(raw, kf.fp(), kvw as i64, hd as i64, kn.fp(), kvw as i64, t as i64, hk as i64, hd as i64, m.k_norm.fp(), g.eps,
                                                 g.n_rot as i64, g.theta, p0 as i64), "k norm rope")?;
                 }
                 Some(r) => {
-                    ffi::check((k.qk_norm_mrope)(raw, qf.fp(), qw as i64, (2 * hd) as i64, qn.fp(), (h * hd) as i64, t as i64, h as i64, hd as i64, m.q_norm.fp(),
-                                                 g.eps, g.n_rot as i64, g.theta, r.pos3.ptr().cast()), "q norm m-rope")?;
+                    if out.is_some() {
+                        ffi::check((k.qk_norm_mrope)(raw, qf.fp(), qw as i64, (2 * hd) as i64, qn.fp(), (h * hd) as i64, t as i64, h as i64, hd as i64, m.q_norm.fp(),
+                                                     g.eps, g.n_rot as i64, g.theta, r.pos3.ptr().cast()), "q norm m-rope")?;
+                    }
                     ffi::check((k.qk_norm_mrope)(raw, kf.fp(), kvw as i64, hd as i64, kn.fp(), kvw as i64, t as i64, hk as i64, hd as i64, m.k_norm.fp(), g.eps,
                                                  g.n_rot as i64, g.theta, r.pos3.ptr().cast()), "k norm m-rope")?;
                 }
@@ -2570,6 +2673,7 @@ impl<'g> Qwen4<'g> {
         }
         }
         self.time.mark(&self.gpu, "qsa proj+store");
+        let Some(out) = out else { return Ok(()) };
         let att = a.f32(t * h * hd)?;
         let budget_groups = g.idx_budget / gs;
         // the sealed cache: its rows rotated, so the queries too (the output rotated back below); the dense attention reads
@@ -2739,7 +2843,11 @@ impl<'g> Qwen4<'g> {
                 } else if let Some(sj) = &c.sj {
                     ffi::check((k.sparse_attn_sj)(raw, qn.fp(), (h * hd) as i64, idx.ptr().cast(), nsel.ptr().cast(), cap_idx as i64, att.fp(), t as i64, h as i64,
                                                   hk as i64, sj.rec.ptr(), sj.rk.ptr(), sj.rv.ptr(), sj.sk.ptr(), sj.sv.ptr(), sj.sealed.ptr().cast(),
-                                                  ring as i64), "sparse attention (sealed)")?;
+                                                  ring as i64, sj.hdr_ptr(), sj.pool.as_ref().map_or(std::ptr::null_mut(), |p| p.cells.ptr()), sj.map_ptr(),
+                                                  sj.pool.as_ref().map_or(std::ptr::null_mut(), |p| p.owner.ptr().cast()),
+                                                  sj.pool.as_ref().map_or(std::ptr::null_mut(), |p| p.stamp.ptr().cast()),
+                                                  sj.pool.as_ref().map_or(std::ptr::null_mut(), |p| p.st.ptr().cast()), sj.pool.as_ref().map_or(0, |p| p.n) as i64),
+                                "sparse attention (sealed)")?;
                 } else if t > 16 && pdp.is_none() && h == 8 * hk && hd == 256 && sparse_mma_on() {
                     // prompt rows: llamAmpere's way, the tensor-core flash attention over the keys each row selected
                     // (a bit mask), a block of 16 rows reading only the key tiles its rows chose
@@ -2781,7 +2889,7 @@ impl<'g> Qwen4<'g> {
             // a decode pass seals two groups at most (a prompt's backlog drains over the next passes), a prompt pass its rows' worth
             let maxg = if t <= 16 { 2 } else { t / SJ_G + 3 };
             ffi::check((k.sj_seal)(raw, sj.rk.ptr(), sj.rv.ptr(), ring as i64, sj.rec.ptr(), sj.ngmax as i64, sj.sealed.ptr().cast(), hk as i64, p0 as i64, pd,
-                                   maxg as i64, sj_tail() as i64), "sj seal")?;
+                                   maxg as i64, sj_tail() as i64, sj.hdr_ptr(), sj.map_ptr()), "sj seal")?;
             ffi::check((k.sj_store)(raw, kn.fp(), kvw as i64, vf.fp(), kvw as i64, t as i64, hk as i64, hd as i64, ring as i64, p0 as i64, pd, sj.rk.ptr(),
                                     sj.rv.ptr(), sj.sk.ptr(), sj.sv.ptr()), "sj store")?;
         }
@@ -3796,7 +3904,7 @@ impl<'g> Qwen4<'g> {
                     tm.mark(&self.gpu, "deltanet");
                 }
                 Mixer::Qsa(m) => {
-                    self.qsa(m, &s.qsa[qi], p0, s.max_ctx, &mixed, t, &out, pd, rp.as_ref())?;
+                    self.qsa(m, &s.qsa[qi], p0, s.max_ctx, &mixed, t, Some(&out), pd, rp.as_ref())?;
                     qi += 1;
                     probe("qsa", l);
                     tm.mark(&self.gpu, "qsa");
@@ -4121,9 +4229,14 @@ impl<'g> Qwen4<'g> {
         let (r, cat) = (a.f32(t * hd)?, a.f32(t * g.hc * 2 * d)?);
         // SAFETY: en [t][d], hn [t][hc][d] -> cat [t][hc][2 d].
         ffi::check(unsafe { (k.eh_concat)(raw, en.fp(), hn.fp(), cat.fp(), t as i64, g.hc as i64, d as i64, m.eh_swap as c_int) }, "mtp input")?;
-        // (8 rows a product: the tensor-core products take at most 8)
+        // (a prompt's rows in one product - mm picks the prompt kernels; 512 eight-row products of a 1,024-row chunk
+        // each read the whole matrix again: 26 us a prompt token. A few rows: 8 a product, the tensor-core products'
+        // most - NS_QW4_MTP_EH8=1 keeps that for every pass)
         let rows = t * g.hc;
-        let mut r0 = 0;
+        if rows > 8 && !std::env::var("NS_QW4_MTP_EH8").is_ok_and(|v| v == "1") {
+            self.mm(&m.eh, cat.fp(), rows, r.fp())?;
+        }
+        let mut r0 = if rows > 8 && !std::env::var("NS_QW4_MTP_EH8").is_ok_and(|v| v == "1") { rows } else { 0 };
         while r0 < rows {
             let n = 8.min(rows - r0);
             // SAFETY: rows r0..r0+n of cat [rows][2 d] and r [rows][d].
@@ -4136,7 +4249,9 @@ impl<'g> Qwen4<'g> {
         self.time.mark(&self.gpu, "m: hc attn");
         let out = a.f32(t * d)?;
         let Mixer::Qsa(q) = &ly.mixer else { return Err(e("the MTP layer is not a QSA layer")) };
-        self.qsa(q, &ds.cache, p0, cap, &mixed, t, &out, pd, rp)?;
+        // (cache rows: their keys and values only - NS_QW4_MTP_ATTEND=1 attends them anyway, a check)
+        let attend = best.is_some() || std::env::var("NS_QW4_MTP_ATTEND").is_ok_and(|v| v == "1");
+        self.qsa(q, &ds.cache, p0, cap, &mixed, t, if attend { Some(&out) } else { None }, pd, rp)?;
         self.time.mark(&self.gpu, "m: qsa");
         let Some(best) = best else { return Ok(()) };
         // SAFETY: r [t][hc][d], out [t][d], inj [t][hc].
@@ -4413,15 +4528,26 @@ impl<'g> Qwen4<'g> {
             };
             let rlen = (ngmax * g.heads_kv * SJ_REC).max(16);
             // the records in pinned host memory (sj_host: a long session), the ring and sink stay on the card
+            let (mut hdr, mut pool) = (None, None);
             let (rec, host) = if sj_host(max_ctx) || self.sj_host_plan {
                 let mut hb = nextcuda_core::HostBuf::new(&self.gpu, rlen)?;
-                if hb.pinned() { (hb.device_view(0, rlen)?, Some(hb)) } else { (DevBuf::new(&self.gpu, rlen)?, None) }
+                if hb.pinned() {
+                    if sj_hdr_on() {
+                        hdr = Some(DevBuf::new(&self.gpu, (ngmax * g.heads_kv * SJ_HDR).max(16))?);
+                        if sj_pool_cells() > 0 {
+                            pool = Some(SjPool::new(&self.gpu, sj_pool_cells(), g.heads_kv, SJ_S + ngmax * SJ_G)?);
+                        }
+                    }
+                    (hb.device_view(0, rlen)?, Some(hb))
+                } else {
+                    (DevBuf::new(&self.gpu, rlen)?, None)
+                }
             } else {
                 (DevBuf::new(&self.gpu, rlen)?, None)
             };
             let sj = Sj { rec, _host: host, rk: half(g.heads_kv * ring * g.head * 2)?,
                           rv: half(g.heads_kv * ring * g.head * 2)?, sk: half(g.heads_kv * SJ_S * g.head * 2)?, sv: half(g.heads_kv * SJ_S * g.head * 2)?,
-                          sealed: half(4)?, bits: c.view(0, c.len)?, ngmax };
+                          sealed: half(4)?, bits: c.view(0, c.len)?, ngmax, hdr, pool };
             Ok(QsaCache { k: a.view(0, a.len)?, v: b.view(0, b.len)?, iraw, ick, sj: Some(sj) })
         };
         for l in 0..g.layers {
@@ -4594,6 +4720,10 @@ impl Engine for Qwen4<'_> {
         }
         Ok(out)
     }
+    /// (a pass a session: 4 sessions decoded "together" made 75 tok/s in all, one at a time with drafts 125)
+    fn batches(&self) -> bool {
+        false
+    }
     fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
         Decoder::new(QDecoder { logits: Some(logits), next: None, draft, drafts: Vec::new(), drafted: 0, accepted: 0, cf: CopyFirst::from_env(), ad: Adaptive::new(self.drafts) })
     }
@@ -4693,6 +4823,16 @@ impl Engine for Qwen4<'_> {
                 b.write(0, v)?;
             }
         }
+        // the records' VRAM scales (not in a checkpoint) again from the records restored
+        let ng = (ck.pos.saturating_sub(SJ_S) / SJ_G).min(s.qsa.first().and_then(|c| c.sj.as_ref()).map_or(0, |sj| sj.ngmax));
+        for sj in s.qsa.iter().filter_map(|c| c.sj.as_ref()) {
+            if let Some(h) = &sj.hdr {
+                h.copy_2d(0, SJ_HDR, &sj.rec, SJ_REC - SJ_HDR, SJ_REC, SJ_HDR, ng * self.g.heads_kv)?;
+            }
+            if let Some(p) = &sj.pool {
+                p.clear()?;
+            }
+        }
         // the drafts' sealed cache: its count follows the position (what it holds is only a draft's guess)
         if let Some(sj) = s.draft.as_ref().and_then(|d| d.cache.sj.as_ref()) {
             let n = (ck.pos.saturating_sub(SJ_S + sj_tail()) / SJ_G).min(sj.ngmax) as i32;
@@ -4775,6 +4915,22 @@ fn aux_on() -> bool {
 fn graph_split() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("NS_QW4_GRAPH_SPLIT").is_ok_and(|v| v == "0"))
+}
+
+/// NS_QW4_GDN_SCAN: qwen4's DeltaNet scan for prompt passes of at least this many rows (default 64; 0: never)
+fn gdn_scan_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match env_usize("NS_QW4_GDN_SCAN") {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => 64,
+    })
+}
+
+/// NS_QW4_GDN_CHECK=1: each prompt pass's scan checked against KDA's (both run; slow)
+fn gdn_check() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_QW4_GDN_CHECK").is_ok_and(|v| v == "1"))
 }
 
 fn graphs_kept() -> usize {

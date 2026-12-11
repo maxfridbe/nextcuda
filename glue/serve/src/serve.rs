@@ -955,6 +955,10 @@ impl Server {
             if r.is_ok() && rest.iter().any(|a| a.finish.is_none()) {
                 r = if rest.iter().filter(|a| a.finish.is_none()).count() == 1 {
                     self.step_alone(&mut slots, &mut rest, &mut rng, &mut none)
+                } else if !self.engine.batches() {
+                    // an engine whose batch is a pass a session: each conversation a step of its own in turn, with
+                    // its draft block (as fast in all as one at a time, and every one of them moving)
+                    self.step_turns(&mut slots, &mut rest, &mut rng, &mut none)
                 } else {
                     self.step_together(&mut slots, &mut rest, &mut rng, &mut none)
                 };
@@ -1151,6 +1155,19 @@ impl Server {
     /// One request active: a step of its own, with the draft block (one token, or two with a draft accepted)
     fn step_alone(&self, slots: &mut [Slot], active: &mut [Active], rng: &mut Rng, none: nextcuda_llm::Tap) -> Result<(), String> {
         let Some(a) = active.iter_mut().find(|a| a.finish.is_none()) else { return Ok(()) };
+        self.step_own(slots, a, rng, none)
+    }
+
+    /// Several requests active on an engine that does not batch: each a step of its own, in turn
+    fn step_turns(&self, slots: &mut [Slot], active: &mut [Active], rng: &mut Rng, none: nextcuda_llm::Tap) -> Result<(), String> {
+        for a in active.iter_mut().filter(|a| a.finish.is_none()) {
+            self.step_own(slots, a, rng, &mut *none)?;
+        }
+        Ok(())
+    }
+
+    /// A request's step of its own, with the draft block
+    fn step_own(&self, slots: &mut [Slot], a: &mut Active, rng: &mut Rng, none: nextcuda_llm::Tap) -> Result<(), String> {
         if a.dec.is_none() {
             let mut dec = match (a.logits.take(), a.pending.take()) {
                 (Some(l), _) => self.engine.decoder(l, true),

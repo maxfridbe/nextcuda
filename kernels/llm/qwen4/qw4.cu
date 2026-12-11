@@ -14,6 +14,7 @@
 #include <mma.h>
 
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cmath>
 #include <cstdint>
 
@@ -2861,6 +2862,127 @@ __global__ void __launch_bounds__(256) smp_tail_k(const float* __restrict__ x, i
     }
 }
 
+// ---- the DeltaNet prompt scan, row by row (ns_q35_kda_scan's recurrence) with one decay a head (eg's first copy) and the
+// next row's operands loaded while this row's state is updated: the row loop no longer waits on memory every row. A
+// warp: NC value columns of one head, its lanes 4 keys each
+}  // extern "C" (a template)
+// four columns' sums over a warp at once: halves traded at 16 and 8, then the rest - each lane ends with column
+// (lane >> 4 & 1) * 2 + (lane >> 3 & 1)'s total (6 shuffles, not 20)
+__device__ __forceinline__ float gd_sum4(const float a[4], int lane) {
+    const bool u16 = lane & 16, u8 = lane & 8;
+    float k0 = u16 ? a[2] : a[0], k1 = u16 ? a[3] : a[1];
+    k0 += __shfl_xor_sync(0xffffffffu, u16 ? a[0] : a[2], 16);
+    k1 += __shfl_xor_sync(0xffffffffu, u16 ? a[1] : a[3], 16);
+    float x = u8 ? k1 : k0;
+    x += __shfl_xor_sync(0xffffffffu, u8 ? k0 : k1, 8);
+    x += __shfl_xor_sync(0xffffffffu, x, 4);
+    x += __shfl_xor_sync(0xffffffffu, x, 2);
+    x += __shfl_xor_sync(0xffffffffu, x, 1);
+    return x;
+}
+template <int NC>
+__global__ void __launch_bounds__(256) gdn_scan_k(const float* __restrict__ qv, const float* __restrict__ kv, const float* __restrict__ vv,
+                                                  const float* __restrict__ eg, const float* __restrict__ beta, float* __restrict__ S,
+                                                  float* __restrict__ o, int64_t T, int64_t H) {
+    const int64_t c0 = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) / 32 * NC;
+    if (c0 >= H * 128) return;
+    const int64_t hd = c0 / 128;
+    const int j0 = (int) (c0 % 128), lane = threadIdx.x & 31, i0 = lane * 4;
+    float* Sh = S + hd * 128 * 128;
+    float col[NC][4];
+#pragma unroll
+    for (int n = 0; n < NC; ++n) {
+        const float4 c = *reinterpret_cast<const float4*>(Sh + (j0 + n) * 128 + i0);
+        col[n][0] = c.x, col[n][1] = c.y, col[n][2] = c.z, col[n][3] = c.w;
+    }
+    const float scale = rsqrtf(128.0f);
+    // row t's operands, then row t + 1's fetched as row t is worked
+    auto fetch = [&](int64_t t, float4& kq, float4& qq, float& gd, float& bt, float (&vx)[NC]) {
+        const int64_t base = (t * H + hd) * 128;
+        kq = *reinterpret_cast<const float4*>(kv + base + i0);
+        qq = *reinterpret_cast<const float4*>(qv + base + i0);
+        gd = eg[base];
+        bt = beta[t * H + hd];
+#pragma unroll
+        for (int n = 0; n < NC; ++n) vx[n] = vv[base + j0 + n];
+    };
+    float4 kq, qq, kq2, qq2;
+    float gd = 0.f, bt = 0.f, gd2 = 0.f, bt2 = 0.f, vx[NC], vx2[NC];
+    if (T > 0) fetch(0, kq, qq, gd, bt, vx);
+    for (int64_t t = 0; t < T; ++t) {
+        if (t + 1 < T) fetch(t + 1, kq2, qq2, gd2, bt2, vx2);
+        const float kk[4] = {kq.x, kq.y, kq.z, kq.w}, qx[4] = {qq.x, qq.y, qq.z, qq.w};
+        float dot[NC], outv[NC];
+#pragma unroll
+        for (int n = 0; n < NC; ++n) {
+            dot[n] = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                col[n][i] *= gd;
+                dot[n] += col[n][i] * kk[i];
+            }
+        }
+        if constexpr (NC == 4) {
+            const float x = gd_sum4(dot, lane);
+#pragma unroll
+            for (int n = 0; n < 4; ++n) dot[n] = __shfl_sync(0xffffffffu, x, ((n >> 1) << 4) | ((n & 1) << 3));
+        } else {
+#pragma unroll
+            for (int n = 0; n < NC; ++n) dot[n] = warp_sum(dot[n]);
+        }
+#pragma unroll
+        for (int n = 0; n < NC; ++n) {
+            const float delta = (vx[n] - dot[n]) * bt;
+            outv[n] = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                col[n][i] += kk[i] * delta;
+                outv[n] += col[n][i] * qx[i];
+            }
+        }
+        if constexpr (NC == 4) {
+            const float x = gd_sum4(outv, lane);
+            if ((lane & 7) == 0) o[(t * H + hd) * 128 + j0 + ((lane >> 4 & 1) << 1 | (lane >> 3 & 1))] = x * scale;
+        } else {
+#pragma unroll
+            for (int n = 0; n < NC; ++n) outv[n] = warp_sum(outv[n]);
+            if (lane < NC) {
+                float mine = outv[0];
+#pragma unroll
+                for (int n = 1; n < NC; ++n) mine = lane == n ? outv[n] : mine;
+                o[(t * H + hd) * 128 + j0 + lane] = mine * scale;
+            }
+        }
+        kq = kq2, qq = qq2, gd = gd2, bt = bt2;
+#pragma unroll
+        for (int n = 0; n < NC; ++n) vx[n] = vx2[n];
+    }
+#pragma unroll
+    for (int n = 0; n < NC; ++n) *reinterpret_cast<float4*>(Sh + (j0 + n) * 128 + i0) = make_float4(col[n][0], col[n][1], col[n][2], col[n][3]);
+}
+
+extern "C" {
+int ns_qw4_gdn_scan(ns_gpu* g, const float* q, const float* k, const float* v, const float* eg, const float* beta, float* S, float* o,
+                     int64_t T, int64_t H, int64_t d) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    if (d != 128) return ns_fail("ns_qw4_gdn_scan: head size 128 only");
+    // columns a warp (NS_QW4_GDN_COLS: 1, 2, 4 or 8)
+    static const int env = [] { const char* e = std::getenv("NS_QW4_GDN_COLS"); return e ? std::atoi(e) : 0; }();
+    const int nc = env ? env : 4;
+    const unsigned grid = (unsigned) ((H * 128 / nc * 32 + 255) / 256);
+    switch (nc) {
+        case 1: gdn_scan_k<1><<<grid, 256, 0, g->q>>>(q, k, v, eg, beta, S, o, T, H); break;
+        case 2: gdn_scan_k<2><<<grid, 256, 0, g->q>>>(q, k, v, eg, beta, S, o, T, H); break;
+        case 8: gdn_scan_k<8><<<grid, 256, 0, g->q>>>(q, k, v, eg, beta, S, o, T, H); break;
+        default: gdn_scan_k<4><<<grid, 256, 0, g->q>>>(q, k, v, eg, beta, S, o, T, H); break;
+    }
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
 int ns_qw4_sample(ns_gpu* g, const float* x, int32_t* out, int64_t T, int64_t n, float temp, float top_p, uint64_t seed, int64_t pos0) {
     if (T <= 0) return 0;
     if (n < SMP_K) return ns_fail("ns_qw4_sample: fewer than 256 values a row");
@@ -3269,11 +3391,14 @@ __global__ void __launch_bounds__(SSW * 32) sparse_split_mma_k(const float* __re
                 const int64_t gg = (p - SJ_S) / SJ_G;
                 const int tt = (int) ((p - SJ_S) % SJ_G);
                 const uint8_t* rr = sj.rec + ((size_t) gg * sj.Hkv + h) * SJ_REC;
-                const uint32_t ck = *(const uint32_t*) (rr + SJ_KP + tt * (SJ_D / 2) + lane * 4);
-                const uint32_t cv = *(const uint32_t*) (rr + SJ_VP + tt * (SJ_D / 2) + lane * 4);
-                const uint4 ka = *(const uint4*) (rr + SJ_KS + lane * 16), kz = *(const uint4*) (rr + SJ_KZ + lane * 16);
-                const uint4 vcs = *(const uint4*) (rr + SJ_VC + lane * 16);
-                const float kt = __half2float(((const __half*) (rr + SJ_KT))[tt]);
+                // (the codes from the hot pool when there is one)
+                const uint8_t* pc = sj.pmap ? sj.pool + ((size_t) sj.pmap[p] * sj.Hkv + h) * SJ_D : nullptr;
+                const uint32_t ck = *(const uint32_t*) (pc ? pc + lane * 4 : rr + SJ_KP + tt * (SJ_D / 2) + lane * 4);
+                const uint32_t cv = *(const uint32_t*) (pc ? pc + SJ_D / 2 + lane * 4 : rr + SJ_VP + tt * (SJ_D / 2) + lane * 4);
+                const uint8_t* rs = sj_hbase(sj, rr, gg, h);
+                const uint4 ka = *(const uint4*) (rs + SJ_KS + lane * 16), kz = *(const uint4*) (rs + SJ_KZ + lane * 16);
+                const uint4 vcs = *(const uint4*) (rs + SJ_VC + lane * 16);
+                const float kt = __half2float(((const __half*) (rs + SJ_KT))[tt]);
                 const float vs = __half2float(((const __half*) (rr + SJ_VS))[tt]), vz = __half2float(((const __half*) (rr + SJ_VZ))[tt]);
                 const __half* a8 = (const __half*) &ka;
                 const __half* z8 = (const __half*) &kz;
@@ -3362,9 +3487,68 @@ __global__ void __launch_bounds__(SSW * 32) sparse_split_mma_k(const float* __re
     }
 }
 
+// The sealed records' hot pool (records in host memory): st[0] the CLOCK hand, st[1] the pass's epoch. A pass's
+// selections stamp the cells they hit; each sealed position missing claims a cell - the hand's next one not stamped this
+// pass (its old position's entry dropped) - and its codes are copied in from the record
+__global__ void sj_pool_epoch_k(int32_t* st) {
+    st[1] += 1;
+}
+__global__ void sj_pool_hit_k(const int32_t* idx, const int32_t* nsel, int64_t cap_idx, const int32_t* sealed, const int32_t* pmap, int32_t* stamp,
+                              const int32_t* st) {
+    const int r = blockIdx.x, m = nsel[r], ep = st[1];
+    const int64_t se = SJ_S + (int64_t) *sealed * SJ_G;
+    for (int i = threadIdx.x; i < m; i += blockDim.x) {
+        const int p = idx[r * cap_idx + i];
+        if (p >= SJ_S && p < se) {
+            const int c = pmap[p];
+            if (c >= 0) stamp[c] = ep;
+        }
+    }
+}
+// a warp a selection (blockIdx.x the row)
+__global__ void __launch_bounds__(256) sj_pool_fill_k(const int32_t* idx, const int32_t* nsel, int64_t cap_idx, const int32_t* sealed, const uint8_t* rec,
+                                                      int Hkv, uint8_t* pool, int32_t* pmap, int32_t* owner, int32_t* stamp, int32_t* st, int64_t P) {
+    const int r = blockIdx.x, m = nsel[r], ep = st[1];
+    const int64_t se = SJ_S + (int64_t) *sealed * SJ_G;
+    const int lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    for (int i = blockIdx.y * nw + (threadIdx.x >> 5); i < m; i += gridDim.y * nw) {
+        const int p = idx[r * cap_idx + i];
+        if (p < SJ_S || p >= se) continue;
+        int c = -1;
+        if (lane == 0 && *(volatile int32_t*) &pmap[p] == -1 && atomicCAS(&pmap[p], -1, -2) == -1) {
+            for (;;) {
+                c = (int) ((unsigned) atomicAdd(&st[0], 1) % (unsigned) P);
+                if (stamp[c] != ep) break;
+            }
+            stamp[c] = ep;
+            const int o = owner[c];
+            if (o >= 0) atomicCAS(&pmap[o], c, -1);
+            owner[c] = p;
+        }
+        c = __shfl_sync(0xffffffffu, c, 0);
+        if (c < 0) continue;
+        const int64_t gg = (p - SJ_S) / SJ_G;
+        const int t = (int) ((p - SJ_S) % SJ_G), l = lane & 15;
+        // two heads a step: 16 lanes a head's 256 bytes (K's 128, V's 128)
+        for (int h = lane >> 4; h < Hkv; h += 2) {
+            const uint8_t* rr = rec + ((size_t) gg * Hkv + h) * SJ_REC + (l < 8 ? SJ_KP : SJ_VP) + t * (SJ_D / 2) + (l & 7) * 16;
+            *(uint4*) (pool + ((size_t) c * Hkv + h) * SJ_D + l * 16) = *(const uint4*) rr;
+        }
+        __syncwarp();
+        if (lane == 0) {
+            __threadfence();
+            pmap[p] = c;
+        }
+    }
+}
+
 static int sparse_attn_any(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, const int32_t* idx, const int32_t* n, int64_t cap_idx,
-                           float* out, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap, SjView sj) {
+                           float* out, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap, SjView sj, int32_t* powner = nullptr,
+                           int32_t* pstamp = nullptr, int32_t* pst = nullptr, int64_t P = 0) {
     if (T <= 0) return 0;
+    // the hot pool: the mma decode kernel only, while a pass's selections are well under its cells
+    const bool pool = sj.pmap && P > 0 && T * cap_idx * 2 <= P;
+    if (!pool) sj.pmap = nullptr;
     SETDEV(g);
     // the grouped kernel (a block a KV head) when it applies and fits shared memory; NS_QW4_SPARSE_V1=1: the one above
     static const bool v1 = [] { const char* e = getenv("NS_QW4_SPARSE_V1"); return e && atoi(e) != 0; }();
@@ -3384,6 +3568,14 @@ static int sparse_attn_any(ns_gpu* g, const float* q, int64_t qs, const void* kc
     // (8 query heads a key head: the tensor-core split kernel; NS_QW4_SPARSE_DEC_MMA=0: the CUDA-core one)
     static const bool mma_off = [] { const char* e = getenv("NS_QW4_SPARSE_DEC_MMA"); return e && atoi(e) == 0; }();
     if (split && G == 8 && !mma_off && qs % 2 == 0) {
+        if (pool) {
+            int32_t* pm = const_cast<int32_t*>(sj.pmap);
+            sj_pool_epoch_k<<<1, 1, 0, Q(g)>>>(pst);
+            sj_pool_hit_k<<<(unsigned) T, 256, 0, Q(g)>>>(idx, n, cap_idx, sj.sealed, pm, pstamp, pst);
+            sj_pool_fill_k<<<dim3((unsigned) T, 16u), 256, 0, Q(g)>>>(idx, n, cap_idx, sj.sealed, sj.rec, sj.Hkv, const_cast<uint8_t*>(sj.pool), pm, powner,
+                                                                      pstamp, pst, P);
+            NS_LAUNCH_CHECK();
+        }
         float* part = (float*) scr;
         float2* ml = (float2*) (part + (size_t) (T * Hkv * SPS * G) * 256);
         const size_t shm = (size_t) SSW * 2 * SR_KT * SR_P * 2;
@@ -3441,9 +3633,11 @@ int ns_qw4_sparse_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, co
 
 // the sparse attention over a sealed cache (sjkv.cuh): the queries rotated, the output rotated
 int ns_qw4_sparse_attn_sj(ns_gpu* g, const float* q, int64_t qs, const int32_t* idx, const int32_t* n, int64_t cap_idx, float* out, int64_t T, int64_t Hq,
-                          int64_t Hkv, const void* rec, const void* rk, const void* rv, const void* sk, const void* sv, const int32_t* sealed, int64_t R) {
-    const SjView sj{(const uint8_t*) rec, (const __half*) rk, (const __half*) rv, (const __half*) sk, (const __half*) sv, sealed, R, (int) Hkv};
-    return sparse_attn_any(g, q, qs, nullptr, nullptr, idx, n, cap_idx, out, T, Hq, Hkv, SJ_D, 0, sj);
+                          int64_t Hkv, const void* rec, const void* rk, const void* rv, const void* sk, const void* sv, const int32_t* sealed, int64_t R,
+                          const void* hdr, void* pool, int32_t* pmap, int32_t* owner, int32_t* stamp, int32_t* st, int64_t P) {
+    const SjView sj{(const uint8_t*) rec, (const __half*) rk, (const __half*) rv, (const __half*) sk, (const __half*) sv, sealed, R, (int) Hkv,
+                    (const uint8_t*) hdr, hdr ? (const uint8_t*) pool : nullptr, hdr ? pmap : nullptr};
+    return sparse_attn_any(g, q, qs, nullptr, nullptr, idx, n, cap_idx, out, T, Hq, Hkv, SJ_D, 0, sj, owner, stamp, st, P);
 }
 
 }  // extern "C"
@@ -3499,7 +3693,7 @@ __device__ __forceinline__ void sj_store8(__half* p, const float (&x)[8]) {
 // the tokens, columns the channels); the balance's column spreads a thread a column (two halves of the rows, combined),
 // its row spreads a warp a row (lanes across it, shuffles); reciprocals of the scales kept beside them.
 __global__ void __launch_bounds__(1024) sj_seal_k(const __half* rk, const __half* rv, int64_t R, uint8_t* rec, int64_t ngmax, const int32_t* sealed,
-                                                 int64_t p0, const int64_t* p0d, int iters, int64_t tail) {
+                                                 int64_t p0, const int64_t* p0d, int iters, int64_t tail, uint8_t* hdr, int32_t* pmap) {
     if (p0d) p0 += *p0d;
     const int64_t g = (int64_t) *sealed + blockIdx.x;
     const int h = blockIdx.y, Hkv = gridDim.y;
@@ -3513,6 +3707,15 @@ __global__ void __launch_bounds__(1024) sj_seal_k(const __half* rk, const __half
     float* pa = lc + 256;                     // [8][256] partials
     uint32_t* kq = (uint32_t*) (pa + 8 * 256); // K's code bytes [G][D/2], packed here (shared atomics), then copied out
     uint8_t* out = rec + ((size_t) g * Hkv + h) * SJ_REC;
+    // (the hot pool's cells of these positions no longer theirs)
+    if (pmap && h == 0 && blockIdx.z == 0 && threadIdx.x < SJ_G) pmap[SJ_S + g * SJ_G + threadIdx.x] = -1;
+    // (the scales also into the VRAM mirror, when there is one)
+    uint8_t* oh = hdr ? hdr + ((size_t) g * Hkv + h) * SJ_HDR - SJ_KS : nullptr;
+    auto put = [&](int off, int i, float v) {
+        const __half x = __float2half(v);
+        ((__half*) (out + off))[i] = x;
+        if (oh) ((__half*) (oh + off))[i] = x;
+    };
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     constexpr int NT = 1024, NW = NT / 32;
     // K and V in blocks of their own (blockIdx.z), as llamAmpere's sealer
@@ -3633,11 +3836,11 @@ __global__ void __launch_bounds__(1024) sj_seal_k(const __half* rk, const __half
             const float srow = expf(lr[r]);
             if (lane == 0) {
                 if (!pass) {
-                    ((__half*) (out + SJ_KS))[r] = __float2half(srow * step);
-                    ((__half*) (out + SJ_KZ))[r] = __float2half(srow * lo);
+                    put(SJ_KS, r, srow * step);
+                    put(SJ_KZ, r, srow * lo);
                 } else {
-                    ((__half*) (out + SJ_VS))[r] = __float2half(srow * step);
-                    ((__half*) (out + SJ_VZ))[r] = __float2half(srow * lo);
+                    put(SJ_VS, r, srow * step);
+                    put(SJ_VZ, r, srow * lo);
                 }
             }
             if (!pass) {
@@ -3659,9 +3862,9 @@ __global__ void __launch_bounds__(1024) sj_seal_k(const __half* rk, const __half
         if (!pass) {
             __syncthreads();
             for (int i = tid; i < SJ_VP / 16; i += NT) ((uint4*) (out + SJ_KP))[i] = ((const uint4*) kq)[i];
-            if (tid < SJ_G) ((__half*) (out + SJ_KT))[tid] = __float2half(expf(lc[tid]));
+            if (tid < SJ_G) put(SJ_KT, tid, expf(lc[tid]));
         } else {
-            if (tid < SJ_D) ((__half*) (out + SJ_VC))[tid] = __float2half(expf(lc[tid]));
+            if (tid < SJ_D) put(SJ_VC, tid, expf(lc[tid]));
         }
         __syncthreads();
     }
@@ -3829,7 +4032,7 @@ int64_t ns_qw4_sj_rec_bytes(void) { return SJ_REC; }
 // tail: the newest positions kept as half rows (llamAmpere's staging tail, 4,096), never sealed while a pass may still
 // replace them (at least SJ_MARGIN)
 int ns_qw4_sj_seal(ns_gpu* g, const void* rk, const void* rv, int64_t R, void* rec, int64_t ngmax, int32_t* sealed, int64_t Hkv, int64_t p0, const int64_t* p0d,
-                   int64_t maxg_want, int64_t tail) {
+                   int64_t maxg_want, int64_t tail, void* hdr, int32_t* pmap) {
     if (tail < SJ_MARGIN) tail = SJ_MARGIN;
     SETDEV(g);
     if (R % SJ_G) return ns_fail("ns_qw4_sj_seal: a ring of whole groups");
@@ -3843,7 +4046,7 @@ int ns_qw4_sj_seal(ns_gpu* g, const void* rk, const void* rv, int64_t R, void* r
     // the most groups one call seals: a decode pass's few (a backlog after a prompt drains over the next passes), a prompt
     // pass's rows' worth (the ring holds them all)
     const int64_t maxg = maxg_want > 0 ? min(maxg_want, R / SJ_G) : R / SJ_G;
-    sj_seal_k<<<dim3((unsigned) maxg, (unsigned) Hkv, 2u), 1024, shm, Q(g)>>>((const __half*) rk, (const __half*) rv, R, (uint8_t*) rec, ngmax, sealed, p0, p0d, iters, tail);
+    sj_seal_k<<<dim3((unsigned) maxg, (unsigned) Hkv, 2u), 1024, shm, Q(g)>>>((const __half*) rk, (const __half*) rv, R, (uint8_t*) rec, ngmax, sealed, p0, p0d, iters, tail, (uint8_t*) hdr, pmap);
     NS_LAUNCH_CHECK();
     sj_sealed_k<<<1, 1, 0, Q(g)>>>(sealed, p0, p0d, maxg, ngmax, tail);
     NS_LAUNCH_CHECK();
