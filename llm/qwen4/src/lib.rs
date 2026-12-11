@@ -394,6 +394,10 @@ struct Experts {
     /// sampling and the draft steps). A synchronous copy each was ~0.1 ms of idle GPU a swap
     adapt_done: Mutex<Option<i64>>,
     tstage: Mutex<HostBuf>,
+    /// the second table staging (adapt's slot pointers, pushed after the swaps' copies) and that push's ticket: the next
+    /// adapt waits for it on the host before it writes either staging again
+    tstage2: Mutex<HostBuf>,
+    swap_pending: Mutex<Option<i64>>,
     /// a GGUF's prompt staging in two halves (layer l in half l % 2): what each half holds and when it is ready / free
     pf: Mutex<Prefetch>,
     /// decode passes' routing counts on the GPU, i32 [layers][experts], since the last `adapt`
@@ -1102,6 +1106,12 @@ impl Drop for HalfGuard<'_> {
     }
 }
 
+/// NS_QW4_SWAP_BEHIND (default on): the expert cache's swaps copied while decode runs (adapt)
+fn swap_behind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_QW4_SWAP_BEHIND").map_or(true, |v| v != "0"))
+}
+
 /// NS_QW4_GDN_CHUNK (default on): a prompt pass's DeltaNet on the silo's chunked kernels
 fn gdn_chunk_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1533,7 +1543,7 @@ impl<'g> Qwen4<'g> {
         // NVFP4 (NS_QW4_LEND not 0): passes of up to NS_QW4_CHUNK rows (16384) in an arena lent by the experts' slab, the
         // arena of its own only for LEND_BASE_ROWS (decode, verify, a short turn); else an arena for NS_QW4_CHUNK (512)
         let lend_req = f.tensor("blk.0.ffn_exps.basalt").is_some() && std::env::var("NS_QW4_LEND").map_or(true, |v| v != "0");
-        let chunk = env_usize("NS_QW4_CHUNK").unwrap_or(if lend_req { 16384 } else { 512 }).clamp(32, 16384);
+        let chunk = env_usize("NS_QW4_CHUNK").unwrap_or(if lend_req { 16384 } else { 512 }).clamp(32, 65536);
         // a long pass's layers in sub-chunks (Basalt's 16K-row passes: each host expert over the bus once a pass, while
         // only the streams are the pass's size - a layer's parts at most NS_QW4_SUB rows at a time, 2048)
         let sub = env_usize("NS_QW4_SUB").unwrap_or(2048).clamp(MV_ROWS.max(32), 16384).min(chunk);
@@ -2116,7 +2126,9 @@ impl<'g> Qwen4<'g> {
             && match std::env::var("NS_QW4_HOST_EXPERTS").as_deref() {
                 Ok("cpu") => true,
                 Ok("gpu") => false,
-                _ => gbs < 4.0,
+                // (an NVFP4 pack on any link: decode's misses through the ring beside the GPU, as Basalt's - 5070 at
+                // 28 GB/s, 256 tokens: 1K 101.1 -> 102.0 tok/s, 8K 97.7 -> 105.6, 59K 80.7 -> 92.6)
+                _ => gbs < 4.0 || matches!(fmt, ExpertFmt::Nvfp4),
             };
         // half the CPU's threads: the workers spin through a decode layer, and the host thread that drives the GPU (and the
         // driver's own) keep a core (8 vCPUs, 256 tokens: 4 threads 49.5 tok/s, 6 44-48, 8 35-39)
@@ -2181,7 +2193,7 @@ impl<'g> Qwen4<'g> {
             }
             _ => None,
         };
-        Ok(Experts { fmt, lq, pool, zero, swap_every, swap_max, blob, up_off, down_off, scale_off, vram, host, table, n_vram, stage, stage_n, stage_done: Mutex::new(None), lend, adapt_done: Mutex::new(None), tstage: Mutex::new(HostBuf::new(gpu, layers * ne * 8)?), pf: Mutex::new(Prefetch::default()), counts,
+        Ok(Experts { fmt, lq, pool, zero, swap_every, swap_max, blob, up_off, down_off, scale_off, vram, host, table, n_vram, stage, stage_n, stage_done: Mutex::new(None), lend, adapt_done: Mutex::new(None), tstage: Mutex::new(HostBuf::new(gpu, layers * ne * 8)?), tstage2: Mutex::new(HostBuf::new(gpu, layers * ne * 8)?), swap_pending: Mutex::new(None), pf: Mutex::new(Prefetch::default()), counts,
                      cache: Mutex::new(cache), ring })
     }
 
@@ -2245,15 +2257,30 @@ impl<'g> Qwen4<'g> {
         let base = v.ptr() as u64;
         let mut changed = vec![false; g.layers];
         let mut last: Option<i64> = None;
+        // two phases (NS_QW4_SWAP_BEHIND, default on): the next pass waits only for the tables with the evicted and the
+        // incoming experts both on their host copies; the copies into the slots and the slot pointers follow on the copy
+        // lane while decode runs (it waited for every swap's copies: up to 128 x 1.7 MB, ~8 ms a pass after a long prompt)
+        let behind = swap_behind();
+        if behind {
+            if let Some(p) = ex.swap_pending.lock().unwrap().take() {
+                self.gpu.wait_ticket(p)?;
+            }
+        }
+        let mut incoming = Vec::new();
         for (w, slot) in want.into_iter().zip(cold).take(max_swaps) {
             let (ol, ox) = c.owner[slot];
             if c.score[w] <= 1.5 * c.score[ol * ne + ox] + 0.5 {
                 break;
             }
             let (nl, nx) = (w / ne, w % ne);
-            last = Some(v.copy_from_host_async(slot * ex.blob, &ex.host[nl], nx * ex.blob, ex.blob, &[])?);
             c.table_host[ol][ox] = ex.host[ol].as_slice().as_ptr() as u64 + (ox * ex.blob) as u64;
-            c.table_host[nl][nx] = base + (slot * ex.blob) as u64;
+            if behind {
+                c.table_host[nl][nx] = ex.host[nl].as_slice().as_ptr() as u64 + (nx * ex.blob) as u64;
+                incoming.push((nl, nx, slot));
+            } else {
+                last = Some(v.copy_from_host_async(slot * ex.blob, &ex.host[nl], nx * ex.blob, ex.blob, &[])?);
+                c.table_host[nl][nx] = base + (slot * ex.blob) as u64;
+            }
             c.slot_of[ol * ne + ox] = None;
             c.slot_of[w] = Some(slot);
             c.owner[slot] = (nl, nx);
@@ -2261,18 +2288,35 @@ impl<'g> Qwen4<'g> {
             changed[nl] = true;
             c.swaps += 1;
         }
-        let last = self.push_tables(&c, &changed, last)?;
-        if last.is_some() {
-            *ex.adapt_done.lock().unwrap() = last;
+        let first = self.push_tables(&c, &changed, last)?;
+        if first.is_some() {
+            *ex.adapt_done.lock().unwrap() = first;
+        }
+        if behind && !incoming.is_empty() {
+            let mut changed2 = vec![false; g.layers];
+            let mut last2 = None;
+            for (nl, nx, slot) in incoming {
+                // (after the first push: the evicted owners no longer point at these slots)
+                let after: Vec<i64> = first.into_iter().collect();
+                last2 = Some(v.copy_from_host_async(slot * ex.blob, &ex.host[nl], nx * ex.blob, ex.blob, &after)?);
+                c.table_host[nl][nx] = base + (slot * ex.blob) as u64;
+                changed2[nl] = true;
+            }
+            *ex.swap_pending.lock().unwrap() = self.push_tables_from(&c, &changed2, last2, true)?;
         }
         Ok(())
     }
 
     /// The changed layers' device tables from the cache's, on the copy lane after `last`; the last copy's ticket
-    fn push_tables(&self, c: &Cache, changed: &[bool], mut last: Option<i64>) -> Result<Option<i64>> {
+    fn push_tables(&self, c: &Cache, changed: &[bool], last: Option<i64>) -> Result<Option<i64>> {
+        self.push_tables_from(c, changed, last, false)
+    }
+
+    /// push_tables from the first table staging or (second) the other one
+    fn push_tables_from(&self, c: &Cache, changed: &[bool], mut last: Option<i64>, second: bool) -> Result<Option<i64>> {
         let ex = &self.experts;
         let ne = self.g.experts;
-        let mut ts = ex.tstage.lock().unwrap();
+        let mut ts = if second { ex.tstage2.lock().unwrap() } else { ex.tstage.lock().unwrap() };
         for (l, ch) in changed.iter().enumerate() {
             if *ch {
                 // an expert with no slot: its host copy's address, or (the CPU computes it) the blob of zeros
@@ -2303,6 +2347,10 @@ impl<'g> Qwen4<'g> {
         let mut lent = self.lent.lock().unwrap();
         if want == lent.is_some() {
             return Ok(());
+        }
+        // (the last adapt's copies into their slots done first: a slot lent now must not take an expert afterwards)
+        if let Some(p) = ex.swap_pending.lock().unwrap().take() {
+            self.gpu.wait_ticket(p)?;
         }
         let ne = self.g.experts;
         // the last swaps' copies into the slots done before the arena writes there (this stream)
@@ -3315,7 +3363,8 @@ impl<'g> Qwen4<'g> {
         let mut extra: *const f32 = std::ptr::null();
         let mut has: *const i32 = std::ptr::null();
         // a decode / verify pass's on the silo's integer kernels (int8 activations, dp4a: decmoe.cu; NS_QW4_DEC_SILO=0: these)
-        let dec = self.silo.filter(|_| t <= MV_ROWS && dec_silo_on());
+        // (and NS_QW4_DEC_TAIL=1: a prompt's precise tail, 65 rows and more under the FP4 threshold - a check)
+        let dec = self.silo.filter(|_| (t <= MV_ROWS || (t > 64 && std::env::var("NS_QW4_DEC_TAIL").is_ok_and(|v| v == "1"))) && dec_silo_on());
         // SAFETY: the entries made above; act [pairs][ff], eo [pairs][d]; the blobs' layout from the load.
         unsafe {
             if let Some(s) = dec {
