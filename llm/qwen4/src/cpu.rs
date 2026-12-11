@@ -207,6 +207,46 @@ mod avx2 {
         hsum(acc)
     }
 
+    /// An NVFP4 row against several tokens' rows: each block's codes and scales decoded once for all of them (Basalt's
+    /// rows_dot: the single-token dot decoded them again per token). out[i] = row . xs[i], without the matrix's scale.
+    /// SAFETY: the CPU has AVX2 and FMA; row holds whole 36-byte blocks over each x's values; out as long as xs.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_nvfp4_multi(row: &[u8], xs: &[&Q8], out: &mut [f32]) {
+        const NT: usize = 8;
+        let tbl = _mm256_broadcastsi128_si256(_mm_loadu_si128(FP4X2.as_ptr() as *const __m128i));
+        let m4 = _mm256_set1_epi8(15);
+        for (c0, oc) in xs.chunks(NT).zip(out.chunks_mut(NT)) {
+            let n = c0.len();
+            let mut acc = [_mm256_setzero_ps(); NT];
+            for (bi, b) in row.as_chunks::<36>().0.iter().enumerate() {
+                let c = _mm256_loadu_si256(b.as_ptr().add(4) as *const __m256i);
+                let lo = _mm256_shuffle_epi8(tbl, _mm256_and_si256(c, m4));
+                let hi = _mm256_shuffle_epi8(tbl, _mm256_and_si256(_mm256_srli_epi16(c, 4), m4));
+                let w02 = _mm256_unpacklo_epi64(lo, hi);
+                let w13 = _mm256_unpackhi_epi64(lo, hi);
+                let (a02, a13) = (_mm256_sign_epi8(w02, w02), _mm256_sign_epi8(w13, w13));
+                let (s0, s1, s2, s3) = (ue4m3_half(b[0]), ue4m3_half(b[1]), ue4m3_half(b[2]), ue4m3_half(b[3]));
+                let one = _mm256_set1_epi16(1);
+                for (i, x) in c0.iter().enumerate() {
+                    let x0 = _mm256_loadu_si256(x.q.as_ptr().add(bi * 64) as *const __m256i);
+                    let x1 = _mm256_loadu_si256(x.q.as_ptr().add(bi * 64 + 32) as *const __m256i);
+                    let x02 = _mm256_permute2x128_si256(x0, x1, 0x20);
+                    let x13 = _mm256_permute2x128_si256(x0, x1, 0x31);
+                    let p02 = _mm256_madd_epi16(_mm256_maddubs_epi16(a02, _mm256_sign_epi8(x02, w02)), one);
+                    let p13 = _mm256_madd_epi16(_mm256_maddubs_epi16(a13, _mm256_sign_epi8(x13, w13)), one);
+                    let (d0, d1) = (*x.d.get_unchecked(bi * 2), *x.d.get_unchecked(bi * 2 + 1));
+                    let sc02 = _mm256_setr_ps(s0 * d0, s0 * d0, s0 * d0, s0 * d0, s2 * d1, s2 * d1, s2 * d1, s2 * d1);
+                    let sc13 = _mm256_setr_ps(s1 * d0, s1 * d0, s1 * d0, s1 * d0, s3 * d1, s3 * d1, s3 * d1, s3 * d1);
+                    acc[i] = _mm256_fmadd_ps(sc02, _mm256_cvtepi32_ps(p02), acc[i]);
+                    acc[i] = _mm256_fmadd_ps(sc13, _mm256_cvtepi32_ps(p13), acc[i]);
+                }
+            }
+            for i in 0..n {
+                oc[i] = hsum(acc[i]);
+            }
+        }
+    }
+
     /// SAFETY: the CPU has AVX2 and FMA; row and x hold whole blocks of the same values.
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot(t: GType, row: &[u8], x: &Q8) -> f32 {
@@ -283,6 +323,12 @@ pub struct Pool {
 
 const SPIN_LIMIT: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// nanoseconds since the first call (the pool's clock)
+fn now_ns() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
 struct Job {
     f: *const (dyn Fn(usize) + Sync),
     n: usize,
@@ -299,13 +345,15 @@ struct Shared {
     done: AtomicUsize,
     next: AtomicUsize,
     armed: AtomicBool,
-    armed_at: Mutex<std::time::Instant>,
+    /// when the arming ends: nanoseconds since START (an atomic - a lock here, read on every turn of every spinning
+    /// worker, had them all contend for one cache line)
+    armed_until: AtomicU64,
 }
 
 impl Pool {
     pub fn new(threads: usize) -> Pool {
         let shared = Arc::new(Shared { state: Mutex::new(None), epoch: AtomicU64::new(0), go: Condvar::new(), done: AtomicUsize::new(0),
-                                       next: AtomicUsize::new(0), armed: AtomicBool::new(false), armed_at: Mutex::new(std::time::Instant::now()) });
+                                       next: AtomicUsize::new(0), armed: AtomicBool::new(false), armed_until: AtomicU64::new(0) });
         for _ in 1..threads {
             let sh = shared.clone();
             std::thread::spawn(move || {
@@ -313,7 +361,7 @@ impl Pool {
                 loop {
                     // spin while armed (bounded), else sleep until the next job or an arming
                     let (f, n) = loop {
-                        if sh.epoch.load(Ordering::Acquire) == seen && sh.armed.load(Ordering::Relaxed) && sh.armed_at.lock().unwrap().elapsed() < SPIN_LIMIT {
+                        if sh.epoch.load(Ordering::Acquire) == seen && sh.armed.load(Ordering::Relaxed) && now_ns() < sh.armed_until.load(Ordering::Relaxed) {
                             for _ in 0..256 {
                                 if sh.epoch.load(Ordering::Acquire) != seen || !sh.armed.load(Ordering::Relaxed) {
                                     break;
@@ -324,7 +372,7 @@ impl Pool {
                         }
                         let mut st = sh.state.lock().unwrap();
                         while sh.epoch.load(Ordering::Acquire) == seen {
-                            if sh.armed.load(Ordering::Relaxed) && sh.armed_at.lock().unwrap().elapsed() < SPIN_LIMIT {
+                            if sh.armed.load(Ordering::Relaxed) && now_ns() < sh.armed_until.load(Ordering::Relaxed) {
                                 break;
                             }
                             st = sh.go.wait(st).unwrap();
@@ -360,7 +408,7 @@ impl Pool {
         if self.threads <= 1 {
             return;
         }
-        *self.shared.armed_at.lock().unwrap() = std::time::Instant::now();
+        self.shared.armed_until.store(now_ns() + SPIN_LIMIT.as_nanos() as u64, Ordering::Relaxed);
         self.shared.armed.store(true, Ordering::Relaxed);
         let _st = self.shared.state.lock().unwrap();
         self.shared.go.notify_all();
@@ -432,6 +480,12 @@ pub struct Work<'a> {
 /// three matrices in a blob: 0, up_off, down_off
 #[allow(clippy::too_many_arguments)]
 pub fn experts(pool: &Pool, work: &[Work], x: &[f32], out: &mut [f32], h: usize, ff: usize, fmt: Fmt, up_off: usize, down_off: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if let Fmt::Nvfp4 { scale_off } = fmt {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::env::var("NS_QW4_CPU_OLD").is_err() {
+            return experts_nvfp4(pool, work, x, out, h, ff, scale_off, up_off, down_off);
+        }
+    }
     let (rb_g, rb_u, rb_d) = match fmt {
         Fmt::Gguf(gt, ut, dt) => (gt.bytes(h as u64).unwrap() as usize, ut.bytes(h as u64).unwrap() as usize, dt.bytes(ff as u64).unwrap() as usize),
         Fmt::Nvfp4 { .. } => (h / 64 * 36, h / 64 * 36, ff / 64 * 36),
@@ -510,6 +564,81 @@ pub fn experts(pool: &Pool, work: &[Work], x: &[f32], out: &mut [f32], h: usize,
     }
 }
 
+/// A raw pointer the pool's tasks write disjoint parts through
+#[derive(Clone, Copy)]
+struct OutPtr(*mut f32);
+// SAFETY: each task writes its own rows / columns only; the pool's run returns after every task.
+unsafe impl Send for OutPtr {}
+unsafe impl Sync for OutPtr {}
+
+/// experts() for NVFP4 blobs on AVX2: an expert's rows decoded once for all its tokens (dot_nvfp4_multi), the outputs
+/// written in place (gate/up: a task an expert's slice of rows into act [pair][ff]; down: a task a slice of the h
+/// columns of every token's output, so no two tasks touch a value) - no locks, no per-task allocations of the outputs
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn experts_nvfp4(pool: &Pool, work: &[Work], x: &[f32], out: &mut [f32], h: usize, ff: usize, scale_off: usize, up_off: usize, down_off: usize) {
+    let (rb_g, rb_d) = (h / 64 * 36, ff / 64 * 36);
+    let scale = |blob: &[u8], m: usize| f32::from_le_bytes(blob[scale_off + 4 * m..scale_off + 4 * m + 4].try_into().unwrap());
+    let mut tokens: Vec<usize> = work.iter().flat_map(|w| w.pairs.iter().map(|p| p.0)).collect();
+    tokens.sort_unstable();
+    tokens.dedup();
+    let xq: Vec<Q8> = tokens.iter().map(|t| Q8::new(&x[t * h..(t + 1) * h])).collect();
+    let mut offs = Vec::with_capacity(work.len());
+    let mut n_rows = 0;
+    // each pair's token row (index into tokens)
+    let mut pix: Vec<Vec<usize>> = Vec::with_capacity(work.len());
+    for w in work {
+        offs.push(n_rows);
+        n_rows += w.pairs.len();
+        pix.push(w.pairs.iter().map(|(t, _)| tokens.binary_search(t).unwrap()).collect());
+    }
+    let mut act = vec![0f32; n_rows * ff];
+    let ap = OutPtr(act.as_mut_ptr());
+    const SLICE: usize = 64;
+    let per = ff.div_ceil(SLICE);
+    pool.run(work.len() * per, &|i| {
+        let ap = ap;
+        let (e, sl) = (i / per, i % per);
+        let w = &work[e];
+        let xs: Vec<&Q8> = pix[e].iter().map(|&k| &xq[k]).collect();
+        let (sg, su) = (scale(w.blob, 0), scale(w.blob, 1));
+        let (mut g, mut u) = (vec![0f32; xs.len()], vec![0f32; xs.len()]);
+        for r in sl * SLICE..((sl + 1) * SLICE).min(ff) {
+            // SAFETY: AVX2 and FMA checked; whole blocks; g / u as long as xs.
+            unsafe {
+                avx2::dot_nvfp4_multi(&w.blob[r * rb_g..(r + 1) * rb_g], &xs, &mut g);
+                avx2::dot_nvfp4_multi(&w.blob[up_off + r * rb_g..up_off + (r + 1) * rb_g], &xs, &mut u);
+            }
+            for p in 0..xs.len() {
+                let (gv, uv) = (g[p] * sg, u[p] * su);
+                // SAFETY: row offs[e] + p, column r: this task's alone.
+                unsafe { *ap.0.add((offs[e] + p) * ff + r) = gv / (1.0 + (-gv).exp()) * uv };
+            }
+        }
+    });
+    let aq: Vec<Q8> = act.chunks(ff).map(Q8::new).collect();
+    let op = OutPtr(out.as_mut_ptr());
+    let n_slices = h.div_ceil(SLICE);
+    pool.run(n_slices, &|sl| {
+        let op = op;
+        let r1 = ((sl + 1) * SLICE).min(h);
+        let mut v = Vec::new();
+        for (e, w) in work.iter().enumerate() {
+            let xs: Vec<&Q8> = (0..w.pairs.len()).map(|p| &aq[offs[e] + p]).collect();
+            let sd = scale(w.blob, 2);
+            v.resize(xs.len(), 0f32);
+            for r in sl * SLICE..r1 {
+                // SAFETY: as above.
+                unsafe { avx2::dot_nvfp4_multi(&w.blob[down_off + r * rb_d..down_off + (r + 1) * rb_d], &xs, &mut v) };
+                for (p, (t, wt)) in w.pairs.iter().enumerate() {
+                    // SAFETY: column r of token t's row: this slice's alone.
+                    unsafe { *op.0.add(t * h + r) += wt * sd * v[p] };
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,6 +686,19 @@ mod tests {
         let (got_s, got) = (dot_nvfp4_scalar(&row, &xq) as f64, dot_nvfp4(&row, &xq) as f64);
         assert!((got_s - want).abs() <= 1e-4 * want.abs().max(1.0), "scalar {got_s} vs {want}");
         assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "fast {got} vs {want}");
+        // several tokens at once: each as the single-token dot
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            let others: Vec<Q8> = (0..10).map(|k| Q8::new(&x.iter().map(|v| v * (k as f32 - 4.5)).collect::<Vec<f32>>())).collect();
+            let xs: Vec<&Q8> = others.iter().collect();
+            let mut out = vec![0f32; xs.len()];
+            // SAFETY: the features checked; whole blocks.
+            unsafe { avx2::dot_nvfp4_multi(&row, &xs, &mut out) };
+            for (i, xk) in xs.iter().enumerate() {
+                let one = dot_nvfp4(&row, xk);
+                assert!((out[i] - one).abs() <= 1e-5 * one.abs().max(1.0), "token {i}: {} vs {one}", out[i]);
+            }
+        }
     }
 
     #[test]
