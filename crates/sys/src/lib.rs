@@ -402,6 +402,12 @@ impl Api {
         Ok(Some(Silo { handle: h, path, variant: None }))
     }
 
+    /// Whether silo `name` is there to open: inside the binary (as `silo` takes it), else its file in the silo directory
+    pub fn has_silo(&self, name: &str) -> bool {
+        let file = lib_file(&format!("nextcuda-{name}"));
+        (!from_disk() && std::env::var_os("NS_SILO_DIR").is_none() && embedded(&format!("silo/{file}")).is_some()) || self.silo_dir().join(file).exists()
+    }
+
     /// The silo an architecture runs on: NS_SILO_NAME, else its own
     pub fn silo_name(&self, arch: &str) -> String {
         std::env::var("NS_SILO_NAME").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| arch.to_string())
@@ -419,6 +425,19 @@ impl Api {
         let prefix = format!("{}@", lib_file(&format!("nextcuda-{name}")).trim_end_matches(".so").trim_end_matches(".dll"));
         let ext = if cfg!(windows) { ".dll" } else { ".so" };
         let mut out = Vec::new();
+        // the binary's own (a single-model binary carries its silo's variants), as its silo: unless NS_SILO_DIR or
+        // NS_LIB_FROM_DISK=1
+        if !from_disk() && std::env::var_os("NS_SILO_DIR").is_none() && embedded(&format!("silo/{}", lib_file(&format!("nextcuda-{name}")))).is_some() {
+            for (n, _) in LIBS.iter() {
+                let Some(v) = n.strip_prefix("silo/").and_then(|r| r.strip_prefix(&prefix)).and_then(|r| r.strip_suffix(ext)) else { continue };
+                let yml = format!("{}.yml", n.strip_suffix(ext).unwrap_or(n));
+                let text = embedded(&yml).ok_or_else(|| format!("{n} (in the binary): no manifest {yml} beside it"))?;
+                let manifest = variant::parse_manifest(&String::from_utf8_lossy(text)).map_err(|x| format!("{yml} (in the binary): {x}"))?;
+                out.push(variant::VariantFile { name: v.to_string(), path: materialize(n)?, manifest });
+            }
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+            return Ok(out);
+        }
         for e in std::fs::read_dir(self.silo_dir()).into_iter().flatten().flatten() {
             let f = e.file_name().to_string_lossy().into_owned();
             let Some(v) = f.strip_prefix(&prefix).and_then(|r| r.strip_suffix(ext)) else { continue };

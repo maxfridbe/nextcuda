@@ -159,11 +159,20 @@ done
 # -Bsymbolic so that within it its ops call its own; the manifest beside it (a variant without one is never taken)
 want_v=" "
 for d in $(ls -d */*/silo/variants/*/ 2>/dev/null); do
-  [ -z "$WIN" ] || break   # (variants: Linux only for now - ns_variant.hpp)
   d=${d%/}; name=$(basename "$d"); arch=$(basename "$(dirname "$(dirname "$(dirname "$d")")")")
   silo_ok "$arch" || continue
   objs=$(ls "$OBJ"/$(echo "$d" | tr / _)_*.o 2>/dev/null || true)
   [ -n "$objs" ] && [ -f "$d/variant.yml" ] || { echo "skip $d (no sources or no variant.yml)"; continue; }
+  if [ -n "$WIN" ]; then
+    # Windows: nextcuda-<arch>@<name>.dll, its calls into the shared part through the kind's import library; an op it
+    # does not hold is the default silo's (Silo::symbol), a shape its op does not cover the engine's (ns_variant.hpp)
+    kind=$(echo "$d" | cut -d/ -f1)
+    echo "==> linking silo/nextcuda-$arch@$name.dll"
+    "$NVCC" -shared "${GEN[@]}" $objs -Xlinker "-DEF:$(exports_def "$OBJ/nextcuda-$arch@$name.def" $objs)" "${WINLINK[@]}" "$OUT/nextcuda-$kind.lib" -o "$OUT/silo/nextcuda-$arch@$name.dll"
+    cp "$d/variant.yml" "$OUT/silo/nextcuda-$arch@$name.yml"
+    want_v="$want_v$arch@$name "
+    continue
+  fi
   echo "==> linking silo/libnextcuda-$arch@$name.so"
   "$NVCC" -shared "${GEN[@]}" $objs -Xlinker -Bsymbolic -o "$OUT/silo/.libnextcuda-$arch@$name.so.new"
   cp "$d/variant.yml" "$OUT/silo/libnextcuda-$arch@$name.yml"
@@ -175,5 +184,10 @@ for f in "$OUT"/silo/libnextcuda-*@*.so; do
   [ -f "$f" ] || continue
   v=${f##*/libnextcuda-}; v=${v%.so}
   case "$want_v" in *" $v "*) ;; *) echo "gone $f"; rm -f -- "$f" "${f%.so}.yml" ;; esac
+done
+for f in "$OUT"/silo/nextcuda-*@*.dll; do
+  [ -f "$f" ] || continue
+  v=${f##*/nextcuda-}; v=${v%.dll}
+  case "$want_v" in *" $v "*) ;; *) echo "gone $f"; rm -f -- "$f" "${f%.dll}.yml" "${f%.dll}.lib" "${f%.dll}.exp" ;; esac
 done
 ls -la "$OUT"/libnextcuda*.so "$OUT"/silo/*.so "$OUT"/silo/*.yml "$OUT"/nextcuda-*.dll "$OUT"/silo/*.dll 2>/dev/null || true

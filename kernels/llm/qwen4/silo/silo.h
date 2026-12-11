@@ -55,6 +55,21 @@ int ns_qw4s_gdn_prompt(ns_gpu* g, float* state, float* conv, const float* qkv, c
                        const float* dt, const float* a, float eps, void* work, float* y, int64_t T, int64_t HK, int64_t HV, int64_t d,
                        int64_t taps);
 
+/* An op of variants alone (the default silo has none, and the engine then reads the rows itself): rows ids [n] of a table
+ * of row_bytes-byte rows that starts at byte `base` of the file `path` (UTF-8), into dst [n][row_bytes] - the n-gram
+ * table's rows, on the variant's own threads and file handles. 0: read; 1: not read (the engine's reads then). */
+int ns_qw4s_rows_read(const char* path, uint64_t base, uint64_t row_bytes, const uint64_t* ids, int64_t n, uint8_t* dst);
+
+/* Ops of variants alone, as ns_qw4s_rows_read: a prompt pass's routed GGUF experts (k-quant / i-quant matrices in each
+ * blob: gate [ff][d] at 0, up [ff][d] at up_off, down [d][ff] at down_off), the experts a batch a launch instead of one
+ * at a time. addrs [n] the blobs (device addresses) and bounds [n + 1] the experts' rows are host arrays; tok [R] (a
+ * row's row of x [T][d]) and slot [R] (its row of eo [*][d]) device arrays. The scratch: ns_qw4s_gguf_moe_scratch bytes
+ * for `batch` experts at a time (16-byte aligned; less than a batch of 1: not taken).
+ * 0: done on the GPU's stream; 1: not taken (the engine's own path then); -1: an error. */
+size_t ns_qw4s_gguf_moe_scratch(int64_t T, int64_t R, int64_t n, int64_t d, int64_t ff, int64_t batch);
+int ns_qw4s_gguf_moe(ns_gpu* g, int type_gate, int type_up, int type_down, const uint64_t* addrs, const int32_t* bounds, int64_t n,
+                     const int32_t* tok, const int32_t* slot, const float* x, int64_t T, int64_t d, int64_t ff, int64_t up_off, int64_t down_off,
+                     void* scratch, size_t scratch_bytes, float* eo);
 #ifdef __cplusplus
 }
 #endif

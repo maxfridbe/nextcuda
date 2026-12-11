@@ -1465,6 +1465,12 @@ impl Server {
         let dt = t1.elapsed().as_secs_f64();
         eprintln!("[request #{rid}: {} prompt tokens ({} reused from {source}, {} fed in {prefill:.1} s, {saved} checkpoint(s) saved), {n} generated in {dt:.1} s ({:.2} tok/s), drafts {}/{} accepted, {finish}]",
                   ids.len(), from, ids.len() - from, n as f64 / dt.max(1e-9), accepted, drafted);
+        // NS_REPORT_EACH=1: the engine's report after each request (its part timings with NS_QW4_TIME; no control socket on Windows)
+        if std::env::var("NS_REPORT_EACH").is_ok_and(|v| v == "1") {
+            for line in self.engine.report(0) {
+                eprintln!("[{line}]");
+            }
+        }
         // the energy both cards drew while it ran (idle power included): joules, and watt-hours in the answer
         let e = energy();
         let wh = e.map(|j| (j / 3600.0 * 1e4).round() / 1e4);

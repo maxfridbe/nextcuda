@@ -43,6 +43,9 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "mtp-file", env: "NS_QW4_MTP_FILE", value: "PATH", help: "the MTP layer for a model without one (default: mtp-*.gguf beside the model)", at: At::Load },
     EngineOption { name: "vision", env: "NS_QW4_VISION", value: "PATH|0", help: "the vision tower (default: mmproj*.gguf beside the model; 0: none)", at: At::Load },
     EngineOption { name: "vision-idle-s", env: "NS_QW4_VISION_IDLE_S", value: "SECONDS", help: "how long the vision tower's weights stay in host memory after a picture (default 300; 0: read for each picture)", at: At::Load },
+    EngineOption { name: "prompt-products", env: "NS_QW4_PROMPT_MM", value: "rows|half", help: "a prompt's products of a type without the int8 tiles (Q5_K): eight rows a launch (rows, the default) or the matrix expanded to half and one GEMM (half)", at: At::Load },
+    EngineOption { name: "stage-order", env: "NS_QW4_STAGE_ORDER", value: "early|late", help: "when a prompt layer starts the next layer's staging copy: before its own uploads and kernels (early, the default) or after they are queued (late: where a stream's small copies wait behind a large one, Windows)", at: At::Load },
+    EngineOption { name: "host-experts", env: "NS_QW4_HOST_EXPERTS", value: "gpu|cpu|split", help: "where the experts with no VRAM slot run: read in place by the GPU, computed on the CPU, or split (a GGUF: the CPU for decode, the GPU with staging for prompts); default by the link's measured speed", at: At::Load },
     EngineOption { name: "chunk", env: "NS_QW4_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 512)", at: At::Load },
     EngineOption { name: "reserve-mib", env: "NS_QW4_RESERVE_MIB", value: "MIB", help: "VRAM left free after the experts are placed (default 600)", at: At::Load },
     EngineOption { name: "experts-vram", env: "NS_QW4_EXPERTS_VRAM", value: "N", help: "experts in VRAM at most (default: as many as fit)", at: At::Load },
@@ -50,7 +53,7 @@ pub const OPTIONS: &[EngineOption] = &[
 ];
 
 pub fn kind() -> EngineKind {
-    EngineKind { archs: &[ARCH], name: "Qwen4-35B-A3B (gated DeltaNet + QSA sparse attention, hyper-connections, n-gram embedding, 256 NVFP4 experts: a Basalt pack)",
+    EngineKind { archs: &[ARCH, ffi::SILO], name: "Qwen4-35B-A3B (gated DeltaNet + QSA sparse attention, hyper-connections, n-gram embedding, 256 NVFP4 experts: a Basalt pack)",
                  load, info, kernels: None, chat: nextcuda_tok::qwen4_chat, options: OPTIONS, prepare: None }
 }
 
@@ -369,6 +372,9 @@ struct Experts {
     /// zeros the device tables give those experts
     pool: Option<cpu::Pool>,
     zero: Option<DevBuf>,
+    /// NS_QW4_HOST_EXPERTS=split: the CPU computes them for decode (the ring) only; a prompt pass's go through the GPU,
+    /// staged (a fast link whose in-place reads still cost decode more than the CPU does)
+    split: bool,
     /// decode passes between two looks at the routing, and the most experts copied in at each
     swap_every: usize,
     swap_max: usize,
@@ -754,6 +760,12 @@ pub struct Qwen4<'g> {
     half: Mutex<Option<(usize, usize, usize)>>,
     /// a prompt's Q8_0 products (the hyper-connection matrices) on the int8 tiles: NS_QW4_PROMPT_INT8=q8
     prompt_q8: bool,
+    /// NS_QW4_PROMPT_MM=half: a prompt's products of a type without the int8 tiles (Q5_K ...) through the matrix
+    /// expanded to half and one GEMM, not the decode products eight rows a launch (512 launches a 4,096-row pass)
+    prompt_half: bool,
+    /// NS_QW4_STAGE_ORDER=late: a prompt layer's staging copy for the next layer started after the layer's own
+    /// uploads and kernels are queued (moe_grouped)
+    stage_late: bool,
     /// NS_QW4_FUSE=0: one-row passes through the separate launches, not the fused ones
     fuse: bool,
     /// the fused hyper-connection read's arrival counter (a u32, zero between launches; NS_QW4_HC_FUSE=1: on)
@@ -762,6 +774,10 @@ pub struct Qwen4<'g> {
     io: cpu::Pool,
     /// the prefetch's readers (feed_until: the next pass's n-gram rows while a pass reads its own on `io`)
     io_next: cpu::Pool,
+    /// the silo variant's own reader of those rows, when this GPU's variant has one (ple::gather; NS_QW4_ROWS_SILO=0: not taken)
+    rows_read: Option<ple::RowsRead>,
+    /// a variant's prompt experts for a GGUF (ns_qw4s_gguf_moe_scratch, ns_qw4s_gguf_moe: silo.h), when it has them
+    gguf_moe: Option<(GgufMoeScratch, GgufMoe)>,
     /// pinned staging for a pass's uploads, its device address: the token rows (raw, `chunk` of them) then the n-gram
     /// embedding [chunk][n_embd] f32; and the ids 0..chunk on the device (the token rows' kernel reads the staged rows)
     stage: Mutex<(HostBuf, DevBuf)>,
@@ -1502,6 +1518,11 @@ fn write_profile(p: &std::path::Path, layers: usize, experts: usize, ranked: &[(
 }
 
 const MV_ROWS: usize = 16;
+
+type GgufMoeScratch = unsafe extern "C" fn(i64, i64, i64, i64, i64, i64) -> usize;
+#[allow(clippy::type_complexity)]
+type GgufMoe = unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, *const u64, *const i32, i64, *const i32, *const i32, *const f32, i64, i64, i64, i64, i64,
+                                    *mut c_void, usize, *mut f32) -> c_int;
 /// the rows a pass runs in the arena of its own when prompt passes borrow the experts' slots (decode, verify, a short turn)
 const LEND_BASE_ROWS: usize = 64;
 
@@ -1863,6 +1884,31 @@ impl<'g> Qwen4<'g> {
         let posd = DevBuf::new(&gpu, 64)?;
         let io = cpu::Pool::new(env_usize("NS_QW4_IO_THREADS").unwrap_or(16).max(1));
         let io_next = cpu::Pool::new(env_usize("NS_QW4_IO_THREADS").unwrap_or(16).max(1));
+        // an op only a variant of the silo holds (the default silo has none: the engine's reads then)
+        let rows_read: Option<ple::RowsRead> = match nextcuda_core::silo_for(ffi::SILO, gpu.index) {
+            Ok(Some(s)) if !std::env::var("NS_QW4_ROWS_SILO").is_ok_and(|v| v == "0") => {
+                let p = s.symbol("ns_qw4s_rows_read");
+                // SAFETY: the symbol is declared in silo.h with this signature.
+                (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, ple::RowsRead>(p) })
+            }
+            _ => None,
+        };
+        if rows_read.is_some() {
+            log("qwen4: the n-gram rows read by the silo variant (ns_qw4s_rows_read)".to_string());
+        }
+        // (the same: a variant's op for a prompt pass's routed GGUF experts; NS_QW4_MOE_SILO=0: the engine's own)
+        let gguf_moe: Option<(GgufMoeScratch, GgufMoe)> = match nextcuda_core::silo_for(ffi::SILO, gpu.index) {
+            Ok(Some(s)) if !std::env::var("NS_QW4_MOE_SILO").is_ok_and(|v| v == "0") => {
+                let (a, b) = (s.symbol("ns_qw4s_gguf_moe_scratch"), s.symbol("ns_qw4s_gguf_moe"));
+                // SAFETY: the symbols are declared in silo.h with these signatures.
+                (!a.is_null() && !b.is_null())
+                    .then(|| unsafe { (std::mem::transmute::<*mut c_void, GgufMoeScratch>(a), std::mem::transmute::<*mut c_void, GgufMoe>(b)) })
+            }
+            _ => None,
+        };
+        if gguf_moe.is_some() {
+            log("qwen4: a prompt's routed experts by the silo variant (ns_qw4s_gguf_moe)".to_string());
+        }
         // ---- pictures: the projector beside the model, read on the first picture; a picture's cell hashes as the image
         // token (the model's `ple.image_token_id`, else the tokenizer's `<|image_pad|>`)
         let image_token = f.arch_meta("ple.image_token_id").and_then(|v| v.as_u64()).map(|v| v as u32).or_else(|| {
@@ -1923,9 +1969,9 @@ impl<'g> Qwen4<'g> {
                    replay: !std::env::var("NS_QW4_REPLAY").is_ok_and(|v| v == "0") && !std::env::var("NS_GRAPH_FP").is_ok_and(|v| v == "1"),
                    posd, load_s: t0.elapsed().as_secs_f64(), fit, sj_host_plan: host_tok > 0, time: Timing::new(), silo, fp4_rows: env_usize("NS_QW4_FP4_ROWS").unwrap_or(512), lent: Mutex::new(None), base_rows, 
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
-                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), tail_rows: std::sync::atomic::AtomicUsize::new(0), ple_pre: Mutex::new(None), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
+                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), tail_rows: std::sync::atomic::AtomicUsize::new(0), ple_pre: Mutex::new(None), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), prompt_half: std::env::var("NS_QW4_PROMPT_MM").is_ok_and(|v| v == "half"), stage_late: std::env::var("NS_QW4_STAGE_ORDER").is_ok_and(|v| v == "late"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
                    hc_cnt,
-                   io, io_next, tables: Mutex::new((tables_host, tables_dev)), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
+                   io, io_next, rows_read, gguf_moe, tables: Mutex::new((tables_host, tables_dev)), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
                    image_token };
         q.draft_map(log)?;
         Ok(q)
@@ -2127,7 +2173,7 @@ impl<'g> Qwen4<'g> {
         drop(tmp);
         let host_cpu = cpu_ok
             && match std::env::var("NS_QW4_HOST_EXPERTS").as_deref() {
-                Ok("cpu") => true,
+                Ok("cpu") | Ok("split") => true,
                 Ok("gpu") => false,
                 // (an NVFP4 pack on any link: decode's misses through the ring beside the GPU, as Basalt's - 5070 at
                 // 28 GB/s, 256 tokens: 1K 101.1 -> 102.0 tok/s, 8K 97.7 -> 105.6, 59K 80.7 -> 92.6)
@@ -2135,9 +2181,10 @@ impl<'g> Qwen4<'g> {
             };
         // half the CPU's threads: the workers spin through a decode layer, and the host thread that drives the GPU (and the
         // driver's own) keep a core (8 vCPUs, 256 tokens: 4 threads 49.5 tok/s, 6 44-48, 8 35-39)
+        let split = host_cpu && matches!(fmt, ExpertFmt::Quant { .. }) && std::env::var("NS_QW4_HOST_EXPERTS").is_ok_and(|v| v == "split");
         let threads = env_usize("NS_QW4_CPU_THREADS").unwrap_or_else(|| std::thread::available_parallelism().map(|n| (n.get() / 2).max(1)).unwrap_or(4));
         log(format!("qwen4: host memory to {} at {gbs:.1} GB/s: the experts without a VRAM slot {}", gpu.name,
-                    if host_cpu { format!("on the CPU ({threads} threads)") } else { "read in place by the GPU".into() }));
+                    if split { format!("on the CPU for decode ({threads} threads), staged to the GPU for prompts") } else if host_cpu { format!("on the CPU ({threads} threads)") } else { "read in place by the GPU".into() }));
         let zero = if host_cpu {
             let z = DevBuf::new(gpu, blob)?;
             z.fill(0)?;
@@ -2176,7 +2223,7 @@ impl<'g> Qwen4<'g> {
             score[l * ne + x] = 0.5 * (1.0 - i as f32 / ranked.len() as f32);
         }
         let cache = Cache { owner, slot_of, table_host, total: vec![0; layers * ne], score, hits: 0, misses: 0, dhits: 0, dmisses: 0, swaps: 0, passes: 0 };
-        let stage = if stage_n > 0 && !host_cpu && lend.is_none() { Some(DevBuf::new(gpu, stage_n * blob)?) } else { None };
+        let stage = if stage_n > 0 && (!host_cpu || split) && lend.is_none() { Some(DevBuf::new(gpu, stage_n * blob)?) } else { None };
         if let Some((_, n, _)) = lend {
             log(format!("qwen4: {n} of the VRAM experts' slots lent to prompt passes (a {} MiB arena and {stage_n} experts' staging)", lend_arena >> 20));
         }
@@ -2196,7 +2243,7 @@ impl<'g> Qwen4<'g> {
             }
             _ => None,
         };
-        Ok(Experts { fmt, lq, pool, zero, swap_every, swap_max, blob, up_off, down_off, scale_off, vram, host, table, n_vram, stage, stage_n, stage_done: Mutex::new(None), lend, adapt_done: Mutex::new(None), tstage: Mutex::new(HostBuf::new(gpu, layers * ne * 8)?), tstage2: Mutex::new(HostBuf::new(gpu, layers * ne * 8)?), swap_pending: Mutex::new(None), pf: Mutex::new(Prefetch::default()), counts,
+        Ok(Experts { fmt, lq, pool, zero, split, swap_every, swap_max, blob, up_off, down_off, scale_off, vram, host, table, n_vram, stage, stage_n, stage_done: Mutex::new(None), lend, adapt_done: Mutex::new(None), tstage: Mutex::new(HostBuf::new(gpu, layers * ne * 8)?), tstage2: Mutex::new(HostBuf::new(gpu, layers * ne * 8)?), swap_pending: Mutex::new(None), pf: Mutex::new(Prefetch::default()), counts,
                      cache: Mutex::new(cache), ring })
     }
 
@@ -2450,7 +2497,7 @@ impl<'g> Qwen4<'g> {
         }
         // a prompt's rows of a type without the int8 tiles: the decode products eight columns at a time - except an AI+
         // type, whose levels cost more to decode than the expansion to half once and a GEMM
-        if (t <= MV_ROWS || (!mmq && !w.ty.rotated())) && mmvq {
+        if (t <= MV_ROWS || (!mmq && !w.ty.rotated() && !self.prompt_half)) && mmvq {
             let mark = a.mark();
             // SAFETY: arithmetic only; then x's Q8_1 rows, eight a product.
             let qb = a.bytes(unsafe { (k.q8_1_bytes)(kk, t as i64) })?;
@@ -3537,7 +3584,7 @@ impl<'g> Qwen4<'g> {
         // the experts the CPU computes (a slow link): the pairs routed to experts with no VRAM slot, from the routing and
         // the rows read back; the GPU's products give 0 for them (their table entries are a blob of zeros)
         let mut cpu_work: Option<CpuShare> = None;
-        if let (Some(pool), None) = (&ex.pool, ring) {
+        if let (Some(pool), None, false) = (&ex.pool, ring, ex.split && t > MV_ROWS) {
             let mut raw_ids = vec![0u8; pairs * 4];
             ids.read(0, &mut raw_ids)?;
             let mut raw_w = vec![0u8; pairs * 4];
@@ -3737,7 +3784,7 @@ impl<'g> Qwen4<'g> {
             } else {
                 c.misses += v.len() as u64;
             }
-            if v.is_empty() || (!resident && ex.pool.is_some()) {
+            if v.is_empty() || (!resident && ex.pool.is_some() && !ex.split) {
                 continue;
             }
             if v.len() >= GROUP {
@@ -3750,7 +3797,7 @@ impl<'g> Qwen4<'g> {
         drop(c);
         // the layer's host experts from the staging (copied while the layer before computed), and the next layer's
         // copy started now on the copy lane
-        let staging = ex.stage.as_ref().filter(|_| ex.pool.is_none() && l < ex.host.len());
+        let staging = ex.stage.as_ref().filter(|_| (ex.pool.is_none() || ex.split) && l < ex.host.len());
         if let Some(st) = staging {
             self.stage_layer(l)?;
             let staged = {
@@ -3760,7 +3807,12 @@ impl<'g> Qwen4<'g> {
                 }
                 pf.staged[l % 2].clone()
             };
-            self.stage_layer(l + 1)?;
+            // (NS_QW4_STAGE_ORDER=late: the next layer's copy is started below, after this layer's uploads and kernels
+            // are queued - where the driver runs a stream's small copies behind a copy lane's large one, WDDM, a copy
+            // started here holds this layer's tables back until it is done, and nothing of it is hidden)
+            if !self.stage_late {
+                self.stage_layer(l + 1)?;
+            }
             let c = ex.cache.lock().unwrap();
             for (xx, slot) in staged {
                 if c.slot_of[l * g.experts + xx].is_none() {
@@ -3769,6 +3821,7 @@ impl<'g> Qwen4<'g> {
             }
         }
         eo.fill(0)?;
+        self.time.mark(&self.gpu, "moe stage wait");
         // the few-row pairs: an entry each
         if !small.is_empty() {
             let n = small.len();
@@ -3801,8 +3854,64 @@ impl<'g> Qwen4<'g> {
                 ffi::check((k.scatter_rows)(raw, yd.fp(), b.add(o_slot).cast(), eo.fp(), n as i64, d as i64), "scatter")?;
             }
         }
-        // the experts with many rows: their matrices to half once, cuBLAS over the rows
-        if !big.is_empty() {
+        self.time.mark(&self.gpu, "moe small");
+        // the experts with many rows, by the silo variant's op when it has one (a batch of experts a launch) and the
+        // arena has the room it asks for
+        let mut done = false;
+        if let (Some((scratch, op)), false) = (self.gguf_moe, big.is_empty()) {
+            let rows: usize = big.iter().map(|xx| by[*xx].len()).sum();
+            let mut bounds: Vec<i32> = Vec::with_capacity(big.len() + 1);
+            let mut up: Vec<u8> = Vec::with_capacity(rows * 8);
+            let mut n0 = 0i32;
+            for xx in &big {
+                bounds.push(n0);
+                n0 += by[*xx].len() as i32;
+                up.extend(by[*xx].iter().flat_map(|p| ((p / kk) as i32).to_le_bytes()));
+            }
+            bounds.push(n0);
+            for xx in &big {
+                up.extend(by[*xx].iter().flat_map(|p| (*p as i32).to_le_bytes()));
+            }
+            let addrs: Vec<u64> = big.iter().map(|xx| addr[*xx]).collect();
+            let room = a.len().saturating_sub(a.mark() + up.len() + 1024);
+            // SAFETY: arithmetic only.
+            let need = |b: usize| unsafe { scratch(t as i64, rows as i64, big.len() as i64, d as i64, ff as i64, b as i64) };
+            let mut batch = big.len().min(64);
+            while batch > 4 && need(batch) > room {
+                batch /= 2;
+            }
+            if need(batch) <= room {
+                let ub = a.bytes(up.len())?;
+                ub.write(0, &up)?;
+                let sc = a.bytes(need(batch))?;
+                // SAFETY: the host tables [n] / [n + 1], the rows' tokens and slots uploaded above, x [t][d], the blobs in
+                // the load's layout, eo [pairs][d], the scratch of the size the op asked for.
+                let r = unsafe {
+                    op(raw, types.0.code() as c_int, types.1.code() as c_int, types.2.code() as c_int, addrs.as_ptr(), bounds.as_ptr(), big.len() as i64,
+                       ub.ptr().cast(), ub.ptr().cast::<u8>().add(rows * 4).cast(), x.fp(), t as i64, d as i64, ff as i64, ex.lq[l].up_off as i64,
+                       ex.lq[l].down_off as i64, sc.ptr(), need(batch), eo.fp())
+                };
+                match r {
+                    0 => done = true,
+                    1 => {}
+                    _ => ffi::check(r, "experts (the silo variant)")?,
+                }
+            }
+            if std::env::var("NS_QW4_MOE_SILO_TRACE").is_ok() {
+                eprintln!("[moe silo: layer {l}: {} experts, {rows} rows, batch {batch}, room {} MiB, taken {done}]", big.len(), room >> 20);
+            }
+        }
+        // NS_QW4_MOE_SILO_CHECK=1 (a check): the variant's rows kept, the engine's own path run over them, the two compared
+        let check = if done && std::env::var("NS_QW4_MOE_SILO_CHECK").is_ok_and(|v| v == "1") {
+            let keep = DevBuf::new(&self.gpu, pairs * d * 4)?;
+            keep.copy_within(0, eo, 0, pairs * d * 4)?;
+            done = false;
+            Some(keep)
+        } else {
+            None
+        };
+        // else: their matrices to half once, cuBLAS over the rows
+        if !big.is_empty() && !done {
             let mut up: Vec<u8> = Vec::new();
             let mut at = Vec::with_capacity(big.len());
             for xx in &big {
@@ -3834,7 +3943,36 @@ impl<'g> Qwen4<'g> {
                 }
             }
         }
+        if let Some(keep) = check {
+            let rd = |b: &DevBuf| -> Result<Vec<f32>> {
+                let mut r = vec![0u8; pairs * d * 4];
+                b.read(0, &mut r)?;
+                Ok(r.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+            };
+            let (u, v) = (rd(&keep)?, rd(eo)?);
+            let (mut num, mut den, mut worst, mut bad) = (0f64, 0f64, 0f64, 0usize);
+            for p in 0..pairs {
+                let (mut n1, mut d1) = (0f64, 0f64);
+                for c in 0..d {
+                    let (x1, y1) = (u[p * d + c] as f64, v[p * d + c] as f64);
+                    n1 += (x1 - y1) * (x1 - y1);
+                    d1 += y1 * y1;
+                    if !x1.is_finite() {
+                        bad += 1;
+                    }
+                }
+                num += n1;
+                den += d1;
+                if d1 > 0.0 {
+                    worst = worst.max((n1 / d1).sqrt());
+                }
+            }
+            eprintln!("[moe silo check: layer {l}: {pairs} pairs, relative RMS {:.3e}, worst row {:.3e}, {bad} not finite]", (num / den.max(1e-30)).sqrt(), worst);
+        }
         if staging.is_some() {
+            if self.stage_late {
+                self.stage_layer(l + 1)?;
+            }
             // the half is free for the layer after next once these kernels are done
             ex.pf.lock().unwrap().done[l % 2] = self.gpu.ticket()?;
         }
@@ -4000,8 +4138,8 @@ impl<'g> Qwen4<'g> {
         let mut ple_job = match pre {
             Some(v) => Some(sc.spawn(move || Ok::<Vec<f32>, String>(v))),
             None => ple_rows.map(|rows| {
-                let (file, table, dim, io) = (self.file, self.ple_table.as_ref().unwrap(), g.ple_dim, &self.io);
-                sc.spawn(move || ple::gather(file, table, &rows, dim, Some(io)))
+                let (file, table, dim, io, rd) = (self.file, self.ple_table.as_ref().unwrap(), g.ple_dim, &self.io, self.rows_read);
+                sc.spawn(move || ple::gather(file, table, &rows, dim, Some(io), rd))
             }),
         };
         // a decode pass with experts on the CPU: the ring thread, answering each layer as the GPU posts it (the pass's own
@@ -4841,7 +4979,7 @@ impl<'g> Qwen4<'g> {
         let last_i = parts.len().saturating_sub(1);
         // the next pass's n-gram rows read from the file on a thread while this one runs (Basalt's: a 16K pass waited
         // ~250 ms after its first layer for its own); not across a picture's cells
-        let (file, table, dim, io) = (self.file, self.ple_table.as_ref(), self.g.ple_dim, &self.io_next);
+        let (file, table, dim, io, rd) = (self.file, self.ple_table.as_ref(), self.g.ple_dim, &self.io_next, self.rows_read);
         std::thread::scope(|sc| -> Result<()> {
             let mut next: Option<(usize, usize, std::thread::ScopedJoinHandle<'_, std::result::Result<Vec<f32>, String>>)> = None;
             for (i, c) in parts.iter().enumerate() {
@@ -4858,7 +4996,7 @@ impl<'g> Qwen4<'g> {
                         let keep = s.hist.len().saturating_sub(16);
                         let prev: Vec<u32> = s.hist[keep..].iter().chain(c.iter()).copied().collect();
                         let rows = hash.rows(&prev, nc);
-                        next = Some((s.pos + c.len(), nc.len(), sc.spawn(move || ple::gather(file, tb, &rows, dim, Some(io)))));
+                        next = Some((s.pos + c.len(), nc.len(), sc.spawn(move || ple::gather(file, tb, &rows, dim, Some(io), rd))));
                     }
                 }
                 if !own && i == last_i && tail > 0 {

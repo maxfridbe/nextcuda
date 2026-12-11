@@ -170,7 +170,7 @@ pub fn variant_settings(archs: &[&str], gpus: &[usize], declared: &[EngineOption
     let names: Vec<String> = archs.iter().flat_map(|x| [x.to_string(), x.chars().filter(|c| c.is_ascii_alphanumeric()).collect()]).collect();
     for arch in &names {
         // an architecture's other names have no silo file: never asked to open one (NS_SILO_REQUIRED would refuse it)
-        if !a.silo_dir().join(format!("libnextcuda-{}.so", a.silo_name(arch))).exists() || base_silo(arch)?.is_none() {
+        if !a.has_silo(&a.silo_name(arch)) || base_silo(arch)?.is_none() {
             continue;
         }
         let Some((v, _)) = chosen_variant(arch, gpus)? else { return Ok(None) };
