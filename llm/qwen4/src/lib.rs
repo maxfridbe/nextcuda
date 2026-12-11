@@ -736,6 +736,8 @@ pub struct Qwen4<'g> {
     ink_mv: bool,
     /// NS_QW4_PROMPT_INT8=1: a prompt's products on the int8 tiles (qwen35's), the activations rounded to 8 bits
     prompt_int8: bool,
+    /// the next prompt pass's n-gram rows, read while the pass before it ran (feed_until): its position, rows, values
+    ple_pre: Mutex<Option<(usize, usize, Vec<f32>)>>,
     /// a prompt's rows already in half (x's address, its floats, the half copy's address): half_rows' scope, read by mm
     half: Mutex<Option<(usize, usize, usize)>>,
     /// a prompt's Q8_0 products (the hyper-connection matrices) on the int8 tiles: NS_QW4_PROMPT_INT8=q8
@@ -746,6 +748,8 @@ pub struct Qwen4<'g> {
     hc_cnt: Option<DevBuf>,
     /// the n-gram rows' reader threads (asleep between passes)
     io: cpu::Pool,
+    /// the prefetch's readers (feed_until: the next pass's n-gram rows while a pass reads its own on `io`)
+    io_next: cpu::Pool,
     /// pinned staging for a pass's uploads, its device address: the token rows (raw, `chunk` of them) then the n-gram
     /// embedding [chunk][n_embd] f32; and the ids 0..chunk on the device (the token rows' kernel reads the staged rows)
     stage: Mutex<(HostBuf, DevBuf)>,
@@ -1838,6 +1842,7 @@ impl<'g> Qwen4<'g> {
         local_ids.write(0, &(0..rows_max as i32).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         let posd = DevBuf::new(&gpu, 64)?;
         let io = cpu::Pool::new(env_usize("NS_QW4_IO_THREADS").unwrap_or(16).max(1));
+        let io_next = cpu::Pool::new(env_usize("NS_QW4_IO_THREADS").unwrap_or(16).max(1));
         // ---- pictures: the projector beside the model, read on the first picture; a picture's cell hashes as the image
         // token (the model's `ple.image_token_id`, else the tokenizer's `<|image_pad|>`)
         let image_token = f.arch_meta("ple.image_token_id").and_then(|v| v.as_u64()).map(|v| v as u32).or_else(|| {
@@ -1898,9 +1903,9 @@ impl<'g> Qwen4<'g> {
                    replay: !std::env::var("NS_QW4_REPLAY").is_ok_and(|v| v == "0") && !std::env::var("NS_GRAPH_FP").is_ok_and(|v| v == "1"),
                    posd, load_s: t0.elapsed().as_secs_f64(), fit, sj_host_plan: host_tok > 0, time: Timing::new(), silo, fp4_rows: env_usize("NS_QW4_FP4_ROWS").unwrap_or(512), lent: Mutex::new(None), base_rows, 
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
-                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
+                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), ple_pre: Mutex::new(None), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
                    hc_cnt,
-                   io, stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
+                   io, io_next, stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
                    image_token };
         q.draft_map(log)?;
         Ok(q)
@@ -3899,12 +3904,17 @@ impl<'g> Qwen4<'g> {
         let raw = self.raw();
         // the n-gram rows (the second layer's): read from the file on the reader threads from now, while the token rows
         // and the first layer run
-        let ple_rows = self.hash.as_ref().map(|h| h.rows(&s.hist, &mapped));
+        // (read already while the pass before ran: feed_until's prefetch, for this position and these rows)
+        let pre = self.ple_pre.lock().unwrap().take().filter(|p| p.0 == s.pos && p.1 == t && !pictured).map(|p| p.2);
+        let ple_rows = if pre.is_some() { None } else { self.hash.as_ref().map(|h| h.rows(&s.hist, &mapped)) };
         std::thread::scope(|sc| -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
-        let mut ple_job = ple_rows.map(|rows| {
-            let (file, table, dim, io) = (self.file, self.ple_table.as_ref().unwrap(), g.ple_dim, &self.io);
-            sc.spawn(move || ple::gather(file, table, &rows, dim, Some(io)))
-        });
+        let mut ple_job = match pre {
+            Some(v) => Some(sc.spawn(move || Ok::<Vec<f32>, String>(v))),
+            None => ple_rows.map(|rows| {
+                let (file, table, dim, io) = (self.file, self.ple_table.as_ref().unwrap(), g.ple_dim, &self.io);
+                sc.spawn(move || ple::gather(file, table, &rows, dim, Some(io)))
+            }),
+        };
         // a decode pass with experts on the CPU: the ring thread, answering each layer as the GPU posts it (the pass's own
         // number, never 0; the abort word set by the guard if this pass fails part way)
         let ex = &self.experts;
@@ -4710,13 +4720,35 @@ impl<'g> Qwen4<'g> {
             0
         };
         let head = tokens.len() - tail;
-        for c in tokens[..head].chunks(self.chunk).chain(tokens[head..].chunks(self.chunk)) {
-            if read > 0 && stop(read) {
-                break;
+        let parts: Vec<&[u32]> = tokens[..head].chunks(self.chunk).chain(tokens[head..].chunks(self.chunk)).collect();
+        // the next pass's n-gram rows read from the file on a thread while this one runs (Basalt's: a 16K pass waited
+        // ~250 ms after its first layer for its own); not across a picture's cells
+        let (file, table, dim, io) = (self.file, self.ple_table.as_ref(), self.g.ple_dim, &self.io_next);
+        std::thread::scope(|sc| -> Result<()> {
+            let mut next: Option<(usize, usize, std::thread::ScopedJoinHandle<'_, std::result::Result<Vec<f32>, String>>)> = None;
+            for (i, c) in parts.iter().enumerate() {
+                if read > 0 && stop(read) {
+                    break;
+                }
+                if let Some((pos, n, h)) = next.take() {
+                    if let Ok(Ok(v)) = h.join() {
+                        *self.ple_pre.lock().unwrap() = Some((pos, n, v));
+                    }
+                }
+                if let (Some(hash), Some(tb), Some(nc)) = (self.hash.as_ref(), table, parts.get(i + 1)) {
+                    if c.iter().chain(nc.iter()).all(|x| x & PICTURE_TOKEN == 0) {
+                        let keep = s.hist.len().saturating_sub(16);
+                        let prev: Vec<u32> = s.hist[keep..].iter().chain(c.iter()).copied().collect();
+                        let rows = hash.rows(&prev, nc);
+                        next = Some((s.pos + c.len(), nc.len(), sc.spawn(move || ple::gather(file, tb, &rows, dim, Some(io)))));
+                    }
+                }
+                last = self.pass(s, c, 1)?.pop().unwrap_or_default();
+                read += c.len();
             }
-            last = self.pass(s, c, 1)?.pop().unwrap_or_default();
-            read += c.len();
-        }
+            Ok(())
+        })?;
+        *self.ple_pre.lock().unwrap() = None;
         Ok((read, last))
     }
 
