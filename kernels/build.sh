@@ -94,6 +94,9 @@ for o in "$OBJ"/*.o; do
   case "$want" in *" $o "*) ;; *) echo "gone $o"; rm -f -- "$o" ;; esac
 done
 
+# Windows: the link against the shared C runtime the objects were built for (/MD: msvcrt, ucrt, vcruntime; nvcc's link
+# takes the static one otherwise, and their __imp_ imports stay unresolved)
+WINLINK=(-Xcompiler -MD -Xlinker -NODEFAULTLIB:LIBCMT -lmsvcrt -lucrt -lvcruntime)
 # Windows: a .def of the objects' defined C functions (ns_*, nsd_*: what the Rust side and the silos look up by name)
 exports_def() {
   local def=$1; shift
@@ -126,7 +129,7 @@ for k in $KINDS; do
   if [ -n "$WIN" ]; then
     # (no version script on Windows: the exports are the C names, listed from the objects)
     extra=(-Xlinker "-DEF:$(exports_def "$OBJ/nextcuda-$k.def" $objs)")
-    "$NVCC" -shared "${GEN[@]}" $objs "${extra[@]}" -lcublas -lcublasLt -o "$OUT/$lib"
+    "$NVCC" -shared "${GEN[@]}" $objs "${extra[@]}" "${WINLINK[@]}" -lcublas -lcublasLt -o "$OUT/$lib"
   else
     "$NVCC" -shared "${GEN[@]}" $objs "${extra[@]}" -lcublas -lcublasLt -o "$OUT/.$lib.new"
     mv -f "$OUT/.$lib.new" "$OUT/$lib"
@@ -144,7 +147,7 @@ for d in $(ls -d */*/silo 2>/dev/null); do
   if [ -n "$WIN" ]; then
     # its calls into the shared part through the kind's import library (the kind: the silo's directory's parent's)
     kind=$(echo "$d" | cut -d/ -f1)
-    "$NVCC" -shared "${GEN[@]}" $objs -Xlinker "-DEF:$(exports_def "$OBJ/nextcuda-$arch.def" $objs)" "$OUT/nextcuda-$kind.lib" -o "$OUT/silo/$lib"
+    "$NVCC" -shared "${GEN[@]}" $objs -Xlinker "-DEF:$(exports_def "$OBJ/nextcuda-$arch.def" $objs)" "${WINLINK[@]}" "$OUT/nextcuda-$kind.lib" -o "$OUT/silo/$lib"
   else
     "$NVCC" -shared "${GEN[@]}" $objs -o "$OUT/silo/.$lib.new"
     mv -f "$OUT/silo/.$lib.new" "$OUT/silo/$lib"
