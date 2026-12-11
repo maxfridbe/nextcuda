@@ -3,7 +3,7 @@
 //! embed only when they were built first and brought back (tooling/deploy.sh with EMBED=1 does; the single-model
 //! builds, tooling/solo.sh, build them first); without them the set is empty and the libraries are opened from files
 //! (lib.rs). Silos stay files, but those NS_LIB_SILOS names ("qwen4 ...": a single-model binary's) are embedded too, as
-//! "silo/<file>". `EMBED_ID`: a hash of what is embedded (where Windows writes them out).
+//! "silo/<file>", each with its built variants (and their manifests). `EMBED_ID`: a hash of what is embedded (where Windows writes them out).
 use std::fmt::Write;
 use std::path::PathBuf;
 
@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NS_LIB_DIST");
     println!("cargo:rerun-if-env-changed=NS_LIB_SILOS");
     println!("cargo:rerun-if-env-changed=NS_LIB_KINDS");
+    println!("cargo:rerun-if-changed={}", std::env::var("NS_LIB_DIST").map(PathBuf::from).unwrap_or_else(|_| manifest.join("../../dist")).join("silo").display());
     let windows = std::env::var_os("CARGO_CFG_WINDOWS").is_some();
     let file = |stem: &str| if windows { format!("{stem}.dll") } else { format!("lib{stem}.so") };
     let dist = std::env::var("NS_LIB_DIST").map(PathBuf::from).unwrap_or_else(|_| manifest.join("../../dist"));
@@ -24,6 +25,15 @@ fn main() {
     let mut names: Vec<String> = kinds.iter().map(|k| file(&format!("nextcuda-{k}"))).collect();
     for s in std::env::var("NS_LIB_SILOS").unwrap_or_default().split([' ', ',']).filter(|s| !s.is_empty()) {
         names.push(format!("silo/{}", file(&format!("nextcuda-{s}"))));
+        // its variants (silo/<stem>@<name>.<ext>, each with its manifest .yml beside it), found in the built set
+        let stem = file(&format!("nextcuda-{s}"));
+        let (stem, ext) = stem.rsplit_once('.').expect("a library's file name");
+        let mut found: Vec<String> = std::fs::read_dir(dist.join("silo")).into_iter().flatten().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.strip_prefix(stem).and_then(|r| r.strip_prefix('@')).is_some_and(|r| r.ends_with(&format!(".{ext}")) || r.ends_with(".yml")))
+            .collect();
+        found.sort();
+        names.extend(found.into_iter().map(|n| format!("silo/{n}")));
     }
     let mut src = String::from("pub static LIBS: &[(&str, &[u8])] = &[\n");
     // FNV-1a over each embedded file's name, size and modification time
