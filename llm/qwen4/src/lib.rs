@@ -736,6 +736,10 @@ pub struct Qwen4<'g> {
     ink_mv: bool,
     /// NS_QW4_PROMPT_INT8=1: a prompt's products on the int8 tiles (qwen35's), the activations rounded to 8 bits
     prompt_int8: bool,
+    /// a prompt's rows already in half (x's address, its floats, the half copy's address): half_rows' scope, read by mm
+    half: Mutex<Option<(usize, usize, usize)>>,
+    /// a prompt's Q8_0 products (the hyper-connection matrices) on the int8 tiles: NS_QW4_PROMPT_INT8=q8
+    prompt_q8: bool,
     /// NS_QW4_FUSE=0: one-row passes through the separate launches, not the fused ones
     fuse: bool,
     /// the fused hyper-connection read's arrival counter (a u32, zero between launches; NS_QW4_HC_FUSE=1: on)
@@ -1080,6 +1084,25 @@ fn sj_draft_half(ctx: usize) -> bool {
 fn sj_tail() -> usize {
     static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *T.get_or_init(|| std::env::var("NS_QW4_SJ_TAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(4096usize).max(SJ_MARGIN))
+}
+/// half_rows' scope: its rows forgotten when it ends
+struct HalfGuard<'a>(&'a Mutex<Option<(usize, usize, usize)>>);
+impl Drop for HalfGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+/// NS_QW4_GDN_CHUNK (default on): a prompt pass's DeltaNet on the silo's chunked kernels
+fn gdn_chunk_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_QW4_GDN_CHUNK").map_or(true, |v| v != "0"))
+}
+/// a long prompt pass's MoE rows a launch (NS_QW4_MOE_ROWS, default 8192; 5070, 24,850 tokens: 2,048 2,531 tok/s,
+/// 8,192 2,863, 16,384 2,555 - the larger arena's lent slots cost more than the longer products gain)
+fn moe_rows() -> usize {
+    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *R.get_or_init(|| env_usize("NS_QW4_MOE_ROWS").unwrap_or(8192).max(64))
 }
 /// the ring's rows: the tail, a prompt chunk, a group being sealed and slack (NS_QW4_SJ_RING: more)
 fn sj_ring(chunk: usize) -> usize {
@@ -1766,7 +1789,26 @@ impl<'g> Qwen4<'g> {
         ffi::check(unsafe { (k.decode_scratch)(gpu.raw()) }, "decode scratch")?;
         // (32 MiB of slack: ~10 MiB is allocated between the experts' fill and the room counted below, which left the room
         // short of the context planned - 479,744 of 494,000 tokens, 6,966 of 8,192)
-        let experts = Self::load_experts(f, &g, &gpu, free.saturating_sub(reserve + state + (32 << 20)), lend_arena, log)?;
+        let budget = free.saturating_sub(reserve + state + (32 << 20));
+        // the longest pass the lent slots hold (halving from NS_QW4_CHUNK, not below the sub-chunk): a load short of room
+        // for the asked one runs shorter passes, not the 64-row ones of no lending at all (a 15x slower prompt)
+        let (chunk, lend_arena) = if lend_req {
+            let blob = f.meta("basalt.experts.blob_bytes").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let stage_bytes = env_usize("NS_QW4_STAGE").unwrap_or(512) / 2 * 2 * blob;
+            let keep = g.layers * env_usize("NS_QW4_LEND_KEEP").unwrap_or(16);
+            let room = (budget / blob.max(1)).min(g.layers * g.experts).saturating_sub(keep) * blob;
+            let mut c = chunk;
+            while c > sub && Self::arena_pass(&g, c, sub, actx).next_multiple_of(256) + stage_bytes > room {
+                c = (c / 2).max(sub);
+            }
+            if c < chunk {
+                log(format!("qwen4: prompt passes of {c} rows (the lent slots hold no more; {chunk} asked)"));
+            }
+            (c, Self::arena_pass(&g, c, sub, actx))
+        } else {
+            (chunk, lend_arena)
+        };
+        let experts = Self::load_experts(f, &g, &gpu, budget, lend_arena, log)?;
         // (lending refused - too few slots: passes as long as the arena of its own holds)
         let chunk = if lend_req && experts.lend.is_none() { chunk.min(LEND_BASE_ROWS) } else { chunk };
         let base_rows = if experts.lend.is_some() { chunk.min(LEND_BASE_ROWS) } else { chunk };
@@ -1856,7 +1898,7 @@ impl<'g> Qwen4<'g> {
                    replay: !std::env::var("NS_QW4_REPLAY").is_ok_and(|v| v == "0") && !std::env::var("NS_GRAPH_FP").is_ok_and(|v| v == "1"),
                    posd, load_s: t0.elapsed().as_secs_f64(), fit, sj_host_plan: host_tok > 0, time: Timing::new(), silo, fp4_rows: env_usize("NS_QW4_FP4_ROWS").unwrap_or(512), lent: Mutex::new(None), base_rows, 
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
-                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
+                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
                    hc_cnt,
                    io, stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
                    image_token };
@@ -1864,12 +1906,16 @@ impl<'g> Qwen4<'g> {
         Ok(q)
     }
 
-    /// The arena a pass of `chunk` rows in sub-chunks of `sub` needs: the pass's token rows and streams, a sub-chunk's parts
+    /// The arena a pass of `chunk` rows in sub-chunks of `sub` needs: the pass's token rows, streams and FFN input rows,
+    /// a sub-chunk's parts, and the MoE's rows over moe_rows() of them
     fn arena_pass(g: &Geometry, chunk: usize, sub: usize, ctx: usize) -> usize {
         if chunk <= sub {
             return Self::arena_bytes(g, chunk, ctx);
         }
-        Self::arena_bytes(g, sub, ctx) + 4 * (chunk - sub) * (g.hc_dim() + g.n_embd)
+        let mr = moe_rows().max(sub).min(chunk);
+        // a MoE row: the shared expert's, the router's, the routes' f32 gate/up and down rows, the FP4 rows and tables
+        let moe_row = 4 * (2 * g.shared_ff + g.n_embd + 1 + g.experts + 2 * g.used + g.used * (g.ff + g.n_embd)) + g.used * (g.n_embd + g.ff + 64);
+        Self::arena_bytes(g, sub, ctx) + 4 * chunk * (g.hc_dim() + 2 * g.n_embd + g.hc) + moe_row * mr
     }
 
     /// The arena a pass of `chunk` rows needs at a context of `ctx` (the indexer's scores are [rows][ctx / group])
@@ -1978,7 +2024,9 @@ impl<'g> Qwen4<'g> {
         // copy lane while the layer before computes from the other (llamAmpere's prompt streamer, by expert: its
         // `llama-ink-stream`), used by prompt passes when the GPU reads host memory (a fast link)
         let stage_n = match fmt {
-            ExpertFmt::Nvfp4 => env_usize("NS_QW4_STAGE").unwrap_or(320) / 2 * 2,
+            // (512: a whole layer a half - the experts past a half were read in place over the bus by every 128-token block
+            // of the FP4 products; 5070, 24,850 tokens: 320 2,960 tok/s, 512 3,157)
+            ExpertFmt::Nvfp4 => env_usize("NS_QW4_STAGE").unwrap_or(512) / 2 * 2,
             _ => env_usize("NS_QW4_STAGE").unwrap_or(192) / 2 * 2,
         };
         let stage_bytes = stage_n * blob;
@@ -2361,16 +2409,24 @@ impl<'g> Qwen4<'g> {
         // the int8 tiles (NS_QW4_PROMPT_INT8=1) rounded the activations to 8 bits, 6% of perplexity at 3K tokens
         // SAFETY: arithmetic only.
         let (ours, ink) = (unsafe { (k.mmvq_supported)(ty) } != 0, matches!(w.ty, GType::F32 | GType::BF16 | GType::Q8_0));
-        if (ours || ink) && !self.exact && !(self.prompt_int8 && mmq) {
+        if (ours || ink) && !self.exact && !(self.prompt_int8 && mmq) && !(self.prompt_q8 && mmq && w.ty == GType::Q8_0) {
             let wh = a.bytes(w.rows * w.cols * 2)?;
-            let xh = a.bytes(t * w.cols * 2)?;
+            // the rows in half once for the products that share them (half_rows)
+            let cached = (*self.half.lock().unwrap()).filter(|c| c.0 == x as usize && c.1 == t * w.cols).map(|c| c.2);
+            let xh = match cached {
+                Some(_) => wh.view(0, 0)?,
+                None => a.bytes(t * w.cols * 2)?,
+            };
+            let xh_ptr = cached.map_or(xh.ptr(), |p| p as *mut c_void);
             // SAFETY: the matrix [n][k] to half, x [t][k] to half, y [t][n] = x . W^T.
             unsafe {
                 // the 2-D form: an AI+ type's rows come 16 together and are turned back from its rotation
                 ffi::check(if ours { (k.dequant_f16_2d)(self.raw(), ty, w.buf.ptr(), n, kk, wh.ptr()) } else { (k.ink_dequant_f16)(self.raw(), ty, w.buf.ptr(), n * kk, wh.ptr()) },
                            "to half")?;
-                ffi::check((k.to_half)(self.raw(), x, xh.ptr(), (t * w.cols) as i64), "rows to half")?;
-                ffi::check((k.gemm_f16)(self.raw(), wh.ptr(), xh.ptr(), y, t as i64, n, kk), "gemm f16")?;
+                if cached.is_none() {
+                    ffi::check((k.to_half)(self.raw(), x, xh_ptr, (t * w.cols) as i64), "rows to half")?;
+                }
+                ffi::check((k.gemm_f16)(self.raw(), wh.ptr(), xh_ptr, y, t as i64, n, kk), "gemm f16")?;
             }
             a.rewind(mark);
             return Ok(());
@@ -2401,6 +2457,20 @@ impl<'g> Qwen4<'g> {
     fn fusable_rows(&self, t: usize, max_t: usize, ms: &[&Mat]) -> bool {
         // SAFETY: arithmetic only.
         t >= 1 && t <= max_t && self.fuse && !self.exact && !self.ink_mv && ms.iter().all(|m| unsafe { (self.k.qmv_supported)(m.ty.code() as c_int, m.cols as i64) } != 0)
+    }
+
+    /// A prompt pass's rows x [t][cols] in half once (an arena buffer, the caller's to rewind), for every product of the
+    /// returned guard's scope that reads them (mm's half path: 0.6 s of a 24,850-token prompt was the same rows converted
+    /// again for each product). x must not change while the guard lives.
+    fn half_rows(&self, x: &DevBuf, t: usize, cols: usize) -> Result<Option<HalfGuard<'_>>> {
+        if t <= MV_ROWS || self.exact {
+            return Ok(None);
+        }
+        let xh = self.arena.bytes(t * cols * 2)?;
+        // SAFETY: x [t][cols] floats to xh's halves.
+        ffi::check(unsafe { (self.k.to_half)(self.raw(), x.fp(), xh.ptr(), (t * cols) as i64) }, "rows to half")?;
+        *self.half.lock().unwrap() = Some((x.fp() as usize, t * cols, xh.ptr() as usize));
+        Ok(Some(HalfGuard(&self.half)))
     }
 
     fn hc_read(&self, h: &Hc, x: &DevBuf, t: usize) -> Result<(DevBuf, Option<DevBuf>)> {
@@ -2495,6 +2565,8 @@ impl<'g> Qwen4<'g> {
             return Ok((mixed, inj));
         }
         self.time.mark(&self.gpu, "hc norm");
+        // (the normed rows in half once: the down product and the injection read them)
+        let _hg = self.half_rows(&nrm, t, hd)?;
         let low = a.f32(t * g.hc_rank)?;
         self.mm(&h.down, nrm.fp(), t, low.fp())?;
         self.time.mark(&self.gpu, "hc down");
@@ -2563,6 +2635,7 @@ impl<'g> Qwen4<'g> {
                 return self.mm(&m.out, qx.fp(), t, out.fp());
             }
         }
+        let hg = self.half_rows(x, t, g.n_embd)?;
         let qkv = a.f32(t * ch)?;
         self.mm(&m.qkv, x.fp(), t, qkv.fp())?;
         let z = a.f32(t * vd)?;
@@ -2570,10 +2643,28 @@ impl<'g> Qwen4<'g> {
         let (al, be) = (a.f32(t * hv)?, a.f32(t * hv)?);
         self.mm(&m.alpha, x.fp(), t, al.fp())?;
         self.mm(&m.beta, x.fp(), t, be.fp())?;
+        drop(hg);
         self.time.mark(&self.gpu, "gdn proj");
+        let raw = self.raw();
+        // a prompt pass (no rows' snapshots) on the silo's chunked DeltaNet (Basalt's, 16-token chunks on the tensor cores:
+        // the convolution, norms, gates and the state's carry in two launches); NS_QW4_GDN_CHUNK=0: the scan below
+        if let Some(sl) = self.silo.filter(|s| s.fp4 && snap.is_none() && t >= gdn_scan_min() && gdn_chunk_on() && g.gdn_conv == 4) {
+            let o = a.f32(t * vd)?;
+            // SAFETY: arithmetic only; then the rows sized above, the state's convolution rows [3][ch] and matrices [hv][d][d].
+            let work = a.bytes(unsafe { (sl.gdn_work)(t as i64, hv as i64) })?;
+            unsafe {
+                ffi::check((sl.gdn_prompt)(raw, st.0.fp(), st.1.fp(), qkv.fp(), m.conv.fp(), al.fp(), be.fp(), m.dt.fp(), m.a.fp(), 1e-6, work.ptr(), o.fp(),
+                                           t as i64, hk as i64, hv as i64, dd as i64, g.gdn_conv as i64), "gdn (silo, chunks)")?;
+            }
+            self.time.mark(&self.gpu, "gdn scan");
+            let y = a.f32(t * vd)?;
+            // SAFETY: o [t][hv][d], z [t][vd], y [t][vd].
+            ffi::check(unsafe { (k.gdn_out)(raw, o.fp(), z.fp(), vd as i64, m.norm.fp(), y.fp(), t as i64, hv as i64, dd as i64, g.eps, g.gdn_sigmoid as c_int) },
+                       "gdn out")?;
+            return self.mm(&m.out, y.fp(), t, out.fp());
+        }
         let cv = a.f32(t * ch)?;
         let (qx, kx, vx, eg, o) = (a.f32(t * vd)?, a.f32(t * vd)?, a.f32(t * vd)?, a.f32(t * vd)?, a.f32(t * vd)?);
-        let raw = self.raw();
         // SAFETY: every buffer sized above for t rows; the state's convolution rows [k-1][ch] and matrices [hv][d][d].
         unsafe {
             ffi::check((k.conv_silu)(raw, qkv.fp(), st.1.fp(), m.conv.fp(), cv.fp(), t as i64, ch as i64, g.gdn_conv as c_int, snap.map_or(std::ptr::null_mut(), |x| x.1.fp())),
@@ -2633,6 +2724,7 @@ impl<'g> Qwen4<'g> {
         let (h, hk, hd) = (g.heads, g.heads_kv, g.head);
         let (qw, kvw) = (h * hd * 2, hk * hd);
         let qf = a.f32(if out.is_some() { t * qw } else { 1 })?;
+        let _hg = self.half_rows(x, t, g.n_embd)?;
         if out.is_some() {
             self.mm(&m.q, x.fp(), t, qf.fp())?;
         }
@@ -2970,6 +3062,7 @@ impl<'g> Qwen4<'g> {
         let (g, k, a, ex) = (&self.g, self.k, &self.arena, &self.experts);
         let (d, kk) = (g.n_embd, g.used);
         let raw = self.raw();
+        let _hg = self.half_rows(x, t, d)?;
         let logits = a.f32(t * g.experts)?;
         self.mm(&ly.router, x.fp(), t, logits.fp())?;
         let (ids, wts) = (a.bytes(t * kk * 4)?, a.f32(t * kk)?);
@@ -3960,6 +4053,10 @@ impl<'g> Qwen4<'g> {
                     let vals = ple_job.take().ok_or_else(|| e("a second n-gram layer"))?.join().map_err(|_| e("the n-gram reader panicked"))?.map_err(e)?;
                     self.ple_stage(&vals, t);
                 }
+                // the FFN half's input rows of the whole pass (its hyper-connection read a sub-chunk at a time with the
+                // attention half), then the MoE over blocks of NS_QW4_MOE_ROWS: an expert's rows from the whole pass in
+                // one product (2,048-row sub-chunks gave each expert ~64 rows a launch)
+                let (mx_all, inj_all) = (a.f32(t * d)?, a.f32(t * g.hc)?);
                 let mut r0 = 0;
                 while r0 < t {
                     let n = g.chunk.min(t - r0);
@@ -3988,7 +4085,18 @@ impl<'g> Qwen4<'g> {
                     ffi::check(unsafe { (k.hc_add)(raw, xv.fp(), out.fp(), inj.fp(), n as i64, g.hc as i64, d as i64) }, "hc write")?;
                     let (mixed, inj) = self.hc_read(&ly.hc_ffn, &xv, n)?;
                     tm.mark(&self.gpu, "hc read");
-                    self.moe(l, ly, &mixed, &inj.unwrap(), &xv, n)?;
+                    mx_all.copy_within(r0 * d * 4, &mixed, 0, n * d * 4)?;
+                    inj_all.copy_within(r0 * g.hc * 4, &inj.unwrap(), 0, n * g.hc * 4)?;
+                    a.rewind(m2);
+                    r0 += n;
+                }
+                let mr = moe_rows().max(g.chunk);
+                let mut r0 = 0;
+                while r0 < t {
+                    let n = mr.min(t - r0);
+                    let m2 = a.mark();
+                    let (mv, iv, xv) = (mx_all.view(r0 * d * 4, n * d * 4)?, inj_all.view(r0 * g.hc * 4, n * g.hc * 4)?, xs.view(r0 * hd * 4, n * hd * 4)?);
+                    self.moe(l, ly, &mv, &iv, &xv, n)?;
                     a.rewind(m2);
                     r0 += n;
                 }

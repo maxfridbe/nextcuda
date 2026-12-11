@@ -45,6 +45,16 @@ int ns_qw4s_dec_moe(ns_gpu* g, const void* const* ptrs, const int32_t* beg, cons
                     int64_t n_entries, const float* x, int64_t T, float* act, float* y, int64_t H, int64_t F, int64_t up_off,
                     int64_t down_off, int64_t scale_off, void* scratch);
 
+/* A prompt pass's gated DeltaNet (Qwen4-35B-A3B: 16 key heads, 32 value heads of 128, 4 conv taps) in chunks of 16 tokens
+ * on the tensor cores (every card of the build): qkv [T][2 HK d + HV d] the projection's rows before the convolution,
+ * conv [3][channels] the convolution rows before the pass (updated), state [HV][d][d] ([head][value][key], updated),
+ * alpha and braw [T][HV] the gate products' rows (gate = softplus(alpha + dt) a, beta = sigmoid(braw)), y [T][HV][d] the
+ * outputs (scaled by 1 / sqrt(d), before the output norm); work ns_qw4s_gdn_work(T, HV) bytes. Basalt's (MIT). */
+size_t ns_qw4s_gdn_work(int64_t T, int64_t HV);
+int ns_qw4s_gdn_prompt(ns_gpu* g, float* state, float* conv, const float* qkv, const float* conv_w, const float* alpha, const float* braw,
+                       const float* dt, const float* a, float eps, void* work, float* y, int64_t T, int64_t HK, int64_t HV, int64_t d,
+                       int64_t taps);
+
 #ifdef __cplusplus
 }
 #endif

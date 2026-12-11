@@ -327,6 +327,13 @@ pub struct Silo {
     /// pass's routed experts on the integer units (decmoe.cu)
     #[allow(clippy::type_complexity)]
     pub dec_moe: unsafe extern "C" fn(G, P, P, P, P, P, i64, *const f32, i64, *mut f32, *mut f32, i64, i64, i64, i64, i64, M) -> c_int,
+    /// (T, HV) the chunked DeltaNet's work bytes
+    pub gdn_work: unsafe extern "C" fn(i64, i64) -> usize,
+    /// (gpu, state, conv, qkv [T][ch], conv_w, alpha [T][HV], beta [T][HV], dt, a, eps, work, y [T][HV][d], T, HK, HV, d, taps):
+    /// a prompt pass's gated DeltaNet in 16-token chunks on the tensor cores (gdnchunk.cu)
+    #[allow(clippy::type_complexity)]
+    pub gdn_prompt: unsafe extern "C" fn(G, *mut f32, *mut f32, *const f32, *const f32, *const f32, *const f32, *const f32, *const f32, f32, M,
+                                         *mut f32, i64, i64, i64, i64, i64) -> c_int,
 }
 
 pub const SILO: &str = "qwen4";
@@ -363,7 +370,8 @@ pub fn silo_on(gpu: &nextcuda_core::Gpu) -> nextcuda_core::Result<Option<&'stati
                 let fp4 = unsafe { fp4_ok(gpu.raw()) } == 1;
                 let s: &'static Silo = Box::leak(Box::new(Silo { path: lib.path.clone(), fp4_ok, fp4_scratch: sym!("ns_qw4s_fp4_scratch"),
                                                                   fp4_moe: sym!("ns_qw4s_fp4_moe"), fp4, dec_scratch: sym!("ns_qw4s_dec_scratch"),
-                                                                  dec_moe: sym!("ns_qw4s_dec_moe") }));
+                                                                  dec_moe: sym!("ns_qw4s_dec_moe"), gdn_work: sym!("ns_qw4s_gdn_work"),
+                                                                  gdn_prompt: sym!("ns_qw4s_gdn_prompt") }));
                 m.push((key, s));
                 s
             }
