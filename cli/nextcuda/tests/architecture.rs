@@ -274,6 +274,8 @@ const CARD_ALLOWED: &[(&str, &str)] = &[
     ("glue/serve/src/home/pulls.rs", "replace(\"NVIDIA GeForce \", \"\")"),
     // an option's help line says where int8 pays (a GeForce card's int8 rate): words, the option is a flag
     ("image/qwenimage21/src/rust/mod.rs", "the card's int8 tensor cores"),
+    // an option's help line names the llamAmpere port its sealed cache comes from (a project's name, not a card's)
+    ("llm/qwen4/src/lib.rs", "llamAmpere's SJ-KVaRN"),
 ];
 
 /// Rule 5 (memory): engines plan from what the device reports (`Gpu::free_or_guess`, `memory()`, `gpu_units`), never a

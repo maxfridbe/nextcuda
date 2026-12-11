@@ -6,9 +6,18 @@
 // variant locally, linked -Bsymbolic), so the process's global scope finds the default's. Null when there is none (the
 // engine's shared kernel then).
 #pragma once
+#ifdef _WIN32
+// (Windows: no process-wide symbol scope - a variant's op covers its shapes alone there, the engine's shared kernel
+// the rest)
+template <class F>
+F ns_silo_default(const char*) {
+    return nullptr;
+}
+#else
 #include <dlfcn.h>
 
 template <class F>
 F ns_silo_default(const char* name) {
     return reinterpret_cast<F>(dlsym(RTLD_DEFAULT, name));
 }
+#endif

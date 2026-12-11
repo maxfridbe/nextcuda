@@ -5,6 +5,7 @@
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use serde_json::Value;
 /// Where a server is: a Unix socket (the control sockets), or `host:port`
 #[derive(Clone, Debug)]
 pub enum Target {
+    #[cfg(unix)]
     Unix(PathBuf),
     Tcp(String),
 }
@@ -21,6 +23,7 @@ pub enum Target {
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(unix)]
             Target::Unix(p) => write!(f, "{}", p.display()),
             Target::Tcp(a) => f.write_str(a),
         }
@@ -30,13 +33,16 @@ impl fmt::Display for Target {
 /// A connection of any kind: TCP, a Unix socket, or TLS over TCP (the front door's https port, crate::tls).
 pub enum Conn {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(UnixStream),
+    #[cfg(feature = "front-door")]
     Tls(Box<crate::tls::TlsConn>),
 }
 
 impl Conn {
     pub fn connect(t: &Target) -> std::io::Result<Conn> {
         Ok(match t {
+            #[cfg(unix)]
             Target::Unix(p) => Conn::Unix(UnixStream::connect(p)?),
             Target::Tcp(a) => Conn::Tcp(TcpStream::connect(a)?),
         })
@@ -44,28 +50,38 @@ impl Conn {
     pub fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
         match self {
             Conn::Tcp(s) => s.set_read_timeout(d),
+            #[cfg(unix)]
             Conn::Unix(s) => s.set_read_timeout(d),
+            #[cfg(feature = "front-door")]
             Conn::Tls(s) => s.set_read_timeout(d),
         }
     }
     pub fn try_clone(&self) -> std::io::Result<Conn> {
         Ok(match self {
             Conn::Tcp(s) => Conn::Tcp(s.try_clone()?),
+            #[cfg(unix)]
             Conn::Unix(s) => Conn::Unix(s.try_clone()?),
             // one TLS session cannot be written from two handles, until it is pumped (a splice: crate::tls)
+            #[cfg(feature = "front-door")]
             Conn::Tls(s) => Conn::Tls(Box::new(s.try_clone()?)),
         })
     }
     /// "socket" for the control socket, "tcp" for the API port (over https too)
     pub fn kind(&self) -> &'static str {
         match self {
-            Conn::Tcp(_) | Conn::Tls(_) => "tcp",
+            Conn::Tcp(_) => "tcp",
+            #[cfg(feature = "front-door")]
+            Conn::Tls(_) => "tcp",
+            #[cfg(unix)]
             Conn::Unix(_) => "socket",
         }
     }
     /// whether it came in on the https port
     pub fn is_tls(&self) -> bool {
-        matches!(self, Conn::Tls(_))
+        #[cfg(feature = "front-door")]
+        return matches!(self, Conn::Tls(_));
+        #[cfg(not(feature = "front-door"))]
+        false
     }
 }
 
@@ -73,7 +89,9 @@ impl Read for Conn {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Conn::Tcp(s) => s.read(b),
+            #[cfg(unix)]
             Conn::Unix(s) => s.read(b),
+            #[cfg(feature = "front-door")]
             Conn::Tls(s) => s.read(b),
         }
     }
@@ -83,14 +101,18 @@ impl Write for Conn {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         match self {
             Conn::Tcp(s) => s.write(b),
+            #[cfg(unix)]
             Conn::Unix(s) => s.write(b),
+            #[cfg(feature = "front-door")]
             Conn::Tls(s) => s.write(b),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Conn::Tcp(s) => s.flush(),
+            #[cfg(unix)]
             Conn::Unix(s) => s.flush(),
+            #[cfg(feature = "front-door")]
             Conn::Tls(s) => s.flush(),
         }
     }
@@ -222,6 +244,7 @@ pub fn splice(client: &mut Conn, upstream: &Target, req: &Request, target: &str)
     up.nodelay();
     client.nodelay();
     up.write_all(out.as_bytes()).and_then(|_| up.flush()).map_err(|e| e.to_string())?;
+    #[cfg(feature = "front-door")]
     if let Conn::Tls(t) = client {
         t.pump().map_err(|e| e.to_string())?;
     }
@@ -251,8 +274,10 @@ impl Conn {
     pub fn shutdown(&self) {
         let _ = match self {
             Conn::Tcp(s) => s.shutdown(std::net::Shutdown::Both),
+            #[cfg(unix)]
             Conn::Unix(s) => s.shutdown(std::net::Shutdown::Both),
             // a pumped session: its pump says close_notify and closes the TCP connection (crate::tls)
+            #[cfg(feature = "front-door")]
             Conn::Tls(t) => {
                 t.shutdown();
                 Ok(())

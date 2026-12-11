@@ -3,3 +3,5 @@ target-trixie/
 dist/
 __pycache__/
 *.pyc
+target-solo/
+target-wincheck/

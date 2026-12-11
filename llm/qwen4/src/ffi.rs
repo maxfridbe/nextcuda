@@ -58,6 +58,7 @@ pub struct Api {
     pub eh_concat: unsafe extern "C" fn(G, F, F, FM, i64, i64, i64, c_int) -> c_int,
     pub q4_0_cols: unsafe extern "C" fn(G, F, i64, *const i32, i64, *mut c_void, i64, i64) -> c_int,
     pub idx_compress: unsafe extern "C" fn(G, F, M, F, i64, i64, i64, i64, f32, i64, f32) -> c_int,
+    pub idx_compress_pos: unsafe extern "C" fn(G, F, M, F, i64, i64, i64, i64, f32, i64, f32, i64, I) -> c_int,
     pub idx_scores: unsafe extern "C" fn(G, F, i64, P, FM, i64, i64, i64, i64, i64, i64) -> c_int,
     pub idx_select: unsafe extern "C" fn(G, F, IM, IM, i64, i64, i64, i64, i64, i64, M) -> c_int,
     pub sparse_attn: unsafe extern "C" fn(G, F, i64, P, P, I, I, i64, FM, i64, i64, i64, i64, i64) -> c_int,
@@ -66,6 +67,7 @@ pub struct Api {
     pub attn_masked_packed: unsafe extern "C" fn(G, F, i64, P, P, i64, i64, i64, i64, i64, i64, FM, *const u32, i64, I, I, i64) -> c_int,
     // q35.h
     pub qk_norm_rope: unsafe extern "C" fn(G, F, i64, i64, FM, i64, i64, i64, i64, F, f32, i64, f32, i64) -> c_int,
+    pub qk_norm_mrope: unsafe extern "C" fn(G, F, i64, i64, FM, i64, i64, i64, i64, F, f32, i64, f32, I) -> c_int,
     pub kv_store: unsafe extern "C" fn(G, F, i64, F, i64, i64, i64, i64, i64, i64, M, M) -> c_int,
     pub attn_scratch: unsafe extern "C" fn(i64, i64, i64, i64, i64) -> i64,
     pub attn: unsafe extern "C" fn(G, F, i64, P, P, i64, i64, i64, i64, i64, i64, FM, FM) -> c_int,
@@ -207,6 +209,7 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             eh_concat: sym!("ns_qw4_eh_concat"),
             q4_0_cols: sym!("ns_qw4_q4_0_cols"),
             idx_compress: sym!("ns_qw4_idx_compress"),
+            idx_compress_pos: sym!("ns_qw4_idx_compress_pos"),
             idx_scores: sym!("ns_qw4_idx_scores"),
             idx_select: sym!("ns_qw4_idx_select"),
             sparse_attn: sym!("ns_qw4_sparse_attn"),
@@ -214,6 +217,7 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             attn_masked_packed: sym!("ns_q35_attn_masked_packed"),
             attn_masked: sym!("ns_q35_attn_masked"),
             qk_norm_rope: sym!("ns_q35_qk_norm_rope"),
+            qk_norm_mrope: sym!("ns_q35_qk_norm_mrope"),
             kv_store: sym!("ns_q35_kv_store"),
             attn_scratch: sym!("ns_q35_attn_scratch"),
             attn: sym!("ns_q35_attn"),
@@ -300,4 +304,68 @@ pub fn check(rc: c_int, what: &str) -> nextcuda_core::Result<()> {
     }
     let why = nextcuda_core::api().map(|a| a.error()).unwrap_or_default();
     Err(nextcuda_core::Error(format!("{what}: {why}")))
+}
+
+/// The qwen4 silo (kernels/llm/qwen4/silo/silo.h, dist/silo/libnextcuda-qwen4.so): a prompt pass's routed NVFP4 experts
+/// on Blackwell's FP4 tensor cores
+pub struct Silo {
+    pub path: std::path::PathBuf,
+    /// (gpu) 1 when this GPU runs them
+    pub fp4_ok: unsafe extern "C" fn(G) -> c_int,
+    /// (T, R, n, d, ff) the scratch bytes
+    pub fp4_scratch: unsafe extern "C" fn(i64, i64, i64, i64, i64) -> usize,
+    /// (gpu, blobs [n], bounds [n + 1], tok [R], slot [R], n, R, x [T][d], T, d, ff, down_off, tail_off, scratch, act [R][ff], eo)
+    #[allow(clippy::type_complexity)]
+    pub fp4_moe: unsafe extern "C" fn(G, P, P, P, P, i64, i64, *const f32, i64, i64, i64, usize, usize, M, *mut f32, *mut f32) -> c_int,
+    /// whether this silo's GPU runs the FP4 products (fp4_ok)
+    pub fp4: bool,
+    /// (T, H) the decode experts' scratch bytes
+    pub dec_scratch: unsafe extern "C" fn(i64, i64) -> usize,
+    /// (gpu, ptrs, beg, cnt, tok, slot, n_entries, x [T][H], T, act, y, H, F, up_off, down_off, scale_off, scratch): the decode
+    /// pass's routed experts on the integer units (decmoe.cu)
+    #[allow(clippy::type_complexity)]
+    pub dec_moe: unsafe extern "C" fn(G, P, P, P, P, P, i64, *const f32, i64, *mut f32, *mut f32, i64, i64, i64, i64, i64, M) -> c_int,
+}
+
+pub const SILO: &str = "qwen4";
+
+/// GPU `gpu`'s silo when it has one (None: this engine's own kernels for everything); its `fp4` whether the GPU runs the FP4
+/// products (Blackwell), its decode experts on any
+pub fn silo_on(gpu: &nextcuda_core::Gpu) -> nextcuda_core::Result<Option<&'static Silo>> {
+    static BOUND: std::sync::Mutex<Vec<(usize, &'static Silo)>> = std::sync::Mutex::new(Vec::new());
+    let Some(lib) = nextcuda_core::silo_for(SILO, gpu.index)? else { return Ok(None) };
+    let key = lib as *const _ as usize;
+    // (a silo a GPU: whether it runs the FP4 products is the GPU's)
+    let key = key ^ (gpu.index << 48);
+    let s = {
+        let mut m = BOUND.lock().unwrap();
+        match m.iter().find(|(k, _)| *k == key) {
+            Some((_, s)) => *s,
+            None => {
+                let symbol = |n: &str| lib.symbol(n);
+                macro_rules! sym {
+                    ($name:literal) => {{
+                        let p = symbol($name);
+                        if p.is_null() {
+                            return Err(nextcuda_core::Error(format!("{}: no {} (rebuild it: kernels/build.sh)", lib.path.display(), $name)));
+                        }
+                        // SAFETY: the symbol is declared in silo.h with the field's signature.
+                        #[allow(clippy::missing_transmute_annotations)]
+                        unsafe {
+                            std::mem::transmute::<*mut c_void, _>(p)
+                        }
+                    }};
+                }
+                let fp4_ok: unsafe extern "C" fn(G) -> c_int = sym!("ns_qw4s_fp4_ok");
+                // SAFETY: the GPU's handle.
+                let fp4 = unsafe { fp4_ok(gpu.raw()) } == 1;
+                let s: &'static Silo = Box::leak(Box::new(Silo { path: lib.path.clone(), fp4_ok, fp4_scratch: sym!("ns_qw4s_fp4_scratch"),
+                                                                  fp4_moe: sym!("ns_qw4s_fp4_moe"), fp4, dec_scratch: sym!("ns_qw4s_dec_scratch"),
+                                                                  dec_moe: sym!("ns_qw4s_dec_moe") }));
+                m.push((key, s));
+                s
+            }
+        }
+    };
+    Ok(Some(s))
 }

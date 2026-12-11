@@ -1,0 +1,109 @@
+# The single-model programs (tooling/solo-targets.txt: nextcuda_qwen4_nvfp4 ...), for Linux and Windows: each one file
+# with its model card, engine, kernel library and silo inside, packed with the cuBLAS it needs (cuda/ beside it). Built
+# on every push to main that touches what they are made of, by hand (Actions > solo > Run workflow), and for a tag
+# solo-* (then attached to that tag's release). The runners have no GPU: a build here is compiled and linked, not run.
+name: solo
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'ci/**']
+    tags: ['solo-*']
+    paths:
+      - 'cli/solo/**'
+      - 'crates/**'
+      - 'llm/**'
+      - 'glue/serve/**'
+      - 'kernels/**'
+      - 'model-cards/**'
+      - 'tooling/solo*'
+      - 'Cargo.*'
+      - '.github/workflows/solo.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  targets:
+    runs-on: ubuntu-24.04
+    outputs:
+      list: ${{ steps.t.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: t
+        # every target of tooling/solo-targets.txt, as the matrix's list
+        run: echo "list=$(grep -vE '^\s*(#|$)' tooling/solo-targets.txt | awk '{print $2}' | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: targets
+    runs-on: ubuntu-24.04
+    # CUDA 13.0 (as the GPU host's), on Ubuntu 22.04's glibc 2.35: the binary runs on that and anything newer
+    container: nvidia/cuda:13.0.3-devel-ubuntu22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        bin: ${{ fromJson(needs.targets.outputs.list) }}
+    steps:
+      - name: tools
+        run: apt-get update -qq && apt-get install -y -qq curl git ca-certificates build-essential pkg-config >/dev/null
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build
+        env:
+          NVCC: /usr/local/cuda/bin/nvcc
+        run: tooling/solo.sh ${{ matrix.bin }}
+      - name: pack
+        run: |
+          mkdir -p pack/${{ matrix.bin }}/cuda
+          cp dist/solo/${{ matrix.bin }} pack/${{ matrix.bin }}/
+          cp -P /usr/local/cuda/lib64/libcublas.so.13* /usr/local/cuda/lib64/libcublasLt.so.13* pack/${{ matrix.bin }}/cuda/
+          cp tooling/solo-README.txt pack/${{ matrix.bin }}/README.txt
+          tar -C pack -czf ${{ matrix.bin }}-linux-x86_64.tar.gz ${{ matrix.bin }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.bin }}-linux-x86_64
+          path: ${{ matrix.bin }}-linux-x86_64.tar.gz
+      - if: startsWith(github.ref, 'refs/tags/solo-')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.bin }}-linux-x86_64.tar.gz
+
+  windows:
+    needs: targets
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        bin: ${{ fromJson(needs.targets.outputs.list) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Jimver/cuda-toolkit@v0.2.35
+        id: cuda
+        with:
+          cuda: '13.0.2'
+          method: network
+          sub-packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "visual_studio_integration"]'
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build
+        run: |
+          export NVCC="$(cygpath -u "$CUDA_PATH")/bin/nvcc.exe"
+          tooling/solo.sh ${{ matrix.bin }}
+      - name: pack
+        run: |
+          mkdir -p pack/${{ matrix.bin }}/cuda
+          cp dist/solo/${{ matrix.bin }}.exe pack/${{ matrix.bin }}/
+          cp "$(cygpath -u "$CUDA_PATH")"/bin/x64/cublas*64_13.dll pack/${{ matrix.bin }}/cuda/ 2>/dev/null || cp "$(cygpath -u "$CUDA_PATH")"/bin/cublas*64_13.dll pack/${{ matrix.bin }}/cuda/
+          cp tooling/solo-README.txt pack/${{ matrix.bin }}/README.txt
+          cd pack && 7z a -bd ../${{ matrix.bin }}-windows-x86_64.zip ${{ matrix.bin }} >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.bin }}-windows-x86_64
+          path: ${{ matrix.bin }}-windows-x86_64.zip
+      - if: startsWith(github.ref, 'refs/tags/solo-')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.bin }}-windows-x86_64.zip

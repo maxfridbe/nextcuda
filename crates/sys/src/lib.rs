@@ -1,10 +1,11 @@
 //! Raw bindings to `libnextcuda.so`: one function pointer per shared declaration of `kernels/ns/ns.h` (an engine
 //! binds its own kernels by name: `Api::symbol`).
 //!
-//! The library is opened at run time (`dlopen`), not linked: the Rust side builds anywhere without the CUDA
-//! toolchain, and the kernels rebuild without relinking the runtime. Nothing here is safe to call directly;
-//! `nextcuda-core` wraps it. A binary built with the libraries beside it (build.rs) carries them and opens them from
-//! anonymous memory files; NS_LIB_FROM_DISK=1 or NEXTCUDA_LIB opens the files instead.
+//! The library is opened at run time (`dlopen`; `LoadLibrary` on Windows), not linked: the Rust side builds anywhere
+//! without the CUDA toolchain, and the kernels rebuild without relinking the runtime. Nothing here is safe to call
+//! directly; `nextcuda-core` wraps it. A binary built with the libraries beside it (build.rs) carries them - and a
+//! single-model binary its model's silo - and opens them from anonymous memory files (Windows: files written once under
+//! the user's local application data); NS_LIB_FROM_DISK=1 or NEXTCUDA_LIB opens the files instead.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -13,15 +14,81 @@ pub mod variant;
 
 include!(concat!(env!("OUT_DIR"), "/libs_embedded.rs"));
 
-extern "C" {
-    fn memfd_create(name: *const c_char, flags: u32) -> c_int;
-    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlerror() -> *const c_char;
+/// A library's file name on this platform: `libnextcuda-llm.so`, `nextcuda-llm.dll`
+pub fn lib_file(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.dll")
+    } else {
+        format!("lib{stem}.so")
+    }
 }
-const RTLD_NOW: c_int = 2;
-const RTLD_GLOBAL: c_int = 0x100;
-const RTLD_LOCAL: c_int = 0;
+
+/// The platform's loader: open a library (`global`: its symbols for the libraries opened after it - a silo's undefined
+/// ones; Windows resolves those through the import of the kind's library, already loaded by its name), look a symbol
+/// up, the last failure
+#[cfg(unix)]
+mod dl {
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlerror() -> *const c_char;
+    }
+    const RTLD_NOW: c_int = 2;
+    const RTLD_GLOBAL: c_int = 0x100;
+    const RTLD_LOCAL: c_int = 0;
+    pub fn open(path: &std::path::Path, global: bool) -> Result<*mut c_void, String> {
+        let c = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+        // SAFETY: dlopen with a valid C string; the handle is checked.
+        let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | if global { RTLD_GLOBAL } else { RTLD_LOCAL }) };
+        if h.is_null() {
+            return Err(format!("{}: {}", path.display(), error()));
+        }
+        Ok(h)
+    }
+    pub fn sym(h: *mut c_void, name: &CStr) -> *mut c_void {
+        // SAFETY: a lookup in a handle that stays open for the process.
+        unsafe { dlsym(h, name.as_ptr()) }
+    }
+    fn error() -> String {
+        // SAFETY: dlerror returns null or a C string valid until the next dl* call on this thread.
+        let p = unsafe { dlerror() };
+        if p.is_null() {
+            "unknown dlopen error".into()
+        } else {
+            // SAFETY: non-null, NUL-terminated (above).
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    }
+}
+
+#[cfg(windows)]
+mod dl {
+    use std::ffi::{c_char, c_void, CStr};
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(h: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    /// the DLL's own folder searched for what it imports (the kind's library beside a silo, the CUDA libraries beside
+    /// the executable), then the usual places (PATH: the CUDA toolkit's bin)
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
+    pub fn open(path: &std::path::Path, _global: bool) -> Result<*mut c_void, String> {
+        let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: a NUL-terminated wide path; the handle is checked.
+        let h = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+        if h.is_null() {
+            let e = std::io::Error::last_os_error();
+            return Err(format!("{}: {e} (its CUDA libraries - cudart, cublas, cublasLt 12.8 or newer - beside the executable or on PATH)", path.display()));
+        }
+        Ok(h)
+    }
+    pub fn sym(h: *mut c_void, name: &CStr) -> *mut c_void {
+        // SAFETY: a lookup in a module that stays loaded for the process.
+        unsafe { GetProcAddress(h, name.as_ptr()) }
+    }
+}
 
 /// An opened GPU (`ns_gpu*`).
 pub type Gpu = *mut c_void;
@@ -84,18 +151,29 @@ fn embedded(name: &str) -> Option<&'static [u8]> {
     LIBS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
 }
 
-/// An embedded library as a file the loader can open: an anonymous memory file (the descriptor stays open), its
-/// /proc/self/fd path. Once a name.
+/// An embedded library as a file the loader can open, once a name: an anonymous memory file (the descriptor stays
+/// open), its /proc/self/fd path; on Windows a file under %LOCALAPPDATA%\nextcuda\lib\<the binary's libraries' hash>
+/// (written once: the next start opens it as it is)
 fn materialize(name: &str) -> Result<PathBuf, String> {
-    use std::io::Write;
-    use std::os::fd::FromRawFd;
     static MADE: std::sync::Mutex<Vec<(String, PathBuf)>> = std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((_, p)) = made.iter().find(|(n, _)| n == name) {
         return Ok(p.clone());
     }
     let bytes = embedded(name).ok_or_else(|| format!("{name}: not in this binary"))?;
-    let c = CString::new(name).map_err(|e| e.to_string())?;
+    let p = write_out(name, bytes)?;
+    made.push((name.to_string(), p.clone()));
+    Ok(p)
+}
+
+#[cfg(unix)]
+fn write_out(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    extern "C" {
+        fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+    }
+    let c = CString::new(name.replace('/', "_")).map_err(|e| e.to_string())?;
     // SAFETY: memfd_create with a valid C string; the descriptor is checked.
     let fd = unsafe { memfd_create(c.as_ptr(), 0) };
     if fd < 0 {
@@ -105,15 +183,33 @@ fn materialize(name: &str) -> Result<PathBuf, String> {
     let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
     f.write_all(bytes).map_err(|e| format!("{name}: {e}"))?;
     std::mem::forget(f);
-    let p = PathBuf::from(format!("/proc/self/fd/{fd}"));
-    made.push((name.to_string(), p.clone()));
+    Ok(PathBuf::from(format!("/proc/self/fd/{fd}")))
+}
+
+#[cfg(windows)]
+fn write_out(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    // every library of the binary in one folder: a silo's import of the kind's library finds it beside it
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("nextcuda").join("lib").join(EMBED_ID);
+    let file = Path::new(name).file_name().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(name));
+    let p = dir.join(file);
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() == bytes.len() as u64) {
+        return Ok(p);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let tmp = p.with_extension(format!("part{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if std::fs::rename(&tmp, &p).is_err() {
+        // another process wrote it first (and has it open): theirs is the same bytes
+        let _ = std::fs::remove_file(&tmp);
+    }
     Ok(p)
 }
 
 /// Whether this binary carries the kind's library (and NS_LIB_FROM_DISK=1 does not turn it off): a check for the file
 /// beside the executable is then moot
 pub fn has_embedded(kind: &str) -> bool {
-    !from_disk() && embedded(&format!("libnextcuda-{kind}.so")).is_some()
+    !from_disk() && embedded(&lib_file(&format!("nextcuda-{kind}"))).is_some()
 }
 
 /// The kind's library out of the binary as a path (`/proc/self/fd/N`, which a child process that inherits the
@@ -122,17 +218,43 @@ pub fn embedded_path(kind: &str) -> Option<PathBuf> {
     if !has_embedded(kind) {
         return None;
     }
-    materialize(&format!("libnextcuda-{kind}.so")).ok()
+    materialize(&lib_file(&format!("nextcuda-{kind}"))).ok()
 }
 
-fn dl_error() -> String {
-    // SAFETY: dlerror returns null or a C string valid until the next dl* call on this thread.
-    let p = unsafe { dlerror() };
-    if p.is_null() {
-        "unknown dlopen error".into()
-    } else {
-        // SAFETY: non-null, NUL-terminated (above).
-        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+/// The process's environment into the C runtime's copy, which the kernels' `getenv` reads. On Windows the C runtime
+/// keeps its own table, filled at start: a variable the program sets later (a card's preset, an --opt-NAME) is not in
+/// it until put there (`_wputenv_s`; the kernels are built against the shared C runtime, /MD, so this one table is
+/// theirs). Elsewhere `getenv` reads the process's environment itself: nothing to do.
+pub fn sync_env() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "C" {
+            fn _wputenv_s(name: *const u16, value: *const u16) -> c_int;
+        }
+        for (k, v) in std::env::vars_os() {
+            let k: Vec<u16> = k.encode_wide().chain(Some(0)).collect();
+            let v: Vec<u16> = v.encode_wide().chain(Some(0)).collect();
+            // SAFETY: two NUL-terminated wide strings.
+            unsafe { _wputenv_s(k.as_ptr(), v.as_ptr()) };
+        }
+    }
+}
+
+/// The CUDA libraries a packaged program brings (`cuda/` beside the executable: cuBLAS's - cublasLt first, cublas
+/// after it), loaded before the kernel library so that its imports of them are found already loaded; nothing when
+/// there is no such folder (the system's then: the CUDA toolkit's, on the library path / PATH)
+fn preload_cuda() {
+    let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("cuda"))) else { return };
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let mut libs: Vec<PathBuf> = rd.flatten().map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.contains(".so") || n.ends_with(".dll") })).collect();
+    // cublasLt before cublas (cublas imports it), the rest by name
+    libs.sort_by_key(|p| { let n = p.file_name().unwrap().to_string_lossy().to_lowercase(); (!n.contains("cublaslt"), n) });
+    for p in libs {
+        if let Err(e) = dl::open(&p, true) {
+            eprintln!("[nextcuda: {e}]");
+        }
     }
 }
 
@@ -141,7 +263,9 @@ impl Api {
     /// copy inside the binary (unless NS_LIB_FROM_DISK=1), else the library beside the executable, else in `dist/` of
     /// the working directory.
     pub fn load(kind: &str) -> Result<Api, String> {
-        let name = format!("libnextcuda-{kind}.so");
+        sync_env();
+        preload_cuda();
+        let name = lib_file(&format!("nextcuda-{kind}"));
         if std::env::var_os("NEXTCUDA_LIB").is_none() && !from_disk() {
             if let Some(api) = Api::load_embedded(&name)? {
                 return Ok(api);
@@ -174,17 +298,12 @@ impl Api {
 
     #[allow(clippy::missing_transmute_annotations)] // the target type is each field's, from ns.h
     fn load_at(path: &Path, shown: PathBuf, dir: PathBuf) -> Result<Api, String> {
-        let c = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-        // SAFETY: dlopen with a valid C string; the handle is checked.
-        let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
-        if h.is_null() {
-            return Err(format!("{}: {}", path.display(), dl_error()));
-        }
+        let h = dl::open(path, true)?;
         macro_rules! sym {
             ($n:literal) => {{
                 let n = CString::new($n).unwrap();
-                // SAFETY: a symbol lookup in the handle above; the pointer is checked and has ns.h's signature.
-                let p = unsafe { dlsym(h, n.as_ptr()) };
+                // a symbol lookup in the handle above; the pointer is checked and has ns.h's signature.
+                let p = dl::sym(h, &n);
                 if p.is_null() {
                     return Err(format!("{}: no symbol {}", path.display(), $n));
                 }
@@ -205,8 +324,8 @@ impl Api {
             gpu_cc: sym!("ns_gpu_cc"),
             gpu_props: {
                 let n = CString::new("ns_gpu_props").unwrap();
-                // SAFETY: a symbol lookup in the handle above; null (an older library) is kept as None.
-                let p = unsafe { dlsym(h, n.as_ptr()) };
+                // a symbol lookup in the handle above; null (an older library) is kept as None.
+                let p = dl::sym(h, &n);
                 // SAFETY: the declaration in ns.h is the field's type.
                 (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int, *mut u64, *mut c_int) -> c_int>(p) })
             },
@@ -247,8 +366,7 @@ impl Api {
     /// bound by its crate, not here.
     pub fn symbol(&self, name: &str) -> *mut c_void {
         let Ok(n) = CString::new(name) else { return std::ptr::null_mut() };
-        // SAFETY: a lookup in the handle the library was opened with; it stays open for the process.
-        unsafe { dlsym(self.handle, n.as_ptr()) }
+        dl::sym(self.handle, &n)
     }
 
     /// A model's silo (`<the library's directory>/silo/libnextcuda-<arch>.so` - beside the executable for a library
@@ -263,21 +381,24 @@ impl Api {
         // NS_SILO_REQUIRED=1 no load without it (not the shared kernels)
         let name = self.silo_name(arch);
         let required = std::env::var("NS_SILO_REQUIRED").is_ok_and(|v| v == "1");
+        // the binary's own copy (a single-model binary carries its silo), unless NS_SILO_DIR or NS_LIB_FROM_DISK=1
+        let inside = format!("silo/{}", lib_file(&format!("nextcuda-{name}")));
+        if !from_disk() && std::env::var_os("NS_SILO_DIR").is_none() && embedded(&inside).is_some() {
+            let p = materialize(&inside)?;
+            // its undefined symbols (the shared part's ns_fail ...) resolve against the kind's library, opened before it
+            let h = dl::open(&p, true)?;
+            return Ok(Some(Silo { handle: h, path: PathBuf::from(format!("{inside} (in the binary)")), variant: None }));
+        }
         let dir = self.silo_dir();
-        let path = dir.join(format!("libnextcuda-{name}.so"));
+        let path = dir.join(lib_file(&format!("nextcuda-{name}")));
         if !path.exists() {
             if required {
                 return Err(format!("{}: the model's silo is not built (NS_SILO_REQUIRED=1; kernels/build.sh builds the silos)", path.display()));
             }
             return Ok(None);
         }
-        let c = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-        // SAFETY: dlopen with a valid C string; the handle is checked. Its undefined symbols (the shared part's
-        // ns_fail ...) resolve against the kind's library, opened RTLD_GLOBAL before it.
-        let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
-        if h.is_null() {
-            return Err(format!("{}: {}", path.display(), dl_error()));
-        }
+        // its undefined symbols (the shared part's ns_fail ...) resolve against the kind's library, opened before it
+        let h = dl::open(&path, true)?;
         Ok(Some(Silo { handle: h, path, variant: None }))
     }
 
@@ -295,11 +416,12 @@ impl Api {
     /// `libnextcuda-<name>@<variant>.yml` beside it, `variant.rs`), by name. A library without its manifest, or with
     /// one that does not read, is an error: a variant never applies on a guess.
     pub fn silo_variants(&self, name: &str) -> Result<Vec<variant::VariantFile>, String> {
-        let prefix = format!("libnextcuda-{name}@");
+        let prefix = format!("{}@", lib_file(&format!("nextcuda-{name}")).trim_end_matches(".so").trim_end_matches(".dll"));
+        let ext = if cfg!(windows) { ".dll" } else { ".so" };
         let mut out = Vec::new();
         for e in std::fs::read_dir(self.silo_dir()).into_iter().flatten().flatten() {
             let f = e.file_name().to_string_lossy().into_owned();
-            let Some(v) = f.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".so")) else { continue };
+            let Some(v) = f.strip_prefix(&prefix).and_then(|r| r.strip_suffix(ext)) else { continue };
             let yml = e.path().with_extension("yml");
             let text = std::fs::read_to_string(&yml).map_err(|x| format!("{}: {x} (a variant's manifest: kernels/build.sh copies it there)", yml.display()))?;
             let manifest = variant::parse_manifest(&text).map_err(|x| format!("{}: {x}", yml.display()))?;
@@ -313,13 +435,8 @@ impl Api {
     /// Opened locally: its ops have the default silo's names, and must not stand in for the default's in the
     /// process's global scope (nor the default's for its own: it is linked -Bsymbolic).
     pub fn with_variant(&self, base: &Silo, v: &variant::VariantFile) -> Result<Silo, String> {
-        let c = CString::new(v.path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-        // SAFETY: dlopen with a valid C string; the handle is checked. Its undefined symbols resolve against the
-        // kind's library (global).
-        let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-        if h.is_null() {
-            return Err(format!("{}: {}", v.path.display(), dl_error()));
-        }
+        // its undefined symbols resolve against the kind's library (global)
+        let h = dl::open(&v.path, false)?;
         Ok(Silo { handle: base.handle, path: base.path.clone(), variant: Some(VariantLib { name: v.name.clone(), handle: h, path: v.path.clone() }) })
     }
 
@@ -389,14 +506,13 @@ impl Silo {
     pub fn symbol(&self, name: &str) -> *mut c_void {
         let Ok(n) = CString::new(name) else { return std::ptr::null_mut() };
         if let Some(v) = &self.variant {
-            // SAFETY: a lookup in the variant's own handle (opened locally: its symbols, not the default silo's).
-            let p = unsafe { dlsym(v.handle, n.as_ptr()) };
+            // a lookup in the variant's own handle (opened locally: its symbols, not the default silo's).
+            let p = dl::sym(v.handle, &n);
             if !p.is_null() {
                 return p;
             }
         }
-        // SAFETY: a lookup in the silo's handle; it stays open for the process.
-        unsafe { dlsym(self.handle, n.as_ptr()) }
+        dl::sym(self.handle, &n)
     }
 
     /// The variant over the default silo (its name, its library); None for the default silo alone

@@ -1,0 +1,6 @@
+# The single-model programs (cli/solo): one a line, built by tooling/solo.sh and the GitHub workflow
+# (.github/workflows/solo.yml) for Linux and Windows.
+#   card: model-cards/<card>.yml   binary: the program's name (.exe on Windows)   kind: its kernel library
+#   silos: the silos it carries ("-": none)   features: cli/solo's engine features
+# card                          binary                 kind  silos  features
+llm/qwen4-35b-a3b-nvfp4         nextcuda_qwen4_nvfp4   llm   qwen4  qwen4

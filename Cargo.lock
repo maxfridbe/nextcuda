@@ -1398,6 +1398,7 @@ dependencies = [
  "nextcuda-core",
  "nextcuda-gguf",
  "nextcuda-tok",
+ "serde_json",
 ]
 
 [[package]]
@@ -1458,6 +1459,7 @@ name = "nextcuda-llm-qwen4"
 version = "0.0.0"
 dependencies = [
  "nextcuda-core",
+ "nextcuda-diffusion",
  "nextcuda-gguf",
  "nextcuda-llm",
  "nextcuda-tok",
@@ -1629,6 +1631,21 @@ dependencies = [
  "sha2",
  "time",
  "x509-parser",
+]
+
+[[package]]
+name = "nextcuda-solo"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-gguf",
+ "nextcuda-llm",
+ "nextcuda-llm-qwen4",
+ "nextcuda-serve",
+ "nextcuda-tok",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
 ]
 
 [[package]]

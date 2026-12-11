@@ -498,8 +498,10 @@ __global__ void ple_state_k(const float* gvn, const float* old, float* state, in
 
 // Qwen4MoeTextQSAIndexer: k_layernorm(keys.mean(group)) then rope at the group's first position (cos_groups[:, :, 0]);
 // a block a group, a thread a feature pair
+// ppos (nullable): the groups' first cells' M-RoPE positions [3][ng] (a picture's): pair k turns by section k % 3
 __global__ void idx_compress_k(const float* raw, __half* ck, const float* w, int64_t g0, int64_t gsz, int64_t d, float eps, int64_t n_rot,
-                               float theta, const int64_t* p0d = nullptr, int64_t T = 0, int64_t ring = 0) {
+                               float theta, const int64_t* p0d = nullptr, int64_t T = 0, int64_t ring = 0, const int32_t* ppos = nullptr,
+                               int64_t ng = 0) {
     __shared__ float sh[32];
     __shared__ float m[512];
     int64_t gi = g0 + blockIdx.x;
@@ -526,7 +528,8 @@ __global__ void idx_compress_k(const float* raw, __half* ck, const float* w, int
         float v = m[i];
         if (i < n_rot) {
             const int64_t p = i < half ? i : i - half;
-            const float ang = pos * powf(theta, -2.0f * (float) p / (float) n_rot);
+            const float at = ppos ? (float) ppos[(p % 3) * ng + blockIdx.x] : pos;
+            const float ang = at * powf(theta, -2.0f * (float) p / (float) n_rot);
             const float cs = cosf(ang), sn = sinf(ang);
             v = i < half ? m[i] * cs - m[i + half] * sn : m[i] * cs + m[i - half] * sn;
         }
@@ -2931,6 +2934,16 @@ int ns_qw4_idx_compress(ns_gpu* g, const float* raw, void* ck, const float* w, i
     if (d > 512) return ns_fail("ns_qw4_idx_compress: heads of at most 512");
     SETDEV(g);
     idx_compress_k<<<(unsigned) (g1 - g0), 128, 0, Q(g)>>>(raw, (__half*) ck, w, g0, gsz, d, eps, n_rot, theta);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+int ns_qw4_idx_compress_pos(ns_gpu* g, const float* raw, void* ck, const float* w, int64_t g0, int64_t g1, int64_t gsz, int64_t d, float eps,
+                            int64_t n_rot, float theta, int64_t ring, const int32_t* ppos) {
+    if (g1 <= g0) return 0;
+    if (d > 512 || !ppos) return ns_fail("ns_qw4_idx_compress_pos: heads of at most 512, the positions given");
+    SETDEV(g);
+    idx_compress_k<<<(unsigned) (g1 - g0), 128, 0, Q(g)>>>(raw, (__half*) ck, w, g0, gsz, d, eps, n_rot, theta, nullptr, 0, ring, ppos, g1 - g0);
     NS_LAUNCH_CHECK();
     return 0;
 }

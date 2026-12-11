@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use crate::rat::ReadAt;
 use std::path::{Path, PathBuf};
 
 use crate::{Error, Result};
