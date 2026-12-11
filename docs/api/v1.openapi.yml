@@ -51,6 +51,34 @@ paths:
                 format: binary
         default:
           description: 'an error: the body''s `error` says what'
+  /v1/completions:
+    post:
+      operationId: completion
+      summary: 'A completion (OpenAI''s legacy completions API: the prompt continued as it is, no chat template), to the chat model'
+      tags:
+      - openai
+      description: 'A completion (OpenAI''s legacy completions API: the prompt continued as it is, no chat template), to the chat model named, as a chat is routed'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompletionBody'
+            example:
+              prompt: The capital of France is
+              max_tokens: 16
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: {}
+            text/event-stream:
+              schema:
+                type: string
+                format: binary
+        default:
+          description: 'an error: the body''s `error` says what'
   /v1/images/generations:
     post:
       operationId: generations
@@ -808,6 +836,40 @@ components:
       - completion_tokens
       - total_tokens
       description: A chat's token counts
+    CompletionBody:
+      type: object
+      properties:
+        prompt:
+          description: the text to continue as it is (no chat template); a list of one string, or of token ids
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id (any: the one served)'
+        stream:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: as server-sent events (default false)
+        max_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: default 16
+        temperature:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 1.0
+        top_p:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 0.95
+      required:
+      - prompt
+      additionalProperties: true
+      description: A completion (OpenAI's legacy completions API)
     DoorModel:
       type: object
       properties:

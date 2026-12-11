@@ -421,13 +421,45 @@ fn chat(s: &Server, cx: &mut Cx, req: ChatBody) -> Result<Sent<ChatCompletion>, 
     s.chat_route(cx, req, Api::OpenAi).map(|_| Sent::new())
 }
 
+/// A completion (OpenAI's legacy completions API)
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct CompletionBody {
+    /// the text to continue as it is (no chat template); a list of one string, or of token ids
+    pub prompt: Value,
+    /// the model's id (any: the one served)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// as server-sent events (default false)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    /// default 16
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = 1.0)]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = 0.95)]
+    pub top_p: Option<f64>,
+    /// what else the caller sent (logprobs: N, seed ...): read as it came
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
+
+/// A completion: the prompt continued as it is (no chat template, no thinking); OpenAI's text_completion, or its chunks
+#[route(post = "/v1/completions", tags = "openai", produces = "application/json, text/event-stream")]
+fn completion(s: &Server, cx: &mut Cx, req: CompletionBody) -> Result<Sent<Value>, Fail> {
+    let b = serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?;
+    s.completion_route(cx, b)
+}
+
 /// A chat for the page: the answer streamed as lines of JSON (effort, thinking as /internal_api/chat names them)
 #[route(post = "/internal_api/chat", tags = "page", produces = "application/x-ndjson")]
 fn chat_lines(s: &Server, cx: &mut Cx, req: ChatBody) -> Result<Sent<Value>, Fail> {
     s.chat_route(cx, req, Api::Lines)
 }
 
-routes![sync Server, Cx, Fail; health, status, server_status, requests, request, cache, cache_clear, shutdown, models, chat, chat_lines];
+routes![sync Server, Cx, Fail; health, status, server_status, requests, request, cache, cache_clear, shutdown, models, chat, completion, chat_lines];
 
 /// The table, made once
 pub fn table() -> &'static [rpcgen::SyncRoute<Server, Cx, Fail>] {

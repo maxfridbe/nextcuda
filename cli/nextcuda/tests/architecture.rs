@@ -680,8 +680,8 @@ fn the_sentence_count_reads_versions_and_abbreviations() {
 /// /cert.pem (the user's word, 2026-12-01); the pages (what a browser navigates to) and their static files
 const PUBLIC_ROUTES: &[&str] = &[
     "/rpc/",
-    // OpenAI's own paths (only those served: no /v1/completions)
-    "/v1/models", "/v1/chat/completions", "/v1/images/generations", "/v1/images/edits", "/v1/audio/speech",
+    // OpenAI's own paths (only those served)
+    "/v1/models", "/v1/chat/completions", "/v1/completions", "/v1/images/generations", "/v1/images/edits", "/v1/audio/speech",
     "/v1/audio/transcriptions", "/v1/realtime",
     "/openapi.yml",
     "/health", "/cert.pem",

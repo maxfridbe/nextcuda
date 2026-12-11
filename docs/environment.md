@@ -308,6 +308,10 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_STAGE_ORDER` | early | When a prompt layer starts the next layer's staging copy: `early`, before its own uploads and kernels, or `late`, after they are queued - where the driver runs a stream's small copies behind the copy lane's large one (Windows / WDDM) an early copy holds the layer back until it is done (the lovelace variant sets `late`: 1,474 -> 2,094 tok/s on an 8K prompt) | llm/qwen4 |
 | `NS_QW4_MOE_SILO` | 1 | 0: a prompt's routed GGUF experts by the engine's own path even where the silo's variant has an op for them (`ns_qw4s_gguf_moe`); `NS_QW4_MOE_SILO_CHECK=1` runs both and prints their difference a layer, `NS_QW4_MOE_SILO_TRACE=1` what the op was given | llm/qwen4 |
 | `NS_QW4S_MOE_TIME` | 0 | 1 (a check: syncs): the lovelace variant's experts op prints its parts' times (expand, gate + up, down) every 40 calls | the qwen4 silo's lovelace variant |
+| `NS_QW4_CPU_PIN` | unset | 1: the CPU experts' pool workers and the ring thread each pinned to a core (Linux; slower on the 8-vCPU VM: off) | llm qwen4 |
+| `NS_QW4_CPU_VNNI` | 1 | 0: the CPU's NVFP4 experts without AVX512-VNNI's dpbusd (AVX2's maddubs + madd) | llm qwen4 |
+| `NS_QW4_CPU_OLD` | unset | Check: 1 = the CPU's NVFP4 experts through the generic row-at-a-time path | llm qwen4 |
+| `NS_QW4_ROWS_SILO` | 1 | 0: the n-gram rows read by the engine even where the silo's variant has its own reader (`ns_qw4s_rows_read`) | llm qwen4 |
 | `NS_QW4_CPU_CHECK` | 0 | Check: 1 = with the GPU computing every expert, the CPU's products for every pair too, the largest difference printed a layer | llm qwen4 |
 | `NS_QW4_CPU_THREADS` | half the CPU's threads | Threads for the CPU's experts (they spin through a decode layer: more than half starves the thread driving the GPU) | llm qwen4 |
 | `NS_QW4_IO_THREADS` | 16 | Threads reading a pass's n-gram rows from the file at once (a decode token's 16 rows mostly miss the page cache) | llm qwen4 |
