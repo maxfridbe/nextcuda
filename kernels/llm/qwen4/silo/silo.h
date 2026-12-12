@@ -74,7 +74,23 @@ int ns_qw4s_gguf_moe(ns_gpu* g, int type_gate, int type_up, int type_down, const
  * expert, a persistent grid) where the widths fit; NS_QW4_FP4_TMA=0 or no driver entry point: ns_qw4s_fp4_moe */
 int ns_qw4s_fp4_moe_host(ns_gpu* g, const uint64_t* blobs, const uint64_t* blobs_host, const int32_t* bounds, const int32_t* tok, const int32_t* slot,
                          int64_t n, int64_t R, const float* x, int64_t T, int64_t d, int64_t ff, size_t down_off, size_t tail_off, void* scratch,
-                         float* act, float* eo);
+                         float* act, float* eo, const float* wk);
+/* wk: the rows' routing weights by slot - the down's rows summed into eo [T][d] (times wk), 1 back if the TMA products do
+ * not run (nothing done); null: eo [R][d] by slot */
+/* a prompt's MoE after the routing, its end into the streams too: xs [T][G][d] += (sum_k wts [t][k] expert + sigmoid(shg)
+ * sh) inj [t][G] (sh null: no shared expert); the combine in the down's epilogue on the TMA products (eo [T][d] then) */
+int ns_qw4s_fp4_moe_fin(ns_gpu* g, const uint64_t* blobs, const uint64_t* blobs_host, const int32_t* bounds, const int32_t* tok, const int32_t* slot,
+                        int64_t n, int64_t R, const float* x, int64_t T, int64_t d, int64_t ff, size_t down_off, size_t tail_off, void* scratch,
+                        float* act, float* eo, const float* wts, int64_t K, float* xs, const float* sh, const float* shg, const float* inj,
+                        int64_t G);
+
+/* a prompt's dense products on the int8 tensor cores (i8gemm.cu): rows x [rows][k] (float32, or half) to two int8 terms
+ * and a scale a row; a matrix's half expansion [rows][k] to int8 codes and a scale a row; y [m][n] (row stride ldy) =
+ * sx sw (W . xh + W . xl / 254), k a multiple of 16 */
+int ns_qw4s_i8_rows(ns_gpu* g, const void* x, int half, int64_t rows, int64_t k, int8_t* hi, int8_t* lo, float* scale);
+int ns_qw4s_i8_weights(ns_gpu* g, const void* wh, int64_t rows, int64_t k, int8_t* w, float* scale);
+int ns_qw4s_i8_gemm(ns_gpu* g, const int8_t* xh, const int8_t* xl, const float* sx, const int8_t* w, const float* sw, float* y, int64_t ldy,
+                    int64_t m, int64_t n, int64_t k);
 
 #ifdef __cplusplus
 }

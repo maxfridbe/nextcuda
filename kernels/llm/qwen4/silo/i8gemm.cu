@@ -1,0 +1,207 @@
+// i8gemm.cu: a prompt's dense products on the int8 tensor cores (mma m16n8k32 s8, int32 sums), every card of the build
+// (sm_80 on). Y [t][n] (float32) = s_x[t] s_w[n] (sum_k W[n][k] Xhi[t][k] + sum_k W[n][k] Xlo[t][k] / 254).
+//
+// The weights: int8 codes a row with one FP32 scale (amax / 127), made from the matrix's half expansion. The activations:
+// two int8 terms a value - hi = rint(x / s), lo = rint((x / s - hi) 254), s = amax / 127 over the token's row - so x is
+// s (hi + lo / 254) to about 1 / 64,000 of the row's largest value (a single int8 term, Basalt's W8A8: 1 / 254, and
+// 8-bit activations cost this model ~6% of perplexity). Two int8 products still run at twice the rate of the half GEMM
+// with float32 sums it replaces on a GeForce card (int8 runs at 4x that rate).
+//
+// The tile structure is ns_hgemm's (kernels/ns/ns_hgemm.cu): a block 128 tokens x 128 weight rows, eight warps of 64 x 32,
+// K in stages of 64 bytes through a three-stage cp.async pipeline, the rows' 16-byte chunks XOR-swizzled by row pair. A
+// 16 x 32 int8 fragment is the bytes of a 16 x 16 half one, so the ldmatrix reads are the same; the two activation terms
+// share each weight fragment.
+#include "ns.h"
+#include "ns_internal.hpp"
+#include "silo.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace {
+
+constexpr int BM = 128, BN = 128, BK = 64, STAGES = 3, THREADS = 256;
+constexpr int TILE = BM * BK;   // bytes of one operand's stage
+constexpr int SMEM = 3 * STAGES * TILE;   // hi, lo, W: 72 KiB
+constexpr float LO = 254.0f;
+
+__device__ __forceinline__ int swz(int row, int chunk) { return row * BK + ((chunk ^ ((row >> 1) & 3)) << 4); }
+
+__device__ __forceinline__ void cp16(void* smem, const void* gmem, bool ok) {
+    const uint32_t s = (uint32_t) __cvta_generic_to_shared(smem);
+    const int n = ok ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(n));
+}
+
+__device__ __forceinline__ void ldm4(uint32_t (&r)[4], const void* smem) {
+    const uint32_t s = (uint32_t) __cvta_generic_to_shared(smem);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+
+__device__ __forceinline__ void mma(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__global__ void __launch_bounds__(THREADS, 1) gemm_k(const int8_t* __restrict__ XH, const int8_t* __restrict__ XL, const float* __restrict__ sx,
+                                                     const int8_t* __restrict__ W, const float* __restrict__ sw, float* __restrict__ Y, int m, int n,
+                                                     int k, int64_t ldy) {
+    extern __shared__ __align__(128) int8_t sm[];
+    int8_t* sh = sm;                       // [STAGES][BM][BK]
+    int8_t* sl = sm + STAGES * TILE;
+    int8_t* sb = sm + 2 * STAGES * TILE;   // [STAGES][BN][BK]
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    const int wm = (warp >> 2) * 64, wn = (warp & 3) * 32;
+    const int nk = (k + BK - 1) / BK;
+
+    auto load = [&](int st, int kt) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int c = tid + i * THREADS, row = c >> 2, ch = c & 3;
+            const int gk = kt * BK + ch * 16;
+            const int ra = m0 + row, rb = n0 + row;
+            const bool kin = gk < k;
+            const int64_t oa = (int64_t) (ra < m ? ra : 0) * k + (kin ? gk : 0);
+            cp16(sh + st * TILE + swz(row, ch), XH + oa, ra < m && kin);
+            cp16(sl + st * TILE + swz(row, ch), XL + oa, ra < m && kin);
+            cp16(sb + st * TILE + swz(row, ch), W + (int64_t) (rb < n ? rb : 0) * k + (kin ? gk : 0), rb < n && kin);
+        }
+    };
+
+    int ah[4][4][4], al[4][4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) ah[i][j][q] = al[i][j][q] = 0;
+
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        if (s < nk) load(s, s);
+        asm volatile("cp.async.commit_group;\n");
+    }
+    for (int kt = 0; kt < nk; ++kt) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(STAGES - 2));
+        __syncthreads();
+        if (kt + STAGES - 1 < nk) load((kt + STAGES - 1) % STAGES, kt + STAGES - 1);
+        asm volatile("cp.async.commit_group;\n");
+        const int8_t* H = sh + (kt % STAGES) * TILE;
+        const int8_t* L = sl + (kt % STAGES) * TILE;
+        const int8_t* B = sb + (kt % STAGES) * TILE;
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {   // two k32 steps of the 64
+            uint32_t bf[2][4];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int row = wn + j * 16 + (lane & 7) + ((lane >> 4) << 3);
+                ldm4(bf[j], B + swz(row, ks * 2 + ((lane >> 3) & 1)));
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int row = wm + i * 16 + (lane & 15);
+                uint32_t fh[4], fl[4];
+                ldm4(fh, H + swz(row, ks * 2 + (lane >> 4)));
+                ldm4(fl, L + swz(row, ks * 2 + (lane >> 4)));
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    mma(ah[i][j], fh, bf[j >> 1][(j & 1) * 2], bf[j >> 1][(j & 1) * 2 + 1]);
+                    mma(al[i][j], fl, bf[j >> 1][(j & 1) * 2], bf[j >> 1][(j & 1) * 2 + 1]);
+                }
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n");
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = m0 + wm + i * 16 + (lane >> 2), c = n0 + wn + j * 8 + (lane & 3) * 2;
+            const float w0 = c < n ? sw[c] : 0.0f, w1 = c + 1 < n ? sw[c + 1] : 0.0f;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int rr = r + h * 8;
+                if (rr >= m) continue;
+                const float s = sx[rr];
+                const float v0 = ((float) ah[i][j][2 * h] + (float) al[i][j][2 * h] * (1.0f / LO)) * s * w0;
+                const float v1 = ((float) ah[i][j][2 * h + 1] + (float) al[i][j][2 * h + 1] * (1.0f / LO)) * s * w1;
+                if (c + 1 < n) *(float2*) (Y + (int64_t) rr * ldy + c) = make_float2(v0, v1);
+                else if (c < n) Y[(int64_t) rr * ldy + c] = v0;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ float block_amax(float v) {
+    __shared__ float red[32];
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        v = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : 0.0f;
+        for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float r = red[0];
+    __syncthreads();
+    return r;
+}
+
+// a block a row: x [rows][k] (float32 or half) to its two terms (LO2) or one, and the row's scale
+template <typename T, bool TWO>
+__global__ void rows_k(const T* __restrict__ x, int64_t k, int8_t* __restrict__ hi, int8_t* __restrict__ lo, float* __restrict__ sc) {
+    const int64_t r = blockIdx.x;
+    const T* xr = x + r * k;
+    float a = 0.0f;
+    for (int64_t c = threadIdx.x; c < k; c += blockDim.x) a = fmaxf(a, fabsf((float) xr[c]));
+    a = block_amax(a);
+    const float s = a / 127.0f, inv = a > 0.0f ? 127.0f / a : 0.0f;
+    for (int64_t c = threadIdx.x; c < k; c += blockDim.x) {
+        const float q = (float) xr[c] * inv;
+        const float h = fminf(fmaxf(rintf(q), -127.0f), 127.0f);
+        hi[r * k + c] = (int8_t) h;
+        if (TWO) lo[r * k + c] = (int8_t) fminf(fmaxf(rintf((q - h) * LO), -127.0f), 127.0f);
+    }
+    if (threadIdx.x == 0) sc[r] = s;
+}
+
+}  // namespace
+
+extern "C" int ns_qw4s_i8_rows(ns_gpu* g, const void* x, int half, int64_t rows, int64_t k, int8_t* hi, int8_t* lo, float* scale) {
+    NS_TRY
+    if (rows <= 0) return 0;
+    NS_CU(cudaSetDevice(g->dev));
+    if (half) rows_k<__half, true><<<(unsigned) rows, 256, 0, g->q>>>((const __half*) x, k, hi, lo, scale);
+    else rows_k<float, true><<<(unsigned) rows, 256, 0, g->q>>>((const float*) x, k, hi, lo, scale);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+extern "C" int ns_qw4s_i8_weights(ns_gpu* g, const void* wh, int64_t rows, int64_t k, int8_t* w, float* scale) {
+    NS_TRY
+    if (rows <= 0) return 0;
+    NS_CU(cudaSetDevice(g->dev));
+    rows_k<__half, false><<<(unsigned) rows, 256, 0, g->q>>>((const __half*) wh, k, w, nullptr, scale);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+extern "C" int ns_qw4s_i8_gemm(ns_gpu* g, const int8_t* xh, const int8_t* xl, const float* sx, const int8_t* w, const float* sw, float* y, int64_t ldy,
+                               int64_t m, int64_t n, int64_t k) {
+    NS_TRY
+    if (m <= 0 || n <= 0) return 0;
+    if (k % 16 != 0) return ns_fail("ns_qw4s_i8_gemm: k a multiple of 16");
+    NS_CU(cudaSetDevice(g->dev));
+    NS_CU(cudaFuncSetAttribute(gemm_k, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+    const dim3 grid((unsigned) ((n + BN - 1) / BN), (unsigned) ((m + BM - 1) / BM));
+    gemm_k<<<grid, THREADS, SMEM, g->q>>>(xh, xl, sx, w, sw, y, (int) m, (int) n, (int) k, ldy);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}

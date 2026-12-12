@@ -43,7 +43,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "mtp-file", env: "NS_QW4_MTP_FILE", value: "PATH", help: "the MTP layer for a model without one (default: mtp-*.gguf beside the model)", at: At::Load },
     EngineOption { name: "vision", env: "NS_QW4_VISION", value: "PATH|0", help: "the vision tower (default: mmproj*.gguf beside the model; 0: none)", at: At::Load },
     EngineOption { name: "vision-idle-s", env: "NS_QW4_VISION_IDLE_S", value: "SECONDS", help: "how long the vision tower's weights stay in host memory after a picture (default 300; 0: read for each picture)", at: At::Load },
-    EngineOption { name: "prompt-products", env: "NS_QW4_PROMPT_MM", value: "rows|half", help: "a prompt's products of a type without the int8 tiles (Q5_K): eight rows a launch (rows, the default) or the matrix expanded to half and one GEMM (half)", at: At::Load },
+    EngineOption { name: "prompt-products", env: "NS_QW4_PROMPT_MM", value: "rows|half", help: "a prompt's products of a type without the int8 tiles (Q5_K): the matrix expanded to half and one GEMM (half, the default) or eight rows a launch (rows)", at: At::Load },
     EngineOption { name: "stage-order", env: "NS_QW4_STAGE_ORDER", value: "early|late", help: "when a prompt layer starts the next layer's staging copy: before its own uploads and kernels (early, the default) or after they are queued (late: where a stream's small copies wait behind a large one, Windows)", at: At::Load },
     EngineOption { name: "host-experts", env: "NS_QW4_HOST_EXPERTS", value: "gpu|cpu|split", help: "where the experts with no VRAM slot run: read in place by the GPU, computed on the CPU, or split (a GGUF: the CPU for decode, the GPU with staging for prompts); default by the link's measured speed", at: At::Load },
     EngineOption { name: "chunk", env: "NS_QW4_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 512)", at: At::Load },
@@ -762,7 +762,7 @@ pub struct Qwen4<'g> {
     half: Mutex<Option<(usize, usize, usize)>>,
     /// a prompt's Q8_0 products (the hyper-connection matrices) on the int8 tiles: NS_QW4_PROMPT_INT8=q8
     prompt_q8: bool,
-    /// NS_QW4_PROMPT_MM=half: a prompt's products of a type without the int8 tiles (Q5_K ...) through the matrix
+    /// NS_QW4_PROMPT_MM (half by default; rows: the decode products): a prompt's products of a type without the int8 tiles (Q5_K ...) through the matrix
     /// expanded to half and one GEMM, not the decode products eight rows a launch (512 launches a 4,096-row pass)
     prompt_half: bool,
     /// NS_QW4_STAGE_ORDER=late: a prompt layer's staging copy for the next layer started after the layer's own
@@ -1125,6 +1125,14 @@ impl Drop for HalfGuard<'_> {
     fn drop(&mut self) {
         *self.0.lock().unwrap() = None;
     }
+}
+
+/// NS_QW4_DENSE_I8=1: a prompt's quantized dense products on the silo's int8 tensor cores (i8gemm.cu). On the 5070 a
+/// 28K prompt's GEMMs 2.41 -> 1.61 s on the GPU (KL 0.0273), but its matrices and rows turned to int8 each product
+/// (0.43 s) and the wall time 1-2% slower: off until the matrices are kept between a pass's sub-chunks
+fn dense_i8_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_QW4_DENSE_I8").is_ok_and(|v| v == "1"))
 }
 
 /// NS_QW4_SWAP_BEHIND (default on): the expert cache's swaps copied while decode runs (adapt)
@@ -1971,7 +1979,7 @@ impl<'g> Qwen4<'g> {
                    replay: !std::env::var("NS_QW4_REPLAY").is_ok_and(|v| v == "0") && !std::env::var("NS_GRAPH_FP").is_ok_and(|v| v == "1"),
                    posd, load_s: t0.elapsed().as_secs_f64(), fit, sj_host_plan: host_tok > 0, time: Timing::new(), silo, fp4_rows: env_usize("NS_QW4_FP4_ROWS").unwrap_or(512), lent: Mutex::new(None), base_rows, 
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
-                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), tail_rows: std::sync::atomic::AtomicUsize::new(0), ple_pre: Mutex::new(None), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), prompt_half: std::env::var("NS_QW4_PROMPT_MM").is_ok_and(|v| v == "half"), stage_late: std::env::var("NS_QW4_STAGE_ORDER").is_ok_and(|v| v == "late"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
+                   prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), tail_rows: std::sync::atomic::AtomicUsize::new(0), ple_pre: Mutex::new(None), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), prompt_half: std::env::var("NS_QW4_PROMPT_MM").map_or(true, |v| v != "rows"), stage_late: std::env::var("NS_QW4_STAGE_ORDER").is_ok_and(|v| v == "late"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
                    hc_cnt,
                    io, io_next, rows_read, gguf_moe, tables: Mutex::new((tables_host, tables_dev)), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
                    image_token };
@@ -2525,6 +2533,26 @@ impl<'g> Qwen4<'g> {
             let wh = a.bytes(w.rows * w.cols * 2)?;
             // the rows in half once for the products that share them (half_rows)
             let cached = (*self.half.lock().unwrap()).filter(|c| c.0 == x as usize && c.1 == t * w.cols).map(|c| c.2);
+            // a quantized matrix on the silo's int8 tensor cores (NS_QW4_DENSE_I8=1): its rows to int8 with a
+            // scale each, the activations to two int8 terms (about 16 bits); the float matrices (the router) stay in half
+            if let Some(s) = self.silo.filter(|_| dense_i8_on() && ours && kk % 16 == 0 && !matches!(w.ty, GType::F32 | GType::BF16 | GType::F16)) {
+                let (rows, cols) = (w.rows, w.cols);
+                if let (Ok(w8), Ok(xq)) = (a.bytes(rows * cols + rows * 4), a.bytes(t * cols * 2 + t * 4)) {
+                    let (w8p, xqp) = (w8.ptr().cast::<u8>(), xq.ptr().cast::<u8>());
+                    // SAFETY: the matrix [n][k] to half then int8 rows and scales (w8: codes then scales); x [t][k] (its
+                    // cached half, or the floats) to xq (hi [t][k], lo [t][k], scales [t]); y [t][n].
+                    unsafe {
+                        ffi::check((k.dequant_f16_2d)(self.raw(), ty, w.buf.ptr(), n, kk, wh.ptr()), "to half")?;
+                        ffi::check((s.i8_weights)(self.raw(), wh.ptr(), n, kk, w8.ptr(), w8p.add(rows * cols).cast()), "matrix to int8")?;
+                        let (src, half) = cached.map_or((x.cast::<c_void>(), 0), |p| (p as *const c_void, 1));
+                        ffi::check((s.i8_rows)(self.raw(), src, half, t as i64, kk, xq.ptr(), xqp.add(t * cols).cast(), xqp.add(2 * t * cols).cast()), "rows to int8")?;
+                        ffi::check((s.i8_gemm)(self.raw(), xq.ptr(), xqp.add(t * cols).cast(), xqp.add(2 * t * cols).cast(), w8.ptr(), w8p.add(rows * cols).cast(), y, n,
+                                               t as i64, n, kk), "gemm i8")?;
+                    }
+                    a.rewind(mark);
+                    return Ok(());
+                }
+            }
             let xh = match cached {
                 Some(_) => wh.view(0, 0)?,
                 None => a.bytes(t * w.cols * 2)?,
@@ -3364,11 +3392,10 @@ impl<'g> Qwen4<'g> {
                 // SAFETY: the uploaded tables (n blob addresses, n + 1 bounds, the rows' tokens and slots), x [t][d], act [pairs][ff],
                 // eo [pairs][d]; the blobs' layout from the load.
                 unsafe {
-                    ffi::check((s.fp4_moe_host)(raw, b.cast(), blobs_host.as_ptr().cast(), b.add(o_bounds).cast(), b.add(o_tok).cast(), b.add(o_slot).cast(), n as i64,
-                                                pairs as i64, x.fp(), t as i64, d as i64, g.ff as i64, ex.down_off, ex.scale_off, scratch.ptr(), act.fp(), eo.fp()),
+                    ffi::check((s.fp4_moe_fin)(raw, b.cast(), blobs_host.as_ptr().cast(), b.add(o_bounds).cast(), b.add(o_tok).cast(), b.add(o_slot).cast(), n as i64,
+                                               pairs as i64, x.fp(), t as i64, d as i64, g.ff as i64, ex.down_off, ex.scale_off, scratch.ptr(), act.fp(), eo.fp(),
+                                               wts.fp(), kk as i64, xs.fp(), sh.fp(), shg.fp(), inj.fp(), g.hc as i64),
                                "experts (silo, FP4)")?;
-                    ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), std::ptr::null(), std::ptr::null(), t as i64, kk as i64,
-                                              g.hc as i64, d as i64), "moe finish")?;
                 }
                 if stb.is_some() {
                     let tk = self.gpu.ticket()?;

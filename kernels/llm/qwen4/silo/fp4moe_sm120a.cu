@@ -518,8 +518,9 @@ struct Args {
     const int32_t* blk_gate;    // the gate/up's blocks of kGateTiles tiles
     const int32_t* ids;
     float* h;                 // GATE: the SwiGLU rows [row][ld] (f32: this engine's down quantizer reads them)
-    float* dm;                // down: the outputs, row r at slot[r]
+    float* dm;                // down: the outputs, row r at slot[r] (wk: summed into dm's row ids[r], times wk[slot[r]])
     const int32_t* slot;
+    const float* wk;          // down: the rows' routing weights by slot, or null
     int64_t ld;
     size_t tail_off;
 };
@@ -758,8 +759,14 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                     if (col >= columns) continue;
                     const int64_t row = row0 + first + col;
                     const int f = rb * S::features + warp_n * S::warp_feat + r4;
-                    const float4 v = *reinterpret_cast<const float4*>(tile + lc * S::epi_stride + r4);
-                    *reinterpret_cast<float4*>(a.dm + (int64_t) a.slot[row] * a.ld + f) = v;
+                    float4 v = *reinterpret_cast<const float4*>(tile + lc * S::epi_stride + r4);
+                    if (a.wk) {   // the combine folded in: each token's experts summed where they land (no [pairs][d] rows)
+                        const float w = a.wk[a.slot[row]];
+                        v.x *= w; v.y *= w; v.z *= w; v.w *= w;
+                        atomicAdd(reinterpret_cast<float4*>(a.dm + (int64_t) a.ids[row] * a.ld + f), v);
+                    } else {
+                        *reinterpret_cast<float4*>(a.dm + (int64_t) a.slot[row] * a.ld + f) = v;
+                    }
                 }
                 __syncwarp();
             }
@@ -872,6 +879,39 @@ __global__ void plan_gate_kernel(const int32_t* __restrict__ bounds, int n, int3
     if (j == 0) blk_gate[0] = 0;
 }
 
+__device__ __forceinline__ float fin_sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
+
+// the MoE's end into the streams: v = the experts (K rows a token times their weights, or one combined row: K 0) +
+// sigmoid(shg) * the shared expert, x [t][g] += v * inj [t][g] (qw4.cu's moe_finish_k, four columns a thread)
+__global__ void fin_k(float* x, const float* e, const float* w, const float* sh, const float* shg, const float* inj, int64_t T, int K, int G, int64_t C) {
+    const int64_t i = (blockIdx.x * (int64_t) blockDim.x + threadIdx.x) * 4;
+    if (i >= T * C) return;
+    const int64_t t = i / C, c = i % C;
+    float4 v;
+    if (K == 0) {
+        v = *(const float4*) (e + t * C + c);
+    } else {
+        v = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int k = 0; k < K; ++k) {
+            const float ww = w[t * K + k];
+            const float4 u = *(const float4*) (e + (t * K + k) * C + c);
+            v.x += ww * u.x; v.y += ww * u.y; v.z += ww * u.z; v.w += ww * u.w;
+        }
+    }
+    if (sh) {
+        const float gg = fin_sigm(shg[t]);
+        const float4 u = *(const float4*) (sh + t * C + c);
+        v.x += gg * u.x; v.y += gg * u.y; v.z += gg * u.z; v.w += gg * u.w;
+    }
+    for (int g = 0; g < G; ++g) {
+        const float j = inj[t * G + g];
+        float4* o = (float4*) (x + (t * G + g) * C + c);
+        float4 y = *o;
+        y.x += v.x * j; y.y += v.y * j; y.z += v.z * j; y.w += v.w * j;
+        *o = y;
+    }
+}
+
 }  // namespace
 
 extern "C" int ns_qw4s_fp4_ok(ns_gpu* g) {
@@ -950,13 +990,13 @@ extern "C" int ns_qw4s_fp4_moe(ns_gpu* g, const uint64_t* blobs, const int32_t* 
 // this file's own); the rest as ns_qw4s_fp4_moe
 extern "C" int ns_qw4s_fp4_moe_host(ns_gpu* g, const uint64_t* blobs, const uint64_t* blobs_host, const int32_t* bounds, const int32_t* tok,
                                     const int32_t* slot, int64_t n, int64_t R, const float* x, int64_t T, int64_t d, int64_t ff, size_t down_off,
-                                    size_t tail_off, void* scratch, float* act, float* eo) {
+                                    size_t tail_off, void* scratch, float* act, float* eo, const float* wk) {
     static const bool on = [] { const char* e = std::getenv("NS_QW4_FP4_TMA"); return !(e && e[0] == '0'); }();
     static std::atomic<bool> said{false};
     const bool take = on && blobs_host != nullptr && tma::fits(d, ff) && tma::encode_fn() != nullptr;
     if (!said.exchange(true))
         std::fprintf(stderr, "[qwen4 silo: a prompt's experts on %s]\n", take ? "Basalt's TMA products" : "the silo's own FP4 products");
-    if (!take) return ns_qw4s_fp4_moe(g, blobs, bounds, tok, slot, n, R, x, T, d, ff, down_off, tail_off, scratch, act, eo);
+    if (!take) return wk ? 1 : ns_qw4s_fp4_moe(g, blobs, bounds, tok, slot, n, R, x, T, d, ff, down_off, tail_off, scratch, act, eo);
     NS_TRY
     if (n < 1 || n > 1024 || R < 1 || T < 1) return ns_fail("ns_qw4s_fp4_moe: 1..1024 experts, rows and tokens");
     NS_CU(cudaSetDevice(g->dev));
@@ -991,9 +1031,36 @@ extern "C" int ns_qw4s_fp4_moe_host(ns_gpu* g, const uint64_t* blobs, const uint
         a.rows = (int) d; a.half = 0; a.k = (int) ff;
         a.a4 = a4h; a.gs = gsh;
         a.bounds = bounds + e0; a.tile_off = tile_off + e0; a.blk_off = blk_off + e0; a.blk_gate = blk_gate + e0; a.ids = tok;
-        a.dm = eo; a.slot = slot; a.ld = d;
+        a.dm = eo; a.slot = slot; a.ld = d; a.wk = wk;
         if (int r = tma::launch<false>(g, a, blobs_host, e0, (int) d, down_off, R)) return r;
     }
+    return 0;
+    NS_CATCH
+}
+
+// the whole of a prompt's MoE after the routing: the experts' products and their end into the streams xs (G of them,
+// inj [T][G]; sh / shg the shared expert and its gate, or sh null). On the TMA products the combine is folded into the
+// down's epilogue (eo [T][d] then, summed by atomics; NS_QW4_MOE_COMB=0: eo [R][d] and a K-way finish)
+extern "C" int ns_qw4s_fp4_moe_fin(ns_gpu* g, const uint64_t* blobs, const uint64_t* blobs_host, const int32_t* bounds, const int32_t* tok,
+                                   const int32_t* slot, int64_t n, int64_t R, const float* x, int64_t T, int64_t d, int64_t ff, size_t down_off,
+                                   size_t tail_off, void* scratch, float* act, float* eo, const float* wts, int64_t K, float* xs, const float* sh,
+                                   const float* shg, const float* inj, int64_t G) {
+    static const bool comb = [] { const char* e = std::getenv("NS_QW4_MOE_COMB"); return !(e && e[0] == '0'); }();
+    NS_TRY
+    if (d % 4) return ns_fail("ns_qw4s_fp4_moe_fin: d a multiple of 4");
+    NS_CU(cudaSetDevice(g->dev));
+    int kk = (int) K;
+    int r = 1;
+    if (comb) {
+        NS_CU(cudaMemsetAsync(eo, 0, (size_t) T * (size_t) d * sizeof(float), g->q));
+        r = ns_qw4s_fp4_moe_host(g, blobs, blobs_host, bounds, tok, slot, n, R, x, T, d, ff, down_off, tail_off, scratch, act, eo, wts);
+        if (r < 0) return r;
+        if (r == 0) kk = 0;
+    }
+    if (r == 1 && (r = ns_qw4s_fp4_moe_host(g, blobs, blobs_host, bounds, tok, slot, n, R, x, T, d, ff, down_off, tail_off, scratch, act, eo, nullptr)) != 0) return r;
+    const int64_t quads = T * d / 4;
+    fin_k<<<(unsigned) ((quads + 255) / 256), 256, 0, g->q>>>(xs, eo, wts, sh, shg, inj, T, kk, (int) G, d);
+    NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
 }
