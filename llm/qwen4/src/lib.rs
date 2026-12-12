@@ -3440,7 +3440,20 @@ impl<'g> Qwen4<'g> {
         if l < self.experts.host.len() {
             self.stage_layer(l + 1)?;
         }
-        Ok(())
+        self.stage_after(l)
+    }
+
+    /// Once layer l's expert kernels are queued (their half's done ticket set): the layer after next staged into that
+    /// half now, its copies waiting on the GPU for those kernels, so the copy engine runs on from the next layer's copies
+    /// into these with no gap (it idled ~4 ms a layer of a 913-token prompt between this layer's tables and the next
+    /// layer's staging; the tables are no longer on it). Not inside a pass's MoE chunks (moe_chunks: after the last).
+    /// NS_QW4_STAGE_AHEAD=0: the next layer's staging alone, at its first MoE.
+    fn stage_after(&self, l: usize) -> Result<()> {
+        if self.stage_hold.load(std::sync::atomic::Ordering::Relaxed) || env_usize("NS_QW4_STAGE_AHEAD") == Some(0) || l >= self.experts.host.len() {
+            return Ok(());
+        }
+        self.stage_layer(l + 1)?;
+        self.stage_layer(l + 2)
     }
 
     /// The MoE of the mixed rows x [t][n_embd] into the streams xs (with the write weights inj)
@@ -3630,6 +3643,7 @@ impl<'g> Qwen4<'g> {
                     let tk = self.gpu.ticket()?;
                     *ex.stage_done.lock().unwrap() = tk;
                     ex.pf.lock().unwrap().done[l % 2] = tk;
+                    self.stage_after(l)?;
                 }
                 self.time.mark(&self.gpu, "moe experts");
                 return Ok(());
@@ -3704,6 +3718,7 @@ impl<'g> Qwen4<'g> {
             let tk = self.gpu.ticket()?;
             *ex.stage_done.lock().unwrap() = tk;
             ex.pf.lock().unwrap().done[l % 2] = tk;
+            self.stage_after(l)?;
         }
         self.time.mark(&self.gpu, "moe experts");
         Ok(())

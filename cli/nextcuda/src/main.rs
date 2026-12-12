@@ -1150,6 +1150,13 @@ fn main() -> ExitCode {
         unsafe { std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID") };
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // an `llm` command's kernels loaded with its libraries, not at each kernel's first launch (CUDA's lazy default): the
+    // first prompt after a load paid the loads (Qwen4-35B-A3B on the 5070: 913 tokens 0.70 -> 0.52 s, 6,834 1.47 ->
+    // 1.35 s; the load no slower measurably). CUDA_MODULE_LOADING given: as given
+    if args.first().is_some_and(|a| a == "llm") && std::env::var_os("CUDA_MODULE_LOADING").is_none() {
+        // SAFETY: before any thread starts and before CUDA initializes.
+        unsafe { std::env::set_var("CUDA_MODULE_LOADING", "EAGER") };
+    }
     // every --opt-NAME [VALUE]: the engine's own options, checked and forwarded where it loads (nextcuda_core::options)
     let _ = ENGINE_OPTS.set(nextcuda_core::options::given(&args));
     let cfg = config::Config::load();
