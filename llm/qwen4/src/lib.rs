@@ -756,6 +756,8 @@ pub struct Qwen4<'g> {
     /// (~340 MB, 12 ms) and every layer's MoE waited for it. Rewritten by the next MoE call only after its routing read
     /// (a sync of the stream) has seen these kernels done.
     tables: Mutex<(HostBuf, DevBuf)>,
+    /// moe_chunks' scope: its MoE calls leave the next layer's staging to it
+    stage_hold: std::sync::atomic::AtomicBool,
     /// a long pass's layer's matrices in int8 (NS_QW4_DENSE_I8): the arena room (base, bytes), its used bytes and the
     /// matrices in it by their buffer's address - converted once for all the layer's sub-chunks
     i8w: Mutex<Option<(usize, usize, usize, Vec<(usize, usize)>)>>,
@@ -2005,7 +2007,7 @@ impl<'g> Qwen4<'g> {
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
                    prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), tail_rows: std::sync::atomic::AtomicUsize::new(0), ple_pre: Mutex::new(None), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), prompt_half: std::env::var("NS_QW4_PROMPT_MM").map_or(true, |v| v != "rows"), stage_late: std::env::var("NS_QW4_STAGE_ORDER").is_ok_and(|v| v == "late"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
                    hc_cnt,
-                   io, io_next, rows_read, gguf_moe, tables: Mutex::new((tables_host, tables_dev)), i8w: Mutex::new(None), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
+                   io, io_next, rows_read, gguf_moe, tables: Mutex::new((tables_host, tables_dev)), stage_hold: std::sync::atomic::AtomicBool::new(false), i8w: Mutex::new(None), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
                    image_token };
         q.draft_map(log)?;
         Ok(q)
@@ -3331,6 +3333,20 @@ impl<'g> Qwen4<'g> {
                                           idx, nsel, cap_idx as i64, t as i64, sj.bits.ptr().cast(), n as i64, cap as i64, c.k.ptr(), c.v.ptr()) }, "sj gather")
     }
 
+    /// A layer's MoE in several calls (`f`: a long pass's chunks, a head and its tail): the next layer's staging copy
+    /// started after the last of them, not the first - the one host-to-device copy engine takes it in order, and the
+    /// later chunks' tables queued behind its ~350 MB held each layer's MoE ~12 ms (0.5 s of a 28K prompt)
+    fn moe_chunks(&self, l: usize, f: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.stage_hold.store(true, std::sync::atomic::Ordering::Relaxed);
+        let r = f();
+        self.stage_hold.store(false, std::sync::atomic::Ordering::Relaxed);
+        r?;
+        if l < self.experts.host.len() {
+            self.stage_layer(l + 1)?;
+        }
+        Ok(())
+    }
+
     /// The MoE of the mixed rows x [t][n_embd] into the streams xs (with the write weights inj)
     fn moe(&self, l: usize, ly: &Layer, x: &DevBuf, inj: &DevBuf, xs: &DevBuf, t: usize) -> Result<()> {
         let (g, k, a, ex) = (&self.g, self.k, &self.arena, &self.experts);
@@ -3498,7 +3514,7 @@ impl<'g> Qwen4<'g> {
                 let o_slot = all.len();
                 all.extend(rs.iter().flat_map(|v| v.to_le_bytes()));
                 let up = self.table_rows(&all)?;
-                if stb.is_some() && l < ex.host.len() {
+                if stb.is_some() && l < ex.host.len() && !self.stage_hold.load(std::sync::atomic::Ordering::Relaxed) {
                     self.stage_layer(l + 1)?;
                 }
                 self.time.mark(&self.gpu, "moe entries");
@@ -3546,7 +3562,7 @@ impl<'g> Qwen4<'g> {
             let o_slot = all.len();
             all.extend(hs.iter().flat_map(|v| v.to_le_bytes()));
             let up = self.table_rows(&all)?;
-            if stb.is_some() && l < ex.host.len() {
+            if stb.is_some() && l < ex.host.len() && !self.stage_hold.load(std::sync::atomic::Ordering::Relaxed) {
                 self.stage_layer(l + 1)?;
             }
             ptrs = up.view(0, o_beg)?;
@@ -4485,14 +4501,17 @@ impl<'g> Qwen4<'g> {
                 let mr = moe_rows().max(g.chunk);
                 let head = t - tail.min(t);
                 let mut r0 = 0;
-                while r0 < t {
-                    let n = if r0 < head { mr.min(head - r0) } else { t - r0 };
-                    let m2 = a.mark();
-                    let (mv, iv, xv) = (mx_all.view(r0 * d * 4, n * d * 4)?, inj_all.view(r0 * g.hc * 4, n * g.hc * 4)?, xs.view(r0 * hd * 4, n * hd * 4)?);
-                    self.moe(l, ly, &mv, &iv, &xv, n)?;
-                    a.rewind(m2);
-                    r0 += n;
-                }
+                self.moe_chunks(l, || {
+                    while r0 < t {
+                        let n = if r0 < head { mr.min(head - r0) } else { t - r0 };
+                        let m2 = a.mark();
+                        let (mv, iv, xv) = (mx_all.view(r0 * d * 4, n * d * 4)?, inj_all.view(r0 * g.hc * 4, n * g.hc * 4)?, xs.view(r0 * hd * 4, n * hd * 4)?);
+                        self.moe(l, ly, &mv, &iv, &xv, n)?;
+                        a.rewind(m2);
+                        r0 += n;
+                    }
+                    Ok(())
+                })?;
                 match &ly.mixer {
                     Mixer::Gdn(_) => gi += 1,
                     Mixer::Qsa(_) => qi += 1,
@@ -4544,10 +4563,13 @@ impl<'g> Qwen4<'g> {
                 let head = t - tail.min(t);
                 if head > 0 && head < t {
                     // the precise tail's rows apart (the head on the FP4 products when it is long enough)
-                    for (r0, n) in [(0, head), (head, t - head)] {
-                        let (mv, iv, xv) = (mixed.view(r0 * d * 4, n * d * 4)?, inj.view(r0 * g.hc * 4, n * g.hc * 4)?, xs.view(r0 * hd * 4, n * hd * 4)?);
-                        self.moe(l, ly, &mv, &iv, &xv, n)?;
-                    }
+                    self.moe_chunks(l, || {
+                        for (r0, n) in [(0, head), (head, t - head)] {
+                            let (mv, iv, xv) = (mixed.view(r0 * d * 4, n * d * 4)?, inj.view(r0 * g.hc * 4, n * g.hc * 4)?, xs.view(r0 * hd * 4, n * hd * 4)?);
+                            self.moe(l, ly, &mv, &iv, &xv, n)?;
+                        }
+                        Ok(())
+                    })?;
                 } else {
                     self.moe(l, ly, &mixed, &inj, &xs, t)?;
                 }
