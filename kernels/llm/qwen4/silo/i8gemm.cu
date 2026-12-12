@@ -24,6 +24,7 @@ namespace {
 constexpr int BM = 128, BN = 128, BK = 64, STAGES = 3, THREADS = 256;
 constexpr int TILE = BM * BK;   // bytes of one operand's stage
 constexpr int SMEM = 3 * STAGES * TILE;   // hi, lo, W: 72 KiB
+constexpr int SMEM1 = 2 * STAGES * TILE;  // one term: hi, W: 48 KiB (two blocks an SM)
 constexpr float LO = 254.0f;
 constexpr int MIXP = BN + 4;   // the mix's gate rows in shared memory (floats; 16-byte rows, banks spread)
 static_assert(BM * MIXP * 4 <= SMEM, "the mix's gates fit the stages");
@@ -48,13 +49,13 @@ __device__ __forceinline__ void mma(int (&c)[4], const uint32_t (&a)[4], uint32_
 }
 
 template <bool TWO, bool MIX>
-__global__ void __launch_bounds__(THREADS, 1) gemm_k(const int8_t* __restrict__ XH, const int8_t* __restrict__ XL, const float* __restrict__ sx,
+__global__ void __launch_bounds__(THREADS, TWO ? 1 : 2) gemm_k(const int8_t* __restrict__ XH, const int8_t* __restrict__ XL, const float* __restrict__ sx,
                                                      const int8_t* __restrict__ W, const float* __restrict__ sw, float* __restrict__ Y, int m, int n,
                                                      int k, int64_t ldy, const float* __restrict__ nrm, float* __restrict__ mix, int C) {
     extern __shared__ __align__(128) int8_t sm[];
     int8_t* sh = sm;                       // [STAGES][BM][BK]
     int8_t* sl = sm + STAGES * TILE;
-    int8_t* sb = sm + 2 * STAGES * TILE;   // [STAGES][BN][BK]
+    int8_t* sb = sm + (TWO ? 2 : 1) * STAGES * TILE;   // [STAGES][BN][BK] (one term: after hi)
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
     const int wm = (warp >> 2) * 64, wn = (warp & 3) * 32;
@@ -316,8 +317,8 @@ extern "C" int ns_qw4s_i8_gemm(ns_gpu* g, const int8_t* xh, const int8_t* xl, co
     const bool one = xl == nullptr;   // the activations' first term alone (Basalt's W8A8)
     const dim3 grid((unsigned) ((n + BN - 1) / BN), (unsigned) ((m + BM - 1) / BM));
     if (one) {
-        NS_CU(cudaFuncSetAttribute(gemm_k<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
-        gemm_k<false, false><<<grid, THREADS, SMEM, g->q>>>(xh, xl, sx, w, sw, y, (int) m, (int) n, (int) k, ldy, nullptr, nullptr, 0);
+        NS_CU(cudaFuncSetAttribute(gemm_k<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM1));
+        gemm_k<false, false><<<grid, THREADS, SMEM1, g->q>>>(xh, xl, sx, w, sw, y, (int) m, (int) n, (int) k, ldy, nullptr, nullptr, 0);
     } else {
         NS_CU(cudaFuncSetAttribute(gemm_k<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
         gemm_k<true, false><<<grid, THREADS, SMEM, g->q>>>(xh, xl, sx, w, sw, y, (int) m, (int) n, (int) k, ldy, nullptr, nullptr, 0);
