@@ -336,22 +336,34 @@ impl Tokenizer {
     /// Text to ids; special tokens in the text become their ids (as llama.cpp's parse_special).
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
-        let mut rest = text;
-        while !rest.is_empty() {
-            // the earliest special token (longest at a position wins: the list is sorted longest first)
-            let next = self.special.iter().filter_map(|(s, id)| rest.find(s.as_str()).map(|p| (p, s.len(), *id))).min_by_key(|(p, l, _)| (*p, std::cmp::Reverse(*l)));
-            match next {
-                Some((p, l, id)) => {
-                    self.encode_plain(&rest[..p], &mut out);
-                    out.push(id);
-                    rest = &rest[p + l..];
-                }
-                None => {
-                    self.encode_plain(rest, &mut out);
-                    break;
-                }
+        // one pass over the text: at each byte that begins some special token, the longest one there (the list is
+        // sorted longest first). Searching the rest of the text for every special token at each one found was
+        // quadratic: an agent's 387K-token prompt (672K characters, ~6,000 turn marks) took ~30 s to encode
+        let mut first = [false; 256];
+        for (s, _) in &self.special {
+            if let Some(b) = s.as_bytes().first() {
+                first[*b as usize] = true;
             }
         }
+        let bytes = text.as_bytes();
+        let (mut start, mut i) = (0, 0);
+        while i < bytes.len() {
+            let hit = if first[bytes[i] as usize] {
+                self.special.iter().find(|(s, _)| !s.is_empty() && bytes[i..].starts_with(s.as_bytes()))
+            } else {
+                None
+            };
+            match hit {
+                Some((s, id)) => {
+                    self.encode_plain(&text[start..i], &mut out);
+                    out.push(*id);
+                    i += s.len();
+                    start = i;
+                }
+                None => i += 1,
+            }
+        }
+        self.encode_plain(&text[start..], &mut out);
         out
     }
 
@@ -1715,6 +1727,57 @@ mod hf_json_tests {
         let t = super::Tokenizer::from_hf_json_text(&j.to_string()).unwrap();
         // single digits; the special token whole; a space joins the word after it
         assert_eq!(t.encode("<role>hi hi12!"), vec![9, 2, 4, 5, 6, 7]);
+    }
+
+    /// The one-pass special-token scan gives what the search it replaced gave (the earliest special token in the rest,
+    /// the longest at a position), on texts made of overlapping marks, partial marks and plain text
+    #[test]
+    fn special_tokens_are_found_as_the_search_found_them() {
+        let j = serde_json::json!({
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "\\s+|[^\\s]+"}, "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}]},
+            "added_tokens": [{"id": 20, "content": "<|im_start|>"}, {"id": 21, "content": "<|im_end|>"}, {"id": 22, "content": "<think>"},
+                             {"id": 23, "content": "</think>"}, {"id": 24, "content": "<|im"}, {"id": 25, "content": "é>"}],
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "<": 2, ">": 3, "|": 4, "\u{120}": 5, "\u{10a}": 6, "/": 7, "i": 8, "m": 9},
+                      "merges": []}
+        });
+        let t = super::Tokenizer::from_hf_json_text(&j.to_string()).unwrap();
+        // the search it replaced
+        let searched = |text: &str| {
+            let mut out = Vec::new();
+            let mut rest = text;
+            while !rest.is_empty() {
+                let next = t.special.iter().filter_map(|(s, id)| rest.find(s.as_str()).map(|p| (p, s.len(), *id)))
+                    .min_by_key(|(p, l, _)| (*p, std::cmp::Reverse(*l)));
+                match next {
+                    Some((p, l, id)) => {
+                        t.encode_plain(&rest[..p], &mut out);
+                        out.push(id);
+                        rest = &rest[p + l..];
+                    }
+                    None => {
+                        t.encode_plain(rest, &mut out);
+                        break;
+                    }
+                }
+            }
+            out
+        };
+        let parts = ["<|im_start|>", "<|im_end|>", "<|im", "<think>", "</think>", "<", "|", ">", "a b", "\n", "é>", "é", "ab", "<|", "<thin"];
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        for _ in 0..2000 {
+            let mut text = String::new();
+            for _ in 0..(seed % 24) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                text.push_str(parts[(seed % parts.len() as u64) as usize]);
+            }
+            assert_eq!(t.encode(&text), searched(&text), "{text:?}");
+        }
+        assert_eq!(t.encode("<|im_start|>a<|im_end|>"), vec![20, 0, 21]);
+        assert_eq!(t.encode("<|imb"), vec![24, 1]);
     }
 }
 
