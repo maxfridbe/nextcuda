@@ -5151,10 +5151,20 @@ impl<'g> Qwen4<'g> {
         // the last pass at least that long
         let own = std::env::var("NS_QW4_TAIL_PASS").is_ok_and(|v| v == "1");
         let head = tokens.len() - tail;
+        // a long prompt's first pass short (NS_QW4_FIRST_PASS rows, Basalt's short first chunk): its n-gram rows are read
+        // before its second layer can run, the next pass's while this one runs
+        let first = if self.hash.is_some() { env_usize("NS_QW4_FIRST_PASS").unwrap_or(4096) } else { 0 };
+        fn split(s: &[u32], first: usize, chunk: usize) -> Vec<&[u32]> {
+            if first > 0 && first < chunk && s.len() > chunk {
+                std::iter::once(&s[..first]).chain(s[first..].chunks(chunk)).collect()
+            } else {
+                s.chunks(chunk).collect()
+            }
+        }
         let mut parts: Vec<&[u32]> = if own {
-            tokens[..head].chunks(self.chunk).chain(tokens[head..].chunks(self.chunk)).collect()
+            split(&tokens[..head], first, self.chunk).into_iter().chain(tokens[head..].chunks(self.chunk)).collect()
         } else {
-            tokens.chunks(self.chunk).collect()
+            split(tokens, first, self.chunk)
         };
         if !own && tail > 0 && parts.len() >= 2 && parts[parts.len() - 1].len() < tail {
             let n = parts.len();
