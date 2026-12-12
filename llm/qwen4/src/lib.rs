@@ -1081,6 +1081,18 @@ fn reps(part: &str) -> usize {
     1 + usize::from(S.get_or_init(|| std::env::var("NS_QW4_TWICE").map(|v| v.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default()).iter().any(|x| x == part))
 }
 /// NS_QW4_HC2=0: the hyper-connection read's older kernels (norm, gate, up-mix: 3 launches) at 1 to 4 rows too
+/// NS_QW4_I8_TWO=1: every int8 product with the activations' two terms (else one, but in the hyper-connection reads)
+fn i8_two() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_QW4_I8_TWO") == Some(1))
+}
+
+/// NS_QW4_HC_MIX=0: a long pass's hyper-connection up product and mix as two launches (mm_mix off)
+fn hc_mix_off() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_QW4_HC_MIX") == Some(0))
+}
+
 fn hc2_on() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| !std::env::var("NS_QW4_HC2").is_ok_and(|v| v == "0"))
@@ -2503,6 +2515,59 @@ impl<'g> Qwen4<'g> {
     /// y [t][w.rows] = x [t][w.cols] . W^T: float32 rows through the inkling2 products where they take the type (F32, Q8_0,
     /// BF16), else the k-quants' decode products on Q8_1 rows; a prompt's rows through the int8 tensor-core tiles, or
     /// (F32 / F16 / BF16) the matrix expanded to float32 and cuBLAS
+    /// A hyper-connection read's up product and the streams' mix in one (the silo's int8 tiles, a long pass's layers):
+    /// mixed [t][d] = the mean over the hc streams of sigmoid(up . low) nrm. The matrix kept as int8 rows interleaved by
+    /// stream; false when the int8 path is not there (the caller runs the product and hc_mix).
+    fn mm_mix(&self, w: &Mat, low: *const f32, t: usize, nrm: *const f32, mixed: *mut f32) -> Result<bool> {
+        let (k, a, g) = (self.k, &self.arena, &self.g);
+        let Some(s) = self.silo else { return Ok(false) };
+        let (rows, cols) = (w.rows, w.cols);
+        let ty = w.ty.code() as c_int;
+        // SAFETY: arithmetic only.
+        let ours = unsafe { (k.mmvq_supported)(ty) } != 0;
+        if g.hc != 4 || rows != 4 * g.n_embd || (g.n_embd % 32) != 0 || cols % 16 != 0 || !ours || self.exact || hc_mix_off() {
+            return Ok(false);
+        }
+        let mark = a.mark();
+        let wb = rows * cols + rows * 4;
+        // the kept rows under the matrix's address + 1 (interleaved: not the plain rows mm keeps)
+        let key = w.buf.ptr() as usize + 1;
+        let kept = {
+            let mut c = self.i8w.lock().unwrap();
+            match c.as_mut() {
+                Some((base, cap, used, m)) => match m.iter().find(|e| e.0 == key) {
+                    Some(e) => Some((base.wrapping_add(e.1), true)),
+                    None if *used + wb.next_multiple_of(256) <= *cap => {
+                        let at = *used;
+                        m.push((key, at));
+                        *used += wb.next_multiple_of(256);
+                        Some((base.wrapping_add(at), false))
+                    }
+                    None => None,
+                },
+                None => return Ok(false),
+            }
+        };
+        let w8 = if kept.is_some() { None } else { Some(a.bytes(wb)?) };
+        let w8p = kept.map(|k| k.0).unwrap_or_else(|| w8.as_ref().unwrap().ptr() as usize) as *mut u8;
+        let xq = a.bytes(t * cols * 2 + t * 4)?;
+        let xqp = xq.ptr() as *mut u8;
+        // SAFETY: the matrix [rows][cols] to half, then interleaved int8 rows and scales; low [t][cols] to its int8 terms;
+        // nrm [t][rows], mixed [t][d].
+        unsafe {
+            if !kept.is_some_and(|k| k.1) {
+                let wh = a.bytes(rows * cols * 2)?;
+                ffi::check((k.dequant_f16_2d)(self.raw(), ty, w.buf.ptr(), rows as i64, cols as i64, wh.ptr()), "to half")?;
+                ffi::check((s.i8_weights_hc)(self.raw(), wh.ptr(), rows as i64, cols as i64, 4, w8p.cast(), w8p.add(rows * cols).cast()), "matrix to int8")?;
+            }
+            ffi::check((s.i8_rows)(self.raw(), low.cast(), 0, t as i64, cols as i64, xqp.cast(), xqp.add(t * cols).cast(), xqp.add(2 * t * cols).cast()), "rows to int8")?;
+            ffi::check((s.i8_gemm_mix)(self.raw(), xqp.cast(), xqp.add(t * cols).cast(), xqp.add(2 * t * cols).cast(), w8p.cast(), w8p.add(rows * cols).cast(), nrm,
+                                       mixed, t as i64, g.n_embd as i64, cols as i64), "up and mix i8")?;
+        }
+        a.rewind(mark);
+        Ok(true)
+    }
+
     fn mm(&self, w: &Mat, x: *const f32, t: usize, y: *mut f32) -> Result<()> {
         let (k, a) = (self.k, &self.arena);
         let ty = w.ty.code() as c_int;
@@ -2611,7 +2676,11 @@ impl<'g> Qwen4<'g> {
                                 }
                             }
                         }
-                        ffi::check((s.i8_gemm)(self.raw(), xqp.cast(), xqp.add(t * cols).cast(), xqp.add(2 * t * cols).cast(), w8p.cast(), w8p.add(rows * cols).cast(), y, n,
+                        // the activations' first int8 term alone (Basalt's W8A8) but in the hyper-connection reads' products (their
+                        // input the streams' 8,192 normed values): KL 0.029 -> 0.034 with every product on one term, no change
+                        // measurable without those (six runs each of the 2,900-token check); NS_QW4_I8_TWO=1: two terms everywhere
+                        let xl: *const c_void = if kk as usize != self.g.hc_dim() && !i8_two() { std::ptr::null() } else { xqp.add(t * cols).cast() };
+                        ffi::check((s.i8_gemm)(self.raw(), xqp.cast(), xl.cast(), xqp.add(2 * t * cols).cast(), w8p.cast(), w8p.add(rows * cols).cast(), y, n,
                                                t as i64, n, kk), "gemm i8")?;
                     }
                     a.rewind(mark);
@@ -2789,6 +2858,7 @@ impl<'g> Qwen4<'g> {
                 return Ok((mixed, inj));
             }
         }
+        let int8_read = nrm_pre.is_some();
         let nrm = match nrm_pre {
             Some(n) => n,
             None => {
@@ -2848,12 +2918,16 @@ impl<'g> Qwen4<'g> {
         self.time.mark(&self.gpu, "hc down");
         // SAFETY: t x rank floats: silu(x / hc).
         ffi::check(unsafe { (k.act)(self.raw(), low.fp(), (t * g.hc_rank) as i64, 0, 1.0 / g.hc as f32) }, "hc gate")?;
-        let up = a.f32(t * hd)?;
-        self.mm(&h.up, low.fp(), t, up.fp())?;
-        self.time.mark(&self.gpu, "hc up");
         let mixed = a.f32(t * d)?;
-        // SAFETY: up and nrm [t][hc][d], mixed [t][d].
-        ffi::check(unsafe { (k.hc_mix)(self.raw(), up.fp(), nrm.fp(), mixed.fp(), t as i64, g.hc as i64, d as i64) }, "hc mix")?;
+        // a long pass's int8 rows: the up product and the mix in one (0.28 s of hc_mix at 28K, and up's 8,192 columns a row
+        // never written)
+        if !(int8_read && self.mm_mix(&h.up, low.fp(), t, nrm.fp(), mixed.fp())?) {
+            let up = a.f32(t * hd)?;
+            self.mm(&h.up, low.fp(), t, up.fp())?;
+            self.time.mark(&self.gpu, "hc up");
+            // SAFETY: up and nrm [t][hc][d], mixed [t][d].
+            ffi::check(unsafe { (k.hc_mix)(self.raw(), up.fp(), nrm.fp(), mixed.fp(), t as i64, g.hc as i64, d as i64) }, "hc mix")?;
+        }
         self.time.mark(&self.gpu, "hc mix");
         let inj = match &h.inject {
             Some(w) => {

@@ -92,6 +92,12 @@ int ns_qw4s_i8_norm_rows(ns_gpu* g, float* x, const float* o, const float* inj, 
                          float* nrm, int8_t* hi, int8_t* lo, float* scale);
 int ns_qw4s_i8_rows(ns_gpu* g, const void* x, int half, int64_t rows, int64_t k, int8_t* hi, int8_t* lo, float* scale);
 int ns_qw4s_i8_weights(ns_gpu* g, const void* wh, int64_t rows, int64_t k, int8_t* w, float* scale);
+/* i8_weights_hc: a hyper-connection up matrix [4 C][k]'s int8 rows interleaved by stream (row c 4 + g); i8_gemm_mix: the
+ * product with it, mix [m][C] = mean over g of sigmoid(y [m][g C + c]) nrm [m][g C + c] (the up product and the streams' mix
+ * in one; xl null: the first term alone) */
+int ns_qw4s_i8_weights_hc(ns_gpu* g, const void* wh, int64_t rows, int64_t k, int64_t G, int8_t* w, float* scale);
+int ns_qw4s_i8_gemm_mix(ns_gpu* g, const int8_t* xh, const int8_t* xl, const float* sx, const int8_t* w, const float* sw, const float* nrm, float* mix,
+                        int64_t m, int64_t C, int64_t k);
 int ns_qw4s_i8_gemm(ns_gpu* g, const int8_t* xh, const int8_t* xl, const float* sx, const int8_t* w, const float* sw, float* y, int64_t ldy,
                     int64_t m, int64_t n, int64_t k);
 
