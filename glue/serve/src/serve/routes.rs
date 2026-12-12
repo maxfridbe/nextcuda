@@ -406,6 +406,16 @@ pub struct ChatUsage {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub total_tokens: i64,
+    /// how many of the prompt's tokens were not read again (OpenAI's own field)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+/// The prompt's tokens taken from the prompt cache
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct PromptTokensDetails {
+    /// the prompt's tokens reused - from a cached checkpoint or the session's live state - rather than read
+    pub cached_tokens: i64,
 }
 
 /// The model served, as OpenAI lists models
