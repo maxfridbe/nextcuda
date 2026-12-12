@@ -2022,7 +2022,27 @@ impl<'g> Qwen4<'g> {
                    io, io_next, rows_read, gguf_moe, tables: Mutex::new((tables_host, tables_dev)), stage_hold: std::sync::atomic::AtomicBool::new(false), i8w: Mutex::new(None), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
                    image_token };
         q.draft_map(log)?;
+        q.warm_gemm();
         Ok(q)
+    }
+
+    /// cuBLAS's kernels loaded at load, not in the first long prompt (178 ms of a 28K prompt on the 5070, cuBLAS reading
+    /// its kernel images on its first product): a router-shaped half product of 2,048 rows on scratch buffers (the
+    /// router's matrix is float; NS_QW4_WARM=0: none)
+    fn warm_gemm(&self) {
+        if env_usize("NS_QW4_WARM") == Some(0) || self.layers.is_empty() {
+            return;
+        }
+        let r = &self.layers[0].router;
+        if !matches!(r.ty, GType::F32 | GType::BF16 | GType::F16) {
+            return;
+        }
+        let t = 2048usize;
+        let (Ok(w), Ok(x), Ok(y)) = (DevBuf::new(&self.gpu, r.rows * r.cols * 2), DevBuf::new(&self.gpu, t * r.cols * 2), DevBuf::new(&self.gpu, t * r.rows * 4)) else { return };
+        let _ = w.fill(0).and(x.fill(0));
+        // SAFETY: w [rows][cols] and x [t][cols] halves (zeros), y [t][rows] floats.
+        let _ = unsafe { (self.k.gemm_f16)(self.raw(), w.ptr(), x.ptr(), y.fp(), t as i64, r.rows as i64, r.cols as i64) };
+        let _ = self.gpu.sync();
     }
 
     /// The arena a pass of `chunk` rows in sub-chunks of `sub` needs: the pass's token rows, streams and FFN input rows,
