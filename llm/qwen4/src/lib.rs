@@ -761,8 +761,9 @@ pub struct Qwen4<'g> {
     i8w: Mutex<Option<(usize, usize, usize, Vec<(usize, usize)>)>>,
     /// the next prompt pass's n-gram rows, read while the pass before it ran (feed_until): its position, rows, values
     ple_pre: Mutex<Option<(usize, usize, Vec<f32>)>>,
-    /// a prompt's rows already in half (x's address, its floats, the half copy's address): half_rows' scope, read by mm
-    half: Mutex<Option<(usize, usize, usize)>>,
+    /// a prompt's rows shared by the products that read them (half_rows' scope, read by mm): their half copy and their
+    /// int8 terms, each made by the first product that wants it
+    half: Mutex<Option<Rows>>,
     /// a prompt's Q8_0 products (the hyper-connection matrices) on the int8 tiles: NS_QW4_PROMPT_INT8=q8
     prompt_q8: bool,
     /// NS_QW4_PROMPT_MM (half by default; rows: the decode products): a prompt's products of a type without the int8 tiles (Q5_K ...) through the matrix
@@ -1122,8 +1123,20 @@ fn sj_tail() -> usize {
     static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *T.get_or_init(|| std::env::var("NS_QW4_SJ_TAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(4096usize).max(SJ_MARGIN))
 }
+/// rows x (its address, its floats) a scope's products share: their half copy at xh and (a long pass's int8 products) their
+/// int8 terms at xq - hi [t][k], lo [t][k], the scales [t]; 0 none - each filled (the _ok flags) by the first that wants it
+#[derive(Clone, Copy)]
+struct Rows {
+    x: usize,
+    len: usize,
+    xh: usize,
+    xh_ok: bool,
+    xq: usize,
+    xq_ok: bool,
+}
+
 /// half_rows' scope: its rows forgotten when it ends
-struct HalfGuard<'a>(&'a Mutex<Option<(usize, usize, usize)>>);
+struct HalfGuard<'a>(&'a Mutex<Option<Rows>>);
 impl Drop for HalfGuard<'_> {
     fn drop(&mut self) {
         *self.0.lock().unwrap() = None;
@@ -2543,7 +2556,7 @@ impl<'g> Qwen4<'g> {
         if (ours || ink) && !self.exact && !(self.prompt_int8 && mmq) && !(self.prompt_q8 && mmq && w.ty == GType::Q8_0) {
             let wh = a.bytes(w.rows * w.cols * 2)?;
             // the rows in half once for the products that share them (half_rows)
-            let cached = (*self.half.lock().unwrap()).filter(|c| c.0 == x as usize && c.1 == t * w.cols).map(|c| c.2);
+            let rc = (*self.half.lock().unwrap()).filter(|c| c.x == x as usize && c.len == t * w.cols);
             // a quantized matrix on the silo's int8 tensor cores (NS_QW4_DENSE_I8): its rows to int8 with a
             // scale each, the activations to two int8 terms (about 16 bits); the float matrices (the router) stay in half
             // (only in a long pass's layers, whose matrices are kept for its sub-chunks: one pass's conversions each product
@@ -2571,8 +2584,11 @@ impl<'g> Qwen4<'g> {
                 };
                 let w8 = if kept.is_some() { None } else { a.bytes(wb).ok() };
                 let w8a = kept.map(|k| k.0).or(w8.as_ref().map(|b| b.ptr() as usize));
-                if let (Some(w8a), Ok(xq)) = (w8a, a.bytes(t * cols * 2 + t * 4)) {
-                    let (w8p, xqp) = (w8a as *mut u8, xq.ptr().cast::<u8>());
+                // the rows' int8 terms: the scope's shared ones (made once for its products), else this product's own
+                let shared = rc.filter(|c| c.xq != 0);
+                let own = if shared.is_some() { None } else { a.bytes(t * cols * 2 + t * 4).ok() };
+                if let (Some(w8a), Some(xqa)) = (w8a, shared.map(|c| c.xq).or(own.as_ref().map(|b| b.ptr() as usize))) {
+                    let (w8p, xqp) = (w8a as *mut u8, xqa as *mut u8);
                     // SAFETY: the matrix [n][k] to half then int8 rows and scales (w8: codes then scales; a kept one as
                     // made for an earlier sub-chunk, in stream order); x [t][k] (its cached half, or the floats) to xq
                     // (hi [t][k], lo [t][k], scales [t]); y [t][n].
@@ -2581,15 +2597,39 @@ impl<'g> Qwen4<'g> {
                             ffi::check((k.dequant_f16_2d)(self.raw(), ty, w.buf.ptr(), n, kk, wh.ptr()), "to half")?;
                             ffi::check((s.i8_weights)(self.raw(), wh.ptr(), n, kk, w8p.cast(), w8p.add(rows * cols).cast()), "matrix to int8")?;
                         }
-                        let (src, half) = cached.map_or((x.cast::<c_void>(), 0), |p| (p as *const c_void, 1));
-                        ffi::check((s.i8_rows)(self.raw(), src, half, t as i64, kk, xq.ptr(), xqp.add(t * cols).cast(), xqp.add(2 * t * cols).cast()), "rows to int8")?;
-                        ffi::check((s.i8_gemm)(self.raw(), xq.ptr(), xqp.add(t * cols).cast(), xqp.add(2 * t * cols).cast(), w8p.cast(), w8p.add(rows * cols).cast(), y, n,
+                        if !shared.is_some_and(|c| c.xq_ok) {
+                            let (src, half) = match rc {
+                                Some(c) if c.xh_ok => (c.xh as *const c_void, 1),
+                                _ => (x.cast::<c_void>(), 0),
+                            };
+                            ffi::check((s.i8_rows)(self.raw(), src, half, t as i64, kk, xqp.cast(), xqp.add(t * cols).cast(), xqp.add(2 * t * cols).cast()), "rows to int8")?;
+                            if shared.is_some() {
+                                if let Some(c) = self.half.lock().unwrap().as_mut() {
+                                    c.xq_ok = true;
+                                }
+                            }
+                        }
+                        ffi::check((s.i8_gemm)(self.raw(), xqp.cast(), xqp.add(t * cols).cast(), xqp.add(2 * t * cols).cast(), w8p.cast(), w8p.add(rows * cols).cast(), y, n,
                                                t as i64, n, kk), "gemm i8")?;
                     }
                     a.rewind(mark);
                     return Ok(());
                 }
             }
+            // the scope's half copy, made here when no product before this one wanted it
+            let cached = match rc {
+                Some(c) => {
+                    if !c.xh_ok {
+                        // SAFETY: x [t][k] floats to the scope's half copy.
+                        ffi::check(unsafe { (k.to_half)(self.raw(), x, c.xh as *mut c_void, (t * w.cols) as i64) }, "rows to half")?;
+                        if let Some(c) = self.half.lock().unwrap().as_mut() {
+                            c.xh_ok = true;
+                        }
+                    }
+                    Some(c.xh)
+                }
+                None => None,
+            };
             let xh = match cached {
                 Some(_) => wh.view(0, 0)?,
                 None => a.bytes(t * w.cols * 2)?,
@@ -2653,23 +2693,54 @@ impl<'g> Qwen4<'g> {
         Ok(up)
     }
 
-    /// A prompt pass's rows x [t][cols] in half once (an arena buffer, the caller's to rewind), for every product of the
-    /// returned guard's scope that reads them (mm's half path: 0.6 s of a 24,850-token prompt was the same rows converted
-    /// again for each product). x must not change while the guard lives.
+    /// A prompt pass's rows x [t][cols] in half and in int8 terms once (arena buffers, the caller's to rewind; each made by
+    /// the first product that wants it), for every product of the returned guard's scope that reads them (mm's half path:
+    /// 0.6 s of a 24,850-token prompt was the same rows converted again for each product). x must not change while the
+    /// guard lives.
     fn half_rows(&self, x: &DevBuf, t: usize, cols: usize) -> Result<Option<HalfGuard<'_>>> {
         if t <= MV_ROWS || self.exact {
             return Ok(None);
         }
         let xh = self.arena.bytes(t * cols * 2)?;
-        // SAFETY: x [t][cols] floats to xh's halves.
-        ffi::check(unsafe { (self.k.to_half)(self.raw(), x.fp(), xh.ptr(), (t * cols) as i64) }, "rows to half")?;
-        *self.half.lock().unwrap() = Some((x.fp() as usize, t * cols, xh.ptr() as usize));
+        // (the int8 terms' room only in a long pass's layers, where the products take them; none when the arena is short)
+        let xq = if self.i8w.lock().unwrap().is_some() && self.silo.is_some() { self.arena.bytes(t * cols * 2 + t * 4).ok() } else { None };
+        *self.half.lock().unwrap() = Some(Rows { x: x.fp() as usize, len: t * cols, xh: xh.ptr() as usize, xh_ok: false, xq: xq.map_or(0, |b| b.ptr() as usize),
+                                                 xq_ok: false });
         Ok(Some(HalfGuard(&self.half)))
     }
 
-    fn hc_read(&self, h: &Hc, x: &DevBuf, t: usize) -> Result<(DevBuf, Option<DevBuf>)> {
+    /// `pre`: the previous block's output and write weights, added into x first (hc_add: in the norm's pass where it can)
+    fn hc_read(&self, h: &Hc, x: &DevBuf, t: usize, pre: Option<(&DevBuf, &DevBuf)>) -> Result<(DevBuf, Option<DevBuf>)> {
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let (hd, d) = (g.hc_dim(), g.n_embd);
+        // a long pass's rows (on the int8 products): the write, the norm and the rows' int8 terms in one pass of the streams
+        // (four passes of rms_groups / to_half / the int8 rows before: 0.84 s of a 28K prompt with hc_add)
+        let mut hg_pre = None;
+        let mut nrm_pre = None;
+        if t > MV_ROWS && !self.exact && g.hc <= 8 && d % 4 == 0 && hd <= 12288 && self.i8w.lock().unwrap().is_some() {
+            if let Some(s) = self.silo {
+                let nrm = a.f32(t * hd)?;
+                let hg = self.half_rows(&nrm, t, hd)?;
+                let rc = (*self.half.lock().unwrap()).filter(|c| c.xq != 0);
+                if let Some(c) = rc {
+                    let xq = c.xq as *mut u8;
+                    let (po, pi) = pre.map_or((std::ptr::null(), std::ptr::null()), |p| (p.0.fp() as *const f32, p.1.fp() as *const f32));
+                    // SAFETY: x [t][hc][d] (+= o [t][d] inj [t][hc]), the norm's weight [hc][d], nrm [t][hc d], xq the scope's
+                    // int8 terms of nrm (hi, lo [t][hc d], scales [t]).
+                    ffi::check(unsafe { (s.i8_norm_rows)(self.raw(), x.fp(), po, pi, h.norm.fp(), t as i64, g.hc as i64, d as i64, g.eps, nrm.fp(), xq.cast(),
+                                                         xq.add(t * hd).cast(), xq.add(2 * t * hd).cast()) }, "hc norm int8")?;
+                    if let Some(c) = self.half.lock().unwrap().as_mut() {
+                        c.xq_ok = true;
+                    }
+                    hg_pre = hg;
+                    nrm_pre = Some(nrm);
+                }
+            }
+        }
+        if let (Some((o, inj)), None) = (pre, &nrm_pre) {
+            // SAFETY: x [t][hc][d], o [t][d], inj [t][hc].
+            ffi::check(unsafe { (k.hc_add)(self.raw(), x.fp(), o.fp(), inj.fp(), t as i64, g.hc as i64, d as i64) }, "hc write")?;
+        }
         // one row: the gate's rank rows and the injection rows in one product with their activations, then the up rows,
         // their sigmoid and the streams' mean in one more (3 launches, not 7)
         let low_m = if h.inject.is_some() { h.down_inject.as_ref() } else { Some(&h.down) };
@@ -2716,11 +2787,17 @@ impl<'g> Qwen4<'g> {
                 return Ok((mixed, inj));
             }
         }
-        let nrm = a.f32(t * hd)?;
-        // SAFETY: x and nrm [t][hc][d], the norm's weight [hc][d].
-        for _ in 0..reps("hcnorm") {
-        ffi::check(unsafe { (k.rms_groups)(self.raw(), x.fp(), h.norm.fp(), nrm.fp(), t as i64, g.hc as i64, d as i64, g.eps) }, "hc norm")?;
-        }
+        let nrm = match nrm_pre {
+            Some(n) => n,
+            None => {
+                let nrm = a.f32(t * hd)?;
+                // SAFETY: x and nrm [t][hc][d], the norm's weight [hc][d].
+                for _ in 0..reps("hcnorm") {
+                    ffi::check(unsafe { (k.rms_groups)(self.raw(), x.fp(), h.norm.fp(), nrm.fp(), t as i64, g.hc as i64, d as i64, g.eps) }, "hc norm")?;
+                }
+                nrm
+            }
+        };
         // (a verify pass's rows too: the first product takes them all, the up-mix a launch a row)
         if let Some(lm) = low_m.filter(|lm| self.fusable_rows(t, 8, &[lm, &h.up])) {
             let r = lm.rows;
@@ -2760,7 +2837,10 @@ impl<'g> Qwen4<'g> {
         }
         self.time.mark(&self.gpu, "hc norm");
         // (the normed rows in half once: the down product and the injection read them)
-        let _hg = self.half_rows(&nrm, t, hd)?;
+        let _hg = match hg_pre {
+            Some(hg) => Some(hg),
+            None => self.half_rows(&nrm, t, hd)?,
+        };
         let low = a.f32(t * g.hc_rank)?;
         self.mm(&h.down, nrm.fp(), t, low.fp())?;
         self.time.mark(&self.gpu, "hc down");
@@ -4379,7 +4459,7 @@ impl<'g> Qwen4<'g> {
                         self.ple_rows(p, &s.ple, r0, n, &xv, None)?;
                         tm.mark(&self.gpu, "ple");
                     }
-                    let (mixed, inj) = self.hc_read(&ly.hc_attn, &xv, n)?;
+                    let (mixed, inj) = self.hc_read(&ly.hc_attn, &xv, n, None)?;
                     tm.mark(&self.gpu, "hc read");
                     let out = a.f32(n * d)?;
                     match &ly.mixer {
@@ -4394,9 +4474,8 @@ impl<'g> Qwen4<'g> {
                         }
                     }
                     let inj = inj.unwrap();
-                    // SAFETY: xv [n][hc][d], out [n][d], inj [n][hc].
-                    ffi::check(unsafe { (k.hc_add)(raw, xv.fp(), out.fp(), inj.fp(), n as i64, g.hc as i64, d as i64) }, "hc write")?;
-                    let (mixed, inj) = self.hc_read(&ly.hc_ffn, &xv, n)?;
+                    // (the attention's write into the streams xv in the read's pass)
+                    let (mixed, inj) = self.hc_read(&ly.hc_ffn, &xv, n, Some((&out, &inj)))?;
                     tm.mark(&self.gpu, "hc read");
                     mx_all.copy_within(r0 * d * 4, &mixed, 0, n * d * 4)?;
                     inj_all.copy_within(r0 * g.hc * 4, &inj.unwrap(), 0, n * g.hc * 4)?;
@@ -4428,8 +4507,8 @@ impl<'g> Qwen4<'g> {
                 probe("ple", l);
                 tm.mark(&self.gpu, "ple");
             }
-            if t <= 8 && reps("hcr") > 1 { self.hc_read(&ly.hc_attn, &xs, t)?; }
-            let (mixed, inj) = if (t <= 8 && skip("hcr")) { (a.f32(t * d)?, Some(a.f32(t * g.hc)?)) } else { self.hc_read(&ly.hc_attn, &xs, t)? };
+            if t <= 8 && reps("hcr") > 1 { self.hc_read(&ly.hc_attn, &xs, t, None)?; }
+            let (mixed, inj) = if (t <= 8 && skip("hcr")) { (a.f32(t * d)?, Some(a.f32(t * g.hc)?)) } else { self.hc_read(&ly.hc_attn, &xs, t, None)? };
             tm.mark(&self.gpu, "hc read");
             let out = a.f32(t * d)?;
             match &ly.mixer {
@@ -4450,13 +4529,14 @@ impl<'g> Qwen4<'g> {
                 }
             }
             let inj = inj.unwrap();
-            // SAFETY: xs [t][hc][d], out [t][d], inj [t][hc].
-            if !(t <= 8 && skip("hcw")) {
+            // SAFETY: xs [t][hc][d], out [t][d], inj [t][hc]. (A prompt's rows: the write in the read's pass.)
+            let long = t > MV_ROWS;
+            if !long && !(t <= 8 && skip("hcw")) {
             ffi::check(unsafe { (k.hc_add)(raw, xs.fp(), out.fp(), inj.fp(), t as i64, g.hc as i64, d as i64) }, "hc write")?;
             }
             probe("hc write", l);
-            if t <= 8 && reps("hcr") > 1 { self.hc_read(&ly.hc_ffn, &xs, t)?; }
-            let (mixed, inj) = if (t <= 8 && skip("hcr")) { (a.f32(t * d)?, Some(a.f32(t * g.hc)?)) } else { self.hc_read(&ly.hc_ffn, &xs, t)? };
+            if t <= 8 && reps("hcr") > 1 { self.hc_read(&ly.hc_ffn, &xs, t, None)?; }
+            let (mixed, inj) = if (t <= 8 && skip("hcr")) { (a.f32(t * d)?, Some(a.f32(t * g.hc)?)) } else { self.hc_read(&ly.hc_ffn, &xs, t, long.then_some((&out, &inj)))? };
             probe("hc read", l);
             tm.mark(&self.gpu, "hc read");
             if !(t <= 8 && skip("moe")) {
@@ -4530,7 +4610,7 @@ impl<'g> Qwen4<'g> {
         s.hist.extend_from_slice(&mapped);
         // the final mix and the head, a few rows at a time
         let last = xs.view((t - n_out) * hd * 4, n_out * hd * 4)?;
-        let (mixed, _) = self.hc_read(&self.out_hc, &last, n_out)?;
+        let (mixed, _) = self.hc_read(&self.out_hc, &last, n_out, None)?;
         tm.mark(&self.gpu, "head hc");
         let mut out = Vec::with_capacity(n_out);
         let mut picks = Vec::new();
@@ -4808,7 +4888,7 @@ impl<'g> Qwen4<'g> {
         }
         self.time.mark(&self.gpu, "m: input");
         let ly = &m.layer;
-        let (mixed, inj) = self.hc_read(&ly.hc_attn, &r, t)?;
+        let (mixed, inj) = self.hc_read(&ly.hc_attn, &r, t, None)?;
         self.time.mark(&self.gpu, "m: hc attn");
         let out = a.f32(t * d)?;
         let Mixer::Qsa(q) = &ly.mixer else { return Err(e("the MTP layer is not a QSA layer")) };
@@ -4819,13 +4899,13 @@ impl<'g> Qwen4<'g> {
         let Some(best) = best else { return Ok(()) };
         // SAFETY: r [t][hc][d], out [t][d], inj [t][hc].
         ffi::check(unsafe { (k.hc_add)(raw, r.fp(), out.fp(), inj.unwrap().fp(), t as i64, g.hc as i64, d as i64) }, "mtp hc write")?;
-        let (mixed, inj) = self.hc_read(&ly.hc_ffn, &r, t)?;
+        let (mixed, inj) = self.hc_read(&ly.hc_ffn, &r, t, None)?;
         self.time.mark(&self.gpu, "m: hc ffn");
         self.mtp_moe(m, &mixed, &inj.unwrap(), &r, t)?;
         self.time.mark(&self.gpu, "m: moe");
         let last = r.view((t - 1) * hd * 4, hd * 4)?;
         ds.chain.copy_within(0, &last, 0, hd * 4)?;
-        let (mixed, _) = self.hc_read(&m.head_hc, &last, 1)?;
+        let (mixed, _) = self.hc_read(&m.head_hc, &last, 1, None)?;
         self.time.mark(&self.gpu, "m: hc head");
         let dh = self.draft_head.as_ref().unwrap_or(&self.head);
         let logits = a.f32(dh.rows)?;

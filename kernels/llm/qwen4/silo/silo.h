@@ -86,7 +86,10 @@ int ns_qw4s_fp4_moe_fin(ns_gpu* g, const uint64_t* blobs, const uint64_t* blobs_
 
 /* a prompt's dense products on the int8 tensor cores (i8gemm.cu): rows x [rows][k] (float32, or half) to two int8 terms
  * and a scale a row; a matrix's half expansion [rows][k] to int8 codes and a scale a row; y [m][n] (row stride ldy) =
- * sx sw (W . xh + W . xl / 254), k a multiple of 16 */
+ * sx sw (W . xh + W . xl / 254), k a multiple of 16; i8_norm_rows: a hyper-connection read's rows - x += o inj first when o
+ * is given - group RMS-normed with w, to nrm and to the two int8 terms at once */
+int ns_qw4s_i8_norm_rows(ns_gpu* g, float* x, const float* o, const float* inj, const float* w, int64_t rows, int64_t G, int64_t C, float eps,
+                         float* nrm, int8_t* hi, int8_t* lo, float* scale);
 int ns_qw4s_i8_rows(ns_gpu* g, const void* x, int half, int64_t rows, int64_t k, int8_t* hi, int8_t* lo, float* scale);
 int ns_qw4s_i8_weights(ns_gpu* g, const void* wh, int64_t rows, int64_t k, int8_t* w, float* scale);
 int ns_qw4s_i8_gemm(ns_gpu* g, const int8_t* xh, const int8_t* xl, const float* sx, const int8_t* w, const float* sw, float* y, int64_t ldy,

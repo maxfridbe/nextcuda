@@ -169,7 +169,89 @@ __global__ void rows_k(const T* __restrict__ x, int64_t k, int8_t* __restrict__ 
     if (threadIdx.x == 0) sc[r] = s;
 }
 
+// a hyper-connection read's rows in one pass (a block a token): x [G][C] (first x += o inj, the previous block's write,
+// when o is given), each group's RMS norm with w, the normed rows to nrm and to rows_k's two int8 terms and scale
+__global__ void __launch_bounds__(256) norm_q8_k(float* __restrict__ x, const float* __restrict__ o, const float* __restrict__ inj, const float* __restrict__ w,
+                                                 int G, int C, float eps, float* __restrict__ nrm, int8_t* __restrict__ hi, int8_t* __restrict__ lo,
+                                                 float* __restrict__ sc) {
+    extern __shared__ float4 rw[];   // the row, G C / 4
+    __shared__ float red[8][8], ginv[8];
+    const int64_t r = blockIdx.x;
+    const int C4 = C / 4, K4 = G * C4, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float4* xr = reinterpret_cast<float4*>(x + r * (int64_t) G * C);
+    const float4* orow = o ? reinterpret_cast<const float4*>(o + r * (int64_t) C) : nullptr;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        if (g >= G) break;
+        const float iw = o ? inj[r * G + g] : 0.0f;
+        float s = 0.0f;
+        for (int c = tid; c < C4; c += 256) {
+            float4 v = xr[g * C4 + c];
+            if (o) {
+                const float4 a = orow[c];
+                v.x += a.x * iw; v.y += a.y * iw; v.z += a.z * iw; v.w += a.w * iw;
+                xr[g * C4 + c] = v;
+            }
+            rw[g * C4 + c] = v;
+            s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
+        if (lane == 0) red[warp][g] = s;
+    }
+    __syncthreads();
+    if (tid < G) {
+        float s = 0.0f;
+        for (int i = 0; i < 8; ++i) s += red[i][tid];
+        ginv[tid] = rsqrtf(s / (float) C + eps);
+    }
+    __syncthreads();
+    float4* nr = reinterpret_cast<float4*>(nrm + r * (int64_t) G * C);
+    float a = 0.0f;
+    for (int i = tid; i < K4; i += 256) {
+        const int g = i / C4;
+        const float inv = ginv[g];
+        float4 v = rw[i];
+        const float4 wv = w ? reinterpret_cast<const float4*>(w)[i] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        v.x *= inv * wv.x; v.y *= inv * wv.y; v.z *= inv * wv.z; v.w *= inv * wv.w;
+        rw[i] = v;
+        nr[i] = v;
+        a = fmaxf(a, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    a = block_amax(a);
+    const float inv = a > 0.0f ? 127.0f / a : 0.0f;
+    char4* h4 = reinterpret_cast<char4*>(hi + r * (int64_t) G * C);
+    char4* l4 = reinterpret_cast<char4*>(lo + r * (int64_t) G * C);
+    for (int i = tid; i < K4; i += 256) {
+        const float4 v = rw[i];
+        const float q[4] = {v.x * inv, v.y * inv, v.z * inv, v.w * inv};
+        signed char hh[4], ll[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float h = fminf(fmaxf(rintf(q[j]), -127.0f), 127.0f);
+            hh[j] = (signed char) h;
+            ll[j] = (signed char) fminf(fmaxf(rintf((q[j] - h) * LO), -127.0f), 127.0f);
+        }
+        h4[i] = make_char4(hh[0], hh[1], hh[2], hh[3]);
+        l4[i] = make_char4(ll[0], ll[1], ll[2], ll[3]);
+    }
+    if (tid == 0) sc[r] = a / 127.0f;
+}
+
 }  // namespace
+
+extern "C" int ns_qw4s_i8_norm_rows(ns_gpu* g, float* x, const float* o, const float* inj, const float* w, int64_t rows, int64_t G, int64_t C, float eps,
+                                    float* nrm, int8_t* hi, int8_t* lo, float* scale) {
+    NS_TRY
+    if (rows <= 0) return 0;
+    if (G < 1 || G > 8 || C % 4 != 0 || G * C > 12288) return ns_fail("ns_qw4s_i8_norm_rows: 1 to 8 groups of a multiple of 4, 12,288 values a row at most");
+    NS_CU(cudaSetDevice(g->dev));
+    const int smem = (int) (G * C * 4);
+    if (smem > 48 * 1024) NS_CU(cudaFuncSetAttribute(norm_q8_k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    norm_q8_k<<<(unsigned) rows, 256, smem, g->q>>>(x, o, inj, w, (int) G, (int) C, eps, nrm, hi, lo, scale);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
 
 extern "C" int ns_qw4s_i8_rows(ns_gpu* g, const void* x, int half, int64_t rows, int64_t k, int8_t* hi, int8_t* lo, float* scale) {
     NS_TRY

@@ -324,6 +324,7 @@ pub struct Silo {
     pub fp4_moe_host: unsafe extern "C" fn(G, P, P, P, P, P, i64, i64, *const f32, i64, i64, i64, usize, usize, M, *mut f32, *mut f32, *const f32) -> c_int,
     /// a prompt's dense products on the int8 tensor cores (i8gemm.cu): rows to two int8 terms, a half matrix to int8 rows,
     /// the product
+    pub i8_norm_rows: unsafe extern "C" fn(G, *mut f32, *const f32, *const f32, *const f32, i64, i64, i64, f32, *mut f32, M, M, *mut f32) -> c_int,
     pub i8_rows: unsafe extern "C" fn(G, *const c_void, c_int, i64, i64, M, M, *mut f32) -> c_int,
     pub i8_weights: unsafe extern "C" fn(G, *const c_void, i64, i64, M, *mut f32) -> c_int,
     pub i8_gemm: unsafe extern "C" fn(G, *const c_void, *const c_void, *const f32, *const c_void, *const f32, *mut f32, i64, i64, i64, i64) -> c_int,
@@ -382,7 +383,7 @@ pub fn silo_on(gpu: &nextcuda_core::Gpu) -> nextcuda_core::Result<Option<&'stati
                 let s: &'static Silo = Box::leak(Box::new(Silo { path: lib.path.clone(), fp4_ok, fp4_scratch: sym!("ns_qw4s_fp4_scratch"),
                                                                   fp4_moe: sym!("ns_qw4s_fp4_moe"), fp4_moe_host: sym!("ns_qw4s_fp4_moe_host"), fp4_moe_fin: sym!("ns_qw4s_fp4_moe_fin"), fp4, dec_scratch: sym!("ns_qw4s_dec_scratch"),
                                                                   dec_moe: sym!("ns_qw4s_dec_moe"), gdn_work: sym!("ns_qw4s_gdn_work"),
-                                                                  gdn_prompt: sym!("ns_qw4s_gdn_prompt"), i8_rows: sym!("ns_qw4s_i8_rows"),
+                                                                  gdn_prompt: sym!("ns_qw4s_gdn_prompt"), i8_rows: sym!("ns_qw4s_i8_rows"), i8_norm_rows: sym!("ns_qw4s_i8_norm_rows"),
                                                                   i8_weights: sym!("ns_qw4s_i8_weights"), i8_gemm: sym!("ns_qw4s_i8_gemm") }));
                 m.push((key, s));
                 s
