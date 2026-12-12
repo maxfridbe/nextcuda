@@ -1930,8 +1930,8 @@ impl<'g> Qwen4<'g> {
         let local_ids = DevBuf::new(&gpu, rows_max * 4)?;
         local_ids.write(0, &(0..rows_max as i32).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         let posd = DevBuf::new(&gpu, 64)?;
-        let io = cpu::Pool::new(env_usize("NS_QW4_IO_THREADS").unwrap_or(16).max(1));
-        let io_next = cpu::Pool::new(env_usize("NS_QW4_IO_THREADS").unwrap_or(16).max(1));
+        let io = cpu::Pool::new(env_usize("NS_QW4_IO_THREADS").unwrap_or(128).max(1));
+        let io_next = cpu::Pool::new(env_usize("NS_QW4_IO_THREADS").unwrap_or(128).max(1));
         // an op only a variant of the silo holds (the default silo has none: the engine's reads then)
         let rows_read: Option<ple::RowsRead> = match nextcuda_core::silo_for(ffi::SILO, gpu.index) {
             Ok(Some(s)) if !std::env::var("NS_QW4_ROWS_SILO").is_ok_and(|v| v == "0") => {
