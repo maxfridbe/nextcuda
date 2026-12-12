@@ -70,6 +70,12 @@ size_t ns_qw4s_gguf_moe_scratch(int64_t T, int64_t R, int64_t n, int64_t d, int6
 int ns_qw4s_gguf_moe(ns_gpu* g, int type_gate, int type_up, int type_down, const uint64_t* addrs, const int32_t* bounds, int64_t n,
                      const int32_t* tok, const int32_t* slot, const float* x, int64_t T, int64_t d, int64_t ff, int64_t up_off, int64_t down_off,
                      void* scratch, size_t scratch_bytes, float* eo);
+/* ns_qw4s_fp4_moe with the blobs' addresses on the host as well (blobs_host [n]): Basalt's TMA products (a tensor map an
+ * expert, a persistent grid) where the widths fit; NS_QW4_FP4_TMA=0 or no driver entry point: ns_qw4s_fp4_moe */
+int ns_qw4s_fp4_moe_host(ns_gpu* g, const uint64_t* blobs, const uint64_t* blobs_host, const int32_t* bounds, const int32_t* tok, const int32_t* slot,
+                         int64_t n, int64_t R, const float* x, int64_t T, int64_t d, int64_t ff, size_t down_off, size_t tail_off, void* scratch,
+                         float* act, float* eo);
+
 #ifdef __cplusplus
 }
 #endif

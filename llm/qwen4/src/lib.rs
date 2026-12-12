@@ -3344,6 +3344,7 @@ impl<'g> Qwen4<'g> {
                 }
                 drop(cache);
                 let n = blobs.len() / 8;
+                let blobs_host: Vec<u64> = blobs.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
                 let mut all = blobs;
                 let o_bounds = all.len();
                 all.extend(bounds.iter().flat_map(|v| v.to_le_bytes()));
@@ -3363,8 +3364,9 @@ impl<'g> Qwen4<'g> {
                 // SAFETY: the uploaded tables (n blob addresses, n + 1 bounds, the rows' tokens and slots), x [t][d], act [pairs][ff],
                 // eo [pairs][d]; the blobs' layout from the load.
                 unsafe {
-                    ffi::check((s.fp4_moe)(raw, b.cast(), b.add(o_bounds).cast(), b.add(o_tok).cast(), b.add(o_slot).cast(), n as i64, pairs as i64, x.fp(), t as i64,
-                                           d as i64, g.ff as i64, ex.down_off, ex.scale_off, scratch.ptr(), act.fp(), eo.fp()), "experts (silo, FP4)")?;
+                    ffi::check((s.fp4_moe_host)(raw, b.cast(), blobs_host.as_ptr().cast(), b.add(o_bounds).cast(), b.add(o_tok).cast(), b.add(o_slot).cast(), n as i64,
+                                                pairs as i64, x.fp(), t as i64, d as i64, g.ff as i64, ex.down_off, ex.scale_off, scratch.ptr(), act.fp(), eo.fp()),
+                               "experts (silo, FP4)")?;
                     ffi::check((k.moe_finish)(raw, xs.fp(), eo.fp(), wts.fp(), sh.fp(), shg.fp(), inj.fp(), std::ptr::null(), std::ptr::null(), t as i64, kk as i64,
                                               g.hc as i64, d as i64), "moe finish")?;
                 }

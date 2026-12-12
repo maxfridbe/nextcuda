@@ -319,6 +319,9 @@ pub struct Silo {
     /// (gpu, blobs [n], bounds [n + 1], tok [R], slot [R], n, R, x [T][d], T, d, ff, down_off, tail_off, scratch, act [R][ff], eo)
     #[allow(clippy::type_complexity)]
     pub fp4_moe: unsafe extern "C" fn(G, P, P, P, P, i64, i64, *const f32, i64, i64, i64, usize, usize, M, *mut f32, *mut f32) -> c_int,
+    /// fp4_moe with the blobs' host addresses too (after them): Basalt's TMA products where they fit
+    #[allow(clippy::type_complexity)]
+    pub fp4_moe_host: unsafe extern "C" fn(G, P, P, P, P, P, i64, i64, *const f32, i64, i64, i64, usize, usize, M, *mut f32, *mut f32) -> c_int,
     /// whether this silo's GPU runs the FP4 products (fp4_ok)
     pub fp4: bool,
     /// (T, H) the decode experts' scratch bytes
@@ -369,7 +372,7 @@ pub fn silo_on(gpu: &nextcuda_core::Gpu) -> nextcuda_core::Result<Option<&'stati
                 // SAFETY: the GPU's handle.
                 let fp4 = unsafe { fp4_ok(gpu.raw()) } == 1;
                 let s: &'static Silo = Box::leak(Box::new(Silo { path: lib.path.clone(), fp4_ok, fp4_scratch: sym!("ns_qw4s_fp4_scratch"),
-                                                                  fp4_moe: sym!("ns_qw4s_fp4_moe"), fp4, dec_scratch: sym!("ns_qw4s_dec_scratch"),
+                                                                  fp4_moe: sym!("ns_qw4s_fp4_moe"), fp4_moe_host: sym!("ns_qw4s_fp4_moe_host"), fp4, dec_scratch: sym!("ns_qw4s_dec_scratch"),
                                                                   dec_moe: sym!("ns_qw4s_dec_moe"), gdn_work: sym!("ns_qw4s_gdn_work"),
                                                                   gdn_prompt: sym!("ns_qw4s_gdn_prompt") }));
                 m.push((key, s));
