@@ -142,6 +142,8 @@ int ns_qw4_idx_select_dp(ns_gpu* g, const float* s, int32_t* idx, int32_t* n, in
                          const int64_t* p0d);
 int ns_qw4_copy_at(ns_gpu* g, float* dst, const float* src, int64_t n, int64_t row, const int64_t* p0d);
 int ns_qw4_set_i64(ns_gpu* g, int64_t* p, int64_t v);
+/* n bytes src -> dst by a kernel (src may be mapped host memory: no copy engine), both 16-byte aligned */
+int ns_qw4_copy_bytes(ns_gpu* g, void* dst, const void* src, int64_t n);
 int ns_qw4_mv_ep_sl(ns_gpu* g, int type, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t T, int64_t split, float s);
 int ns_qw4_hc_read2(ns_gpu* g, const void* gw, const void* uw, const float* x, const float* nw, float* low, int64_t ls, float* ip, int64_t ni, float* mixed,
                     int64_t os, float* scratch, int64_t n_out, int64_t T, int64_t split, float s, float eps);

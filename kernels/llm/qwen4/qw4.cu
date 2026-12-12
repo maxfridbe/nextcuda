@@ -3149,6 +3149,23 @@ __global__ void set_i64_k(int64_t* p, int64_t v) {
     *p = v;
 }
 
+__global__ void copy_bytes_k(unsigned char* __restrict__ dst, const unsigned char* __restrict__ src, int64_t n) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x, v = n / 16;
+    if (i < v) reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+    else if (i - v < n % 16) dst[v * 16 + (i - v)] = src[v * 16 + (i - v)];
+}
+
+// n bytes src -> dst by the SMs, in stream order (src mapped host memory: a few hundred KiB of tables that would otherwise
+// wait on the one host-to-device copy engine behind the experts' staging); both 16-byte aligned
+int ns_qw4_copy_bytes(ns_gpu* g, void* dst, const void* src, int64_t n) {
+    if (n <= 0) return 0;
+    SETDEV(g);
+    const int64_t items = n / 16 + 16;
+    copy_bytes_k<<<blocks(items, 256), 256, 0, Q(g)>>>((unsigned char*) dst, (const unsigned char*) src, n);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
 // *p = v in stream order (a kernel: its argument copied at the launch, nothing for the host to keep alive)
 int ns_qw4_set_i64(ns_gpu* g, int64_t* p, int64_t v) {
     SETDEV(g);

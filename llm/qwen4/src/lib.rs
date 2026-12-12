@@ -2778,9 +2778,11 @@ impl<'g> Qwen4<'g> {
         }
         t.0.as_mut_slice()[..all.len()].copy_from_slice(all);
         // into VRAM on the stream (the kernels read them many times: from host memory over a bus busy with the expert
-        // prefetch the FP4 products ran 2 -> 9 ms)
+        // prefetch the FP4 products ran 2 -> 9 ms) - by a kernel reading the mapped memory, not the copy engine, where
+        // they queued behind the layer's expert staging (~1.3 ms before each MoE chunk's plan, 0.21 s of a 28K prompt)
         let up = self.arena.bytes(all.len())?;
-        up.copy_within(0, &t.1, 0, all.len())?;
+        // SAFETY: all.len() bytes of the mapped buffer's device view to the arena buffer, in stream order.
+        ffi::check(unsafe { (self.k.copy_bytes)(self.raw(), up.ptr(), t.1.ptr(), all.len() as i64) }, "tables")?;
         Ok(up)
     }
 

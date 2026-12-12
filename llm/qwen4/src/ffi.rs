@@ -118,6 +118,7 @@ pub struct Api {
     pub capture_status: unsafe extern "C" fn(G) -> c_int,
     // the device-position variants (a graph replayed as it is): the position read from *p0d
     pub set_i64: unsafe extern "C" fn(G, *mut i64, i64) -> c_int,
+    pub copy_bytes: unsafe extern "C" fn(G, *mut c_void, *const c_void, i64) -> c_int,
     pub copy_at: unsafe extern "C" fn(G, FM, F, i64, i64, *const i64) -> c_int,
     pub copy_ring: unsafe extern "C" fn(G, FM, F, i64, i64, i64, i64, *const i64) -> c_int,
     pub idx_compress_ring: unsafe extern "C" fn(G, F, M, F, i64, i64, i64, i64, i64, f32, i64, f32, i64, *const i64) -> c_int,
@@ -261,6 +262,7 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             graph_launch: sym!("ns_graph_launch"),
             capture_status: sym!("ns_capture_status"),
             set_i64: sym!("ns_qw4_set_i64"),
+            copy_bytes: sym!("ns_qw4_copy_bytes"),
             copy_at: sym!("ns_qw4_copy_at"),
             copy_ring: sym!("ns_qw4_copy_ring"),
             idx_compress_ring: sym!("ns_qw4_idx_compress_ring"),
