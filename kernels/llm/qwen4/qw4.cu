@@ -3242,15 +3242,27 @@ __global__ void __launch_bounds__(SR_W * 32) sparse_rows_mma_k(const float* __re
 #pragma unroll
     for (int f = 0; f < 32; ++f) o[f][0] = o[f][1] = o[f][2] = o[f][3] = 0.0f;
     float m = -INFINITY, l = 0.0f;
-    for (int j0 = w * SR_KT; j0 < n; j0 += SR_W * SR_KT) {
-        // stage the tile's 16 key and value rows (a lane 16 bytes of a row a step)
-#pragma unroll 4
+    // a warp's tiles j0 = w 16, + 64, ...: its K and V rows by cp.async, two groups a tile (K, then V), so the next tile's
+    // keys stream in during this one's softmax and p.v, and its values during the next scores (Basalt's v3 warp kernel)
+    const unsigned ks_a = (unsigned) __cvta_generic_to_shared(Ks), vs_a = (unsigned) __cvta_generic_to_shared(Vs);
+    auto issue = [&](int j0, const __half* base, unsigned dst) {
+        const int j = j0 + (lane & 15);
+        const int64_t mine = j < n ? (int64_t) id[j] : -1;
+#pragma unroll
         for (int r = 0; r < SR_KT; ++r) {
-            const int j = j0 + r;
-            const int64_t pp = j < n ? id[j] : 0;
-            *(uint4*) (Ks + r * SR_P + lane * 8) = *(const uint4*) (kb + pp * 256 + lane * 8);
-            *(uint4*) (Vs + r * SR_P + lane * 8) = *(const uint4*) (vb + pp * 256 + lane * 8);
+            const int64_t pp = __shfl_sync(0xffffffffu, mine, r);
+            const int sz = pp >= 0 ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst + (unsigned) (r * SR_P + lane * 8) * 2),
+                         "l"(base + (pp >= 0 ? pp : 0) * 256 + lane * 8), "r"(sz));
         }
+    };
+    if (w * SR_KT < n) issue(w * SR_KT, kb, ks_a);
+    asm volatile("cp.async.commit_group;\n");
+    if (w * SR_KT < n) issue(w * SR_KT, vb, vs_a);
+    asm volatile("cp.async.commit_group;\n");
+    for (int j0 = w * SR_KT; j0 < n; j0 += SR_W * SR_KT) {
+        const int jn = j0 + SR_W * SR_KT;
+        asm volatile("cp.async.wait_group 1;\n");   // this tile's K
         __syncwarp();
         // scores: 2 n-tiles of 8 keys
         float sc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
@@ -3261,6 +3273,9 @@ __global__ void __launch_bounds__(SR_W * 32) sparse_rows_mma_k(const float* __re
             sr_mma(sc[0], qa[k][0], 0u, qa[k][1], 0u, b0, b1);
             sr_mma(sc[1], qa[k][0], 0u, qa[k][1], 0u, b2, b3);
         }
+        __syncwarp();
+        if (jn < n) issue(jn, kb, ks_a);
+        asm volatile("cp.async.commit_group;\n");
         // the online softmax of row gr (its 4 lanes)
         float mx = -INFINITY;
 #pragma unroll
@@ -3287,6 +3302,8 @@ __global__ void __launch_bounds__(SR_W * 32) sparse_rows_mma_k(const float* __re
         l = l * cf + ps;
         m = mn;
         const uint32_t pa0 = sr_h2(sc[0][0], sc[0][1]), pa2 = sr_h2(sc[1][0], sc[1][1]);
+        asm volatile("cp.async.wait_group 1;\n");   // this tile's V (the next K may be in flight)
+        __syncwarp();
         // the values: 32 n-tiles of 8 features, two a ldmatrix
 #pragma unroll
         for (int f = 0; f < 32; f += 2) {
@@ -3297,7 +3314,10 @@ __global__ void __launch_bounds__(SR_W * 32) sparse_rows_mma_k(const float* __re
             sr_mma(o[f + 1], pa0, 0u, pa2, 0u, b2, b3);
         }
         __syncwarp();
+        if (jn < n) issue(jn, vb, vs_a);
+        asm volatile("cp.async.commit_group;\n");
     }
+    asm volatile("cp.async.wait_group 0;\n");
     // merge the warps: each its (m, l) of its 8 rows and its unnormalized outputs
     __syncthreads();
     float* mo = (float*) sr_sm;                  // [SR_W][8][256]
