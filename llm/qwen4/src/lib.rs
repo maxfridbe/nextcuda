@@ -756,6 +756,9 @@ pub struct Qwen4<'g> {
     /// (~340 MB, 12 ms) and every layer's MoE waited for it. Rewritten by the next MoE call only after its routing read
     /// (a sync of the stream) has seen these kernels done.
     tables: Mutex<(HostBuf, DevBuf)>,
+    /// a long pass's layer's matrices in int8 (NS_QW4_DENSE_I8): the arena room (base, bytes), its used bytes and the
+    /// matrices in it by their buffer's address - converted once for all the layer's sub-chunks
+    i8w: Mutex<Option<(usize, usize, usize, Vec<(usize, usize)>)>>,
     /// the next prompt pass's n-gram rows, read while the pass before it ran (feed_until): its position, rows, values
     ple_pre: Mutex<Option<(usize, usize, Vec<f32>)>>,
     /// a prompt's rows already in half (x's address, its floats, the half copy's address): half_rows' scope, read by mm
@@ -1127,12 +1130,18 @@ impl Drop for HalfGuard<'_> {
     }
 }
 
-/// NS_QW4_DENSE_I8=1: a prompt's quantized dense products on the silo's int8 tensor cores (i8gemm.cu). On the 5070 a
-/// 28K prompt's GEMMs 2.41 -> 1.61 s on the GPU (KL 0.0273), but its matrices and rows turned to int8 each product
-/// (0.43 s) and the wall time 1-2% slower: off until the matrices are kept between a pass's sub-chunks
+/// NS_QW4_DENSE_I8 (default on; 0: half GEMMs): a long prompt pass's quantized dense products on the silo's int8 tensor
+/// cores (i8gemm.cu), a layer's matrices turned to int8 once for all its sub-chunks (Blackwell: the FP4 silo's cards).
+/// 5070: a 28K prompt's GEMMs 2.41 -> 1.61 s on the GPU, 4,115 -> 4,195 tok/s, 59K 4,350 -> 4,425; KL 0.028
 fn dense_i8_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NS_QW4_DENSE_I8").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("NS_QW4_DENSE_I8").map_or(true, |v| v != "0"))
+}
+
+/// NS_QW4_I8_CACHE_MIB (default 64; a layer of the 35B-A3B: 37-43 MiB): a long pass's room for its layer's matrices in int8 (NS_QW4_DENSE_I8)
+fn i8_cache_bytes() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_usize("NS_QW4_I8_CACHE_MIB").unwrap_or(64) << 20)
 }
 
 /// NS_QW4_SWAP_BEHIND (default on): the expert cache's swaps copied while decode runs (adapt)
@@ -1774,8 +1783,10 @@ impl<'g> Qwen4<'g> {
         // SAFETY: the GPU's handle.
         ffi::check(unsafe { (k.mmq_reserve)(gpu.raw()) }, "the prompt products' room")?;
         let actx = g.ctx.min(o.kv.0.max(4096));
-        let lend_arena = if lend_req { Self::arena_pass(&g, chunk, sub, actx) } else { 0 };
-        let arena_bytes = if lend_req { Self::arena_bytes(&g, chunk.min(LEND_BASE_ROWS), actx) } else { Self::arena_pass(&g, chunk, sub, actx) };
+        // a long pass's room for a layer's int8 matrices: an NVFP4 pack on a card of the FP4 silo (NS_QW4_DENSE_I8)
+        let i8 = dense_i8_on() && f.tensor("blk.0.ffn_exps.basalt").is_some() && matches!(ffi::silo_on(&gpu), Ok(Some(s)) if s.fp4);
+        let lend_arena = if lend_req { Self::arena_pass(&g, chunk, sub, actx, i8) } else { 0 };
+        let arena_bytes = if lend_req { Self::arena_bytes(&g, chunk.min(LEND_BASE_ROWS), actx) } else { Self::arena_pass(&g, chunk, sub, actx, i8) };
         let arena = Arena::new(&gpu, arena_bytes)?;
         // ---- the MTP layer: its weights in the slab (eh_proj in its own type), its experts in VRAM
         let mtp = if want_mtp {
@@ -1851,13 +1862,13 @@ impl<'g> Qwen4<'g> {
             let keep = g.layers * env_usize("NS_QW4_LEND_KEEP").unwrap_or(16);
             let room = (budget / blob.max(1)).min(g.layers * g.experts).saturating_sub(keep) * blob;
             let mut c = chunk;
-            while c > sub && Self::arena_pass(&g, c, sub, actx).next_multiple_of(256) + stage_bytes > room {
+            while c > sub && Self::arena_pass(&g, c, sub, actx, i8).next_multiple_of(256) + stage_bytes > room {
                 c = (c / 2).max(sub);
             }
             if c < chunk {
                 log(format!("qwen4: prompt passes of {c} rows (the lent slots hold no more; {chunk} asked)"));
             }
-            (c, Self::arena_pass(&g, c, sub, actx))
+            (c, Self::arena_pass(&g, c, sub, actx, i8))
         } else {
             (chunk, lend_arena)
         };
@@ -1981,7 +1992,7 @@ impl<'g> Qwen4<'g> {
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
                    prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), tail_rows: std::sync::atomic::AtomicUsize::new(0), ple_pre: Mutex::new(None), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), prompt_half: std::env::var("NS_QW4_PROMPT_MM").map_or(true, |v| v != "rows"), stage_late: std::env::var("NS_QW4_STAGE_ORDER").is_ok_and(|v| v == "late"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
                    hc_cnt,
-                   io, io_next, rows_read, gguf_moe, tables: Mutex::new((tables_host, tables_dev)), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
+                   io, io_next, rows_read, gguf_moe, tables: Mutex::new((tables_host, tables_dev)), i8w: Mutex::new(None), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
                    image_token };
         q.draft_map(log)?;
         Ok(q)
@@ -1989,14 +2000,14 @@ impl<'g> Qwen4<'g> {
 
     /// The arena a pass of `chunk` rows in sub-chunks of `sub` needs: the pass's token rows, streams and FFN input rows,
     /// a sub-chunk's parts, and the MoE's rows over moe_rows() of them
-    fn arena_pass(g: &Geometry, chunk: usize, sub: usize, ctx: usize) -> usize {
+    fn arena_pass(g: &Geometry, chunk: usize, sub: usize, ctx: usize, i8: bool) -> usize {
         if chunk <= sub {
             return Self::arena_bytes(g, chunk, ctx);
         }
         let mr = moe_rows().max(sub).min(chunk);
         // a MoE row: the shared expert's, the router's, the routes' f32 gate/up and down rows, the FP4 rows and tables
         let moe_row = 4 * (2 * g.shared_ff + g.n_embd + 1 + g.experts + 2 * g.used + g.used * (g.ff + g.n_embd)) + g.used * (g.n_embd + g.ff + 64);
-        Self::arena_bytes(g, sub, ctx) + 4 * chunk * (g.hc_dim() + 2 * g.n_embd + g.hc) + moe_row * mr
+        Self::arena_bytes(g, sub, ctx) + 4 * chunk * (g.hc_dim() + 2 * g.n_embd + g.hc) + moe_row * mr + if i8 { i8_cache_bytes() } else { 0 }
     }
 
     /// The arena a pass of `chunk` rows needs at a context of `ctx` (the indexer's scores are [rows][ctx / group])
@@ -2533,20 +2544,46 @@ impl<'g> Qwen4<'g> {
             let wh = a.bytes(w.rows * w.cols * 2)?;
             // the rows in half once for the products that share them (half_rows)
             let cached = (*self.half.lock().unwrap()).filter(|c| c.0 == x as usize && c.1 == t * w.cols).map(|c| c.2);
-            // a quantized matrix on the silo's int8 tensor cores (NS_QW4_DENSE_I8=1): its rows to int8 with a
+            // a quantized matrix on the silo's int8 tensor cores (NS_QW4_DENSE_I8): its rows to int8 with a
             // scale each, the activations to two int8 terms (about 16 bits); the float matrices (the router) stay in half
-            if let Some(s) = self.silo.filter(|_| dense_i8_on() && ours && kk % 16 == 0 && !matches!(w.ty, GType::F32 | GType::BF16 | GType::F16)) {
+            // (only in a long pass's layers, whose matrices are kept for its sub-chunks: one pass's conversions each product
+            // cost more than the int8 products save - 1K tokens 900 -> 845 tok/s)
+            let keep_on = self.i8w.lock().unwrap().is_some();
+            if let Some(s) = self.silo.filter(|_| keep_on && ours && kk % 16 == 0 && !matches!(w.ty, GType::F32 | GType::BF16 | GType::F16)) {
                 let (rows, cols) = (w.rows, w.cols);
-                if let (Ok(w8), Ok(xq)) = (a.bytes(rows * cols + rows * 4), a.bytes(t * cols * 2 + t * 4)) {
-                    let (w8p, xqp) = (w8.ptr().cast::<u8>(), xq.ptr().cast::<u8>());
-                    // SAFETY: the matrix [n][k] to half then int8 rows and scales (w8: codes then scales); x [t][k] (its
-                    // cached half, or the floats) to xq (hi [t][k], lo [t][k], scales [t]); y [t][n].
+                // the matrix's int8 rows: kept in the layer's room (a long pass's sub-chunks), else made for this product
+                let wb = rows * cols + rows * 4;
+                let kept = {
+                    let mut c = self.i8w.lock().unwrap();
+                    match c.as_mut() {
+                        Some((base, cap, used, m)) => match m.iter().find(|e| e.0 == w.buf.ptr() as usize) {
+                            Some(e) => Some((base.wrapping_add(e.1), true)),
+                            None if *used + wb.next_multiple_of(256) <= *cap => {
+                                let at = *used;
+                                m.push((w.buf.ptr() as usize, at));
+                                *used += wb.next_multiple_of(256);
+                                Some((base.wrapping_add(at), false))
+                            }
+                            None => None,
+                        },
+                        None => None,
+                    }
+                };
+                let w8 = if kept.is_some() { None } else { a.bytes(wb).ok() };
+                let w8a = kept.map(|k| k.0).or(w8.as_ref().map(|b| b.ptr() as usize));
+                if let (Some(w8a), Ok(xq)) = (w8a, a.bytes(t * cols * 2 + t * 4)) {
+                    let (w8p, xqp) = (w8a as *mut u8, xq.ptr().cast::<u8>());
+                    // SAFETY: the matrix [n][k] to half then int8 rows and scales (w8: codes then scales; a kept one as
+                    // made for an earlier sub-chunk, in stream order); x [t][k] (its cached half, or the floats) to xq
+                    // (hi [t][k], lo [t][k], scales [t]); y [t][n].
                     unsafe {
-                        ffi::check((k.dequant_f16_2d)(self.raw(), ty, w.buf.ptr(), n, kk, wh.ptr()), "to half")?;
-                        ffi::check((s.i8_weights)(self.raw(), wh.ptr(), n, kk, w8.ptr(), w8p.add(rows * cols).cast()), "matrix to int8")?;
+                        if !kept.is_some_and(|k| k.1) {
+                            ffi::check((k.dequant_f16_2d)(self.raw(), ty, w.buf.ptr(), n, kk, wh.ptr()), "to half")?;
+                            ffi::check((s.i8_weights)(self.raw(), wh.ptr(), n, kk, w8p.cast(), w8p.add(rows * cols).cast()), "matrix to int8")?;
+                        }
                         let (src, half) = cached.map_or((x.cast::<c_void>(), 0), |p| (p as *const c_void, 1));
                         ffi::check((s.i8_rows)(self.raw(), src, half, t as i64, kk, xq.ptr(), xqp.add(t * cols).cast(), xqp.add(2 * t * cols).cast()), "rows to int8")?;
-                        ffi::check((s.i8_gemm)(self.raw(), xq.ptr(), xqp.add(t * cols).cast(), xqp.add(2 * t * cols).cast(), w8.ptr(), w8p.add(rows * cols).cast(), y, n,
+                        ffi::check((s.i8_gemm)(self.raw(), xq.ptr(), xqp.add(t * cols).cast(), xqp.add(2 * t * cols).cast(), w8p.cast(), w8p.add(rows * cols).cast(), y, n,
                                                t as i64, n, kk), "gemm i8")?;
                     }
                     a.rewind(mark);
@@ -4309,6 +4346,10 @@ impl<'g> Qwen4<'g> {
         }
         for (l, ly) in self.layers.iter().enumerate() {
             let mark = a.mark();
+            // (the last layer's int8 matrices: their room goes with its arena)
+            if let Some(c) = self.i8w.lock().unwrap().take().filter(|_| std::env::var("NS_QW4_STAGE_DEBUG").is_ok()) {
+                eprintln!("[i8 matrices of layer {}: {} MiB of {}, {} kept]", l.saturating_sub(1), c.2 >> 20, c.1 >> 20, c.3.len());
+            }
             if graph && ple_l == Some(l) {
                 // part A ends here: kept and launched; part B's capture begun
                 self.keep_graph(raw, gkey_a, kvb, true, dbg, t_cap)?;
@@ -4327,6 +4368,8 @@ impl<'g> Qwen4<'g> {
                 // attention half), then the MoE over blocks of NS_QW4_MOE_ROWS: an expert's rows from the whole pass in
                 // one product (2,048-row sub-chunks gave each expert ~64 rows a launch)
                 let (mx_all, inj_all) = (a.f32(t * d)?, a.f32(t * g.hc)?);
+                let i8c = if dense_i8_on() && self.silo.is_some_and(|s| s.fp4) { Some(a.bytes(i8_cache_bytes())?) } else { None };
+                *self.i8w.lock().unwrap() = i8c.as_ref().map(|b| (b.ptr() as usize, b.len, 0, Vec::new()));
                 let mut r0 = 0;
                 while r0 < t {
                     let n = g.chunk.min(t - r0);
@@ -4434,6 +4477,7 @@ impl<'g> Qwen4<'g> {
         }
         Ok(())
         })();
+        *self.i8w.lock().unwrap() = None;
         if graph {
             self.keep_graph(raw, gkey, kvb, layers_res.is_ok(), dbg, t_cap)?;
         }
