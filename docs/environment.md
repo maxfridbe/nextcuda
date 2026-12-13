@@ -191,7 +191,7 @@ GLM-5.3-Flash (`llm/glm5next`, `kernels/llm/glm5next`; docs/ports/glm5next.md).
 | `GLM_STRINGS` | none | Glm-ref: a JSON list of strings to tokenize | reference/glm5next |
 | `NS_GLM_AHEAD` | 0 | Experts a step copies to VRAM for the next layer, on what that layer's router says of this one's state (--opt-ahead) | llm glm5next |
 | `NS_GLM_CPU` | by processor | Debug: plain = the CPU's products by the plain definition, not AVX-512 VNNI (slow) | llm glm5next |
-| `NS_GLM_CPU_ROWS` | 0 | In a prompt's pass, experts that at most this many rows ask for are multiplied by the CPU (--opt-cpu-rows) | llm glm5next |
+| `NS_GLM_CPU_SHARE` | 1 | Of a prompt's experts, how many the CPU multiplies while the others cross PCIe: 1 as many as should take as long, 0 none (--opt-cpu-share) | llm glm5next |
 | `NS_GLM_CROSS` | 1 | Experts missing in VRAM that a step copies there and multiplies on the card, at most, a layer (--opt-cross) | llm glm5next |
 | `NS_GLM_CROSS_COST` | 3 | How many experts the CPU multiplies while one crosses: more of the missing cross only while that many stay behind (--opt-cross-cost) | llm glm5next |
 | `NS_GLM_DENSE` | file | The dense matrices' types on the card: file (as stored), q5k, q4k, or a list such as q4k,attn_=q5k,output=file: faster, other numbers (--opt-dense) | llm glm5next |

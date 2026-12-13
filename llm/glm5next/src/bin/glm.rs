@@ -75,6 +75,7 @@ fn main() -> R<()> {
                 std::fs::create_dir_all(&dir)?;
                 m.reset(&mut s)?;
                 let mut lf = if all { Some(std::io::BufWriter::new(std::fs::File::create(format!("{dir}/logits.f32"))?)) } else { None };
+                *m.times.lock().unwrap() = Default::default();
                 let (t0, mut last) = (Instant::now(), Vec::new());
                 for part in ids.chunks(chunk) {
                     let tap = &mut |name: &str, b: &DevBuf| {
@@ -94,6 +95,8 @@ fn main() -> R<()> {
                     last = rows.into_iter().last().unwrap_or_default();
                 }
                 let read = t0.elapsed().as_secs_f64();
+                let rt = *m.times.lock().unwrap();
+                eprintln!("   reading: {:.2} s in the passes, {:.2} s of it the routed experts' part ({} crossed; {} on the CPU in {:.2} s meanwhile)", rt.pass, rt.read_experts, rt.brought, rt.read_cpu_n, rt.read_cpu);
                 let mut g = std::fs::File::create(format!("{dir}/gen.tsv"))?;
                 let mut toks = ids.clone();
                 let mut x = argmax(&last);

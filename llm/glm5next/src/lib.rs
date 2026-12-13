@@ -59,8 +59,8 @@ pub struct Options {
     /// the sessions the caches are planned for: positions, sessions
     pub ctx: usize,
     pub sessions: usize,
-    /// in a prompt's pass, experts that this many rows or fewer ask for are the CPU's
-    pub cpu_rows: usize,
+    /// of a prompt's experts, how many the CPU takes while the others cross PCIe: 1 as many as should take as long, 0 none
+    pub cpu_share: f32,
     /// missing experts of a step that cross to the card at most, and what one costs in experts of the CPU's
     pub cross: usize,
     pub cross_cost: f32,
@@ -74,7 +74,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { group: 2048, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_rows: 0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, dense: String::new() }
+        Options { group: 2048, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_share: 1.0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, dense: String::new() }
     }
 }
 
@@ -161,6 +161,10 @@ pub struct Times {
     pub crossed: u64,
     /// experts brought to the card by prompts
     pub brought: u64,
+    /// prompts: the routed experts' part, the CPU's share of them meanwhile and how many it took
+    pub read_experts: f64,
+    pub read_cpu: f64,
+    pub read_cpu_n: u64,
 }
 
 pub struct Glm<'g> {
@@ -179,6 +183,8 @@ pub struct Glm<'g> {
     back: Mutex<HostBuf>,
     undo: Mutex<Undo>,
     stage: Mutex<moe::Stage>,
+    /// a prompt pass's rows for the CPU and its sums of them
+    wide: Mutex<Option<HostBuf>>,
     serial: AtomicU64,
     pub opt: Options,
     pub has_mtp: bool,
@@ -330,6 +336,7 @@ impl<'g> Glm<'g> {
         let kw = (g.kda_heads * g.kda_dim) as usize;
         let undo = (0..g.n_layer).map(|l| if g.is_mla(l) { Ok(None) } else { DevBuf::f32(gpu, VERIFY * (7 * kw + g.kda_heads as usize)).map(Some) }).collect::<Result<Vec<_>>>()?;
         let stage = moe::Stage::new(gpu, store.room())?;
+        let wide = if opt.cpu_share > 0.0 { Some(HostBuf::new(gpu, 2 * opt.group * d * 4)?) } else { None };
         let embd = m.tensor(0, Role::TokenEmbd).ok_or_else(|| e("token_embd is missing"))?.clone();
         let back = HostBuf::new(gpu, (SMALL * (2 * d + 2 * g.n_expert as usize) + g.n_vocab as usize * SMALL) * 4)?;
         let biases = (0..blocks).map(|l| match m.tensor(l, Role::RouterBias) {
@@ -343,7 +350,7 @@ impl<'g> Glm<'g> {
         gpu.sync()?;
         let threads = if opt.threads > 0 { opt.threads } else { physical_cores() };
         let mut s = Glm { g, file, embd, card, blocks: bl, out_norm, output, ident, store, pool: cpu::Pool::new(threads), back: Mutex::new(back), undo: Mutex::new(Undo { of: 0, rows: undo }),
-                          stage: Mutex::new(stage), serial: AtomicU64::new(1), opt, has_mtp, load_s: 0.0, load_bytes: 0, times: Mutex::new(Times::default()), listen: false.into() };
+                          stage: Mutex::new(stage), wide: Mutex::new(wide), serial: AtomicU64::new(1), opt, has_mtp, load_s: 0.0, load_bytes: 0, times: Mutex::new(Times::default()), listen: false.into() };
         s.stage.get_mut().unwrap_or_else(|x| x.into_inner()).bias = biases;
         let free = gpu.memory()?.1.unwrap_or(0);
         let state = s.session_bytes(s.opt.ctx) * s.opt.sessions.max(1) as u64;

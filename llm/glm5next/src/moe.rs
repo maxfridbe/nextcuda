@@ -5,13 +5,21 @@ use std::time::Instant;
 
 use nextcuda_core::{DevBuf, Gpu, Result};
 
-use crate::card::{bytes, run, SMALL};
+use crate::card::{run, SMALL};
 use crate::{cpu, e, Glm, Role};
 
 /// Places in VRAM for the experts a prompt brings, used in turn
 const STAGES: usize = 6;
 /// Rows of one expert a product on the card takes at a time
 const ROWS: usize = 2048;
+
+/// The time an expert takes over PCIe, and on the CPU with `rows` rows beside such copies, 8 rows to a read (measured on an
+/// 8-core Tiger Lake with PCIe 4.0 x16 at 12.5 GB/s): only their ratio counts, `Options::cpu_share` scales it
+const CROSS_MS: f32 = 0.57;
+fn cpu_ms(rows: usize) -> f32 {
+    let one = |n: usize| (0.06 + 0.04 * n as f32).max(0.24);
+    (rows / cpu::MAX_ROWS) as f32 * one(cpu::MAX_ROWS) + if rows.is_multiple_of(cpu::MAX_ROWS) { 0.0 } else { one(rows % cpu::MAX_ROWS) }
+}
 
 pub(crate) struct Stage {
     buf: DevBuf,
@@ -265,12 +273,12 @@ impl Glm<'_> {
         run!(c, combine(y.fp(), o.fp(), c.up(&tp)?.ptr().cast(), c.up(&ent)?.ptr().cast(), c.up(&w)?.fp(), t as i64, self.g.n_embd as i64))
     }
 
-    /// y += the routed experts of a prompt's rows: each expert to the card once, its rows multiplied together there; those few
-    /// rows ask for by the CPU meanwhile
+    /// y += the routed experts of a prompt's rows: each expert to the card once, its rows multiplied together there; some that
+    /// few rows ask for by the CPU meanwhile
     fn bring(&self, l: usize, x: &DevBuf, t: usize, y: &DevBuf, uses: &[Use], st: &mut Stage) -> Result<()> {
         let c = &self.card;
         let m = self.store.layers[l].as_ref().ok_or_else(|| e("a dense layer"))?;
-        let (d, ff) = (m.lay.d, m.lay.n_ff);
+        let d = m.lay.d;
         let mut by: Vec<Vec<(usize, f32)>> = vec![Vec::new(); self.store.experts];
         for u in uses {
             by[u.x].push((u.row, u.w));
@@ -279,7 +287,72 @@ impl Glm<'_> {
         let mut order: Vec<usize> = (0..by.len()).filter(|x| !by[*x].is_empty()).collect();
         // those in VRAM first: the first copies run beside them
         order.sort_by_key(|x| (self.store.vram(l, *x).is_none(), *x));
-        let (cpu_x, card_x): (Vec<usize>, Vec<usize>) = order.iter().partition(|x| self.store.vram(l, **x).is_none() && by[**x].len() <= self.opt.cpu_rows);
+        // of those missing, the ones few rows want go to the CPU while the others cross: as many as it does in that time
+        let mut miss: Vec<usize> = order.iter().copied().filter(|x| self.store.vram(l, *x).is_none()).collect();
+        miss.sort_by_key(|x| (by[*x].len(), *x));
+        let (mut n, mut busy) = (0, 0.0);
+        while n < miss.len() {
+            busy += cpu_ms(by[miss[n]].len());
+            if busy > (miss.len() - n - 1) as f32 * CROSS_MS * self.opt.cpu_share {
+                break;
+            }
+            n += 1;
+        }
+        miss.truncate(n);
+        let cpu_x = miss;
+        let card_x: Vec<usize> = order.iter().copied().filter(|x| !cpu_x.contains(x)).collect();
+        let mut wide = self.wide.lock().unwrap_or_else(|x| x.into_inner());
+        let (h, sum) = match wide.as_mut() {
+            Some(b) if !cpu_x.is_empty() => b.as_mut_slice().split_at_mut(t * d * 4),
+            _ => (&mut [][..], &mut [][..]),
+        };
+        if !cpu_x.is_empty() {
+            c.fetch(&x.view(0, t * d * 4)?, h)?;
+            if let Some(k) = c.gpu.ticket()? {
+                c.gpu.wait_ticket(k)?;
+            }
+        }
+        let mut jobs = Vec::new();
+        for ex in &cpu_x {
+            jobs.extend(by[*ex].iter().map(|r| cpu::Job { w: m.host(*ex), weight: r.1, row: r.0 }));
+        }
+        let (h, out) = (floats(h), floats_mut(if cpu_x.is_empty() { sum } else { &mut sum[..t * d * 4] }));
+        let t1 = Instant::now();
+        let (brought, cpu_s) = std::thread::scope(|s| -> Result<(u64, f64)> {
+            let cores = (!jobs.is_empty()).then(|| {
+                let out = &mut *out;
+                s.spawn(move || {
+                    let t = Instant::now();
+                    out.fill(0.0);
+                    // SAFETY: whole experts of this layer's layout, in RAM as long as the store.
+                    unsafe { cpu::experts(&self.pool, &jobs, &m.lay, h, out) };
+                    t.elapsed().as_secs_f64()
+                })
+            });
+            let brought = self.stream(l, x, t, y, &by, &card_x, st)?;
+            Ok((brought, cores.map_or(Ok(0.0), |h| h.join()).map_err(|_| e("the CPU's experts panicked"))?))
+        })?;
+        let all = t1.elapsed().as_secs_f64();
+        if !cpu_x.is_empty() {
+            let b = c.arena.f32(t * d)?;
+            // SAFETY: page-locked, and not written again before the next layer's ticket, which comes after this copy.
+            crate::ffi::check(unsafe { (nextcuda_core::api()?.copy_to)(c.gpu.raw(), b.ptr(), out.as_ptr().cast(), t * d * 4) }, "the CPU's experts to the card")?;
+            run!(c, add(y.fp(), b.fp(), (t * d) as i64))?;
+        }
+        let mut tm = self.times.lock().unwrap_or_else(|x| x.into_inner());
+        tm.brought += brought;
+        tm.read_cpu += cpu_s;
+        tm.read_experts += all;
+        tm.read_cpu_n += cpu_x.len() as u64;
+        Ok(())
+    }
+
+    /// y += the rows of the experts `card_x` on the card, those not in VRAM brought there: how many were
+    #[allow(clippy::too_many_arguments)]
+    fn stream(&self, l: usize, x: &DevBuf, t: usize, y: &DevBuf, by: &[Vec<(usize, f32)>], card_x: &[usize], st: &mut Stage) -> Result<u64> {
+        let c = &self.card;
+        let m = self.store.layers[l].as_ref().ok_or_else(|| e("a dense layer"))?;
+        let (d, ff) = (m.lay.d, m.lay.n_ff);
         let (gu, dn) = ((ff * d) as i64, (ff * d) as i64);
         let w = c.arena.bytes(3 * ff * d * 2)?;
         let wv = |i: usize| w.view(i * ff * d * 2, ff * d * 2);
@@ -292,7 +365,7 @@ impl Glm<'_> {
         let mut coming: std::collections::VecDeque<(u64, Option<(Option<usize>, i64)>)> = Default::default();
         let mut it = card_x.iter();
         let mut brought = 0;
-        for &ex in &card_x {
+        for &ex in card_x {
             while coming.len() < STAGES - 1 {
                 let Some(&n) = it.next() else { break };
                 if let Some(a) = self.store.vram(l, n) {
@@ -342,24 +415,7 @@ impl Glm<'_> {
             }
         }
         self.sum(y, &o, t, &done)?;
-        if !cpu_x.is_empty() {
-            let mut jobs = Vec::new();
-            let mut rows: Vec<usize> = cpu_x.iter().flat_map(|x| by[*x].iter().map(|r| r.0)).collect();
-            rows.sort_unstable();
-            rows.dedup();
-            for ex in &cpu_x {
-                jobs.extend(by[*ex].iter().map(|r| cpu::Job { w: m.host(*ex), weight: r.1, row: r.0 }));
-            }
-            let h = x.view(0, t * d * 4)?.to_f32()?;
-            let mut s = vec![0f32; t * d];
-            // SAFETY: whole experts of this layer's layout, in RAM as long as the store.
-            unsafe { cpu::experts(&self.pool, &jobs, &m.lay, &h, &mut s) };
-            let b = c.arena.f32(t * d)?;
-            b.write(0, bytes(&s))?;
-            run!(c, add(y.fp(), b.fp(), (t * d) as i64))?;
-        }
-        self.times.lock().unwrap_or_else(|x| x.into_inner()).brought += brought;
-        Ok(())
+        Ok(brought)
     }
 }
 
