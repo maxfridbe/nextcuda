@@ -390,9 +390,9 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_ERGO_SERIAL` | | 1: the CPU's experts wait for the GPU's shared expert, to measure what doing both at once gives | llm ergo |
 | `NS_ERGO_IMATRIX` | ergo-imatrix.gguf beside the model | The importance matrix the errors of `NS_ERGO_DENSE` are weighted by; without one they are unweighted (--opt-imatrix) | llm ergo |
 | `NS_ERGO_EXPERTS` | store | `file`: every routed expert copied to the GPU from the mapped file: slow, what the store and the CPU's products are checked against (--opt-experts) | llm ergo |
-| `NS_ERGO_PINNED` | 1 | The experts' RAM is page-locked: in short passes the card takes a part of them over PCIe while the CPU multiplies the rest, by timings made at load. It cannot be swapped out: 10 GiB stay free beside it. 0: ordinary memory, the CPU multiplies all of it (--opt-pinned) | llm ergo |
+| `NS_ERGO_PINNED` | 1 | The experts' RAM is page-locked: in short passes the card takes a part of them over PCIe while the CPU multiplies the rest, by timings made at load. It cannot be swapped out: 28 GiB stay free beside it (with 10 the machine stalled). 0: ordinary memory, the CPU multiplies all of it (--opt-pinned) | llm ergo |
 | `NS_ERGO_PROFILE` | none | file of the routing counts of earlier runs, read at the start (the hottest experts go to VRAM, the next to RAM) and written when the engine goes (--opt-profile) | llm ergo |
-| `NS_ERGO_RAM_GIB` | what is available but 10 | GiB of RAM for experts (--opt-ram-gib) | llm ergo |
+| `NS_ERGO_RAM_GIB` | what is available but 28 (10 with `NS_ERGO_PINNED=0`) | GiB of RAM for experts (--opt-ram-gib) | llm ergo |
 | `NS_ERGO_THREADS` | the physical cores | CPU threads for the experts in RAM (--opt-threads) | llm ergo |
 | `NS_ERGO_TRACE` | none | File the routing is written to as it happens: u16 little-endian (layer, n, n expert ids), for the store's simulator | llm ergo |
 | `NS_ERGO_DRAFTER` | Ergo-dspark-Q8_0.gguf beside the model | The DSpark drafter's GGUF; `none`: no drafts (--opt-drafter) | llm ergo |

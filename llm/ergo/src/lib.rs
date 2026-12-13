@@ -237,7 +237,7 @@ pub struct Options {
     /// the experts in the store's RAM and VRAM, the CPU multiplying the RAM's in short passes; false: each copied to the GPU
     /// from the mapped file (slow; what the store and the CPU are checked against)
     pub store: bool,
-    /// GiB of RAM for experts (None: what the machine has available, 10 GiB left free)
+    /// GiB of RAM for experts (None: what the machine has available, 28 GiB left free, 10 if the RAM is not page-locked)
     pub ram_gib: Option<f64>,
     /// page-lock that RAM: the card then takes a part of a short pass's experts over PCIe while the CPU multiplies the rest
     pub pinned: bool,
@@ -431,7 +431,10 @@ impl Ergo {
                     return Err(e(format!("{downs}: {} / {}", u.name(), d.name())));
                 }
             }
-            let plan = store::Plan { ram_bytes: o.ram_gib.map_or(u64::MAX, |v| (v * (1u64 << 30) as f64) as u64), vram_bytes: pl.room, profile: o.profile.clone(), pinned: o.pinned, trace: o.trace.clone(), ..Default::default() };
+            // page-locked memory cannot be given back, and the machine stalled (memory pressure 94 %) with 10 GiB left beside
+            // 110 of it; 25 beside 95 was fine
+            let keep_free = if o.pinned { 28 << 30 } else { 10 << 30 };
+            let plan = store::Plan { keep_free, ram_bytes: o.ram_gib.map_or(u64::MAX, |v| (v * (1u64 << 30) as f64) as u64), vram_bytes: pl.room, profile: o.profile.clone(), pinned: o.pinned, trace: o.trace.clone(), ..Default::default() };
             let store = store::Store::open(&f, &gpu, plan, log)?;
             let pool = cpu::Pool::new(if o.threads == 0 { cores() } else { o.threads });
             log(format!("ergo: {} threads for experts in RAM ({})", pool.threads(), cpu::path()));
