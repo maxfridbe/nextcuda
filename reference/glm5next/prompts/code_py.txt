@@ -1,0 +1,46 @@
+[gMASK]<sop><|system|>Reasoning Effort: High<|user|>Review this Python code, name its bugs and give a corrected version:
+
+```python
+#!/usr/bin/env python3
+"""Routing and draft statistics of ergo-ref's output (README.md).
+  analyze.py routes OUT...            skew, reuse, distinct experts of k consecutive rows
+  analyze.py draft OUT... [--dense MS --expert MS --row MS --draft MS]
+      acceptance by position and by confidence, and the modelled tokens/s of each draft length and threshold: a pass of
+      r rows costs dense + expert * (distinct experts of those rows) + row * r * 504, a draft costs draft"""
+import argparse, os
+import numpy as np
+
+def routes(d):
+    m = dict(l.split() for l in open(f"{d}/meta.txt"))
+    return np.fromfile(f"{d}/route.u8", np.uint8).reshape(int(m["rows"]), int(m["moe_layers"]), 8), int(m["prompt"])
+
+def distinct(r, k):
+    """mean number of different experts (all layers) k consecutive rows use"""
+    s = range(0, len(r) - k + 1, max(1, k // 2))
+    return np.mean([sum(len(np.unique(r[i:i + k, l])) for l in range(r.shape[1])) for i in s])
+
+def counts(r, n):
+    return np.stack([np.bincount(r[:, l].ravel(), minlength=n) for l in range(r.shape[1])])
+
+def cmd_routes(dirs):
+    rs = {os.path.basename(d.rstrip("/")): routes(d)[0] for d in dirs}
+    n = max(int(r.max()) for r in rs.values()) + 1
+    cs = {k: counts(r, n) for k, r in rs.items()}
+    print("text        rows  share of expert uses the most used 1/2/5/10/25/50% of (layer, expert) pairs take; used at all")
+    tot = sum(c / c.sum() for c in cs.values())
+    for k, c in list(cs.items()) + [("all", tot)]:
+        f = np.sort(c.ravel())[::-1]; f = f / f.sum()
+        print(f"{k:11s} {len(rs[k]) if k in rs else 0:5d}  " + " ".join(f"{f[:int(len(f) * p)].sum():.3f}" for p in (.01, .02, .05, .1, .25, .5)), f"{(f > 0).mean():.3f}")
+    print("\nleave one text out: hit rate of N experts chosen by the other texts' counts (and by its own, the ceiling)")
+    for k in cs:
+        oth = sum(c / c.sum() for j, c in cs.items() if j != k).ravel(); own = cs[k].ravel() / cs[k].sum()
+        o, s = np.argsort(-oth), np.argsort(-own)
+        print(f"{k:11s} " + "  ".join(f"{N}: {own[o[:N]].sum():.3f}/{own[s[:N]].sum():.3f}" for N in (50, 100, 200, 400, 800)))
+    print("\nexpert uses a row: repeated from the row before / from the last 4 / 16 / 64 rows")
+    for k, r in rs.items():
+        out = []
+        for w in (1, 4, 16, 64):
+            h = [np.isin(r[i, l], r[max(0, i - w):i, l]).mean() for i in range(w, len(r), 3) for l in range(0, r.shape[1], 4)]
+            out.append(np.mean(h) if h else np.nan)
+        print(f"{k
+```<|assistant|><think>

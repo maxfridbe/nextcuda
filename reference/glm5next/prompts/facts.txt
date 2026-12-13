@@ -1,0 +1,1 @@
+[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>Answer each in two sentences: Who built the Afsluitdijk and why? What is the difference between meiosis and mitosis? Why is the sky blue?<|assistant|><think>

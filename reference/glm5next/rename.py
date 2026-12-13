@@ -61,6 +61,7 @@ new = {
     'attention.key_length_mla': u32(num('attention.key_length')), 'attention.value_length_mla': u32(num('attention.value_length')),
     'attention.layer_norm_epsilon': f32(1e-6),
     'attention.indexer.kpool': u32(num('attention.indexer.pool_size')),
+    'rope.dimension_count': u32(0),
     'ssm.conv_kernel': u32(num('linear_attention.conv_kernel')), 'kda.head_dim': u32(num('linear_attention.head_dimension')),
     'kda.gate_lower_bound': f32(num('linear_attention.gate_lower_bound')),
     'swiglu_clamp_exp': arr('f', 6, [num('swiglu_limit')] * blocks), 'swiglu_clamp_shexp': arr('f', 6, [num('swiglu_limit')] * blocks),
@@ -70,6 +71,9 @@ for k in ['layer_types', 'trunk_block_count', 'swiglu_limit', 'attention.indexer
           'linear_attention.head_dimension', 'linear_attention.gate_lower_bound']:
     kv.pop(A + k, None)
 kv.update({A + k: v for k, v in new.items()})
+for k, (t, v) in list(kv.items()):
+    if k.startswith(A) and t == 10:  # llama.cpp reads these as 32-bit numbers only
+        kv[k] = u32(struct.unpack('<Q', v)[0])
 
 NAMES = {'kda_q.weight': 'attn_q.weight', 'kda_k.weight': 'attn_k.weight', 'kda_v.weight': 'attn_v.weight', 'kda_output.weight': 'attn_output.weight',
          'kda_q_conv.weight': 'ssm_conv1d_q.weight', 'kda_k_conv.weight': 'ssm_conv1d_k.weight', 'kda_v_conv.weight': 'ssm_conv1d_v.weight',

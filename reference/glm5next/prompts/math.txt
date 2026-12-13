@@ -1,0 +1,1 @@
+[gMASK]<sop><|system|>Reasoning Effort: High<|user|>A tank fills through pipe A in 6 hours and pipe B in 4 hours, and drains through C in 12 hours. With all three open, how long until it is full? Explain each step.<|assistant|><think>

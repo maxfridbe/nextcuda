@@ -1,0 +1,1 @@
+[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>What is the capital of Australia, and why was it chosen over Sydney and Melbourne?<|assistant|><think>

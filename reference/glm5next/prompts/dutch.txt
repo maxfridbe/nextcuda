@@ -1,0 +1,1 @@
+[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>Schrijf een korte brief aan de gemeente over een kapotte lantaarnpaal in mijn straat, beleefd maar dringend.<|assistant|><think>
