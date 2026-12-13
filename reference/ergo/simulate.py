@@ -4,7 +4,8 @@ an LRU cache of experts and a cost model, for draft policies.
   simulate.py DIR... [--cache N] [--warm DIR...] [--miss MS] [--dense MS] [--draft MS] [--cpu A,B] [--layers-reject other|same]
 A pass: dense + sum over its distinct experts of (A + B * rows using it) + miss * (experts not in the cache) ms.
 A rejected row's experts are not in the trace (its token was never passed): `other` takes those of a random row of the same
-text (an upper bound of what it costs), `same` those of the true token at its position (a lower bound)."""
+text (an upper bound of what it costs), `same` those of the true token at its position (a lower bound), `real` the
+recorded ones where that very draft was refused in the recording, else `other`."""
 import argparse
 from collections import OrderedDict
 import numpy as np
@@ -39,13 +40,17 @@ def run(d, a, pick, warm):
         for x in routes(w)[0].astype(np.int32) + np.arange(L)[None, :, None] * 256: c.use(x.ravel().tolist())
     for x in key[:np_]: c.use(x.ravel().tolist())
     rng = np.random.default_rng(0)
+    real = {}
+    if a.reject == "real": # the experts of drafts that were really refused (record's reject.u8), by position and token
+        x = np.fromfile(d + "/reject.u8", np.uint8).reshape(-1, 8 + L * 8)
+        for row in x: real[tuple(row[:8].view(np.uint32))] = row[8:].reshape(L, 8).astype(np.int32) + np.arange(L)[:, None] * 256
     p, ms, made, passes, sent, took, misses, uses = np_, 0.0, 0, 0, 0, 0, 0, 0
     while p in b and p + 9 < len(t):
         dr, extra = pick(t, p, b[p]); n = len(dr)
         g = 0
         while g < n and dr[g] == t[p + 1 + g]: g += 1
         rows = [key[p + i] for i in range(g + 1)]
-        for i in range(g + 1, n + 1): rows.append(key[rng.integers(np_, len(key))] if a.reject == "other" else key[min(p + i, len(key) - 1)])
+        for i in range(g + 1, n + 1): rows.append(real.get((p + i, int(dr[i - 1])), key[rng.integers(np_, len(key))]) if a.reject != "same" else key[min(p + i, len(key) - 1)])
         u, cnt = np.unique(np.stack(rows), return_counts=True)
         m = c.use(u.tolist())
         ms += a.dense + extra + len(u) * a.A + cnt.sum() * a.B + m * a.miss
