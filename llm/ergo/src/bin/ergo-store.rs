@@ -6,6 +6,7 @@
 //!   ergo-store imatrix MODEL IMATRIX PROFILE      a first routing profile from an importance matrix's counts
 //!   ergo-store time MODEL|full PROFILE TRACE [GUESSES]   a token on a clock: drive, CPU, GPU, early reads
 //!   ergo-store verify MODEL|full PROFILE TRACE...  reads a token when passes hold several rows (speculation)
+//!   ergo-store drafts MODEL|full PROFILE DIR...   the same with recorded drafts and their confidences
 //!   ergo-store prompt MODEL|full PROFILE TRACE...  a prompt layer by layer, then decoding: what its reads do to the RAM
 //!   ergo-store ahead MODEL DUMPS [OUT]            how early a layer's experts are known (DUMPS: ffn_inp-L.f32, l_out-L.f32, route.u8)
 //! A trace: u16 little-endian, [tokens][MoE layers][experts a token] (ids inside the layer). Options are arguments of the
@@ -731,6 +732,90 @@ fn verify(a: &[String]) -> R<()> {
     Ok(())
 }
 
+/// Recorded drafts replayed (DIR: route.u8, tokens.i32, draft.bin, reject.u8 of the reference's recorder): what reading
+/// and computing an accepted token costs when drafting stops at the first confidence under a gate. The prompt runs as
+/// one pass before. A refused row's experts are the recorded ones; where none were, the true token's stand in (counted).
+fn drafts(a: &[String]) -> R<()> {
+    let (ls, used) = (shape(&a[0])?, opt("USED", 8usize));
+    let rates = rates(&a[0], &a[1], &ls, used)?;
+    let total = rates.len();
+    let layer_of: Vec<u32> = ls.iter().enumerate().flat_map(|(i, l)| std::iter::repeat_n(i as u32, l.1)).collect();
+    let mean = ls.iter().map(|l| l.1 as f64 * l.2).sum::<f64>() / total as f64;
+    let nr = ((opt("GIB", 88.0) * (1u64 << 30) as f64 / mean) as usize).min(total);
+    let mut order: Vec<usize> = (0..total).collect();
+    order.sort_by(|a, b| rates[*b].total_cmp(&rates[*a]).then(a.cmp(b)));
+    let w = ls.len() * used;
+    let int = |b: &[u8]| i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    for (gate, most) in [(2f32, 0usize), (0.95, 7), (0.9, 7), (0.8, 7), (0.7, 7), (0.5, 7), (0.3, 7), (0.0, 3), (0.0, 7)] {
+        let (mut all, mut by) = ([0f64; 6], String::new());
+        for dir in &a[2..] {
+            let file = |n: &str| std::fs::read(Path::new(dir).join(n));
+            let (route, tokens, draft, reject) = (file("route.u8")?, file("tokens.i32")?, file("draft.bin")?, file("reject.u8")?);
+            let (row, token): (Vec<&[u8]>, Vec<i32>) = (route.chunks_exact(w).collect(), tokens.chunks_exact(4).map(int).collect());
+            let at_pos: std::collections::HashMap<i32, &[u8]> = draft.chunks_exact(68).map(|d| (int(d), &d[4..])).collect();
+            let known: std::collections::HashMap<(i32, i32), &[u8]> = reject.chunks_exact(8 + w).map(|d| ((int(d), int(&d[4..])), &d[8..])).collect();
+            let mut heat = Heat::new(Policy::default(), layer_of.clone(), &rates);
+            let mut here = vec![false; total];
+            let mut list: Vec<usize> = order[..nr].to_vec();
+            list.iter().for_each(|x| here[*x] = true);
+            let mut n = [0f64; 6];
+            let mut at = 0;
+            let prompt = *at_pos.keys().min().ok_or("no drafts")? as usize + 1;
+            while at < row.len() {
+                let (mut rows, mut ok) = (vec![row[at]], 1);
+                if at == 0 {
+                    rows = row[..prompt].to_vec();
+                    ok = prompt;
+                } else if let Some(d) = at_pos.get(&(at as i32)) {
+                    for j in 0..most {
+                        let (q, x) = (at + 1 + j, int(&d[4 * j..]));
+                        if q >= row.len() || f32::from_bits(int(&d[32 + 4 * j..]) as u32) < gate {
+                            break;
+                        }
+                        if ok == rows.len() && token[q] == x {
+                            (rows.push(row[q]), ok += 1);
+                            continue;
+                        }
+                        let k = known.get(&(q as i32, x));
+                        n[4] += 1.0;
+                        n[5] += k.is_none() as u8 as f64;
+                        rows.push(k.copied().unwrap_or(row[q]));
+                    }
+                }
+                let mut first = 0;
+                for (i, l) in ls.iter().enumerate() {
+                    let of = |r: &[u8]| r[i * used..(i + 1) * used].iter().map(|x| first + *x as usize).collect::<Vec<_>>();
+                    let mut ids: Vec<usize> = rows.iter().flat_map(|r| of(r)).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    rows[..ok].iter().for_each(|r| heat.token(i, first, l.1, of(r).into_iter()));
+                    let miss: Vec<usize> = ids.iter().copied().filter(|x| !here[*x]).collect();
+                    if at > 0 {
+                        n[0] += miss.len() as f64 * l.2 / 1e9;
+                        n[1] += ids.len() as f64;
+                    }
+                    for x in miss {
+                        let rank = |y: usize| heat.of(y) + if at == 0 && layer_of[y] as usize > i { 2.0 } else { 0.0 };
+                        let k = (0..list.len()).filter(|k| ids.binary_search(&list[*k]).is_err()).min_by(|a, b| rank(list[*a]).total_cmp(&rank(list[*b]))).ok_or("no victim")?;
+                        here[std::mem::replace(&mut list[k], x)] = false;
+                        here[x] = true;
+                    }
+                    first += l.1;
+                }
+                if at > 0 {
+                    n[2] += ok as f64;
+                    n[3] += 1.0;
+                }
+                at += ok;
+            }
+            all.iter_mut().zip(n).for_each(|(a, n)| *a += n);
+            by += &format!("  {} {:.2} GB {:.2} tok", Path::new(dir).file_name().map_or("".into(), |x| x.to_string_lossy()), n[0] / n[2], n[2] / n[3]);
+        }
+        println!("gate {gate:<4} at most {most}: {:.2} GB read, {:.0} experts a token, {:.2} tokens a pass, {} refused rows ({} with unknown experts) |{by}", all[0] / all[2], all[1] / all[2], all[2] / all[3], all[4], all[5]);
+    }
+    Ok(())
+}
+
 /// How well layer l's experts are known before it: its router on an earlier state. `state-L.f32`: [tokens][d] dumps.
 fn ahead(a: &[String]) -> R<()> {
     let f = Gguf::open(Path::new(&a[0]))?;
@@ -805,9 +890,10 @@ fn main() -> R<()> {
         (Some("sim"), 4..) => sim(&a[1..]),
         (Some("time"), 4..=5) => time(&a[1..]),
         (Some("verify"), 4..) => verify(&a[1..]),
+        (Some("drafts"), 4..) => drafts(&a[1..]),
         (Some("prompt"), 4..) => prompt(&a[1..]),
         (Some("ahead"), 3..=4) => ahead(&a[1..]),
         (Some("imatrix"), 4) => imatrix(&a[1..]),
-        _ => Err("ergo-store drive FILE... | heat FILE... | run MODEL TRACE [GIB] [TOKENS] | sim MODEL|full PROFILE|IMATRIX.gguf|- TRACE... | time MODEL|full PROFILE TRACE [GUESSES] | prompt MODEL|full PROFILE TRACE... | verify MODEL|full PROFILE TRACE... | ahead MODEL DUMPS [OUT] | imatrix MODEL IMATRIX PROFILE".into()),
+        _ => Err("ergo-store drive FILE... | heat FILE... | run MODEL TRACE [GIB] [TOKENS] | sim MODEL|full PROFILE|IMATRIX.gguf|- TRACE... | time MODEL|full PROFILE TRACE [GUESSES] | prompt MODEL|full PROFILE TRACE... | verify MODEL|full PROFILE TRACE... | drafts MODEL|full PROFILE DIR... | ahead MODEL DUMPS [OUT] | imatrix MODEL IMATRIX PROFILE".into()),
     }
 }
