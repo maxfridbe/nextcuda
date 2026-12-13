@@ -128,7 +128,17 @@ fn row_cache() -> &'static RowCache {
     })
 }
 
+/// gather_in, timed when NS_QW4_PLE_DEBUG is set (stderr: rows, ms)
 pub fn gather(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize, io: Option<&crate::cpu::Pool>, reader: Option<RowsRead>) -> Result<Vec<f32>, String> {
+    let t0 = std::time::Instant::now();
+    let r = gather_in(f, t, ids, dim, io, reader);
+    if std::env::var_os("NS_QW4_PLE_DEBUG").is_some() && ids.len() > 64 {
+        eprintln!("[ple] {} rows in {:.1} ms", ids.len(), t0.elapsed().as_secs_f64() * 1e3);
+    }
+    r
+}
+
+fn gather_in(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize, io: Option<&crate::cpu::Pool>, reader: Option<RowsRead>) -> Result<Vec<f32>, String> {
     let row_bytes = t.ty.bytes(dim as u64).ok_or("the n-gram table's row size")? as usize;
     let rows = t.shape[0];
     if let Some(bad) = ids.iter().find(|r| **r >= rows) {

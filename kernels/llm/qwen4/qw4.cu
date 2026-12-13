@@ -17,6 +17,7 @@
 #include <cuda_bf16.h>
 #include <cmath>
 #include <cstdint>
+#include <algorithm>
 
 namespace {
 
@@ -3178,13 +3179,263 @@ size_t ns_qw4_idx_select_scratch(int64_t, int64_t) {
     return 0;
 }
 
+}  // extern "C"
+
+// ---- a prompt's selection in partitions (Basalt's qsa_topk_part, after NInfer's indexer_partition_select): a 256-thread
+// block a (row, 4,096 groups) keeps its partition's k best in registers by a radix select of unique 64-bit keys (the
+// score's order bits over the complement of the group: a tie to the lower group, as idx_select_k), then a block a row
+// selects among the partitions' candidates and writes the groups in order. idx_select_k's block of 1,024 threads a row
+// ran one block an SM through ~40 barriers: 0.70 s of a 115K prompt.
+constexpr int XP_T = 256, XP_PART = 4096, XP_KMAX = 512, XP_PARTS = 8;
+__device__ __forceinline__ uint64_t xp_key(float sc, int64_t i) {
+    return ((uint64_t) fkey(sc) << 32) | (uint32_t) (0xffffffffu - (uint32_t) i);
+}
+__device__ __forceinline__ int64_t xp_id(uint64_t key) { return (int64_t) (0xffffffffu - (uint32_t) key); }
+
+struct XpSmem {
+    int hist[256];
+    uint64_t prefix;
+    int need, done, base;
+    int wsum[XP_T / 32];
+};
+
+// the smallest key of the K largest of the nonzero keys (unique), 8 bits a pass from the top; all of them (1) when fewer
+template <int IT>
+__device__ uint64_t xp_kth(const uint64_t (&keys)[IT], int K, XpSmem& m) {
+    const int tid = threadIdx.x, lane = tid & 31;
+    int have = 0;
+#pragma unroll
+    for (int j = 0; j < IT; ++j) have += keys[j] != 0;
+    // (the count of nonzero keys: a block sum)
+    for (int o = 16; o; o >>= 1) have += __shfl_xor_sync(0xffffffffu, have, o);
+    if (tid == 0) { m.prefix = 0; m.need = K; m.done = 0; m.base = 0; }
+    __syncthreads();
+    if (lane == 0) atomicAdd(&m.base, have);
+    __syncthreads();
+    if (m.base <= K) return 1;
+    uint64_t mask = 0;
+    for (int pass = 0; pass < 8; ++pass) {
+        const int shift = 56 - 8 * pass;
+        for (int b = tid; b < 256; b += XP_T) m.hist[b] = 0;
+        __syncthreads();
+        const uint64_t prefix = m.prefix;
+#pragma unroll
+        for (int j = 0; j < IT; ++j)
+            if (keys[j] != 0 && (keys[j] & mask) == prefix) atomicAdd(&m.hist[(keys[j] >> shift) & 255], 1);
+        __syncthreads();
+        if (tid < 32) {
+            int v[8], sum = 0;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) { v[q] = m.hist[255 - 8 * lane - q]; sum += v[q]; }
+            int incl = sum;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int u = __shfl_up_sync(0xffffffffu, incl, o);
+                if (lane >= o) incl += u;
+            }
+            const int need = m.need;
+            const uint32_t hit = __ballot_sync(0xffffffffu, incl >= need);
+            const int fl = __ffs(hit) - 1;
+            if (lane == fl) {
+                int cum = incl - sum, d = 0, vd = 0;
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    if (cum + v[q] >= need) { d = 255 - 8 * lane - q; vd = v[q]; break; }
+                    cum += v[q];
+                }
+                m.prefix = prefix | ((uint64_t) d << shift);
+                m.need = need - cum;
+                if (vd == need - cum) m.done = 1;   // the whole bin taken: the keys from its smallest on
+            }
+        }
+        mask |= 255ull << shift;
+        __syncthreads();
+        if (m.done) break;
+    }
+    return m.prefix;
+}
+
+__device__ __forceinline__ void xp_row(int64_t t, int64_t p0, int64_t gsz, int64_t ng, int64_t& count, int64_t& complete, int64_t& valid) {
+    count = p0 + t + 1;
+    complete = count / gsz;
+    valid = complete < ng ? complete : ng;
+}
+
+// a block a (row, partition) of a row past one partition: its K best (pairs of score and group) to cand [row][part][K]
+__global__ void __launch_bounds__(XP_T) idx_part_k(const float* __restrict__ s, float2* __restrict__ cand, int64_t ng, int k, int64_t p0, int64_t gsz,
+                                                   int parts) {
+    __shared__ XpSmem m;
+    const int64_t t = blockIdx.x / parts;
+    const int part = blockIdx.x % parts;
+    int64_t count, complete, valid;
+    xp_row(t, p0, gsz, ng, count, complete, valid);
+    const int64_t first = (int64_t) part * XP_PART;
+    if (valid <= XP_PART || first >= valid) return;   // (finish reads such rows' scores itself)
+    const int cnt = (int) min((int64_t) XP_PART, valid - first);
+    const float* r = s + t * ng + first;
+    constexpr int IT = XP_PART / XP_T;
+    uint64_t keys[IT];
+#pragma unroll
+    for (int j = 0; j < IT; ++j) {
+        const int i = j * XP_T + threadIdx.x;
+        keys[j] = i < cnt ? xp_key(r[i], first + i) : 0ull;
+    }
+    const uint64_t thr = xp_kth(keys, k, m);
+    float2* out = cand + (t * parts + part) * XP_KMAX;
+    // the kept keys compacted (any order)
+    if (threadIdx.x == 0) m.base = 0;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < IT; ++j) {
+        if (keys[j] != 0 && keys[j] >= thr) {
+            const int at = atomicAdd(&m.base, 1);
+            if (at < XP_KMAX) out[at] = make_float2(r[j * XP_T + threadIdx.x], __int_as_float((int) xp_id(keys[j])));
+        }
+    }
+}
+
+// a block a row: the K best of its partitions' candidates (or of its scores, one partition), the groups in order, the tail
+__global__ void __launch_bounds__(XP_T) idx_finish_k(const float* __restrict__ s, const float2* __restrict__ cand, int32_t* __restrict__ idx,
+                                                     int32_t* __restrict__ nout, int64_t ng, int k, int64_t p0, int64_t gsz, int64_t cap_idx, int parts) {
+    __shared__ XpSmem m;
+    __shared__ uint32_t bits[XP_PARTS * XP_PART / 32];
+    const int64_t t = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    int64_t count, complete, valid;
+    xp_row(t, p0, gsz, ng, count, complete, valid);
+    int32_t* out = idx + t * cap_idx;
+    const int words = (int) ((valid + 31) / 32);
+    for (int w = tid; w < words; w += XP_T) bits[w] = 0;
+    __syncthreads();
+    if (valid <= k) {
+        for (int w = tid; w < words; w += XP_T) bits[w] = w * 32 + 32 <= valid ? 0xffffffffu : (1u << (valid - w * 32)) - 1u;
+    } else {
+        constexpr int IT = XP_PARTS * XP_KMAX / XP_T;   // 16 (one partition's 4,096 scores: 16 a thread too)
+        static_assert(XP_PART / XP_T == IT, "one partition's keys fit the candidates' registers");
+        uint64_t keys[IT];
+        if (valid <= XP_PART) {
+            const float* r = s + t * ng;
+#pragma unroll
+            for (int j = 0; j < IT; ++j) {
+                const int i = j * XP_T + tid;
+                keys[j] = i < valid ? xp_key(r[i], i) : 0ull;
+            }
+        } else {
+            const int qp = (int) ((valid + XP_PART - 1) / XP_PART);
+            const float2* c = cand + t * parts * XP_KMAX;
+#pragma unroll
+            for (int j = 0; j < IT; ++j) {
+                const int i = j * XP_T + tid, pp = i / XP_KMAX, rr = i % XP_KMAX;
+                const int pc = pp < qp ? (int) min((int64_t) k, min((int64_t) XP_PART, valid - (int64_t) pp * XP_PART)) : 0;
+                if (rr < pc) {
+                    const float2 v = c[pp * XP_KMAX + rr];
+                    keys[j] = xp_key(v.x, __float_as_int(v.y));
+                } else {
+                    keys[j] = 0ull;
+                }
+            }
+        }
+        const uint64_t thr = xp_kth(keys, k, m);
+#pragma unroll
+        for (int j = 0; j < IT; ++j)
+            if (keys[j] != 0 && keys[j] >= thr) {
+                const int64_t id = xp_id(keys[j]);
+                atomicOr(&bits[id >> 5], 1u << (id & 31));
+            }
+    }
+    __syncthreads();
+    // the groups in order: a thread 4 consecutive words, a block scan of their counts
+    constexpr int WPT = XP_PARTS * XP_PART / 32 / XP_T;   // 4
+    uint32_t wv[WPT];
+    int mine = 0;
+#pragma unroll
+    for (int q = 0; q < WPT; ++q) {
+        const int w = tid * WPT + q;
+        wv[q] = w < words ? bits[w] : 0u;
+        mine += __popc(wv[q]);
+    }
+    int incl = mine;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int u = __shfl_up_sync(0xffffffffu, incl, o);
+        if (lane >= o) incl += u;
+    }
+    if (lane == 31) m.wsum[wp] = incl;
+    __syncthreads();
+    int before = incl - mine, total = 0;
+    for (int w = 0; w < XP_T / 32; ++w) {
+        if (w < wp) before += m.wsum[w];
+        total += m.wsum[w];
+    }
+    int64_t at = before;
+#pragma unroll
+    for (int q = 0; q < WPT; ++q) {
+        uint32_t b = wv[q];
+        while (b) {
+            const int bit = __ffs(b) - 1;
+            b &= b - 1;
+            const int64_t grp = (int64_t) (tid * WPT + q) * 32 + bit;
+            for (int64_t o = 0; o < gsz; ++o) out[at * gsz + o] = (int32_t) (grp * gsz + o);
+            ++at;
+        }
+    }
+    if (tid == 0) {
+        int64_t n = (int64_t) total * gsz;
+        for (int64_t o = 0; o < gsz - 1; ++o)
+            if (complete * gsz + o < count) out[n++] = (int32_t) (complete * gsz + o);
+        nout[t] = (int32_t) n;
+    }
+}
+
+extern "C" {
 int ns_qw4_idx_select(ns_gpu* g, const float* s, int32_t* idx, int32_t* n, int64_t T, int64_t ng, int64_t k, int64_t p0, int64_t gsz, int64_t cap_idx,
                       void*) {
     if (T <= 0) return 0;
     if (cap_idx < k * gsz + gsz - 1) return ns_fail("ns_qw4_idx_select: room for k groups and a tail");
     SETDEV(g);
     static const bool old_sel = getenv("NS_QW4_SELECT_OLD") && atoi(getenv("NS_QW4_SELECT_OLD")) != 0;
-    if (old_sel) idx_select_old_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, idx, n, ng, k, p0, gsz, cap_idx);
+    static const bool part_off = getenv("NS_QW4_SELECT_PART") && atoi(getenv("NS_QW4_SELECT_PART")) == 0;
+    // the partitioned selection: k up to 512, rows up to 8 partitions (32,768 groups); its candidates in a buffer of the
+    // GPU's own, grown as needed
+    const int64_t gmax = std::min(ng, (p0 + T) / std::max<int64_t>(gsz, 1));   // the last row's complete groups
+    const int64_t parts = std::max<int64_t>(1, (gmax + XP_PART - 1) / XP_PART);
+    if (!old_sel && !part_off && k <= XP_KMAX && ng <= (int64_t) XP_PARTS * XP_PART) {
+        static void* buf[64] = {};
+        static size_t have[64] = {};
+        const size_t want = (size_t) T * parts * XP_KMAX * sizeof(float2);
+        const int dv = g->dev & 63;
+        if (parts > 1 && have[dv] < want) {
+            if (buf[dv]) NS_CU(cudaFree(buf[dv]));
+            NS_CU(cudaMalloc(&buf[dv], want));
+            have[dv] = want;
+        }
+        if (parts > 1) idx_part_k<<<(unsigned) (T * parts), XP_T, 0, Q(g)>>>(s, (float2*) buf[dv], ng, (int) k, p0, gsz, (int) parts);
+        idx_finish_k<<<(unsigned) T, XP_T, 0, Q(g)>>>(s, (const float2*) buf[dv], idx, n, ng, (int) k, p0, gsz, cap_idx, (int) parts);
+        static const bool check = getenv("NS_QW4_SELECT_CHECK") && atoi(getenv("NS_QW4_SELECT_CHECK")) != 0;
+        if (check) {
+            // (a check: idx_select_k's selection beside it, every row compared)
+            int32_t *i2, *n2;
+            NS_CU(cudaMalloc(&i2, (size_t) T * cap_idx * 4));
+            NS_CU(cudaMalloc(&n2, (size_t) T * 4));
+            idx_select_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, i2, n2, ng, k, p0, gsz, cap_idx);
+            NS_CU(cudaStreamSynchronize(Q(g)));
+            std::vector<int32_t> a1((size_t) T * cap_idx), a2((size_t) T * cap_idx), c1(T), c2(T);
+            NS_CU(cudaMemcpy(a1.data(), idx, a1.size() * 4, cudaMemcpyDeviceToHost));
+            NS_CU(cudaMemcpy(a2.data(), i2, a2.size() * 4, cudaMemcpyDeviceToHost));
+            NS_CU(cudaMemcpy(c1.data(), n, T * 4, cudaMemcpyDeviceToHost));
+            NS_CU(cudaMemcpy(c2.data(), n2, T * 4, cudaMemcpyDeviceToHost));
+            int64_t bad = 0, first_bad = -1;
+            for (int64_t r = 0; r < T; ++r) {
+                bool ok = c1[r] == c2[r];
+                for (int64_t j = 0; ok && j < c1[r]; ++j) ok = a1[r * cap_idx + j] == a2[r * cap_idx + j];
+                if (!ok) { ++bad; if (first_bad < 0) first_bad = r; }
+            }
+            fprintf(stderr, "[select check] p0 %lld rows %lld parts %lld: %lld differ (first %lld: n %d vs %d)\n", (long long) p0, (long long) T, (long long) parts,
+                    (long long) bad, (long long) first_bad, first_bad >= 0 ? c1[first_bad] : 0, first_bad >= 0 ? c2[first_bad] : 0);
+            NS_CU(cudaFree(i2));
+            NS_CU(cudaFree(n2));
+        }
+    } else if (old_sel) idx_select_old_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, idx, n, ng, k, p0, gsz, cap_idx);
     else idx_select_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, idx, n, ng, k, p0, gsz, cap_idx);
     NS_LAUNCH_CHECK();
     return 0;
