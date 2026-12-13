@@ -695,7 +695,10 @@ fn generate(args: &[String]) -> Result<(), String> {
     dec.set_context(&ids);
     let mut pending: Vec<u8> = Vec::new();
     let mut out = std::io::stdout();
-    print!("<think>");
+    // the template has opened the thinking in the prompt; with --effort none it is closed there already
+    if effort != nextcuda_tok::Effort::Off {
+        print!("<think>");
+    }
     let t1 = std::time::Instant::now();
     let mut n = 0;
     // --ids-out FILE: the generated token ids, comma-separated (a reference's greedy tokens to compare with)

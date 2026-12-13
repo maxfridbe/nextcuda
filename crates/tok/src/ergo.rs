@@ -142,6 +142,20 @@ mod tests {
         assert!(s.ends_with("\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"f\",\"arguments\":{\"a\":\"x\",\"n\":3}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>ok<ctrl100>\nAssistant<ctrl0><ctrl1>"), "{s}");
     }
 
+    /// The prompts llama.cpp renders from the GGUF's own template (its server's /apply-template), thinking on and off
+    #[test]
+    fn llama_cpp_renders_the_same() {
+        let user = |t| Message { role: "user", content: t, ..Default::default() };
+        let rome = "Write a detailed history of the Roman Empire from Augustus to the fall of the West: emperors, wars, economy, religion, daily life. Be thorough.\n";
+        assert_eq!(ergo_chat(&[user(rome)], Effort::Off, &[]), "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>Write a detailed history of the Roman Empire from Augustus to the fall of the West: emperors, wars, economy, religion, daily life. Be thorough.\n<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>");
+        assert_eq!(ergo_chat(&[user(rome)], Effort::Default, &[]), "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>Write a detailed history of the Roman Empire from Augustus to the fall of the West: emperors, wars, economy, religion, daily life. Be thorough.\n<ctrl100>\nAssistant<ctrl0><ctrl1>");
+        let turns = [Message { role: "system", content: "Be brief.", ..Default::default() }, user("Hi"),
+                     Message { role: "assistant", content: "Hello.", reasoning: Some("greet"), ..Default::default() }, user("Bye")];
+        assert_eq!(ergo_chat(&turns, Effort::High, &[]), "System<ctrl0>Be brief.<ctrl100>\nUser<ctrl0>Hi<ctrl100>\nAssistant<ctrl0><ctrl1>greet<ctrl2>Hello.<ctrl100>\nUser<ctrl0>Bye<ctrl100>\nAssistant<ctrl0><ctrl1>");
+        let tool = r#"{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object","properties":{"a":{"type":"string"}}}}}"#;
+        assert_eq!(ergo_chat(&[user("Hi")], Effort::Low, &[tool.into()]), "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}}}]\n```<ctrl100>\nUser<ctrl0>Hi<ctrl100>\nAssistant<ctrl0><ctrl1>");
+    }
+
     #[test]
     fn the_reply() {
         assert_eq!(ergo_channels("think<ct", true), ("think".into(), String::new(), false));

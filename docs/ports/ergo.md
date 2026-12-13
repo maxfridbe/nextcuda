@@ -183,7 +183,10 @@ Sharing shortens the step by a fifth, but the reads no longer hide behind it: 3 
   +16 % code.
 - **Look-ahead** of one layer: 5 % on prose, 9 % on code, measured the same way (with sharing on).
 - **Prompts** of 60 to 120 tokens are read at 3 to 5 tok/s (the drive), 1025 tokens at 16.7 tok/s: each expert is read once for all
-  rows. The first word of an answer comes after 12 to 18 s.
+  rows. The first word of an answer comes after 12 to 22 s.
 - **llama.cpp** on the same file and machine: 0.72 tok/s with the GPU, 0.42 without (24 tokens after a 17-token prompt, 7 threads, its
   page cache still warming: a longer run would be faster).
-LONGRUN
+- **A long answer** with the defaults: 900 tokens at 2.19 tok/s (165 of 174 drafts taken), the first after 22 s; the drive went from 53
+  to at most 77 C, tasks waited for memory at most 0.14 % of the time, 32 GiB of RAM stayed available. An earlier build with sharing
+  on, no drafts and no look-ahead made 900 tokens at 2.50 tok/s. One run each, not back to back: whether sharing wins on long
+  answers is open.
