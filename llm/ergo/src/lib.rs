@@ -201,6 +201,8 @@ pub struct Session {
     /// rows of the last pass (what a rollback counts from)
     last: usize,
     kv: Vec<Kv>,
+    /// the drafter's caches (None: made without a drafter)
+    draft: Option<dspark::DraftState>,
 }
 
 /// Where the time of the passes went (seconds)
@@ -480,7 +482,7 @@ impl Ergo {
             let b = g.heads_kv * cap * g.head * 2;
             Ok(Kv { k: DevBuf::new(&self.gpu, b)?, v: DevBuf::new(&self.gpu, b)?, cap })
         }).collect::<Result<_>>()?;
-        Ok(Session { pos: 0, max_ctx, high: 0, last: 0, kv })
+        Ok(Session { pos: 0, max_ctx, high: 0, last: 0, kv, draft: None })
     }
 
     fn raw(&self) -> *mut c_void {

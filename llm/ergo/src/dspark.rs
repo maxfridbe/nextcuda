@@ -83,8 +83,8 @@ pub struct Drafter {
 
 /// A conversation's drafter caches: every position below `pos` fed
 pub struct DraftState {
-    kv: Vec<(DevBuf, DevBuf)>,
-    cap: usize,
+    pub(crate) kv: Vec<(DevBuf, DevBuf)>,
+    pub(crate) cap: usize,
     pub pos: usize,
 }
 
@@ -200,6 +200,13 @@ impl Drafter {
     }
 }
 
+impl Drafter {
+    /// VRAM of a conversation's caches
+    pub fn state_bytes(&self, g: &Geometry, max_ctx: usize) -> u64 {
+        (self.layers.len() * 2 * g.heads_kv * (max_ctx + self.block) * g.head * 2) as u64
+    }
+}
+
 impl Ergo {
     pub fn draft_state(&self, d: &Drafter, max_ctx: usize) -> Result<DraftState> {
         let cap = max_ctx + d.block;
@@ -208,18 +215,21 @@ impl Ergo {
         Ok(DraftState { kv, cap, pos: 0 })
     }
 
-    /// `pass`, the drafter's features of its rows kept in `d`
-    pub fn pass_tapped(&self, d: &Drafter, s: &mut Session, tokens: &[u32], n_out: usize) -> Result<Vec<Vec<f32>>> {
+    /// `pass`, the drafter's features of its rows kept in `d`; `more` sees every tapped value too
+    pub fn pass_tapped(&self, d: &Drafter, s: &mut Session, tokens: &[u32], n_out: usize, mut more: Option<nextcuda_llm::Tap>) -> Result<Vec<Vec<f32>>> {
         let (c, n, t) = (self.g.n_embd * 4, d.taps.len(), tokens.len());
         let names: Vec<String> = d.taps.iter().map(|l| format!("l_out-{l}")).collect();
         let mut wide = d.wide.lock().unwrap();
         wide.0 = if t > FEED { t } else { 0 };
         let need = if t > FEED { n * t * c } else { 0 };
         wide.1.resize(need, 0);
-        let mut tap = |name: &str, h: &DevBuf| match names.iter().position(|x| x == name) {
-            Some(i) if t > FEED => h.read(0, &mut wide.1[i * t * c..(i + 1) * t * c]),
-            Some(i) => d.feats.copy_2d(i * c, n * c, h, 0, c, c, t),
-            None => Ok(()),
+        let mut tap = |name: &str, h: &DevBuf| {
+            match names.iter().position(|x| x == name) {
+                Some(i) if t > FEED => h.read(0, &mut wide.1[i * t * c..(i + 1) * t * c])?,
+                Some(i) => d.feats.copy_2d(i * c, n * c, h, 0, c, c, t)?,
+                None => (),
+            }
+            more.as_mut().map_or(Ok(()), |m| m(name, h))
         };
         self.pass(s, tokens, n_out, Some(&mut tap))
     }
@@ -395,7 +405,7 @@ impl Ergo {
     pub fn draft_prompt(&self, d: &Drafter, s: &mut Session, st: &mut DraftState, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut out = Vec::new();
         for c in tokens.chunks(self.group) {
-            out = self.pass_tapped(d, s, c, 1)?.pop().unwrap_or_default();
+            out = self.pass_tapped(d, s, c, 1, None)?.pop().unwrap_or_default();
             self.draft_feed(d, st, c.len())?;
         }
         Ok(out)
@@ -409,7 +419,7 @@ impl Ergo {
         let block = if pol.max == 0 || room == 0 { Vec::new() } else { self.draft(d, st, tail)? };
         let n = pol.cut(&block).min(room);
         let rows: Vec<u32> = std::iter::once(tail).chain(block[..n].iter().map(|x| x.0)).collect();
-        let logits = self.pass_tapped(d, s, &rows, rows.len())?;
+        let logits = self.pass_tapped(d, s, &rows, rows.len(), None)?;
         let mut out = Vec::with_capacity(rows.len());
         for (i, l) in logits.iter().enumerate() {
             let y = pick(l);

@@ -395,6 +395,10 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_ERGO_RAM_GIB` | what is available but 10 | GiB of RAM for experts (--opt-ram-gib) | llm ergo |
 | `NS_ERGO_THREADS` | the physical cores | CPU threads for the experts in RAM (--opt-threads) | llm ergo |
 | `NS_ERGO_TRACE` | none | File the routing is written to as it happens: u16 little-endian (layer, n, n expert ids), for the store's simulator | llm ergo |
+| `NS_ERGO_DRAFTER` | Ergo-dspark-Q8_0.gguf beside the model | The DSpark drafter's GGUF; `none`: no drafts (--opt-drafter) | llm ergo |
+| `NS_ERGO_DRAFTER_DENSE` | q4k | The drafter's matrices' types on the card, as `NS_ERGO_DENSE`: they change how often it is right, never the text (--opt-drafter-dense) | llm ergo |
+| `NS_ERGO_DRAFT_MAX` | 7 | Drafts a verify pass takes at most; 0: none (--opt-draft-max) | llm ergo |
+| `NS_ERGO_DRAFT_FLOOR` | 0.5 | A draft is verified while the drafter's chance of reaching it and it being right is at least this (--opt-draft-floor) | llm ergo |
 | `NS_ERGO_CPU` | | `plain`: the CPU's products without AVX-512, to check it | llm ergo |
 | `NS_ERGO_RESERVE_MIB` | 400 | MiB of VRAM kept free beside the weights and caches (--opt-reserve-mib) | llm ergo |
 | `NS_NH_RESERVE_MIB` | 700 | MiB of VRAM kept free beside the weights (--opt-reserve-mib) | llm nemotronh |
