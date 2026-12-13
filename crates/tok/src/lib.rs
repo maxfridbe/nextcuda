@@ -656,6 +656,7 @@ pub struct ToolCall {
 /// turn listing them and the call format, the turns (an assistant's calls as `<tool_call>NAME<arg_key>..</arg_key>
 /// <arg_value>..</arg_value></tool_call>`, results in one `<|observation|>` turn), then `<|assistant|><think>` to generate.
 pub fn glm_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    let off = effort == Effort::Off;
     let effort = effort.level();
     let mut s = String::from("[gMASK]<sop>");
     s += match effort {
@@ -707,6 +708,10 @@ pub fn glm_chat(messages: &[Message], effort: Effort, tools: &[String]) -> Strin
         }
     }
     s += "<|assistant|><think>";
+    if off {
+        // (the template has no switch for this: an answer without thinking as it writes one among the past turns)
+        s += "</think>";
+    }
     s
 }
 
@@ -1795,6 +1800,7 @@ mod tests {
     fn the_template() {
         let m = [Message { role: "user", content: "Hi", ..Default::default() }];
         assert_eq!(glm_chat(&m, Effort::Low, &[]), "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>Hi<|assistant|><think>");
+        assert!(glm_chat(&m, Effort::Off, &[]).ends_with("<|user|>Hi<|assistant|><think></think>"));
         // a tool's round trip: listed, called, answered
         let call = crate::ToolCall { name: "weather".into(), args: vec![("city".into(), "Den Haag".into()), ("days".into(), "2".into())] };
         let (c, calls) = ([call.clone()], "<tool_call>weather<arg_key>city</arg_key><arg_value>Den Haag</arg_value><arg_key>days</arg_key><arg_value>2</arg_value></tool_call>");
