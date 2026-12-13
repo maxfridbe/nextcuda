@@ -113,17 +113,30 @@ experts' count and types of each layer from the tensors, not from the metadata.
 - **Caches**: half precision; a global layer has a row for every position, a sliding one a ring of window + chunk + 64.
 - **Drafts**: the DSpark drafter (`src/dspark.rs`, made Q4_K at load) proposes up to 7 tokens, cut where its own confidence falls
   under `NS_ERGO_DRAFT_FLOOR`; one pass verifies them and the sampler picks every token from the model's logits.
-- **RAM**: the experts' cache is page-locked, at most 70.6 % of the machine's RAM and 26 GiB less than what is available, and it stops growing
-  when the driver refuses or tasks stall for memory. With 111 of 125 GiB page-locked the whole machine stalled while `MemAvailable`
+- **RAM**: the experts' cache is page-locked, at most 70.6 % of the machine's RAM and 26 GiB less than what is available, and it pauses
+  while tasks stall for memory: a load waits up to 30 s, then starts with what it has and gets the rest in the background. With 111 of 125 GiB page-locked the whole machine stalled while `MemAvailable`
   still said 10 GiB; with 88 GiB of ordinary memory it stalled too (that mode takes 60 % at most).
 
 ## Checked against llama.cpp
 llama.cpp PR #33485 at a pinned commit (`reference/ergo`), the same file on both sides.
 - **The graph, layer by layer** (E100, 17 tokens, every layer started from llama.cpp's rows): median relative error of a row 1.7e-5 at
   the experts' input, 1.1e-5 in the router's weights, 3.3e-4 in the shared expert, 6.1e-3 in the routed experts.
-- **Who is right where the routed experts differ**: against exact float64 sums, llama.cpp is up to 12 % off in the last layers: single
-  inputs there are 57 to 79 times the RMS and it rounds 256 values with one 8-bit scale. Our CPU products did the same until
-  a block that loses too much got a second 8-bit part: at most 1.8 % off now; the card's are 0.8 to 3.3 % off.
+- **Who is right where the routed experts differ** (`ergo --exact`): against float64 sums of the stored weights, llama.cpp is up to
+  12 % off in the last layers: single inputs there are 57 to 79 times the RMS, and it rounds 256 values with one 8-bit scale. The
+  card's products here take the rows and the middle vector in two 8-bit parts (`ns_llm_ergo_parts`: the block sums, kept in 16
+  bits, corrected in the second), the CPU's a second part where a block loses much. The unpruned file, six rows a layer, % off:
+
+| layer | llama.cpp | the CPU's products | the card's |
+|---|---|---|---|
+| 63 | 1.3 - 4.9 | 0.22 - 0.92 | 0.007 - 0.035 |
+| 62 | 1.4 - 7.4 | 0.20 - 0.58 | 0.010 - 0.019 |
+| 61 | 1.2 - 1.9 | 0.21 - 0.40 | 0.008 - 0.025 |
+| 59 | 1.1 - 3.0 | 0.20 - 0.87 | 0.003 - 0.046 |
+| 50 (five rows) | 0.3 - 1.1 | 0.10 - 0.29 | 0.003 - 0.023 |
+| 30 | 0.4 - 0.7 | 0.27 - 0.45 | 0.001 - 0.002 |
+| 10 | 0.2 - 0.4 | 0.10 - 0.41 | under 0.001 |
+
+  LAYER50
 - **Top tokens**: E100, 208 generated tokens over five prompts, teacher-forced: 196 the same, the other 12 where llama.cpp's two best
   are 0.00 to 1.09 logits apart. On prompt rows llama.cpp agrees with itself in 91 to 92 % when two layers move between CPU
   and GPU. The whole file, 1025 rows of an encyclopedia text, our dense part at Q4_K: 980 the same (95.6 %).
@@ -133,11 +146,13 @@ The unpruned file, 2047 positions a text, against our own run with the dense par
 
 | dense part | text | perplexity | top token the same | KL |
 |---|---|---|---|---|
-| as stored | wikitext | 2.029 | | |
-| Q4_K | wikitext | 2.056 | 95.5 % | 0.026 |
-| Q4_K, attn_output Q5_K | wikitext | 2.060 | 95.7 % | 0.026 |
-| as stored | code | 2.268 | | |
-| Q4_K | code | 2.314 | 95.5 % | 0.019 |
-| Q4_K, attn_output Q5_K | code | 2.305 | 96.1 % | 0.017 |
+| as stored | wikitext | 2.041 | | |
+| Q4_K | wikitext | 2.057 | 95.3 % | 0.029 |
+| as stored | code | 2.257 | | |
+| Q4_K | code | 2.306 | 95.7 % | 0.018 |
+
+Q5_K for attn_output gave no clear gain (measured before the card's experts were exact: wikitext 2.060 against 2.056, code 2.305
+against 2.314). Two identical runs of the decode path differ by up to 0.013 nats a token on 511 positions (which experts are in
+VRAM differs, and the card and the CPU round differently), so smaller differences between settings say nothing.
 
 The pruned E100 has perplexity 10.0 on the same wikitext.

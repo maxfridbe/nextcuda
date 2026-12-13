@@ -135,6 +135,9 @@ fn exact(path: &str, refd: &str, others: &str, layer: usize, rows: usize) -> Res
         let p: Vec<f64> = mul(&router, &x).into_iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
         let mut idx: Vec<usize> = (0..p.len()).collect();
         idx.sort_by(|a, b| (p[*b] + bias[*b] as f64).total_cmp(&(p[*a] + bias[*a] as f64)));
+        // how far the last chosen expert is ahead of the first left out: closer than float32 scores are exact, either is right
+        let v = |i: usize| p[idx[i]] + bias[idx[i]] as f64;
+        let lead = (idx[g.used - 1], idx[g.used], v(g.used - 1) - v(g.used));
         idx.truncate(g.used);
         let s: f64 = idx.iter().map(|i| p[*i]).sum();
         let mut out = vec![0f64; d];
@@ -147,7 +150,7 @@ fn exact(path: &str, refd: &str, others: &str, layer: usize, rows: usize) -> Res
         let size = out.iter().map(|v| v * v).sum::<f64>();
         // how uneven the input is: the largest value beside the typical one, in the blocks of 256 and of 32
         let peak = x.iter().fold(0f64, |a, b| a.max(b.abs())) / rms(&x);
-        let mut line = format!("layer {layer} row {r}: nf {nf}, the input's peak {peak:.0} x its RMS; off the exact sum:");
+        let mut line = format!("layer {layer} row {r}: nf {nf}, the input's peak {peak:.0} x its RMS; expert {} chosen ahead of {} by {:.1e}; off the exact sum:", lead.0, lead.1, lead.2);
         for dir in std::iter::once(refd).chain(others.split(',')) {
             let v = floats(format!("{dir}/ffn_moe_out-{layer}.f32"))?;
             if let Some(v) = v.get(r * d..(r + 1) * d) {
