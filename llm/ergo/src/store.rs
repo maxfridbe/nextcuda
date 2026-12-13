@@ -13,7 +13,8 @@
 //!
 //! The RAM is page-locked by default (`Plan::pinned`): the GPU then copies a layer's few experts out of it at the link's
 //! full speed beside the CPU's work, which is what makes sharing a layer between the two pay. It cannot be swapped out, so
-//! `keep_free` is a promise to the rest of the machine. Where the driver refuses, the rest is ordinary memory.
+//! `keep_free` is a promise to the rest of the machine: with 10 GiB left of 124 the kernel did nothing but look for pages
+//! to free. The cache stops growing at the first slab the driver refuses or the machine shows strain over.
 
 use nextcuda_core::{DevBuf, Error, Gpu, HostBuf, Result};
 use nextcuda_gguf::{GType, Gguf};
@@ -42,6 +43,7 @@ fn gib(b: u64) -> f64 {
 pub struct Plan {
     /// RAM for experts; never more than leaves `keep_free` of what the machine has available
     pub ram_bytes: u64,
+    /// 95 GiB page-locked with 25 left ran well, 111 with 10 left stalled the machine (nothing between was tried)
     pub keep_free: u64,
     /// VRAM for experts
     pub vram_bytes: u64,
@@ -61,7 +63,7 @@ pub struct Plan {
 
 impl Default for Plan {
     fn default() -> Plan {
-        Plan { ram_bytes: u64::MAX, keep_free: 10 << 30, vram_bytes: 0, profile: None, policy: Policy::default(), fill: true, pinned: true, readers: 24, piece: 2 << 20, trace: None }
+        Plan { ram_bytes: u64::MAX, keep_free: 26 << 30, vram_bytes: 0, profile: None, policy: Policy::default(), fill: true, pinned: true, readers: 24, piece: 2 << 20, trace: None }
     }
 }
 
@@ -217,6 +219,17 @@ pub fn available_ram() -> Option<u64> {
     l.split_whitespace().nth(1)?.parse::<u64>().ok().map(|k| k << 10)
 }
 
+/// Why the cache should not grow now: under half of what is to stay free is left, or tasks stand still for memory
+/// (/proc/pressure/memory: the share of the last 10 seconds)
+fn strain(keep_free: u64) -> Option<String> {
+    if let Some(a) = available_ram().filter(|a| *a < keep_free / 2) {
+        return Some(format!("only {:.1} GiB of the machine's memory is left", gib(a)));
+    }
+    let s = std::fs::read_to_string("/proc/pressure/memory").ok()?;
+    let full = s.lines().find(|l| l.starts_with("full"))?.split_whitespace().find_map(|w| w.strip_prefix("avg10="))?.parse::<f64>().ok()?;
+    (full > 20.0).then(|| format!("the machine is short of memory (stalled {full:.0}% of the time)"))
+}
+
 /// The file's MoE layers, and each expert's layer
 fn experts(f: &Gguf) -> Result<(Vec<Option<Moe>>, Vec<u32>)> {
     let blocks = f.arch_meta("block_count").and_then(|v| v.as_u64()).ok_or_else(|| e("no block_count"))? as usize;
@@ -303,31 +316,46 @@ impl Store {
         }
         let more: u64 = (0..rooms.len()).map(|c| (out[c] - least[c]) as u64 * size(c)).sum();
         let share = if more > 0 { ((budget - floor) as f64 / more as f64).min(1.0) } else { 0.0 };
-        let mut pinned = plan.pinned;
         let mut slots = Vec::new();
         let mut slabs = Vec::new();
-        let mut classes = Vec::new();
-        for (c, &room) in rooms.iter().enumerate() {
-            let n = least[c] + ((out[c] - least[c]) as f64 * share) as usize;
-            let first = slots.len();
+        let mut classes: Vec<Option<Class>> = rooms.iter().map(|_| None).collect();
+        // the sizes with the fewest slots first: if the memory ends early, it is the big one that gets less
+        let want: Vec<usize> = (0..rooms.len()).map(|c| least[c] + ((out[c] - least[c]) as f64 * share) as usize).collect();
+        let mut turn: Vec<usize> = (0..rooms.len()).collect();
+        turn.sort_by_key(|c| want[*c]);
+        let mut full = false;
+        for c in turn {
+            let (room, n, first) = (rooms[c], want[c], slots.len());
             let per = ((1usize << 30) / size(c) as usize).max(1);
-            let mut left = n;
-            while left > 0 {
-                let k = left.min(per);
+            while slots.len() - first < n && !full {
+                let k = (n - (slots.len() - first)).min(per);
                 let len = k * size(c) as usize + (2 << 20);
-                let locked = if pinned { HostBuf::new(gpu, len).map_err(|x| log(format!("ergo: {} of {n} slots are page-locked, no more: {}", slots.len() - first, x.0))).ok() } else { None };
-                pinned &= locked.is_some();
-                let mut b = locked.unwrap_or_else(|| HostBuf::pageable(gpu, len));
+                let slab = match strain(plan.keep_free) {
+                    Some(why) => Err(why),
+                    None if plan.pinned => HostBuf::new(gpu, len).map_err(|x| x.0),
+                    None => Ok(HostBuf::pageable(gpu, len)),
+                };
+                let mut b = match slab {
+                    Ok(b) => b,
+                    Err(x) => {
+                        log(format!("ergo: the expert cache stops at {} slots: {x}", slots.len()));
+                        full = true;
+                        break;
+                    }
+                };
                 let at = huge(b.as_mut_slice());
                 slabs.push(b);
                 for i in 0..k {
                     let up = at + i * size(c) as usize;
                     slots.push(Slot { up, down: up + room.0, owner: NONE, pins: 0, early: false, read: Default::default() });
                 }
-                left -= k;
             }
-            classes.push(Class { room, slots: first..slots.len() });
+            if slots.len() - first < least[c] {
+                return Err(e(format!("no RAM for one layer's experts ({} slots of {} needed)", slots.len() - first, least[c])));
+            }
+            classes[c] = Some(Class { room, slots: first..slots.len() });
         }
+        let classes: Vec<Class> = classes.into_iter().flatten().collect();
         let cap: u64 = classes.iter().map(|c| c.slots.len() as u64 * (c.room.0 + c.room.1) as u64).sum();
         log(format!("ergo: {total} experts of {:.1} GiB: {} in VRAM ({:.1} GiB), RAM for {} ({:.1} GiB), the rest read as needed{}",
                     gib((0..total).map(|x| moe(x).bytes()).sum()), hot.len(), gib(used as u64), slots.len(), gib(cap),
@@ -337,7 +365,7 @@ impl Store {
             None => None,
         };
         let heat = heat::Heat::new(plan.policy, layer_of.clone(), &rates);
-        let s = Store { layers, layer_of, class_of, classes, vram, cache: Mutex::new(Cache { slots, at: vec![NONE; total], heat, profile }), c: Counters::default(), trace, pinned, io, _hot: hot_buf, _slabs: slabs };
+        let s = Store { layers, layer_of, class_of, classes, vram, cache: Mutex::new(Cache { slots, at: vec![NONE; total], heat, profile }), c: Counters::default(), trace, pinned: plan.pinned, io, _hot: hot_buf, _slabs: slabs };
         if plan.fill {
             let mut c = s.lock();
             let mut free: Vec<std::ops::Range<usize>> = s.classes.iter().map(|k| k.slots.clone()).collect();
