@@ -127,6 +127,29 @@ fn a_whole_layer_at_once_and_too_little_ram() {
 }
 
 #[test]
+fn a_held_fill_delays_no_pass() {
+    let p = model("hold");
+    let f = Gguf::open(&p).unwrap();
+    let gpu = Gpu::detached("test");
+    let want = truth(&f);
+    let s = Store::open(&f, &gpu, small(75), &mut |_| {}).unwrap();
+    s.hold_fill(true);
+    for (l, w) in want.iter().enumerate().skip(1) {
+        let ids: Vec<usize> = (0..EXPERTS).step_by(3).collect();
+        let mut g = s.ensure(l, &ids).unwrap();
+        while let Some((e, p)) = g.next().unwrap() {
+            assert!(same(p, &w[e]));
+        }
+    }
+    s.hold_fill(false);
+    while s.filling() > 0 {
+        std::thread::yield_now();
+    }
+    drop(s);
+    std::fs::remove_file(p).unwrap();
+}
+
+#[test]
 fn a_prompt_takes_from_the_layers_behind_it() {
     let p = model("prompt");
     let f = Gguf::open(&p).unwrap();
@@ -205,7 +228,7 @@ fn a_file_cut_short_is_an_error_not_a_hang() {
 
 #[test]
 fn heat_halves() {
-    let mut h = heat::Heat::new(Policy { half_life: 10.0, prior: 4.0, ..Policy::default() }, vec![0, 0, 1], &[0.0, 0.5, 0.0]);
+    let mut h = heat::Heat::new(Policy { half_life: 10.0, prior: 4.0 }, vec![0, 0, 1], &[0.0, 0.5, 0.0]);
     h.token(0, 0, 2, [0].into_iter());
     let one = h.of(0);
     assert!((h.of(1) / one - 2.0).abs() < 1e-9);

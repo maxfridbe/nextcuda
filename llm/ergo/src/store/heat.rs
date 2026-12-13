@@ -1,22 +1,21 @@
-//! How wanted each expert is, in uses a token: its recent uses, older tokens weighing less, over a short and a long
-//! memory, plus its rate in earlier runs. The cache evicts the least wanted; the simulator (bin/ergo-store.rs) runs the
-//! same code on recorded routing.
+//! How wanted each expert is, in uses a token: its recent uses, older tokens weighing less, plus its rate in
+//! earlier runs. The cache evicts the least wanted; the simulator (bin/ergo-store.rs) runs the same code on recorded
+//! routing.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Policy {
     /// tokens after which a use weighs half
     pub half_life: f64,
-    /// the same for the long memory, and its share of the score (0: the short one alone)
-    pub long: f64,
-    pub mix: f64,
     /// the earlier runs' rates (uses a token) weigh as this many tokens
     pub prior: f64,
 }
 
 impl Default for Policy {
     fn default() -> Policy {
-        // chosen by `ergo-store sim` on recorded routing: docs/ports/ergo-store.md
-        Policy { half_life: 32.0, long: 256.0, mix: 0.0, prior: 4.0 }
+        // chosen by `ergo-store sim` on the 285 GB file's routing of four texts (prose, two chats, code), 88 GiB of RAM: 89.7%
+        // hits; least recently used 88.4%, half-lives of 16 and 64 tokens 89.0 and 89.4%, a second longer memory 89.8% at best,
+        // a prior of 16 tokens 89.1%, perfect foresight 95.4%
+        Policy { half_life: 32.0, prior: 4.0 }
     }
 }
 
@@ -55,9 +54,7 @@ impl Memory {
 }
 
 pub struct Heat {
-    short: Memory,
-    long: Option<Memory>,
-    mix: f64,
+    recent: Memory,
     /// the earlier rates' part of the score
     prior: Vec<f64>,
     layer_of: Vec<u32>,
@@ -67,28 +64,17 @@ impl Heat {
     /// `rates`: uses a token in earlier runs, by expert; `layer_of`: an expert's layer
     pub fn new(p: Policy, layer_of: Vec<u32>, rates: &[f64]) -> Heat {
         let layers = layer_of.iter().max().map_or(0, |l| *l as usize + 1);
-        let of = |h| Memory::new(h, layer_of.len(), layers, p.prior);
-        let (short, long) = (of(p.half_life), (p.mix > 0.0).then(|| of(p.long)));
-        let per = short.per * (1.0 - p.mix) + long.as_ref().map_or(0.0, |l| l.per * p.mix);
-        Heat { short, long, mix: p.mix, prior: rates.iter().map(|r| r * p.prior * per).collect(), layer_of }
+        let recent = Memory::new(p.half_life, layer_of.len(), layers, p.prior);
+        Heat { prior: rates.iter().map(|r| r * p.prior * recent.per).collect(), recent, layer_of }
     }
 
     /// One token's experts in one layer (indices over all layers; `first`: the layer's first, `n` its experts)
-    pub fn token(&mut self, layer: usize, first: usize, n: usize, experts: impl Iterator<Item = usize> + Clone) {
-        if let Some(l) = &mut self.long {
-            l.token(layer, first..first + n, experts.clone());
-        }
-        self.short.token(layer, first..first + n, experts);
+    pub fn token(&mut self, layer: usize, first: usize, n: usize, experts: impl Iterator<Item = usize>) {
+        self.recent.token(layer, first..first + n, experts);
     }
 
     /// Expected uses a token (at most 1)
     pub fn of(&self, x: usize) -> f64 {
-        let l = self.layer_of[x] as usize;
-        let s = self.short.raw[x] * self.short.inv[l];
-        let s = match &self.long {
-            Some(m) => s * (1.0 - self.mix) + m.raw[x] * m.inv[l] * self.mix,
-            None => s,
-        };
-        s + self.prior[x]
+        self.recent.raw[x] * self.recent.inv[self.layer_of[x] as usize] + self.prior[x]
     }
 }

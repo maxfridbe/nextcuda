@@ -230,16 +230,11 @@ fn sim(a: &[String]) -> R<()> {
     let (ls, used) = (shape(&a[0])?, env("USED", 8usize));
     let rates = rates(&a[0], &a[1], &ls, used)?;
     let ts: Vec<Trace> = a[2..].iter().map(|p| trace(p, ls.len(), used)).collect::<R<_>>()?;
-    let h = |half_life, prior| Kind::Heat(Policy { half_life, prior, mix: 0.0, ..Policy::default() });
+    let h = |half_life, prior| Kind::Heat(Policy { half_life, prior });
     let mut kinds = vec![("profile pinned".to_string(), Kind::Pinned), ("LRU".into(), Kind::Lru)];
     for hl in [8.0, 16.0, 32.0, 64.0, 128.0, 256.0] {
         for pr in [0.0, 4.0, 16.0, 64.0] {
             kinds.push((format!("heat half-life {hl} prior {pr}"), h(hl, pr)));
-        }
-    }
-    for (hl, long) in [(8.0, 64.0), (8.0, 256.0), (16.0, 128.0), (16.0, 512.0), (32.0, 256.0), (32.0, 1024.0)] {
-        for mix in [0.25, 0.5, 0.75, 0.9] {
-            kinds.push((format!("heat {hl} + {long} x {mix}"), Kind::Heat(Policy { half_life: hl, long, mix, prior: 4.0 })));
         }
     }
     kinds.push(("best possible".into(), Kind::Belady));
@@ -602,7 +597,7 @@ fn time(a: &[String]) -> R<()> {
         None => None,
     };
     let gb = (1u64 << 30) as f64;
-    let mut c = Clock { ls: &ls, rates: &rates, policy: Policy { half_life: env("HALF", Policy::default().half_life), prior: env("PRIOR", Policy::default().prior), long: env("LONG", Policy::default().long), mix: env("MIX", Policy::default().mix) }, ram: env("GIB", 95.0) * gb, vram: env("VRAM_GIB", 1.0) * gb,
+    let mut c = Clock { ls: &ls, rates: &rates, policy: Policy { half_life: env("HALF", Policy::default().half_life), prior: env("PRIOR", Policy::default().prior) }, ram: env("GIB", 95.0) * gb, vram: env("VRAM_GIB", 1.0) * gb,
                         cpu: env("CPU", 25.0) * 1e9, disk: env("DISK", 6.5) * 1e9, lat: 0.001, gpu: env("GPU_MS", 60.0) / 1e3 / ls.len() as f64, back: env("BACK", 1), take: 0, need: env("NEED", 1.0) };
     println!("{} tokens, {:.0} GiB RAM, CPU {:.0} GB/s, drive {:.1} GB/s, GPU {:.0} ms a token", t.rows.len() - warm, c.ram / gb, c.cpu / 1e9, c.disk / 1e9, c.gpu * 1e3 * ls.len() as f64);
     let show = |n: String, o: &Timed| println!("{n:<28} {:.3} s a token: hits {:.1} %, {:.2} GB read ({:.2} for nothing), CPU waits {:.3} s", o.s, 100.0 * o.hit, o.gb, o.wasted, o.idle);
@@ -739,7 +734,7 @@ fn ahead(a: &[String]) -> R<()> {
     let tensor = |n: String| -> R<Vec<f32>> { Ok(floats(f.read(f.tensor(&n).ok_or(format!("no {n}"))?)?)) };
     let state = |n: &str, l: usize| -> R<Vec<f32>> { Ok(floats(std::fs::read(Path::new(&a[1]).join(format!("{n}-{l}.f32")))?)) };
     // (the state, how many layers before)
-    let from = [("ffn_inp", 0usize), ("l_out", 1), ("ffn_inp", 1), ("l_out", 2), ("ffn_inp", 2)];
+    let from = [("ffn_inp", 0usize), ("l_out", 1), ("ffn_inp", 1), ("l_out", 2), ("ffn_inp", 2), ("ffn_inp", 3)];
     let tops = [8usize, 10, 12, 16, 24];
     let mut found = vec![vec![0u64; tops.len()]; from.len()];
     let mut all = vec![0u64; from.len()];
@@ -763,9 +758,8 @@ fn ahead(a: &[String]) -> R<()> {
         };
         seen.push(truth.iter().flatten().map(|x| *x as u16).collect());
         guess.push(vec![0; truth.len() * 16]);
-        let have_inp = Path::new(&a[1]).join(format!("ffn_inp-{l}.f32")).exists();
         for (i, (name, back)) in from.iter().enumerate() {
-            if l < *back || (*name == "ffn_inp" && !have_inp) {
+            if l < *back || !Path::new(&a[1]).join(format!("{name}-{}.f32", l - back)).exists() {
                 continue;
             }
             let s = state(name, l - back)?;
@@ -791,7 +785,7 @@ fn ahead(a: &[String]) -> R<()> {
         }
     }
     println!("share of the {used} experts among the router's first k on an earlier state, k = {tops:?}");
-    for (i, (name, back)) in from.iter().enumerate() {
+    for (i, (name, back)) in from.iter().enumerate().filter(|x| all[x.0] > 0) {
         println!("{name:>8} {back} layers before: {}", found[i].iter().map(|x| format!("{:.3}", *x as f64 / all[i] as f64)).collect::<Vec<_>>().join("  "));
     }
     Ok(())
