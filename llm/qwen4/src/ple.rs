@@ -86,7 +86,7 @@ fn halves_by_their_bits() {
     }
 }
 
-/// The rows `ids` of the table `t` (Q8_0 or F32 rows of `dim`) as float32, read from the file on as many threads as
+/// The rows `ids` of the table `t` (Q8_0, Q5_0, IQ4_NL, F16 or F32 rows of `dim`) as float32, read from the file on as many threads as
 /// help: [ids.len()][dim]
 ///
 /// `reader`: a silo variant's way to read the rows (`ns_qw4s_rows_read`, silo.h: threads and file handles of its own),
@@ -144,8 +144,8 @@ fn gather_in(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize, io: Option<&crate::c
     if let Some(bad) = ids.iter().find(|r| **r >= rows) {
         return Err(format!("n-gram row {bad} past the table's {rows}"));
     }
-    if !matches!(t.ty, GType::Q8_0 | GType::IQ4NL | GType::F32 | GType::F16) {
-        return Err(format!("the n-gram table is {} (Q8_0, IQ4_NL, F16 or F32 here)", t.ty.name()));
+    if !matches!(t.ty, GType::Q8_0 | GType::Q5_0 | GType::IQ4NL | GType::F32 | GType::F16) {
+        return Err(format!("the n-gram table is {} (Q8_0, Q5_0, IQ4_NL, F16 or F32 here)", t.ty.name()));
     }
     let mut out = vec![0f32; ids.len() * dim];
     // the rows' bytes read ahead by the variant's reader, when there is one and it reads them
@@ -178,6 +178,20 @@ fn gather_in(f: &Gguf, t: &Tensor, ids: &[u64], dim: usize, io: Option<&crate::c
                     let d = f16(u16::from_le_bytes([chunk[0], chunk[1]]));
                     for i in 0..32 {
                         dst[b * 32 + i] = d * chunk[2 + i] as i8 as f32;
+                    }
+                }
+            }
+            GType::Q5_0 => {
+                // a half d, 32 high bits, then 16 bytes: value j's low four bits in the low nibble of byte j, j + 16's
+                // in its high one; the fifth bit j of the high bits; the value (q - 16) d (the Cyber GGUFs' Q5_K_M / Q6_K)
+                for (b, chunk) in raw.chunks(22).enumerate() {
+                    let d = f16(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    let qh = u32::from_le_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                    for j in 0..16 {
+                        let lo = (chunk[6 + j] & 15) as i32 | (((qh >> j) & 1) << 4) as i32;
+                        let hi = (chunk[6 + j] >> 4) as i32 | (((qh >> (j + 16)) & 1) << 4) as i32;
+                        dst[b * 32 + j] = d * (lo - 16) as f32;
+                        dst[b * 32 + j + 16] = d * (hi - 16) as f32;
                     }
                 }
             }

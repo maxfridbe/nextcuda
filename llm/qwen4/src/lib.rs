@@ -2180,7 +2180,18 @@ impl<'g> Qwen4<'g> {
         let lending = lend_arena > 0 && matches!(fmt, ExpertFmt::Nvfp4) && all >= lend_slots + keep;
         let n_vram = if lending { all } else { (budget.saturating_sub(stage_bytes) / blob).min(cap).min(layers * ne) };
         let lend = lending.then_some((n_vram - lend_slots, lend_slots, lend_arena.next_multiple_of(256)));
-        // every expert's host copy, a layer at a time (17 GiB: page-locked, the GPU reads it in place)
+        // every expert's host copy, a layer at a time (17 GiB: page-locked, the GPU reads it in place). Refused when it
+        // leaves the host less than NS_QW4_HOST_HEADROOM_MIB (6 GiB) available: page-locked memory cannot be reclaimed,
+        // and the n-gram table's reads need the page cache - the Cyber Q6_K GGUF's 24.6 GiB on a 31 GB box starved the
+        // guest for 35 minutes (2026-12-12), unreachable, its other services with it
+        let need = layers * ne * blob;
+        let headroom = env_usize("NS_QW4_HOST_HEADROOM_MIB").unwrap_or(6144) << 20;
+        let avail = mem_available();
+        if avail > 0 && need + headroom > avail {
+            return Err(e(format!(
+                "the experts' host copies need {:.1} GiB of page-locked memory and {:.1} GiB is available ({:.1} GiB kept for the page cache, NS_QW4_HOST_HEADROOM_MIB): a smaller quant, or a host with more memory",
+                need as f64 / (1u64 << 30) as f64, avail as f64 / (1u64 << 30) as f64, headroom as f64 / (1u64 << 30) as f64)));
+        }
         let mut host = Vec::with_capacity(layers);
         let mut table_host = vec![vec![0u64; ne]; layers];
         for (l, row) in table_host.iter_mut().enumerate() {

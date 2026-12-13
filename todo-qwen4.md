@@ -41,6 +41,17 @@ KL against the reference 0.022-0.030 (noise 0.021-0.035). Not yet re-run as a wh
       (`NS_QW4_LEND_FIT`) - no gain, dropped.
 - [ ] **Re-run the full ladder** (`bench/vs.sh`) once a few of the above land, and refresh the table.
 
+## GGUFs (the stock UD files and sergiogmn's Cyber builds)
+
+- [ ] **Prompt reads on GGUF experts are 4-10x slower than the NVFP4 pack** (5070, 8K: UD-IQ4_XS ~990 tok/s,
+      Cyber Q3_K_M ~1,100, GSQ IQ2_S ~920, GSQ IQ3_XXS ~630, Q5_K_M ~410, against the pack's ~4,800). Lending and
+      the staged FP4 path are the pack's only; the GGUF experts go through the generic grouped path. Port the lending
+      and the int8 tiles to the k-quant / i-quant experts (or repack them to NVFP4 at load).
+- [ ] **Experts larger than host memory (Cyber Q6_K 24.6 GiB, Q8_0 ~32 GiB of experts on a 31 GB box).** Every
+      expert's host copy is pinned, the VRAM ones' too. Pin only the experts without a VRAM slot and read a VRAM
+      expert's bytes from the file when it is evicted and swapped back in; until then the load refuses
+      (`NS_QW4_HOST_HEADROOM_MIB`) rather than starving the host - Q6_K froze brainiac-nvidia for 35 minutes.
+
 ## Decode
 
 - [ ] **66-86 vs Basalt's 101-129 tok/s.** Not profiled in this round. Start with `bench/prof.sh` on a decode-only

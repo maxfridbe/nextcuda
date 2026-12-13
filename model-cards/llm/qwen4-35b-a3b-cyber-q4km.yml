@@ -1,0 +1,44 @@
+# Qwen4-35B-A3B-Cyber Q4_K_M (sergiogmn's GGUF) on the RTX 5070 (12 GB) and host memory
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# sergiogmn/Qwen4-35B-A3B-Cyber: Qwen4-35B-A3B with a rank-2 edit of 84 tensors (the block writers of layers 8-35) that
+# lowers refusals on security work (authorized red-teaming, exploit reproduction, CTI); every other tensor as Qwen's.
+# Dense weights Q8_0 / BF16 as the official layout. The same engine as the stock Qwen4 cards (llm/qwen4,
+# docs/ports/qwen4.md): dense weights, caches and as many experts as fit in VRAM, the rest read from host memory.
+# Measured 2026-12-12 on brainiac-nvidia's 5070 (31 GB host): about 2,900 of 10,240 experts in VRAM, ~22 GiB of experts
+# pinned; decode 71-79 tok/s with the MTP drafter, an 8K prompt at 818 tok/s. Context: 963,531 tokens fit (host memory
+# caps it: the sealed records' 5.9 KiB a token), decode 71 tok/s there.
+id: qwen4-35b-a3b-cyber-q4km
+kind: llm
+arch: qwen4exp
+license: apache-2.0
+commercial: true
+license_note: 'Apache-2.0 (Qwen/Qwen4-35B-A3B and the Cyber edit). The uploader: reduced refusals on offensive-security prompts, for authorized research; not to be served unfiltered to untrusted users.'
+title: Qwen4-35B-A3B-Cyber Q4_K_M (one 12 GB card + host memory; 32K)
+about: 'Qwen4-35B-A3B (a 35B mixture of experts with 3B active, 40 layers of gated DeltaNet and QSA sparse attention, four hyper-connection streams, a 20B-parameter n-gram embedding) with sergiogmn''s Cyber edit: a rank-2 projection on 84 tensors of layers 8-35 that removes most refusals on security work (red-teaming, exploit reproduction, vulnerability analysis, CTI) while keeping general ability (MMLU-Pro 57.0% vs 55.0% stock on Q4_K_M, per the uploader). Q4_K experts, the n-gram table IQ4_NL (the uploader''s recommended file). On the RTX 5070: dense weights and part of the experts in VRAM, the rest read from host memory, the n-gram table from the file. Thinks before it answers (thinking lowers refusals most). Pictures in (the mmproj beside it). 32.9 GB on disk.'
+summary: 'Qwen4-35B-A3B-Cyber (reduced refusals for authorized security work) in the Q4_K_M GGUF on one 12 GB card with host memory. About 75 tok/s decode, ~820 tok/s reading an 8K prompt (RTX 5070); thinks before it answers; text and pictures.'
+gpus: '0'
+vram_gib: 11.3
+ctx: '32768'
+tools: true
+tasks: true
+env:
+  NS_EXPERT_PROFILE: '{model}.experts'   # the experts decode asked for, written by the server when it stops; the next load fills VRAM by it
+  NS_PARALLEL: '1'
+presets:
+  f16:
+    env:
+      NS_QW4_KV: f16
+  sjk4:
+    env:
+      NS_QW4_KV: sjk4
+recommended: sjk4
+files:
+  model:
+    key: qwen4-35b-a3b-cyber-q4km
+    url: https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF/resolve/a9f200d7d361c32648c305201b919bf5f826dd95/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf
+    size: 32891809632
+    sha256: ec9f7bb8f191c4e89771199f17a8f32d0472d8fcd2707f4c9daffeab073e6d4a
+    path: qwen4-35b-a3b-cyber/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf
+  mtp: qwen4-35b-a3b-cyber-mtp-q5k      # defined in qwen4-35b-a3b-cyber-q3km.yml
+  mmproj: qwen4-35b-a3b-cyber-mmproj-bf16   # defined in qwen4-35b-a3b-cyber-q3km.yml
+guide: guides/chat.md

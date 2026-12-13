@@ -122,6 +122,28 @@ runs on the same engine (card `qwen4-35b-a3b-iq4xs`) on the RTX 3060: its x1 slo
 the experts without a VRAM slot are computed on the CPU - ~36 tok/s decode, ~195 tok/s prompts. The port, its checks and
 numbers: [ports/qwen4.md](ports/qwen4.md).
 
+**Qwen4-35B-A3B-Cyber** (cards `qwen4-35b-a3b-cyber-*`, one a quant): sergiogmn's GGUFs of Qwen4-35B-A3B with a rank-2
+edit of 84 tensors that removes most refusals on security work (authorized red-teaming, exploit reproduction, CTI).
+The same engine; Q5_K_M and Q6_K bring a Q5_0 n-gram table (read here since 2026-12-12). Every expert's host copy is
+page-locked, so the quant must fit the host: on a 31 GB box Q3_K_M through Q5_K_M and the two GSQ-RCO builds load,
+Q6_K (24.6 GiB of experts) and Q8_0 (~32 GiB) are refused (`NS_QW4_HOST_HEADROOM_MIB`) - unrefused, Q6_K starved
+brainiac-nvidia for 35 minutes.
+
+**Context.** Every Qwen4 file is trained to 1,048,576 tokens. Past 64K the sealed cache's records sit in page-locked
+host memory (~5.9 KiB a token, capped at half the host's available memory) and the card keeps ~1.1 KiB a token, so a
+long context costs few expert slots, and decode is nearly flat with depth (sparse attention). Measured 2026-12-12 on
+brainiac-nvidia (31 GB host, sjk4, one session; decode on a short prompt at that context, and filled where noted):
+
+| model | GPU | most context | decode there |
+|---|---|---|---|
+| NVFP4 pack | 5070 | 1,032,601 | 54 tok/s; 51 filled to 1,020,000 (read at 3,706 tok/s) |
+| UD-IQ4_XS | 5070 | 1,040,956 | 86 tok/s |
+| UD-IQ4_XS | 3060 | 1,048,576 | 39 tok/s |
+| Cyber GSQ IQ2_S / IQ3_XXS | 5070 | 1,046,456 | 107 / 86 tok/s |
+| Cyber Q3_K_M / IQ4_XS | 5070 | 1,046,456 / 1,040,956 | 93 / 88 tok/s |
+| Cyber Q4_K_M | 5070 | 963,531 (host memory) | 71 tok/s |
+| Cyber Q5_K_M | 5070 | 655,829 (host memory) | 40 tok/s; 37 filled to 640,000 |
+
 ```sh
 curl -s http://127.0.0.1:8000/v1/chat/completions -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
      -d '{"model": "qwen4-35b-a3b-nvfp4", "reasoning_effort": "low", "messages": [{"role": "user", "content": "Hello"}]}'
