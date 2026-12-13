@@ -298,6 +298,8 @@ pub struct Ergo {
     /// rows of a pass at most
     pub group: usize,
     ahead: usize,
+    /// the card takes a part of a short pass's experts in RAM
+    sharing: bool,
     serial: bool,
     /// the latest guesses for each layer, by lead (what they are scored on)
     guesses: Mutex<Vec<[[Vec<usize>; WIDE / RANKS]; LEADS]>>,
@@ -459,8 +461,8 @@ impl Ergo {
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("ergo: loaded in {load_s:.0} s"));
         let guesses = Mutex::new(vec![Default::default(); g.layers]);
-        let mut m = Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
-        if o.split && matches!(&m.source, Source::Store { store, .. } if store.gpu_readable()) {
+        let mut m = Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, sharing: o.split, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
+        if matches!(&m.source, Source::Store { store, .. } if store.gpu_readable()) {
             // (the fill's reads and their decryption would be timed with them: none starts meanwhile, those under way end)
             let hold = |on: bool| if let Source::Store { store, .. } = &m.source { store.hold_fill(on) };
             hold(true);
@@ -781,7 +783,7 @@ impl Ergo {
         let mut crossing = None;
         let mut flying = Landing(None);
         let mut plan = None;
-        if let Some(cost) = cost {
+        if let Some(cost) = cost.filter(|_| self.sharing) {
             let here: Vec<usize> = left.iter().copied().filter(|x| guard.ready(*x)).collect();
             let rows: Vec<usize> = here.iter().map(|x| ent.iter().filter(|v| v.1 == *x).count()).collect();
             let s = cost.lock().unwrap().split(&rows, 0.0, 0.0, g.used);
@@ -1159,6 +1161,11 @@ impl Ergo {
             Source::Store { store, .. } => store.filling(),
             Source::Map(_) => 0,
         }
+    }
+
+    /// The ways to make a short pass, to compare them along one answer: the split, layers of look-ahead, the shared expert first
+    pub fn set_ways(&mut self, split: bool, ahead: usize, serial: bool) {
+        (self.sharing, self.ahead, self.serial) = (split, ahead.min(LEADS), serial);
     }
 
     /// The expert store's counters (None: the experts come from the mapped file)

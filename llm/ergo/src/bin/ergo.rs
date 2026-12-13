@@ -177,6 +177,46 @@ fn used(m: &Ergo, a: Option<nextcuda_llm_ergo::store::Stats>, n: usize, s: f64) 
             100.0 * r as f64 / (v + r + miss).max(1) as f64, 100.0 * miss as f64 / (v + r + miss).max(1) as f64, 1e3 * (b.wait_s - a.wait_s) / n.max(1) as f64, drive_temp())
 }
 
+/// The ways "split,ahead,serial;.." take turns of `each` tokens along one answer, so that a machine that slows down with heat
+/// weighs on all alike: ms a token of each. The first token of a turn is not counted (it has the guesses of the way before)
+fn turns(m: &mut Ergo, s: &mut nextcuda_llm_ergo::Session, ways: &str, first: u32, n: usize, each: usize, tok: &nextcuda_tok::Tokenizer) -> Result<(), String> {
+    let ways: Vec<[usize; 3]> = ways.split(';').map(|w| {
+        let v: Vec<usize> = w.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        <[usize; 3]>::try_from(v).map_err(|_| format!("--turns: {w}: split,ahead,serial"))
+    }).collect::<Result<_, _>>()?;
+    let mut at: Vec<(Vec<f64>, f64, u64)> = vec![Default::default(); ways.len()];
+    let (mut next, mut out, t0) = (first, vec![first], Instant::now());
+    for i in 0..n {
+        // (every other round backwards: no way always follows the same one)
+        let (round, k) = (i / each / ways.len(), i / each % ways.len());
+        let w = if round % 2 == 0 { k } else { ways.len() - 1 - k };
+        m.set_ways(ways[w][0] != 0, ways[w][1], ways[w][2] != 0);
+        let (a, t) = (m.store_stats(), Instant::now());
+        next = argmax(&m.pass(s, &[next], 1, None).map_err(|x| x.0)?[0]);
+        if i % each > 0 {
+            at[w].0.push(1e3 * t.elapsed().as_secs_f64());
+            if let (Some(a), Some(b)) = (a, m.store_stats()) {
+                at[w].1 += 1e3 * (b.wait_s - a.wait_s);
+                at[w].2 += b.read_bytes - a.read_bytes;
+            }
+        }
+        out.push(next);
+        if tok.stop.contains(&next) {
+            break;
+        }
+    }
+    println!("{}", tok.decode(&out));
+    for (w, (ms, wait, read)) in ways.iter().zip(&mut at) {
+        let n = ms.len().max(1) as f64;
+        let mean = ms.iter().sum::<f64>() / n;
+        let sd = (ms.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)).sqrt();
+        ms.sort_by(f64::total_cmp);
+        println!("turns split {} ahead {} serial {}: {mean:.0} ms a token (+- {:.0}, median {:.0}, {n} tokens), {:.0} ms of it waiting for reads, {:.2} GB read", w[0], w[1], w[2], sd / n.sqrt(), ms.get(ms.len() / 2).unwrap_or(&0.0), *wait / n, *read as f64 / 1e9 / n);
+    }
+    println!("{} tokens in {:.0} s; drive {:.0} C", out.len() - 1, t0.elapsed().as_secs_f64(), drive_temp());
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
@@ -194,7 +234,7 @@ fn run() -> Result<(), String> {
         return l.split(',').filter_map(|l| l.parse().ok()).try_for_each(|l| exact(path, &refd, &opt("--others").unwrap_or_default(), l, num("--rows", 1)));
     }
     let ctx = num("--ctx", 2048);
-    let m = Ergo::load(std::path::Path::new(path), &Options::of_env(0, ctx, 1), &mut |s| eprintln!("{s}")).map_err(|x| x.0)?;
+    let mut m = Ergo::load(std::path::Path::new(path), &Options::of_env(0, ctx, 1), &mut |s| eprintln!("{s}")).map_err(|x| x.0)?;
     let tok = m.tokenizer()?;
     let ids: Vec<u32> = match opt("--ids") {
         Some(v) => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
@@ -247,6 +287,9 @@ fn run() -> Result<(), String> {
     };
     let pt = t0.elapsed().as_secs_f64();
     eprintln!("prompt read in {pt:.2} s, {:.2} tok/s; {}\n  {:?}", ids.len() as f64 / pt, used(&m, s0, ids.len(), pt), m.times.lock().unwrap());
+    if let Some(ways) = opt("--turns") {
+        return turns(&mut m, &mut s, &ways, argmax(&logits[0]), num("--n", 320), num("--each", 8), &tok);
+    }
     let (mut tw, mut sw, mut nw) = (Instant::now(), m.store_stats(), 0);
     *m.times.lock().unwrap() = Default::default();
     let (n, t1, s1) = (num("--n", 32), Instant::now(), m.store_stats());
