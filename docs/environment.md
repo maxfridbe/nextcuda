@@ -394,6 +394,7 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_ERGO_PROFILE` | none | file of the routing counts of earlier runs, read at the start (the hottest experts go to VRAM, the next to RAM) and written when the engine goes (--opt-profile) | llm ergo |
 | `NS_ERGO_RAM_GIB` | what is available but 26 | GiB of RAM for experts, page-locked at most 70 % of the machine's whatever is asked for (--opt-ram-gib) | llm ergo |
 | `NS_ERGO_SPLIT` | 1 | 0: no expert in RAM crosses to the card in short passes, the CPU multiplies them all: to measure what sharing them gives (--opt-split) | llm ergo |
+| `NS_ERGO_KEEP` | 1 | An expert that crosses to the card takes the place of a colder one in VRAM, where later tokens find it; 0: VRAM holds the profile's hottest for good (--opt-keep) | llm ergo |
 | `NS_ERGO_THREADS` | the physical cores | CPU threads for the experts in RAM (--opt-threads) | llm ergo |
 | `NS_ERGO_TRACE` | none | File the routing is written to as it happens: u16 little-endian (layer, n, n expert ids), for the store's simulator | llm ergo |
 | `NS_ERGO_DRAFTER` | Ergo-dspark-Q8_0.gguf beside the model | The DSpark drafter's GGUF; `none`: no drafts (--opt-drafter) | llm ergo |

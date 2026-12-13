@@ -244,6 +244,8 @@ pub struct Options {
     pub pinned: bool,
     /// that sharing between the card and the CPU; false: the CPU multiplies every expert in RAM (to measure what it gives)
     pub split: bool,
+    /// experts that cross take the places of colder ones in VRAM; false: what the profile put there stays
+    pub keep: bool,
     /// the CPU's threads for experts (0: the physical cores)
     pub threads: usize,
     /// the routing counts of earlier runs, which the store fills by; written when the engine goes
@@ -300,6 +302,8 @@ pub struct Ergo {
     ahead: usize,
     /// the card takes a part of a short pass's experts in RAM
     sharing: bool,
+    /// experts that cross stay in VRAM while they are wanted
+    keeping: bool,
     serial: bool,
     /// the latest guesses for each layer, by lead (what they are scored on)
     guesses: Mutex<Vec<[[Vec<usize>; WIDE / RANKS]; LEADS]>>,
@@ -461,7 +465,7 @@ impl Ergo {
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("ergo: loaded in {load_s:.0} s"));
         let guesses = Mutex::new(vec![Default::default(); g.layers]);
-        let mut m = Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, sharing: o.split, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
+        let mut m = Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, sharing: o.split, keeping: o.keep, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
         if matches!(&m.source, Source::Store { store, .. } if store.gpu_readable()) {
             // (the fill's reads and their decryption would be timed with them: none starts meanwhile, those under way end)
             let hold = |on: bool| if let Source::Store { store, .. } = &m.source { store.hold_fill(on) };
@@ -785,6 +789,8 @@ impl Ergo {
         let mut plan = None;
         if let Some(cost) = cost.filter(|_| self.sharing) {
             let here: Vec<usize> = left.iter().copied().filter(|x| guard.ready(*x)).collect();
+            // (of those with as many rows, the one most worth a place in VRAM crosses first)
+            let here = if self.keeping { guard.hottest(&here)? } else { here };
             let rows: Vec<usize> = here.iter().map(|x| ent.iter().filter(|v| v.1 == *x).count()).collect();
             let s = cost.lock().unwrap().split(&rows, 0.0, 0.0, g.used);
             for i in &s.card {
@@ -796,8 +802,20 @@ impl Ergo {
         }
         if !hot.is_empty() {
             let mut gpu: Vec<Entry> = ent.iter().filter(|v| hot.iter().any(|h| h.0 == v.1)).copied().collect();
-            let mut it = hot.iter().copied();
             flying.0 = plan.is_some().then_some(&*self.gpu);
+            // the first that crosses stays in VRAM when it is wanted more than what is there: the next rows find it
+            if let Some((i, (x, store::Place::Ram { up, down }))) = hot.iter().copied().enumerate().find(|h| matches!(h.1.1, store::Place::Ram { .. })).filter(|_| self.keeping && plan.is_some()) {
+                if let Some((u, d)) = guard.keep(x)? {
+                    for (to, src, n) in [(u, up, m.up.stride), (d, down, m.down.stride)] {
+                        // SAFETY: the expert's matrices in RAM, held by the guard until the copy is done (`flying`); its place
+                        // in VRAM, which no later work on the GPU's queue reads as another expert's.
+                        ffi::check(unsafe { (nextcuda_core::api()?.copy_to)(self.raw(), to.cast(), src.cast(), n) }, "keeping an expert")?;
+                    }
+                    guard.kept(x)?;
+                    hot[i].1 = store::Place::Vram { up: u, down: d };
+                }
+            }
+            let mut it = hot.iter().copied();
             self.routed(m, hq, &mut gpu, t, out, &mut || Ok(it.next()))?;
             if plan.is_some() {
                 crossing = self.gpu.ticket()?;
@@ -1164,8 +1182,8 @@ impl Ergo {
     }
 
     /// The ways to make a short pass, to compare them along one answer: the split, layers of look-ahead, the shared expert first
-    pub fn set_ways(&mut self, split: bool, ahead: usize, serial: bool) {
-        (self.sharing, self.ahead, self.serial) = (split, ahead.min(LEADS), serial);
+    pub fn set_ways(&mut self, split: bool, ahead: usize, serial: bool, keep: bool) {
+        (self.sharing, self.ahead, self.serial, self.keeping) = (split, ahead.min(LEADS), serial, keep);
     }
 
     /// The expert store's counters (None: the experts come from the mapped file)
