@@ -146,6 +146,8 @@ pub struct Stats {
     /// read early, evicted or dropped unused
     pub early_wasted: u64,
     pub read_bytes: u64,
+    /// pieces read through the page cache because a direct read was refused (should stay 0)
+    pub cached_reads: u64,
     /// time the callers spent waiting for reads
     pub wait_s: f64,
 }
@@ -568,7 +570,7 @@ impl Store {
     pub fn stats(&self) -> Stats {
         let c = &self.c;
         let g = |a: &AtomicU64| a.load(Relaxed);
-        Stats { vram: g(&c.vram), ram: g(&c.ram), early_used: g(&c.early_used), early_late: g(&c.early_late), missed: g(&c.missed), early_wasted: g(&c.early_wasted), read_bytes: g(&c.read_bytes), wait_s: g(&c.wait_ns) as f64 / 1e9 }
+        Stats { vram: g(&c.vram), ram: g(&c.ram), early_used: g(&c.early_used), early_late: g(&c.early_late), missed: g(&c.missed), early_wasted: g(&c.early_wasted), read_bytes: g(&c.read_bytes), cached_reads: self.io.cached(), wait_s: g(&c.wait_ns) as f64 / 1e9 }
     }
 
     /// The routing counts, this run's on top of the earlier ones', to `path`

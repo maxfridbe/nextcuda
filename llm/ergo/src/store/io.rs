@@ -8,6 +8,7 @@ use nextcuda_gguf::Gguf;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const PAGE: usize = 4096;
@@ -98,6 +99,8 @@ struct Shared {
     direct: Vec<Option<File>>,
     plain: Vec<File>,
     upload: Mutex<()>,
+    /// pieces that could not be read past the page cache
+    cached: AtomicU64,
 }
 
 pub struct Io {
@@ -144,7 +147,7 @@ impl Io {
     pub fn new(f: &Gguf, threads: usize, piece: usize) -> Result<Io, String> {
         let direct = f.paths.iter().map(|p| std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(p).ok()).collect();
         let plain = f.paths.iter().map(|p| File::open(p).map_err(|x| format!("{}: {x}", p.display()))).collect::<Result<_, _>>()?;
-        let s = Arc::new(Shared { q: Default::default(), work: Condvar::new(), finished: Mutex::new(0), more: Condvar::new(), direct, plain, upload: Mutex::new(()) });
+        let s = Arc::new(Shared { q: Default::default(), work: Condvar::new(), finished: Mutex::new(0), more: Condvar::new(), direct, plain, upload: Mutex::new(()), cached: AtomicU64::new(0) });
         let threads = (0..threads.max(1))
             .map(|_| {
                 let s = s.clone();
@@ -241,6 +244,11 @@ impl Io {
         n
     }
 
+    /// Pieces that went through the page cache after all
+    pub fn cached(&self) -> u64 {
+        self.s.cached.load(Relaxed)
+    }
+
     /// How many experts have finished; `wait_more` returns when there are more than that
     pub fn finished(&self) -> u64 {
         *self.s.finished.lock().unwrap()
@@ -323,13 +331,19 @@ fn run(s: &Shared, b: &mut Scratch, j: &Job) -> Result<(), String> {
 fn pages(s: &Shared, shard: usize, at: u64, dst: &mut [u8], need: usize) -> Result<(), String> {
     let mut f = s.direct[shard].as_ref().unwrap_or(&s.plain[shard]);
     let mut got = 0;
+    if s.direct[shard].is_none() {
+        s.cached.fetch_add(1, Relaxed);
+    }
     while got < need {
         match f.read_at(&mut dst[got..], at + got as u64) {
             Ok(0) => return Err(format!("the file ends at {}, {} bytes early", at + got as u64, need - got)),
             Ok(k) => got += k,
             Err(x) if x.kind() == std::io::ErrorKind::Interrupted => {}
             // EINVAL / EFAULT: not possible as a direct read (a short read left it unaligned; memory the drive cannot reach)
-            Err(x) if matches!(x.raw_os_error(), Some(22 | 14)) && !std::ptr::eq(f, &s.plain[shard]) => f = &s.plain[shard],
+            Err(x) if matches!(x.raw_os_error(), Some(22 | 14)) && !std::ptr::eq(f, &s.plain[shard]) => {
+                f = &s.plain[shard];
+                s.cached.fetch_add(1, Relaxed);
+            }
             Err(x) => return Err(x.to_string()),
         }
     }
