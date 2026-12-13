@@ -1,0 +1,39 @@
+//! One card for a model that does not fit it (`NS_INK2_PLACE=one`): the routed experts of some layers outside the loop
+//! stay in pinned host memory in the silo's packed layout, and the experts a pass chooses are copied into a pool of
+//! slots on the card - an LRU cache a matrix shape (gate | up, down; NVFP4, Q8_0), sized to the memory the plan leaves.
+//! A pass's ids are read back at each such layer application (the stream is synced to its router then), the missing
+//! experts copied over PCIe on the copy lane, the stream ordered after them, and the products run on the pool with the
+//! ids remapped to slots - the same kernels, the same arithmetic (a slot holds an expert's bytes as they are).
+
+use std::collections::HashMap;
+
+use super::*;
+
+/// An expert stack kept in host memory: silo.h's packed layout of E experts (every expert's quants, then from
+/// `scales_at` every expert's scales)
+pub struct Streamed {
+    pub host: HostBuf,
+    pub qbytes: usize,
+    pub sbytes: usize,
+    pub scales_at: usize,
+}
+
+/// The slots of one matrix shape on the card
+pub struct Pool {
+    pub ty: GType,
+    pub rows: usize,
+    pub cols: usize,
+    pub slots: usize,
+    buf: DevBuf,
+    scale: DevBuf,
+    scale_h: Vec<f32>,
+    qbytes: usize,
+    sbytes: usize,
+    scales_at: usize,
+    /// (stack, expert) in a slot; when it was last asked for
+    owner: Vec<Option<(usize, usize)>>,
+    used: Vec<u64>,
+    map: HashMap<(usize, usize), usize>,
+    clock: u64,
+    pub hits: u64,
+    pub mis

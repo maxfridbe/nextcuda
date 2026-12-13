@@ -15,6 +15,7 @@
 
 mod dense;
 pub mod cpu;
+pub mod dspark;
 pub mod engine;
 pub mod ffi;
 pub mod store;

@@ -1,0 +1,22 @@
+[
+ "Hello, world!",
+ " leading space",
+ "two  spaces   three",
+ "tabs\tand\nnewlines\n\n\nend ",
+ "def f(x):\n    return x**2  # ok",
+ "caf\u00e9 na\u00efve \u00fcber \u2014 \u201cquotes\u201d",
+ "\u65e5\u672c\u8a9e\u306e\u30c6\u30ad\u30b9\u30c8",
+ "\u041f\u0440\u0438\u0432\u0435\u0442, \u043c\u0438\u0440",
+ "emoji \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 \ud83d\ude80",
+ "1234567890 3.14159 0xDEADBEEF",
+ "User<ctrl0>hi<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>",
+ "a<ctrl3>{\"name\":\"x\",\"arguments\":{}}<ctrl4>b",
+ "<bos><eos><pad><unk><mask>",
+ "<0x41> literal byte token",
+ "\u2581literal underscore block",
+ "e\u0301 combining",
+ "\r\nCRLF\r\n",
+ "",
+ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+ "HTTPServer.getElementByIdXYZ"
+]
