@@ -30,16 +30,16 @@ Against llama.cpp (commit 6790357d4) with the same weights, every position of th
 
 | Text | Positions | KL, mean | Same top token | llama.cpp against itself |
 |---|---|---|---|---|
-| Encyclopedia | 1045 | 0.0080 (0.0073 to 0.0090 in 8 runs) | 96.7 % | 0.0072, 97.0 % |
-| Chat | 579 | 0.0241 (0.0208 to 0.0278 in 4 runs) | 93.7 % | 0.0255, 93.1 % |
-| Code | 844 | 0.128 (0.114 to 0.135 in 4 runs) | 87.6 % | 0.151, 87.0 % |
-| Technical text | 4181 | 0.0186 (0.0183 to 0.0191 in 4 runs) | 93.8 % | 0.0195, 93.7 % |
+| Encyclopedia | 1045 | 0.0078 (0.0068 to 0.0090 in 10 runs) | 96.7 % | 0.0072, 97.0 % |
+| Chat | 579 | 0.0243 (0.0208 to 0.0278 in 3 runs) | 93.5 % | 0.0255, 93.1 % |
+| Code | 844 | 0.135 (0.114 to 0.158 in 4 runs) | 86.9 % | 0.151, 87.0 % |
+| Technical text | 4181 | 0.0187 (0.0183 to 0.0191 in 4 runs) | 93.7 % | 0.0195, 93.7 % |
 
 - The fourth text is long enough for the attention's indexer (it chooses among the tokens once there are more than 2048).
 - The runs differ by how the prompt is cut, and two runs with the same cut gave 0.0090 and 0.0073 on the encyclopedia: a single run
   says nothing finer than about 0.001. This model magnifies roundings: one unit in the last place in layer 0 becomes about 1 in a logit at the end.
 - The newest prompt kernel (latent attention on the tensor cores) rounds its operands to 16 bits. Beside the exact kernel it replaced, run for run
-  over the same cuts: encyclopedia 0.0080 against 0.0079, technical text 0.0187 against 0.0184 (3 cuts), code 0.127 against 0.141 (3), chat 0.0243 against 0.0229 (3). Not told apart.
+  over the same cuts: encyclopedia 0.0078 against 0.0078, technical text 0.0187 against 0.0183, code 0.135 against 0.139, chat 0.0243 against 0.0229. Not told apart.
 - So **two identical greedy requests may be answered in different words**: where an expert is at that moment decides who rounds its product.
 - Passes of 2 to 6 tokens and every rollback give the same bits as single tokens, from position 40 and from 2100 (with no
   expert moving, products a row at a time, the draft block off).
@@ -113,7 +113,7 @@ With `--parallel 2` the server reads three groups in a go beside an answer, whic
 ## The server
 
 Tried with the real program on a spare port: streaming, thinking apart from the answer, tool calls (whole and streamed) and their
-results, cancelling (idle after 0.2 s), later turns from the prompt cache (10288 of 10291 tokens reused: 0.5 s instead of 46.5), two
+results, cancelling (idle after 0.2 s), later turns from the prompt cache (10288 of 10291 tokens reused: 0.5 s), two
 requests one after the other and side by side, a prompt longer than the context, too little RAM. After it ended all RAM and VRAM were free again.
 
 Known gaps, both in the shared server and not in this engine: it ignores `stop` strings, and it notices that a client has left during
