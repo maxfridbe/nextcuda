@@ -1,0 +1,207 @@
+use super::*;
+use nextcuda_gguf::writer::Writer;
+use nextcuda_gguf::Value;
+
+const LAYERS: usize = 6;
+const EXPERTS: usize = 24;
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+}
+
+/// A model file of small experts: layer 0 dense, the last layer's matrices of another size, nothing aligned to a page
+fn model(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("ergo-store-{}-{name}.gguf", std::process::id()));
+    let mut t = vec![("blk.0.x".to_string(), GType::F32, vec![9u64])];
+    for l in 1..LAYERS {
+        let cols = if l == LAYERS - 1 { 768 } else { 512 };
+        t.push((format!("blk.{l}.ffn_down_exps.weight"), GType::Q8_0, vec![EXPERTS as u64, 96, cols]));
+        t.push((format!("blk.{l}.pad"), GType::F32, vec![(l * 24) as u64]));
+        t.push((format!("blk.{l}.ffn_up_exps.weight"), GType::Q8_0, vec![EXPERTS as u64, 64, cols]));
+    }
+    let meta = [("general.architecture", Value::Str("ergo".into())), ("ergo.block_count", Value::U(LAYERS as u64))];
+    let mut w = Writer::create(&p, &meta, &t).unwrap();
+    let mut r = Rng(0x1234_5678_9abc_def1);
+    for (_, ty, shape) in &t {
+        let n = ty.bytes(shape.iter().product()).unwrap() as usize;
+        w.data(&(0..n).map(|_| r.below(256) as u8).collect::<Vec<_>>()).unwrap();
+    }
+    w.finish().unwrap();
+    p
+}
+
+fn truth(f: &Gguf) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
+    (0..LAYERS)
+        .map(|l| {
+            let (Some(u), Some(d)) = (f.tensor(&format!("blk.{l}.ffn_up_exps.weight")), f.tensor(&format!("blk.{l}.ffn_down_exps.weight"))) else { return Vec::new() };
+            let (u, d) = (f.read(u).unwrap(), f.read(d).unwrap());
+            u.chunks(u.len() / EXPERTS).zip(d.chunks(d.len() / EXPERTS)).map(|(a, b)| (a.to_vec(), b.to_vec())).collect()
+        })
+        .collect()
+}
+
+fn flip(_: GType, _: usize, _: usize, src: &[u8], dst: &mut [u8]) {
+    dst.iter_mut().zip(src.iter().rev()).for_each(|(d, s)| *d = !s);
+}
+
+fn same(p: Place, want: &(Vec<u8>, Vec<u8>), repacked: bool) -> bool {
+    let (up, down, ram) = match p {
+        Place::Ram { up, down } => (up, down, true),
+        Place::Vram { up, down } => (up, down, false),
+    };
+    [(up, &want.0), (down, &want.1)].into_iter().all(|(p, w)| {
+        // SAFETY: the detached GPU's memory is the host's; the guard holds the expert.
+        let got = unsafe { std::slice::from_raw_parts(p, w.len()) };
+        if ram && repacked {
+            got.iter().zip(w.iter().rev()).all(|(a, b)| *a == !b)
+        } else {
+            got == &w[..]
+        }
+    })
+}
+
+/// RAM for about `n` experts
+fn small(n: usize) -> Plan {
+    Plan { ram_bytes: n as u64 * 110_000, keep_free: 0, readers: 6, piece: 12 << 10, ..Plan::default() }
+}
+
+#[test]
+fn bytes_are_the_files_under_concurrent_passes() {
+    let p = model("bytes");
+    let f = Gguf::open(&p).unwrap();
+    let want = truth(&f);
+    let gpu = Gpu::detached("test");
+    for (k, repack) in [None, Some(flip as Repack)].into_iter().enumerate() {
+        let plan = Plan { repack, vram_bytes: 500_000, ..small(75) };
+        let s = Store::open(&f, &gpu, plan, &mut |_| {}).unwrap();
+        std::thread::scope(|sc| {
+            for t in 0..3 {
+                let (s, want) = (&s, &want);
+                sc.spawn(move || {
+                    let mut r = Rng(77 + t as u64 * 1000 + k as u64);
+                    for round in 0..400 {
+                        let l = 1 + r.below(LAYERS - 1);
+                        let ids: Vec<usize> = (0..6).map(|_| r.below(EXPERTS)).collect();
+                        let ahead: Vec<usize> = (0..4).map(|_| r.below(EXPERTS)).collect();
+                        let mut g = s.ensure(l, &ids).unwrap();
+                        s.prefetch(1 + l % (LAYERS - 1), &ahead, 9.0).unwrap();
+                        let mut seen = Vec::new();
+                        while let Some((x, at)) = g.next().unwrap() {
+                            assert!(same(at, &want[l][x], repack.is_some()), "layer {l} expert {x} round {round}");
+                            seen.push(x);
+                        }
+                        if round % 7 == 0 {
+                            s.forget_early();
+                        }
+                        // still there after the others' passes
+                        for &x in &ids {
+                            assert!(same(g.place(x).unwrap(), &want[l][x], repack.is_some()), "held: layer {l} expert {x}");
+                        }
+                        seen.sort_unstable();
+                        let mut d = ids.clone();
+                        d.sort_unstable();
+                        d.dedup();
+                        assert_eq!(seen, d);
+                        s.count(l, &d).unwrap();
+                    }
+                });
+            }
+        });
+        let st = s.stats();
+        assert!(st.missed > 100 && st.ram > 100 && st.vram > 0 && st.early_used > 0, "{st:?}");
+        assert!(s.lock().slots.iter().all(|s| s.pins == 0));
+    }
+    std::fs::remove_file(p).unwrap();
+}
+
+#[test]
+fn a_whole_layer_at_once_and_too_little_ram() {
+    let p = model("layer");
+    let f = Gguf::open(&p).unwrap();
+    let want = truth(&f);
+    let gpu = Gpu::detached("test");
+    let s = Store::open(&f, &gpu, small(130), &mut |_| {}).unwrap();
+    let all: Vec<usize> = (0..EXPERTS).collect();
+    for l in 1..LAYERS {
+        let g = s.ensure(l, &all).unwrap();
+        assert!(all.iter().all(|&x| same(g.place(x).unwrap(), &want[l][x], false)));
+    }
+    assert!(s.ensure(0, &[0]).is_err() && s.ensure(1, &[EXPERTS]).is_err());
+    drop(s);
+    assert!(Store::open(&f, &gpu, small(8), &mut |_| {}).is_err());
+    std::fs::remove_file(p).unwrap();
+}
+
+#[test]
+fn the_wanted_stay_and_the_profile_returns() {
+    let p = model("profile");
+    let f = Gguf::open(&p).unwrap();
+    let gpu = Gpu::detached("test");
+    let prof = p.with_extension("profile");
+    {
+        let s = Store::open(&f, &gpu, small(75), &mut |_| {}).unwrap();
+        let mut r = Rng(5);
+        for _ in 0..300 {
+            for l in 1..LAYERS {
+                // experts 20..24 always, two others at random
+                let ids = [20, 21, 22, 23, r.below(20), r.below(20)];
+                drop(s.ensure(l, &ids).unwrap());
+                s.count(l, &ids).unwrap();
+            }
+        }
+        assert!((1..LAYERS).all(|l| (20..24).all(|x| s.tier(l, x) == Tier::Ram)));
+        let st = s.stats();
+        assert!(st.missed as f64 / ((st.ram + st.missed) as f64) < 0.3, "{st:?}");
+        s.save_profile(&prof).unwrap();
+    }
+    let plan = Plan { profile: Some(prof.clone()), vram_bytes: 20 * 110_000, ..small(75) };
+    let s = Store::open(&f, &gpu, plan, &mut |_| {}).unwrap();
+    assert!((1..LAYERS).all(|l| (20..24).all(|x| s.tier(l, x) != Tier::File)));
+    assert!((20..24).all(|x| s.tier(1, x) == Tier::Vram));
+    drop(s);
+    // another file's profile is not taken
+    std::fs::write(&prof, "nextcuda ergo routing 1\n0\n5\n").unwrap();
+    let mut said = String::new();
+    Store::open(&f, &gpu, Plan { profile: Some(prof.clone()), ..small(75) }, &mut |x| said += &x).unwrap();
+    assert!(said.contains("another model file"), "{said}");
+    std::fs::remove_file(prof).unwrap();
+    std::fs::remove_file(p).unwrap();
+}
+
+#[test]
+fn a_file_cut_short_is_an_error_not_a_hang() {
+    let p = model("cut");
+    let f = Gguf::open(&p).unwrap();
+    let gpu = Gpu::detached("test");
+    let t = f.tensor(&format!("blk.{}.ffn_up_exps.weight", LAYERS - 1)).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(t.offset + t.bytes / 2).unwrap();
+    let s = Store::open(&f, &gpu, small(130), &mut |_| {}).unwrap();
+    let ids: Vec<usize> = (0..EXPERTS).collect();
+    let g = s.ensure(LAYERS - 1, &ids).unwrap();
+    assert!(g.place(0).is_ok() && g.place(EXPERTS - 1).is_err());
+    drop(g);
+    // and again: the failed slot is read anew
+    assert!(s.ensure(LAYERS - 1, &[EXPERTS - 1]).unwrap().place(EXPERTS - 1).is_err());
+    std::fs::remove_file(p).unwrap();
+}
+
+#[test]
+fn heat_halves() {
+    let mut h = heat::Heat::new(Policy { half_life: 10.0, prior: 4.0 }, vec![0, 0, 1], &[0.0, 0.5, 0.0]);
+    h.token(0, 0, 2, [0].into_iter());
+    assert!((h.of(0) - 1.0).abs() < 1e-9 && (h.of(1) - 2.0).abs() < 1e-9);
+    for _ in 0..10_000 {
+        h.token(0, 0, 2, std::iter::empty());
+    }
+    h.token(0, 0, 2, [1].into_iter());
+    for _ in 0..10 {
+        h.token(0, 0, 2, std::iter::empty());
+    }
+    assert!(h.of(0) < 1e-9 && (h.of(1) - 2.5).abs() < 1e-6);
+}
