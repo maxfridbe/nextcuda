@@ -3,8 +3,8 @@
 //! (`vpdpbusd`, the activation the signed side), so the rows share the read from memory and the decoding. Integer sums a
 //! block are exact; blocks are added in float32 lanes, a row's bits the same whatever its neighbours.
 //!
-//! The IQ2_XXS decoding is the Ergo engine's (llm/ergo/src/cpu/x86.rs): magnitudes from in-register tables (256 entries of
-//! 8 two-bit codes), as gathers are slow on this CPU family.
+//! The IQ2_XXS codebook is read from in-register tables, after the Ergo engine (llm/ergo/src/cpu/x86.rs), as gathers are
+//! slow on this CPU family; the order of the work is this engine's.
 
 use super::blocks::{IQ2_XXS, Q2_K};
 use super::grids::IQ2XXS_GRID;
@@ -26,9 +26,10 @@ pub fn available() -> bool {
 #[repr(align(64))]
 struct A64<T>(T);
 
-/// IQ2_XXS's codebook as two-bit codes of the magnitudes 8 / 25 / 43 (0 / 1 / 2): values 0-3 of every entry, then 4-7
-static CODES: A64<[[u8; 256]; 2]> = {
-    let mut t = [[0u8; 256]; 2];
+/// IQ2_XXS's codebook as codes of the magnitudes 8 / 25 / 43 (0 / 1 / 2), a nibble a value: table k has values 2 k (bits 0
+/// and 1) and 2 k + 1 (bits 4 and 5) of every entry. Bits 2 and 6 are left for the signs; 3 and 7 stay 0
+static CODES: A64<[[u8; 256]; 4]> = {
+    let mut t = [[0u8; 256]; 4];
     let mut i = 0;
     while i < 256 {
         let mut j = 0;
@@ -39,7 +40,7 @@ static CODES: A64<[[u8; 256]; 2]> = {
                 43 => 2,
                 _ => panic!("a magnitude the codebook does not have"),
             };
-            t[j / 4][i] |= c << (2 * (j % 4));
+            t[j / 2][i] |= c << (4 * (j % 2));
             j += 1;
         }
         i += 1;
@@ -47,67 +48,20 @@ static CODES: A64<[[u8; 256]; 2]> = {
     A64(t)
 };
 
-const fn bytes64(f: [u8; 64]) -> A64<[u8; 64]> {
-    A64(f)
-}
-
-/// 64 entries of mag[i & 3]: `vpermb` reads an index's low 6 bits, so the codes above the wanted one need no mask
-static MAGS: A64<[u8; 64]> = bytes64({
-    let m = [8u8, 25, 43, 0];
+/// UP + or - the magnitude of a nibble: two bits of code, one of sign
+static VALUES: A64<[u8; 64]> = A64({
+    let m = [8i32, 25, 43, 0];
     let mut t = [0u8; 64];
     let mut i = 0;
     while i < 64 {
-        t[i] = m[i & 3];
+        t[i] = (UP + if i & 4 == 0 { m[i & 3] } else { -m[i & 3] }) as u8;
         i += 1;
     }
     t
 });
-
-/// bit offsets 0, 2 .. 14 of each 8 bytes
-static SHIFTS: A64<[u8; 64]> = bytes64({
-    let mut t = [0u8; 64];
-    let mut i = 0;
-    while i < 64 {
-        t[i] = 2 * (i as u8 & 7);
-        i += 1;
-    }
-    t
-});
-
-/// for each 8 of the 64 groups: the group's two code bytes (first table's, second table's) all over its 8 bytes
-static SPREAD: A64<[[u8; 64]; 8]> = {
-    let mut t = [[0u8; 64]; 8];
-    let mut c = 0;
-    while c < 8 {
-        let mut i = 0;
-        while i < 64 {
-            t[c][i] = (8 * c + i / 8) as u8 | ((i as u8 & 1) << 6);
-            i += 1;
-        }
-        c += 1;
-    }
-    A64(t)
-};
-
-/// a vector's bytes taken from entry c * (64 / of) + (its place / of) of `step`-byte entries, their byte `at`
-const fn spread(of: usize, step: usize, at: usize) -> A64<[[u8; 64]; 8]> {
-    let mut t = [[0u8; 64]; 8];
-    let mut c = 0;
-    while c < 8 {
-        let mut i = 0;
-        while i < 64 {
-            t[c][i] = (((c * 64 + i) / of * step + at) & 63) as u8;
-            i += 1;
-        }
-        c += 1;
-    }
-    A64(t)
-}
-/// each 32: the low byte of its 32-bit entry
-static DWORD: A64<[[u8; 64]; 8]> = spread(32, 4, 0);
 
 /// bit offsets of the four 7-bit sign codes in each word of 32
-static SIGN7: A64<[u8; 64]> = bytes64({
+static SIGN7: A64<[u8; 64]> = A64({
     let mut t = [0u8; 64];
     let mut i = 0;
     while i < 64 {
@@ -117,15 +71,31 @@ static SIGN7: A64<[u8; 64]> = bytes64({
     t
 });
 
-// (The helpers below carry no target features of their own: they are always inlined into `rows`, which has them.)
+/// Maps over GF(2) of a byte with a 7-bit sign code in bits 0-6 (bit 7 another code's): the signs of values 2 k and 2 k + 1
+/// to bits 2 and 6. The eighth value's sign is the parity of the seven. (The matrix's byte 7 - i gives output bit i.)
+static SIGNS: [i64; 4] = {
+    let mut t = [0i64; 4];
+    let mut k = 0;
+    while k < 4 {
+        let odd = if k == 3 { 0x7f } else { 2 << (2 * k) };
+        t[k] = (1 << (2 * k)) << (8 * 5) | odd << 8;
+        k += 1;
+    }
+    t
+};
 
-/// Two IQ2_XXS blocks decoded: 8 vectors of 64 weights + UP (unsigned bytes), each lane of 4 weights' small scale, the
-/// blocks' float scales
-struct Pair {
-    w: [__m512i; 8],
-    ls: [__m512i; 8],
-    d: [f32; 2],
-}
+/// 1/8 of a piece's small scale, 2 s + 1
+static SMALL: A64<[f32; 16]> = A64({
+    let mut t = [0f32; 16];
+    let mut i = 0;
+    while i < 16 {
+        t[i] = (2 * i + 1) as f32 * 0.125;
+        i += 1;
+    }
+    t
+});
+
+// (The helpers below carry no target features of their own: they are always inlined into `rows`, which has them.)
 
 #[inline(always)]
 unsafe fn half(h: u16) -> f32 {
@@ -137,47 +107,24 @@ unsafe fn z(p: *const u8) -> __m512i {
     _mm512_loadu_si512(p.cast())
 }
 
-#[inline(always)]
-unsafe fn iq2xxs(b: *const u8, o: &mut Pair) {
-    o.d = [half(b.cast::<u16>().read_unaligned()) * 0.125, half(b.add(66).cast::<u16>().read_unaligned()) * 0.125];
-    // 8 pieces of (4 index bytes, a word of 4 x 7 sign bits and a 4-bit scale) a block
-    let (a, c) = (z(b.add(2)), z(b.add(68)));
-    let ev = _mm512_set_epi32(30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
-    let idx = _mm512_permutex2var_epi32(a, ev, c);
-    let aux = _mm512_permutex2var_epi32(a, _mm512_or_si512(ev, _mm512_set1_epi32(1)), c);
-    let hi = _mm512_movepi8_mask(idx);
-    let t = CODES.0.as_ptr().cast::<u8>();
-    let look = |t: *const u8| {
-        let l = _mm512_permutex2var_epi8(z(t), idx, z(t.add(64)));
-        let h = _mm512_permutex2var_epi8(z(t.add(128)), idx, z(t.add(192)));
-        _mm512_mask_blend_epi8(hi, l, h)
-    };
-    let (c0, c1) = (look(t), look(t.add(256)));
-    // the sign codes' eighth bit is the parity of the seven: an affine map over GF(2), bit 7 from all of bits 0-6
-    let s = _mm512_multishift_epi64_epi8(z(SIGN7.0.as_ptr()), aux);
-    // (the matrix's byte 7 - i gives output bit i)
-    let s = _mm512_gf2p8affine_epi64_epi8::<0>(s, _mm512_set1_epi64(0x0102_0408_1020_407fu64 as i64));
-    let mut sg = A64([0u64; 8]);
-    _mm512_store_si512(sg.0.as_mut_ptr().cast(), s);
-    let ls = _mm512_or_si512(_mm512_slli_epi32::<1>(_mm512_srli_epi32::<28>(aux)), _mm512_set1_epi32(1));
-    let (mags, sh) = (z(MAGS.0.as_ptr()), z(SHIFTS.0.as_ptr()));
-    let (zero, up) = (_mm512_setzero_si512(), _mm512_set1_epi8(UP as i8));
-    for i in 0..8 {
-        let codes = _mm512_permutex2var_epi8(c0, z(SPREAD.0[i].as_ptr()), c1);
-        let m = _mm512_permutexvar_epi8(_mm512_multishift_epi64_epi8(sh, codes), mags);
-        o.w[i] = _mm512_add_epi8(_mm512_mask_sub_epi8(m, sg.0[i], zero, m), up);
-        o.ls[i] = _mm512_maskz_permutexvar_epi8(0x1111_1111_1111_1111, z(DWORD.0[i].as_ptr()), ls);
-    }
-}
-
-/// out[r][i] = row i of the IQ2_XXS matrix at w . activation row r, for R rows of x and n rows of the matrix
+/// out[r][i] = row i of the IQ2_XXS matrix at w . activation row r, for R rows of x and n rows of the matrix.
+///
+/// Two blocks at a time: 16 pieces of 32 weights, each 4 indices of 8 weights, their signs and a small scale. A look-up
+/// answers for all 64 indices at once, so a vector holds value j of every index, the 4 of a piece next to each other: the 8
+/// vectors add up in one sum a piece, and only that meets the scale. `Act` has the activation in the same order.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,gfni,f16c,fma,bmi2")]
 unsafe fn iq2xxs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usize, x: &[&Act], out: &[*mut f32]) {
     let np = cols / 512;
     let qs: [[*const u8; 2]; R] = std::array::from_fn(|r| [x[r].q[0].as_ptr().cast(), x[r].q[1].as_ptr().cast()]);
     let ss: [[*const i32; 2]; R] = std::array::from_fn(|r| [x[r].s[0].as_ptr().cast(), x[r].s[1].as_ptr().cast()]);
     let ds: [[*const f32; 2]; R] = std::array::from_fn(|r| [x[r].d[0].as_ptr(), x[r].d[1].as_ptr()]);
-    let zero = _mm512_setzero_si512();
+    let t = CODES.0.as_ptr().cast::<u8>();
+    let code: [[__m512i; 4]; 4] = std::array::from_fn(|k| std::array::from_fn(|q| z(t.add(256 * k + 64 * q))));
+    let sign: [__m512i; 4] = std::array::from_fn(|k| _mm512_set1_epi64(SIGNS[k]));
+    let (values, sign7, small) = (z(VALUES.0.as_ptr()), z(SIGN7.0.as_ptr()), _mm512_load_ps(SMALL.0.as_ptr()));
+    let ev = _mm512_set_epi32(30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    let od = _mm512_or_si512(ev, _mm512_set1_epi32(1));
+    let two = |a: f32, b: f32| _mm512_mask_broadcastss_ps(_mm512_set1_ps(a), 0xff00, _mm_set_ss(b));
     for i in 0..n {
         let row = w.add(i * rb);
         let mut acc = [_mm512_setzero_ps(); R];
@@ -186,29 +133,34 @@ unsafe fn iq2xxs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: u
             // the lines ahead: the matrix is read straight through
             _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
             _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
-            let mut o = Pair { w: [zero; 8], ls: [zero; 8], d: [0.0; 2] };
-            iq2xxs(b, &mut o);
+            let (lo, hi) = (z(b.add(2)), z(b.add(68)));
+            let idx = _mm512_permutex2var_epi32(lo, ev, hi);
+            let aux = _mm512_permutex2var_epi32(lo, od, hi);
+            let top = _mm512_movepi8_mask(idx);
+            let sg = _mm512_multishift_epi64_epi8(sign7, aux);
+            let v: [__m512i; 4] = [
+                nibbles::<0>(&code, &sign, idx, top, sg),
+                nibbles::<1>(&code, &sign, idx, top, sg),
+                nibbles::<2>(&code, &sign, idx, top, sg),
+                nibbles::<3>(&code, &sign, idx, top, sg),
+            ];
+            // (a byte's bits 3 and 7 are 0, so what the shift brings from the next one does not reach bit 7; bits 4 to 6 are
+            // not read)
+            let u: [__m512i; 8] = std::array::from_fn(|j| _mm512_shuffle_epi8(values, if j % 2 == 0 { v[j / 2] } else { _mm512_srli_epi16::<4>(v[j / 2]) }));
+            let d = two(half(b.cast::<u16>().read_unaligned()), half(b.add(66).cast::<u16>().read_unaligned()));
+            let scale = _mm512_mul_ps(_mm512_permutexvar_ps(_mm512_srli_epi32::<28>(aux), small), d);
             for r in 0..R {
-                for h in 0..2 {
-                    // part k of the activation; what the weights have too much is taken back by its sums (a lane's 4
-                    // products fit 16 bits: 4 x 43 x 127)
-                    let sum = |k: usize| {
-                        let mut v = zero;
-                        for c in 0..4 {
-                            let at = 8 * p + 4 * h + c;
-                            let t = _mm512_load_si512(ss[r][k].add(16 * at).cast());
-                            let t = _mm512_dpbusd_epi32(t, o.w[4 * h + c], _mm512_load_si512(qs[r][k].add(64 * at).cast()));
-                            v = _mm512_dpwssd_epi32(v, t, o.ls[4 * h + c]);
+                for k in 0..2 {
+                    let (d0, d1) = (*ds[r][k].add(2 * p), *ds[r][k].add(2 * p + 1));
+                    // (the second part only where a block has one: the same for every row of the matrix, a branch the CPU
+                    // learns)
+                    if k == 0 || d0 != 0.0 || d1 != 0.0 {
+                        // what the weights have too much is taken back by the activation's sums
+                        let mut s = _mm512_load_si512(ss[r][k].add(128 * p).cast());
+                        for (j, u) in u.iter().enumerate() {
+                            s = _mm512_dpbusd_epi32(s, *u, _mm512_load_si512(qs[r][k].add(512 * p + 64 * j).cast()));
                         }
-                        _mm512_cvtepi32_ps(v)
-                    };
-                    for k in 0..2 {
-                        // (the second part only where a block has one: the same for every row of the matrix, a branch
-                        // the CPU learns)
-                        let d = *ds[r][k].add(2 * p + h);
-                        if k == 0 || d != 0.0 {
-                            acc[r] = _mm512_fmadd_ps(sum(k), _mm512_set1_ps(o.d[h] * d), acc[r]);
-                        }
+                        acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s), _mm512_mul_ps(scale, two(d0, d1)), acc[r]);
                     }
                 }
             }
@@ -217,6 +169,15 @@ unsafe fn iq2xxs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: u
             *out[r].add(i) = _mm512_reduce_add_ps(acc[r]);
         }
     }
+}
+
+/// Values 2 K and 2 K + 1 of the 64 indices as nibbles of code and sign
+#[inline(always)]
+unsafe fn nibbles<const K: usize>(code: &[[__m512i; 4]; 4], sign: &[__m512i; 4], idx: __m512i, top: u64, sg: __m512i) -> __m512i {
+    let c = &code[K];
+    let l = _mm512_permutex2var_epi8(c[0], idx, c[1]);
+    let h = _mm512_permutex2var_epi8(c[2], idx, c[3]);
+    _mm512_or_si512(_mm512_mask_mov_epi8(l, top, h), _mm512_gf2p8affine_epi64_epi8::<0>(sg, sign[K]))
 }
 
 /// The same for Q2_K: values of 0 to 3 with a 4-bit scale and a 4-bit min a 16. `Act` has the bytes a plane's 64 weights

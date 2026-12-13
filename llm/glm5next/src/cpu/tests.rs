@@ -177,31 +177,54 @@ fn a_pool_runs_every_part_once() {
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.run(9, &|i| assert!(i != 4)))).is_err());
 }
 
-/// The rate over more experts than the caches hold, as decode reads them: `cargo test --release -- --ignored --nocapture rate`
+/// The rate over more experts than the caches hold, as decode reads them, in pages of 4 KiB and of 2 MiB, and over two the
+/// L3 holds: `cargo test --release -- --ignored --nocapture rate`
 #[test]
 #[ignore]
 fn rate() {
+    extern "C" {
+        fn madvise(p: *mut std::ffi::c_void, n: usize, advice: i32) -> i32;
+    }
     let l = Layout { d: 4096, n_ff: 2048, gu: IQ2_XXS, down: Q2_K, clamp: 10.0 };
     let bytes = l.at().2;
     let mut next = rng(11);
     let one = [matrix(l.gu, l.n_ff, l.d, &mut next), matrix(l.gu, l.n_ff, l.d, &mut next), matrix(l.down, l.d, l.n_ff, &mut next)].concat();
-    let ne = 256;
-    let mut all = vec![0u8; ne * bytes];
-    all.chunks_exact_mut(bytes).for_each(|c| c.copy_from_slice(&one));
-    for rows in [1usize, 2, 4] {
-        let x = floats(rows * l.d, &mut next);
-        for threads in [1, 7] {
+    for (what, ne, advice) in [("4 KiB pages", 256usize, 15), ("2 MiB pages", 256, 14), ("in the caches", 2, 14)] {
+        let lay = std::alloc::Layout::from_size_align(ne * bytes, 2 << 20).unwrap();
+        // SAFETY: freed below; filled before it is read
+        let all = unsafe {
+            let p = std::alloc::alloc(lay);
+            madvise(p.cast(), ne * bytes, advice);
+            (0..ne).for_each(|i| p.add(i * bytes).copy_from_nonoverlapping(one.as_ptr(), bytes));
+            p
+        };
+        for (rows, threads, per) in [(1usize, 1usize, 8usize), (1, 7, 2), (1, 7, 4), (1, 7, 8), (2, 7, 8)] {
+            let x = floats(rows * l.d, &mut next);
             let pool = Pool::new(threads);
             let mut out = vec![0f32; x.len()];
             let t = std::time::Instant::now();
             let layers = if threads == 1 { 16 } else { 96 };
             for layer in 0..layers {
-                let jobs: Vec<Job> = (0..8 * rows).map(|i| Job { w: all[(layer * 8 + i / rows) * 37 % ne * bytes..].as_ptr(), weight: 0.1, row: i % rows }).collect();
                 // SAFETY: whole experts of `all`
+                let jobs: Vec<Job> = (0..per * rows).map(|i| Job { w: unsafe { all.add((layer * 8 + i / rows) * 37 % ne * bytes) }, weight: 0.1, row: i % rows }).collect();
+                // SAFETY: as above
                 unsafe { experts(&pool, &jobs, &l, &x, &mut out) };
             }
             let s = t.elapsed().as_secs_f64();
-            println!("{rows} row(s), {threads} thread(s): {:.2} ms a layer of 8 experts, {:.1} GB/s of weights", s * 1e3 / layers as f64, (layers * 8 * bytes) as f64 / s / 1e9);
+            println!("{what}: {rows} row(s), {threads} thread(s), {per} experts: {:.2} ms, {:.1} GB/s of weights", s * 1e3 / layers as f64, (layers * per * bytes) as f64 / s / 1e9);
         }
+        // the plain read of the same memory by as many threads
+        let pool = Pool::new(7);
+        let t = std::time::Instant::now();
+        let p = all as usize;
+        pool.run(ne * 8, &|i| {
+            let part = bytes / 8;
+            // SAFETY: within `all`
+            let v = unsafe { std::slice::from_raw_parts((p + (i / 8 * 37 % ne) * bytes + i % 8 * part) as *const u64, part / 8) };
+            std::hint::black_box(v.iter().fold(0u64, |a, b| a ^ b));
+        });
+        println!("{what}: plain read {:.1} GB/s", (ne * bytes) as f64 / t.elapsed().as_secs_f64() / 1e9);
+        // SAFETY: allocated above
+        unsafe { std::alloc::dealloc(all, lay) };
     }
 }

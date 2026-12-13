@@ -55,7 +55,7 @@ fn size(x: &[f32]) -> (f32, f32) {
 }
 
 /// x as bytes, the largest magnitude m at 127. The scale
-fn bytes(x: &[f32], m: f32, q: &mut [i8; 256]) -> f32 {
+fn bytes(x: &[f32], m: f32, q: &mut [i8]) -> f32 {
     // a subnormal largest value would make the factor infinite: the block is zero then
     let (k, d) = if m > 1e-30 { (127.0 / m, m / 127.0) } else { (0.0, 0.0) };
     for (q, v) in q.iter_mut().zip(x) {
@@ -65,27 +65,34 @@ fn bytes(x: &[f32], m: f32, q: &mut [i8; 256]) -> f32 {
     d
 }
 
-/// Where the product of Q2_K reads value j: its vector k (of 4) takes the two-bit plane k of both halves of the block
+/// Where the product of `ty` reads value j of a pair of blocks. Q2_K: a block's vector k (of 4) takes the two-bit plane k of
+/// both halves. IQ2_XXS: vector k (of 8) takes value k of each of the pair's 64 groups of 8
 fn place(ty: i32, j: usize) -> usize {
-    if ty == blocks::Q2_K { (j % 128 / 32) * 64 + (j / 128) * 32 + j % 32 } else { j }
+    if ty == blocks::Q2_K { (j & 256) + (j % 128 / 32) * 64 + (j % 256 / 128) * 32 + j % 32 } else { (j % 8) * 64 + j / 8 }
 }
 
-/// The bytes in the order of `ty`'s product, and their sums: of each 4 times what that product adds to the weights
-/// (IQ2_XXS), or of each 16 (Q2_K's mins; the first 16 entries)
-fn lay(ty: i32, v: &[i8; 256], q: &mut Block, s: &mut Sums) {
+/// A pair's bytes in the order of `ty`'s product, and their sums: of each 32 times what that product adds to the weights
+/// (IQ2_XXS; the first 16 entries), or of each block's 16 (Q2_K's mins; its first 16 entries)
+fn lay(ty: i32, v: &[i8; 512], q: &mut [Block], s: &mut [Sums]) {
     if ty == blocks::Q2_K {
-        for h in 0..2 {
-            for k in 0..4 {
-                q.0[64 * k + 32 * h..][..32].copy_from_slice(&v[128 * h + 32 * k..][..32]);
+        for b in 0..2 {
+            for h in 0..2 {
+                for k in 0..4 {
+                    q[b].0[64 * k + 32 * h..][..32].copy_from_slice(&v[256 * b + 128 * h + 32 * k..][..32]);
+                }
+            }
+            for (s, v) in s[b].0.iter_mut().zip(v[256 * b..][..256].chunks_exact(16)) {
+                *s = v.iter().map(|v| *v as i32).sum();
             }
         }
-        for (s, v) in s.0.iter_mut().zip(v.chunks_exact(16)) {
-            *s = v.iter().map(|v| *v as i32).sum();
-        }
     } else {
-        q.0 = *v;
-        for (s, v) in s.0.iter_mut().zip(v.chunks_exact(4)) {
-            *s = -UP * (v[0] as i32 + v[1] as i32 + v[2] as i32 + v[3] as i32);
+        for (g, v) in v.chunks_exact(8).enumerate() {
+            for (j, v) in v.iter().enumerate() {
+                q[j / 4].0[64 * (j % 4) + g] = *v;
+            }
+        }
+        for (s, v) in s[0].0.iter_mut().zip(v.chunks_exact(32)) {
+            *s = -UP * v.iter().map(|v| *v as i32).sum::<i32>();
         }
     }
 }
@@ -100,23 +107,31 @@ impl Act {
         let n = x.len() / 256;
         let (zero, none) = (Block([0; 256]), Sums([0; 64]));
         let mut a = Act { ty, q: [vec![zero; n], Vec::new()], s: [vec![none; n], Vec::new()], d: [vec![0.0; n], vec![0.0; n]] };
-        let mut left = [0f32; 256];
-        let mut v = [0i8; 256];
         let sizes: Vec<(f32, f32)> = x.chunks_exact(256).map(size).collect();
         let share = loss * loss * sizes.iter().map(|s| s.1).sum::<f32>() / n as f32;
-        for (b, x) in x.chunks_exact(256).enumerate() {
-            let d = bytes(x, sizes[b].0, &mut v);
-            a.d[0][b] = d;
-            lay(ty, &v, &mut a.q[0][b], &mut a.s[0][b]);
-            for ((l, x), q) in left.iter_mut().zip(x).zip(&v) {
-                *l = x - d * *q as f32;
+        for (p, x) in x.chunks_exact(512).enumerate() {
+            let b = 2 * p..2 * p + 2;
+            let (mut v, mut f) = ([0i8; 512], [0i8; 512]);
+            let mut left = [0f32; 256];
+            let mut more = false;
+            for h in 0..2 {
+                let (x, v) = (&x[256 * h..][..256], &mut v[256 * h..][..256]);
+                let d = bytes(x, sizes[b.start + h].0, v);
+                a.d[0][b.start + h] = d;
+                for ((l, x), q) in left.iter_mut().zip(x).zip(&*v) {
+                    *l = x - d * *q as f32;
+                }
+                let (m, s) = size(&left);
+                if s > share {
+                    a.d[1][b.start + h] = bytes(&left, m, &mut f[256 * h..][..256]);
+                    more = true;
+                }
             }
-            let (m, s) = size(&left);
-            if s > share {
+            lay(ty, &v, &mut a.q[0][b.clone()], &mut a.s[0][b.clone()]);
+            if more {
                 a.q[1].resize(n, zero);
                 a.s[1].resize(n, none);
-                a.d[1][b] = bytes(&left, m, &mut v);
-                lay(ty, &v, &mut a.q[1][b], &mut a.s[1][b]);
+                lay(ty, &f, &mut a.q[1][b.clone()], &mut a.s[1][b]);
             }
         }
         a
@@ -129,8 +144,8 @@ impl Act {
 
     /// The values it stands for
     pub fn value(&self, i: usize) -> f64 {
-        let (b, j) = (i / 256, place(self.ty, i % 256));
-        (0..2).map(|p| if self.d[p][b] == 0.0 { 0.0 } else { self.d[p][b] as f64 * self.q[p][b].0[j] as f64 }).sum()
+        let (b, j) = (i / 256, i / 512 * 512 + place(self.ty, i % 512));
+        (0..2).map(|p| if self.d[p][b] == 0.0 { 0.0 } else { self.d[p][b] as f64 * self.q[p][j / 256].0[j % 256] as f64 }).sum()
     }
 }
 

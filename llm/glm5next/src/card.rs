@@ -37,6 +37,8 @@ pub struct Card {
     pub gpu: Arc<Gpu>,
     pub k: &'static Api,
     pub arena: Arena,
+    /// for checks: small products a row at a time, as the shared ones split their work (so round) by the number of rows
+    pub by_row: std::sync::atomic::AtomicBool,
     post: Mutex<Post>,
 }
 
@@ -57,7 +59,7 @@ pub(crate) use run;
 
 impl Card {
     pub fn new(gpu: &Arc<Gpu>, arena: usize) -> Result<Card> {
-        Ok(Card { gpu: gpu.clone(), k: ffi::api()?, arena: Arena::new(gpu, arena)?, post: Mutex::new(Post { buf: HostBuf::new(gpu, 16 << 20)?, at: 0 }) })
+        Ok(Card { gpu: gpu.clone(), k: ffi::api()?, arena: Arena::new(gpu, arena)?, by_row: false.into(), post: Mutex::new(Post { buf: HostBuf::new(gpu, 16 << 20)?, at: 0 }) })
     }
 
     /// `v` in the arena, without waiting for the card
@@ -123,6 +125,11 @@ impl Card {
         let act = || a.as_ref().map(|a| a.ptr().cast_const()).ok_or_else(|| Error("a product without its activations".into()));
         match m.form {
             Form::Float => run!(self, gemv_f32(m.w.fp(), x.fp(), y.fp(), n, r, c)),
+            Form::Blocks(ty) if t <= SMALL && self.by_row.load(std::sync::atomic::Ordering::Relaxed) => (0..t).try_for_each(|i| {
+                // SAFETY: a size, from two numbers.
+                let a = act()?.cast::<u8>().wrapping_add(i * unsafe { (self.k.q8_1_bytes)(c, 1) });
+                run!(self, mmvq(ty, m.w.ptr(), a.cast(), y.fp().wrapping_add(i * m.rows), c, r, 1))
+            }),
             Form::Blocks(ty) if t <= SMALL => run!(self, mmvq(ty, m.w.ptr(), act()?, y.fp(), c, r, n)),
             Form::Half if t <= SMALL => run!(self, gemv_half(m.w.ptr(), x.fp(), y.fp(), n, r, c)),
             Form::Half => run!(self, gemm_f16(m.w.ptr(), act()?, y.fp(), n, r, c)),

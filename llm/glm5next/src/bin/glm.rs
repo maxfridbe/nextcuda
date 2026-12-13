@@ -120,11 +120,12 @@ fn main() -> R<()> {
             }
         }
         "rows" => {
+            m.by_row(true);
             let ids = t.ids(&a[2])?;
             let at = num("--at", 40.0) as usize;
             let mut s2 = m.session(ctx)?;
             let mut bad = 0;
-            for n in 2..=6usize {
+            for n in num("--from", 2.0) as usize..=num("--to", 6.0) as usize {
                 if ids.len() < at + n + 3 {
                     return Err("the text is too short".into());
                 }
@@ -136,13 +137,46 @@ fn main() -> R<()> {
                     one.extend(m.pass(&mut s, &ids[at + k..at + k + 1], 1, quiet)?);
                 }
                 let eq = |a: &[Vec<f32>], b: &[Vec<f32>]| a.iter().zip(b).all(|(a, b)| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
-                let many = m.pass(&mut s2, &ids[at..at + n], n, quiet)?;
+                // (each try from the same saved session: reading the prompt again would move experts between the card and the CPU,
+                // whose sums round differently)
+                m.copy_session(&mut s, &s2)?;
+                let many = m.pass(&mut s, &ids[at..at + n], n, quiet)?;
                 let whole = eq(&many, &one);
+                if !whole {
+                    // the first tensor that is off, and by how much at most over its size
+                    let off = many.iter().flatten().zip(one.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    println!("   logits off by at most {off:.2e}");
+                    type Seen = Vec<(String, Vec<f32>)>;
+                    m.listen.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let seen = |s: &mut nextcuda_llm_glm5next::Session, by: usize| -> R<Seen> {
+                        let mut v: Seen = Vec::new();
+                        m.copy_session(s, &s2)?;
+                        for p in ids[at..at + n].chunks(by) {
+                            m.pass(s, p, p.len(), &mut |name: &str, b: &DevBuf| {
+                                let x = b.to_f32()?;
+                                match v.iter_mut().find(|v| v.0 == name) {
+                                    Some(v) => v.1.extend(x),
+                                    None => v.push((name.to_string(), x)),
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        Ok(v)
+                    };
+                    let (a, b) = (seen(&mut s, n)?, seen(&mut s, 1)?);
+                    m.listen.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let mut shown = 0;
+                    for ((name, a), (_, b)) in a.iter().zip(&b) {
+                        let d = a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        if (d > 0.0 || a.len() != b.len()) && shown < 6 {
+                            println!("   {name}: {} / {} values, off by at most {d:.2e} of {:.2e}", a.len(), b.len(), a.iter().fold(0f32, |m, v| m.max(v.abs())));
+                            shown += 1;
+                        }
+                    }
+                }
                 // all but one row taken back, then on from there
                 for keep in 1..n {
-                    m.pass(&mut s, &[1], 1, quiet).ok();
-                    m.reset(&mut s)?;
-                    m.pass(&mut s, &ids[..at], 1, quiet)?;
+                    m.copy_session(&mut s, &s2)?;
                     m.pass(&mut s, &ids[at..at + n], n, quiet)?;
                     m.rollback(&mut s, keep)?;
                     let mut on = Vec::new();
@@ -150,6 +184,11 @@ fn main() -> R<()> {
                         on.extend(m.pass(&mut s, &ids[at + k..at + k + 1], 1, quiet)?);
                     }
                     let ok = eq(&on, &one[keep..]);
+                    if !ok {
+                        for (k, (a, b)) in on.iter().zip(&one[keep..]).enumerate() {
+                            print!(" [{keep} kept, {k} on: {:.1e}]", a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max));
+                        }
+                    }
                     bad += !ok as usize;
                     print!("{}", if ok { "." } else { "X" });
                 }

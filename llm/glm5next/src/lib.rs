@@ -691,6 +691,11 @@ impl<'g> Glm<'g> {
         c.mul(dm, &gt, &c.act(dm.form, &gt, t, dm.cols)?, y, t)
     }
 
+    /// For checks: each row's products apart from the others', so that its bits do not depend on how many there are
+    pub fn by_row(&self, on: bool) {
+        self.card.by_row.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Keeps the first `keep` rows of the session's last pass
     pub fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
         let Some((pos, t, id)) = s.last.filter(|l| keep <= l.1) else { return Err(e(format!("no pass of which {keep} rows could be kept"))) };

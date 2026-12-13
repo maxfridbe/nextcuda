@@ -150,7 +150,9 @@ __global__ void __launch_bounds__(256) gemv_half_k(const __half* W, const float*
                                      __half2float(__ushort_as_half(h.w)));
         for (int t = 0; t < T; ++t) {
             const float4 v = ((const float4*) (x + t * C))[c];
-            s[t] += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w;
+            // (written out: left to the compiler, the fused products may differ between the copies of an unrolled loop, and a
+            // row's bits with the number of rows)
+            s[t] = fmaf(w.w, v.w, fmaf(w.z, v.z, fmaf(w.y, v.y, fmaf(w.x, v.x, s[t]))));
         }
     }
     for (int t = 0; t < T; ++t) {
