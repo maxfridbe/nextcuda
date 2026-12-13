@@ -453,7 +453,7 @@ impl Glm<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{route, Use};
+    use super::{route, route_many, Use};
 
     #[test]
     fn the_largest_sums_win_and_ties_go_to_the_lower_index() {
