@@ -213,6 +213,8 @@ pub struct Times {
     pub route: f64,
     pub experts: f64,
     pub head: f64,
+    /// experts in RAM that short passes sent over PCIe
+    pub crossed: u64,
     /// the routers' guesses 1, 2, 3 layers ahead, by their order (first 4, next 4 ...): experts guessed, and those then
     /// routed to
     pub guessed: [[u64; WIDE / RANKS]; LEADS],
@@ -235,6 +237,8 @@ pub struct Options {
     pub store: bool,
     /// GiB of RAM for experts (None: what the machine has available, 10 GiB left free)
     pub ram_gib: Option<f64>,
+    /// page-lock that RAM: the card then takes a part of a short pass's experts over PCIe while the CPU multiplies the rest
+    pub pinned: bool,
     /// the CPU's threads for experts (0: the physical cores)
     pub threads: usize,
     /// the routing counts of earlier runs, which the store fills by; written when the engine goes
@@ -251,7 +255,8 @@ pub struct Options {
 enum Source {
     /// the model's files, mapped
     Map(Vec<memmap2::Mmap>),
-    Store { store: store::Store, pool: cpu::Pool, profile: Option<std::path::PathBuf> },
+    /// `cost`: which experts in RAM go to the card while the CPU multiplies the others (page-locked RAM only)
+    Store { store: store::Store, pool: cpu::Pool, profile: Option<std::path::PathBuf>, cost: Option<Mutex<cpu::split::Cost>> },
 }
 
 /// Rows of a pass whose experts in RAM the CPU multiplies; longer ones are the GPU's, every expert copied up once
@@ -299,6 +304,9 @@ pub struct Ergo {
 
 /// The hook reference dumps are compared through: a tensor's name (llama.cpp's: `l_out-3`) and its float32 values
 pub type Tap<'a> = &'a mut dyn FnMut(&str, &DevBuf) -> Result<()>;
+
+/// The layers whose rows a drafter wants, and what takes them
+type Feats<'a> = (&'a [usize], &'a mut dyn FnMut(usize, &DevBuf) -> Result<()>);
 
 /// What goes where, from the free memory the device reports: each dense matrix in VRAM until `room` is used up
 struct Placer {
@@ -423,11 +431,11 @@ impl Ergo {
                     return Err(e(format!("{downs}: {} / {}", u.name(), d.name())));
                 }
             }
-            let plan = store::Plan { ram_bytes: o.ram_gib.map_or(u64::MAX, |v| (v * (1u64 << 30) as f64) as u64), vram_bytes: pl.room, profile: o.profile.clone(), ..Default::default() };
+            let plan = store::Plan { ram_bytes: o.ram_gib.map_or(u64::MAX, |v| (v * (1u64 << 30) as f64) as u64), vram_bytes: pl.room, profile: o.profile.clone(), pinned: o.pinned, ..Default::default() };
             let store = store::Store::open(&f, &gpu, plan, log)?;
             let pool = cpu::Pool::new(if o.threads == 0 { cores() } else { o.threads });
             log(format!("ergo: {} threads for experts in RAM ({})", pool.threads(), cpu::path()));
-            Source::Store { store, pool, profile: o.profile.clone() }
+            Source::Store { store, pool, profile: o.profile.clone(), cost: None }
         } else {
             // SAFETY: the model's files, which nothing writes while a model is served from them.
             Source::Map(f.paths.iter().map(|p| std::fs::File::open(p).and_then(|h| unsafe { memmap2::Mmap::map(&h) })).collect::<std::io::Result<Vec<_>>>().map_err(e)?)
@@ -435,7 +443,15 @@ impl Ergo {
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("ergo: loaded in {load_s:.0} s"));
         let guesses = Mutex::new(vec![Default::default(); g.layers]);
-        Ok(Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s })
+        let mut m = Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
+        if o.pinned && o.store {
+            let c = m.timed_split()?;
+            log(format!("ergo: an expert in RAM takes the CPU {:.2} ms at 1 row, {:.2} at 8; over PCIe {:.2} and {:.2}", c.cpu[0], c.cpu[7], c.copy + c.gpu[0], c.copy + c.gpu[7]));
+            if let Source::Store { cost, .. } = &mut m.source {
+                *cost = Some(Mutex::new(c));
+            }
+        }
+        Ok(m)
     }
 
     /// The rows a layer's cache holds for a conversation of `ctx`
@@ -673,9 +689,52 @@ impl Ergo {
         Ok(())
     }
 
+    /// What an expert in RAM costs the CPU and the card here, timed on the first MoE layer's first experts
+    fn timed_split(&self) -> Result<cpu::split::Cost> {
+        let g = &self.g;
+        let Source::Store { store, pool, .. } = &self.source else { return Err(e("no store")) };
+        let (l, m) = self.layers.iter().enumerate().find_map(|(l, y)| if let Ffn::Moe(m) = &y.ffn { Some((l, m)) } else { None }).ok_or_else(|| e("no experts"))?;
+        let ids: Vec<usize> = (0..g.experts[l]).filter(|x| store.tier(l, *x) != store::Tier::Vram).take(g.used).collect();
+        let guard = store.ensure(l, &ids)?;
+        let at = ids.iter().map(|x| guard.place(*x)).collect::<Result<Vec<_>>>()?;
+        let x: Vec<f32> = (0..SMALL * g.n_embd).map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0).collect();
+        let hq_of = |t: usize| self.quantize(self.up(&x[..t * g.n_embd])?.fp(), g.n_embd, t);
+        let bad = std::cell::RefCell::new(None);
+        let mut sum = vec![0f32; x.len()];
+        let c = cpu::split::Cost::timed(
+            ids.len(),
+            |t| {
+                let jobs: Vec<cpu::Job> = ids.iter().zip(&at).flat_map(|(id, p)| {
+                    let (up, down) = match *p { store::Place::Ram { up, down } | store::Place::Vram { up, down } => (up, down) };
+                    (0..t).map(move |row| cpu::Job { up, down, norm: m.exp_norm_host[id * g.n_embd..].as_ptr(), w: 1.0, row })
+                }).collect();
+                // SAFETY: whole matrices in RAM (none of `ids` is in VRAM), held by the guard; a norm row each.
+                unsafe { cpu::experts(pool, &jobs, m.up.ty.code() as i32, m.down.ty.code() as i32, g.n_ff_exp, g.n_embd, &x[..t * g.n_embd], g.eps, &mut sum[..t * g.n_embd]) };
+            },
+            |t| {
+                let run = || -> Result<()> {
+                    self.arena.reset();
+                    let hq = hq_of(t)?;
+                    let out = self.arena.f32(t * g.n_embd)?;
+                    let mut ent: Vec<Entry> = ids.iter().flat_map(|x| (0..t).map(move |r| (r, *x, 1.0))).collect();
+                    let mut it = ids.iter().copied().zip(at.iter().copied());
+                    self.routed(m, &hq, &mut ent, t, &out, &mut || Ok(it.next()))?;
+                    self.gpu.sync()
+                };
+                if let Err(x) = run() {
+                    *bad.borrow_mut() = Some(x);
+                }
+            },
+        );
+        match bad.into_inner() {
+            Some(x) => Err(x),
+            None => Ok(c),
+        }
+    }
+
     /// A short pass's experts: those in RAM by the CPU on the rows x [t][n_embd], into sum; those in VRAM by the GPU meanwhile
     #[allow(clippy::too_many_arguments)]
-    fn split(&self, l: usize, m: &Moe, (store, pool): (&store::Store, &cpu::Pool), hq: &DevBuf, x: &[f32], ent: &mut [Entry], t: usize, out: &DevBuf, sum: &mut [f32]) -> Result<bool> {
+    fn split(&self, l: usize, m: &Moe, (store, pool, cost): (&store::Store, &cpu::Pool, Option<&Mutex<cpu::split::Cost>>), hq: &DevBuf, x: &[f32], ent: &mut [Entry], t: usize, out: &DevBuf, sum: &mut [f32]) -> Result<bool> {
         let g = &self.g;
         let mut ids: Vec<usize> = ent.iter().map(|x| x.1).collect();
         ids.sort_unstable();
@@ -685,14 +744,36 @@ impl Ergo {
         for x in ids {
             if store.tier(l, x) == store::Tier::Vram { hot.push((x, guard.place(x)?)) } else { left.push(x) }
         }
+        // of those in RAM by now, the ones the card takes over PCIe while the CPU multiplies the others
+        let mut crossing = None;
+        let mut plan = None;
+        if let Some(cost) = cost {
+            let here: Vec<usize> = left.iter().copied().filter(|x| guard.ready(*x)).collect();
+            let rows: Vec<usize> = here.iter().map(|x| ent.iter().filter(|v| v.1 == *x).count()).collect();
+            let s = cost.lock().unwrap().split(&rows, 0.0, 0.0, g.used);
+            for i in &s.card {
+                hot.push((here[*i], guard.place(here[*i])?));
+            }
+            left.retain(|x| !s.card.iter().any(|i| here[*i] == *x));
+            self.times.lock().unwrap().crossed += s.card.len() as u64;
+            plan = Some((cost, s));
+        }
         if !hot.is_empty() {
             let mut gpu: Vec<Entry> = ent.iter().filter(|v| hot.iter().any(|h| h.0 == v.1)).copied().collect();
             let mut it = hot.iter().copied();
             self.routed(m, hq, &mut gpu, t, out, &mut || Ok(it.next()))?;
+            if plan.is_some() {
+                crossing = self.gpu.ticket()?;
+            }
         }
+        // (before the guard lets go of what is being copied)
+        let landed = |crossing: Option<i64>| crossing.map_or(Ok(()), |tk| self.gpu.wait_ticket(tk));
         if left.is_empty() {
+            landed(crossing)?;
             return Ok(false);
         }
+        let tc = Instant::now();
+        let all_here = left.iter().all(|x| guard.ready(*x));
         sum.fill(0.0);
         while !left.is_empty() {
             // all that is in memory by now; when nothing is, the first that comes
@@ -720,6 +801,10 @@ impl Ergo {
             // SAFETY: whole matrices of the layer's types, held by the guard; a norm row each.
             unsafe { cpu::experts(pool, &jobs, m.up.ty.code() as i32, m.down.ty.code() as i32, g.n_ff_exp, g.n_embd, x, g.eps, sum) };
         }
+        if let Some((cost, s)) = plan.filter(|_| all_here) {
+            cost.lock().unwrap().took(&s, Some(tc.elapsed().as_secs_f64() * 1e3), None);
+        }
+        landed(crossing)?;
         Ok(true)
     }
 
@@ -844,14 +929,14 @@ impl Ergo {
                 let mut it = ids.into_iter().map(|x| (x, store::Place::Ram { up: at(&m.up, x), down: at(&m.down, x) }));
                 self.routed(m, &hq, &mut ent, t, &out, &mut || Ok(it.next()))?;
             }
-            Source::Store { store, pool, .. } => {
+            Source::Store { store, pool, cost, .. } => {
                 for r in ent.chunk_by(|a, b| a.0 == b.0) {
                     store.count(l, &r.iter().map(|x| x.1).collect::<Vec<_>>())?;
                 }
                 if small {
                     self.look(l, &ent, &ahead, &a[xb + sb..], store)?;
                     let sum = &mut floats_mut(b)[..t * g.n_embd];
-                    if self.split(l, m, (store, pool), &hq, floats(&a[..xb]), &mut ent, t, &out, sum)? {
+                    if self.split(l, m, (store, pool, cost.as_ref()), &hq, floats(&a[..xb]), &mut ent, t, &out, sum)? {
                         let s = self.arena.f32(t * g.n_embd)?;
                         // SAFETY: pinned rows, not written again before the next layer's ticket, which is after this copy.
                         unsafe {
@@ -892,8 +977,17 @@ impl Ergo {
         Ok(out)
     }
 
+    /// A pass that also hands over the rows leaving each of `layers`, for a drafter that reads them
+    pub fn pass_feats(&self, s: &mut Session, tokens: &[u32], n_out: usize, layers: &[usize], take: &mut dyn FnMut(usize, &DevBuf) -> Result<()>) -> Result<Vec<Vec<f32>>> {
+        self.run(s, tokens, n_out, None, Some((layers, take)))
+    }
+
     /// One pass of at most CHUNK rows: the last `n_out` rows' logits
-    pub fn pass(&self, s: &mut Session, tokens: &[u32], n_out: usize, mut tap: Option<Tap>) -> Result<Vec<Vec<f32>>> {
+    pub fn pass(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Option<Tap>) -> Result<Vec<Vec<f32>>> {
+        self.run(s, tokens, n_out, tap, None)
+    }
+
+    fn run(&self, s: &mut Session, tokens: &[u32], n_out: usize, mut tap: Option<Tap>, mut feats: Option<Feats>) -> Result<Vec<Vec<f32>>> {
         let (g, t, pos) = (&self.g, tokens.len(), s.pos);
         if t == 0 || t > self.group {
             return Err(e(format!("a pass of {t} rows; it takes 1 to {}", self.group)));
@@ -949,6 +1043,11 @@ impl Ergo {
             self.arena.rewind(mark);
             if let Some(tap) = &mut tap {
                 tap(&format!("l_out-{l}"), &h)?;
+            }
+            if let Some((layers, take)) = &mut feats {
+                if layers.contains(&l) {
+                    take(l, &h)?;
+                }
             }
         }
         s.pos += t;
