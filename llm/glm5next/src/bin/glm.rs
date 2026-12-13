@@ -5,6 +5,7 @@
 //!   glm MODEL rows FILE [--at N]  short passes against single rows from position N on: the logits' bits, and after a rollback
 //!   glm MODEL turns FILE,FILE.. [--n 256] [--turn 16] [--pols 0,1:0.7:0.6,..]   the policies in turns along the files' answers,
 //!                                 at most --n tokens each; a policy: DRAFTS[:FLOOR[:ALL[:CROSS[:COST[:AHEAD[:WARM]]]]]]
+//!                                 [--temp T --top-p P --seed N]: sampled answers instead of the likeliest tokens
 //! --sections 1 (in `run`: reading's time on the card by section, slower as it is waited for)
 //! --ctx N, --chunk N (the prompt N rows a pass), --max N --floor P --all P (drafts in `run`)
 use std::io::Write;
@@ -216,6 +217,8 @@ fn main() -> R<()> {
                 (p.to_string(), Policy { max: v.first().map_or(0, |x| *x as usize), floor: v.get(1).copied().unwrap_or(0.7), all: v.get(2).copied().unwrap_or(0.6) },
                  v.get(3).map_or(cross, |x| *x as usize), v.get(4).copied().unwrap_or(cost), v.get(5).map_or(ahead, |x| *x as usize), v.get(6).map_or(warm, |x| *x as usize))
             }).collect();
+            let (temp, top_p, mut seed) = (num("--temp", 0.0) as f32, num("--top-p", 0.95) as f32, nextcuda_llm::sampling::Rng(num("--seed", 1.0) as u64));
+            let mut pick = move |l: &[f32]| nextcuda_llm::sampling::sample(l, temp, top_p, &mut seed);
             let mut sum = vec![(0usize, 0f64, 0usize, 0usize, 0usize); pols.len()];
             let mut k = 0;
             let mut all: Vec<(Vec<f64>, [f64; 12])> = vec![Default::default(); pols.len()];
@@ -226,7 +229,7 @@ fn main() -> R<()> {
                 for part in ids.chunks(chunk) {
                     last = m.pass(&mut s, part, 1, quiet)?.pop().unwrap_or_default();
                 }
-                let mut x = argmax(&last);
+                let mut x = pick(&last);
                 let (mut answer, mut over) = (Vec::new(), false);
                 while answer.len() < n && !over {
                     // forwards, then backwards
@@ -235,7 +238,7 @@ fn main() -> R<()> {
                     *m.times.lock().unwrap() = Default::default();
                     let (t0, mut made) = (Instant::now(), 0);
                     while made < turn && !over {
-                        let (y, d) = m.step(&mut s, x, pols[i].1, &mut argmax)?;
+                        let (y, d) = m.step(&mut s, x, pols[i].1, &mut pick)?;
                         made += y.len();
                         sum[i] = (sum[i].0, sum[i].1, sum[i].2 + d, sum[i].3 + y.len() - 1, sum[i].4 + 1);
                         x = *y.last().unwrap();
@@ -266,6 +269,8 @@ fn main() -> R<()> {
         }
         _ => return Err("run, rows or turns".into()),
     }
+    let (peak, len, spills) = m.work();
+    println!("work memory: {} of {} MiB used, {spills} times not enough", peak >> 20, len >> 20);
     if let Some(p) = opt("--save-profile") {
         println!("{} experts counted", m.store.save_profile(std::path::Path::new(&p))?);
     }

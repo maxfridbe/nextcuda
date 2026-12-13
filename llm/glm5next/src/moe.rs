@@ -382,10 +382,10 @@ impl Glm<'_> {
         let w = c.arena.bytes(3 * ff * d * 2)?;
         let wv = |i: usize| w.view(i * ff * d * 2, ff * d * 2);
         let (wg, wu, wd) = (wv(0)?, wv(1)?, wv(2)?);
-        // the rows of all experts on the card, combined at the end in the order of the uses
-        let total: usize = card_x.iter().map(|x| by[*x].len()).sum();
-        let o = c.arena.f32(total * d)?;
-        let mut done = Vec::with_capacity(total);
+        // the experts' rows, added to y whenever there are two a token (all eight would take room from the expert cache)
+        let room = (2 * t).min(card_x.iter().map(|x| by[*x].len()).sum());
+        let o = c.arena.f32(room * d)?;
+        let mut done = Vec::with_capacity(room);
         // two copies on their way while one expert is multiplied
         let mut coming: std::collections::VecDeque<(u64, Option<(Option<usize>, i64)>)> = Default::default();
         let mut it = card_x.iter();
@@ -420,6 +420,13 @@ impl Glm<'_> {
             run!(c, dequant_f16(m.lay.down, at(m.at.1), dn, wd.ptr()))?;
             for part in by[ex].chunks(ROWS) {
                 let n = part.len();
+                if done.len() + n > room {
+                    let mark = c.arena.mark();
+                    self.sum(y, &o, t, &done)?;
+                    // (the queue is in order: what takes these places next runs after the sum)
+                    c.arena.rewind(mark);
+                    done.clear();
+                }
                 let mark = c.arena.mark();
                 let ids: Vec<i32> = part.iter().map(|r| r.0 as i32).collect();
                 let xh = c.arena.bytes(n * d * 2)?;

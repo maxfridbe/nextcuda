@@ -320,7 +320,7 @@ impl<'g> Glm<'g> {
         let d = g.n_embd as usize;
         let t = opt.group;
         // streams twice, normed and logits, mixes; one chunk's attention; the routed rows
-        let arena = t * d * 4 * 9 + t * (g.n_expert as usize * 4 + 80) + (640 << 20) + t * 8 * d * 4;
+        let arena = t * d * 4 * 9 + t * (g.n_expert as usize * 4 + 80) + (320 << 20) + t * 2 * d * 4;
         let mut card = Card::new(gpu, arena)?;
         card.dense = dense::Spec::parse(&opt.dense).map_err(e)?;
         let mut bl = Vec::new();
@@ -736,6 +736,11 @@ impl<'g> Glm<'g> {
     /// For measuring: from now on the card's time by section; what there was so far
     pub fn sections(&self, on: bool) -> Vec<(&'static str, f64)> {
         std::mem::replace(&mut *self.card.sections.lock().unwrap_or_else(|x| x.into_inner()), on.then(Vec::new)).unwrap_or_default()
+    }
+
+    /// The work memory: bytes used at most so far, all there are, and how often something did not fit
+    pub fn work(&self) -> (usize, usize, usize) {
+        (self.card.arena.peak.load(Relaxed), self.card.arena.len(), self.card.arena.spills.load(Relaxed))
     }
 
     /// For checks: each row's products apart from the others', so that its bits do not depend on how many there are
