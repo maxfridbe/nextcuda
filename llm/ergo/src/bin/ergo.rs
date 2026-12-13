@@ -261,6 +261,14 @@ fn run() -> Result<(), String> {
         }
         eprintln!("settled after {:.0} s, {} experts of the fill to come; drive {:.0} C", t.elapsed().as_secs_f64(), m.filling(), drive_temp());
     }
+    // (runs to compare start from the same drive temperature: it throttles by heat)
+    if num("--cool", 0) > 0 {
+        let t = Instant::now();
+        while drive_temp() > num("--cool", 0) as f64 && t.elapsed().as_secs() < 600 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        eprintln!("cooled for {:.0} s; drive {:.0} C", t.elapsed().as_secs_f64(), drive_temp());
+    }
     let (t0, s0) = (Instant::now(), m.store_stats());
     let mut logits = match opt("--dump") {
         Some(dir) => {
@@ -294,8 +302,13 @@ fn run() -> Result<(), String> {
     *m.times.lock().unwrap() = Default::default();
     let (n, t1, s1) = (num("--n", 32), Instant::now(), m.store_stats());
     let mut out = Vec::new();
-    for _ in 0..n {
-        let next = argmax(&logits[0]);
+    // (--follow FILE: these tokens whatever the model says, so that runs to compare do the same work)
+    let follow: Option<Vec<u32>> = match opt("--follow") {
+        Some(p) => Some(std::fs::read_to_string(&p).map_err(|x| format!("{p}: {x}"))?.split(',').filter_map(|x| x.trim().parse().ok()).collect()),
+        None => None,
+    };
+    for i in 0..follow.as_ref().map_or(n, |f| n.min(f.len())) {
+        let next = follow.as_ref().map_or_else(|| argmax(&logits[0]), |f| f[i]);
         out.push(next);
         if tok.stop.contains(&next) {
             break;
