@@ -104,7 +104,40 @@ experts' count and types of each layer from the tensors, not from the metadata.
   importance matrix); what finds no room stays in pinned host memory and is read over PCIe. The routed experts are never changed.
 - **Experts** in the store (`src/store.rs`): the hottest in VRAM, the next in RAM, the rest read from the file when routed to.
 - **Short passes** (up to 8 rows: decoding, drafts): the router's scores and the rows go to the host, then the GPU computes the
-  shared expert and the experts in VRAM while the CPU multiplies those in RAM where they are (`src/cpu`).
+  shared expert and the experts in VRAM while the CPU multiplies those in RAM where they are (`src/cpu`). A cost model timed
+  at load sends some of the RAM's experts over PCIe instead (`NS_ERGO_SPLIT`); one a layer may stay in VRAM in place of a colder one
+  (`NS_ERGO_KEEP`). The next layer's router, run on this layer's rows, names experts to read early (`NS_ERGO_AHEAD`): a guess
+  never changes a result.
 - **Long passes** (prompts): every layer goes over the whole group of rows (`NS_ERGO_GROUP`) before the next one starts, so an
   expert is read and copied up once for all of them; the GPU makes all products.
 - **Caches**: half precision; a global layer has a row for every position, a sliding one a ring of window + chunk + 64.
+- **Drafts**: the DSpark drafter (`src/dspark.rs`, made Q4_K at load) proposes up to 7 tokens, cut where its own confidence falls
+  under `NS_ERGO_DRAFT_FLOOR`; one pass verifies them and the sampler picks every token from the model's logits.
+- **RAM**: the experts' cache is page-locked, at most 70.6 % of the machine's RAM and 26 GiB less than what is available, and it stops growing
+  when the driver refuses or tasks stall for memory. With 111 of 125 GiB page-locked the whole machine stalled while `MemAvailable`
+  still said 10 GiB; with 88 GiB of ordinary memory it stalled too (that mode takes 60 % at most).
+
+## Checked against llama.cpp
+llama.cpp PR #33485 at a pinned commit (`reference/ergo`), the same file on both sides.
+- **The graph, layer by layer** (E100, 17 tokens, every layer started from llama.cpp's rows): median relative error of a row 1.7e-5 at
+  the experts' input, 1.1e-5 in the router's weights, 3.3e-4 in the shared expert, 6.1e-3 in the routed experts.
+- **Who is right where the routed experts differ**: against exact float64 sums, llama.cpp is up to 12 % off in the last layers: single
+  inputs there are 57 to 79 times the RMS and it rounds 256 values with one 8-bit scale. Our CPU products did the same until
+  a block that loses too much got a second 8-bit part: at most 1.8 % off now; the card's are 0.8 to 3.3 % off.
+- **Top tokens**: E100, 208 generated tokens over five prompts, teacher-forced: 196 the same, the other 12 where llama.cpp's two best
+  are 0.00 to 1.09 logits apart. On prompt rows llama.cpp agrees with itself in 91 to 92 % when two layers move between CPU
+  and GPU. The whole file, 1025 rows of an encyclopedia text, our dense part at Q4_K: 980 the same (95.6 %).
+
+## What the Q4_K dense part costs
+The unpruned file, 2047 positions a text, against our own run with the dense part as stored (Q8_0):
+
+| dense part | text | perplexity | top token the same | KL |
+|---|---|---|---|---|
+| as stored | wikitext | 2.029 | | |
+| Q4_K | wikitext | 2.056 | 95.5 % | 0.026 |
+| Q4_K, attn_output Q5_K | wikitext | 2.060 | 95.7 % | 0.026 |
+| as stored | code | 2.268 | | |
+| Q4_K | code | 2.314 | 95.5 % | 0.019 |
+| Q4_K, attn_output Q5_K | code | 2.305 | 96.1 % | 0.017 |
+
+The pruned E100 has perplexity 10.0 on the same wikitext.
