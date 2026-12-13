@@ -14,6 +14,7 @@
 //! is multiplied back (after it: the activations' blocks have half scales too). The drafter's rotary pairs are (i, i + 64) where the kernel's are (2i, 2i + 1): the query and key
 //! matrices' rows (and their norms) are put in the kernel's order at load, which changes no product of the two.
 
+use crate::dense::Spec;
 use super::*;
 
 /// What the cached values are divided by
@@ -88,7 +89,7 @@ pub struct DraftState {
 }
 
 /// Tensor `name`'s matrix in VRAM; with `head`, each head's rows from the pairs (i, i + head / 2) to (2i, 2i + 1)
-fn matrix(f: &Gguf, gpu: &Arc<Gpu>, name: &str, head: usize, bytes: &mut u64) -> Result<Mat> {
+fn matrix(f: &Gguf, gpu: &Arc<Gpu>, (k, spec): (&ffi::Api, &Spec), name: &str, head: usize, bytes: &mut u64) -> Result<Mat> {
     let t = f.tensor(name).ok_or_else(|| e(format!("the drafter: no {name}")))?;
     let [rows, cols] = t.shape[..] else { return Err(e(format!("the drafter: {name}: {:?}, not a matrix", t.shape))) };
     let mut raw = f.read(t).map_err(|x| e(x.0))?;
@@ -103,13 +104,23 @@ fn matrix(f: &Gguf, gpu: &Arc<Gpu>, name: &str, head: usize, bytes: &mut u64) ->
     }
     let buf = DevBuf::new(gpu, raw.len())?;
     buf.write(0, &raw)?;
+    if let Some(ty) = spec.of(t) {
+        let n = ty.bytes(t.elements()).ok_or_else(|| e(format!("the drafter: {name}: no whole blocks of {}", ty.name())))?;
+        let dst = DevBuf::new(gpu, n as usize)?;
+        // SAFETY: the tensor's blocks, no weights of the errors (the model's importance matrix has other matrices under these names), room for ty's.
+        ffi::check(unsafe { (k.requant)(gpu.raw(), t.ty.code() as i32, buf.ptr(), std::ptr::null(), rows as i64, cols as i64, ty.code() as i32, dst.ptr()) }, name)?;
+        gpu.sync()?;
+        *bytes += n;
+        return Ok(Mat { buf: dst, _host: None, ty, rows: rows as usize, cols: cols as usize });
+    }
     *bytes += raw.len() as u64;
     Ok(Mat { buf, _host: None, ty: t.ty, rows: rows as usize, cols: cols as usize })
 }
 
 impl Drafter {
-    /// The drafter's matrices in VRAM. Before `Ergo::load`, so that the model plans with what is left
-    pub fn load(path: &std::path::Path, g: &Geometry, gpu: &Arc<Gpu>) -> Result<Drafter> {
+    /// The drafter's matrices in VRAM, in the types `dense` says (`dense::Spec`: "file", "q4k", ..): a coarser drafter is
+    /// wrong more often, the tokens stay the model's. Before `Ergo::load`, so that the model plans with what is left
+    pub fn load(path: &std::path::Path, g: &Geometry, gpu: &Arc<Gpu>, dense: &str) -> Result<Drafter> {
         nextcuda_core::use_kind("llm");
         let k = ffi::api()?;
         let f = Gguf::open(path).map_err(|x| e(x.0))?;
@@ -121,6 +132,8 @@ impl Drafter {
         }
         let (block, ff) = (mu("block_size"), mu("feed_forward_length"));
         let mut bytes = 0;
+        let spec = Spec::parse(dense).map_err(e)?;
+        let file = Spec::parse("file").map_err(e)?;
         let vec = |name: &str| -> Result<DevBuf> { Ok(vector(&f, gpu, k, name)?.0) };
         let perm = |name: &str| -> Result<DevBuf> {
             let v = vec(name)?.to_f32()?;
@@ -130,7 +143,7 @@ impl Drafter {
         let mut layers = Vec::new();
         for l in 0..mu("block_count") {
             let w = |s: &str| format!("blk.{l}.{s}.weight");
-            let mut m = |s: &str, head: usize| matrix(&f, gpu, &w(s), head, &mut bytes);
+            let mut m = |s: &str, head: usize| matrix(&f, gpu, (k, &spec), &w(s), head, &mut bytes);
             layers.push(DLayer {
                 q: m("attn_q", g.head)?,
                 k: m("attn_k", g.head)?,
@@ -145,8 +158,9 @@ impl Drafter {
                 ffn_norm: vec(&w("ffn_norm"))?,
             });
         }
-        let mut m = |s: &str| matrix(&f, gpu, s, 0, &mut bytes);
-        let (fc, w1, w2) = (m("fc.weight")?, m("markov_w1.weight")?, m("markov_w2.weight")?);
+        let mut m = |s: &str, spec: &Spec| matrix(&f, gpu, (k, spec), s, 0, &mut bytes);
+        // (w1's rows are looked up, not multiplied: as the file has them)
+        let (fc, w1, w2) = (m("fc.weight", &spec)?, m("markov_w1.weight", &file)?, m("markov_w2.weight", &spec)?);
         let conf_b = vec("conf_proj.bias")?.to_f32()?[0];
         let rank = w1.cols;
         let products = layers.iter().flat_map(|l| [&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down]).chain([&fc, &w2]);

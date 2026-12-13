@@ -1,5 +1,5 @@
 //! The DSpark drafter against its reference, and what it buys.
-//!   ergo_draft MODEL DRAFTER check DIR [--max 64]        the blocks of reference/ergo's draft.bin from its taps.f32
+//!   ergo_draft MODEL DRAFTER check DIR [--max 64] [--drafter q4k]   the blocks of reference/ergo's draft.bin from its taps.f32
 //!   ergo_draft MODEL DRAFTER gen PROMPT_FILE [--n 64] [--ctx 2048] [--max 8] [--floor 0.5]
 //!     greedy without drafts, then with them: the tokens (the same, or it says where not) and the speed of both
 use std::time::Instant;
@@ -23,6 +23,7 @@ fn check(m: &Ergo, d: &Drafter, dir: &str, max: usize, ctx: usize) -> Result<(),
     let blocks = words(&format!("{dir}/draft.bin"))?;
     let toks: Vec<u32> = words(&format!("{dir}/tokens.i32"))?.into_iter().map(u32::from_le_bytes).collect();
     let mut st = m.draft_state(d, ctx).map_err(|x| x.0)?;
+    let (mut whole, mut ours, mut theirs) = (0, 0, 0);
     let (mut n, mut same, mut first, mut off, mut worst, mut s) = (0, 0, 0, 0f64, 0f64, 0f64);
     for b in blocks.chunks_exact(1 + 2 * d.block).take(max) {
         let p = u32::from_le_bytes(b[0]) as usize;
@@ -39,10 +40,15 @@ fn check(m: &Ergo, d: &Drafter, dir: &str, max: usize, ctx: usize) -> Result<(),
             worst = worst.max(x);
         }
         (n, same, first) = (n + 1, same + eq, first + (eq > 0) as usize);
+        if p + d.block < toks.len() {
+            let right = |x: &mut dyn Iterator<Item = u32>| x.zip(&toks[p + 1..]).take_while(|(g, t)| g == *t).count();
+            (whole, ours, theirs) = (whole + 1, ours + right(&mut got.iter().map(|g| g.0)), theirs + right(&mut b[1..1 + d.block].iter().map(|r| u32::from_le_bytes(*r))));
+        }
     }
     let (nf, bl) = (n as f64, d.block as f64);
     println!("{n} blocks: first token the same {:.1} %, {:.2} of {bl} before a difference, confidence off by {:.4} (at most {:.4}); {:.1} ms a block", 100.0 * first as f64 / nf,
              same as f64 / nf, off / same.max(1) as f64, worst, 1e3 * s / nf);
+    println!("right against the text: {:.3} tokens a block, the reference's {:.3}", ours as f64 / whole.max(1) as f64, theirs as f64 / whole.max(1) as f64);
     Ok(())
 }
 
@@ -54,7 +60,7 @@ fn run() -> Result<(), String> {
     let ctx = num("--ctx", 2048);
     let g = Geometry::read(&Gguf::open(std::path::Path::new(path)).map_err(|x| x.0)?)?;
     let gpu = Gpu::open(0).map_err(|x| x.0)?;
-    let d = Drafter::load(std::path::Path::new(dpath), &g, &gpu).map_err(|x| x.0)?;
+    let d = Drafter::load(std::path::Path::new(dpath), &g, &gpu, &opt("--drafter").unwrap_or_else(|| "file".into())).map_err(|x| x.0)?;
     eprintln!("the drafter: {:.2} GiB in VRAM", d.bytes as f64 / (1u64 << 30) as f64);
     let m = Ergo::load(std::path::Path::new(path), &Options::of_env(0, ctx, 1), &mut |s| eprintln!("{s}")).map_err(|x| x.0)?;
     if mode == "check" {
