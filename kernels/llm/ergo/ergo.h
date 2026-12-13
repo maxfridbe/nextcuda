@@ -39,6 +39,12 @@ int ns_llm_ergo_moe_combine(ns_gpu* g, float* out, const float* dn, const int32_
  * the device's. Rows give the same bits alone and together */
 int ns_llm_ergo_experts(ns_gpu* g, int type, const void* wptrs, const int32_t* first, const int32_t* xrow, const void* xq, float* y, int64_t n_in,
                         int64_t n_out, int64_t groups, int most);
+/* The same for a prompt's rows, any number an expert: entry j in first[e] .. first[e + 1] - 1 is row xrow[j] (null: row j) of xq
+ * (Q8_1) times the matrix at wptrs[e], into y[j]. Each weight block is decoded once for 64 rows and multiplied on the int8 tensor
+ * cores; the values are ns_nh_mmvq_ptrs's up to the order of the sums, a row's the same bits whatever its neighbours.
+ * wptrs [groups] (device addresses) and first [groups + 1] are HOST arrays, read before the call returns; xrow is on the device */
+int ns_llm_ergo_experts_many(ns_gpu* g, int type, const uint64_t* wptrs, const int32_t* first, const int32_t* xrow, const void* xq, float* y,
+                             int64_t n_in, int64_t n_out, int64_t groups);
 /* A matrix [rows][cols] of Q8_0 or Q6_K blocks (from: 8, 14) to Q4_K or Q5_K (to: 12, 13) for the card: each value's
  * squared error weighted by its column's entry of imatrix [cols] (mean squares of the activations; null: all alike).
  * src and dst on the device, cols a multiple of 256 */
