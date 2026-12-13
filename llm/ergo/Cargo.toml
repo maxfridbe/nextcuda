@@ -1,4 +1,6 @@
 [package]
+# (examples/split_bench.rs links the kernel library itself: built by rustc, as its head says)
+autoexamples = false
 name = "nextcuda-llm-ergo"
 description = "Amazon Ergo (1.1T mixture of experts and its pruned forms) on one CUDA card: dense weights and hot experts in VRAM, the other experts multiplied by the CPU in host memory"
 version.workspace = true
@@ -14,3 +16,6 @@ memmap2 = "0.9"
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[[example]]
+name = "cpu_bench"

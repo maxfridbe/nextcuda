@@ -213,6 +213,15 @@ fn run() -> Result<(), String> {
         return score(&m, ctx, &ids[..ids.len().min(num("--max", usize::MAX))], &out, opt("--against"));
     }
     let mut s = m.session(ctx).map_err(|x| x.0)?;
+    // (the RAM fills in the background after the load: a server that has been up a while is past that)
+    if num("--settle", 0) > 0 {
+        let (mut was, t) = (u64::MAX, Instant::now());
+        while let Some(st) = m.store_stats().filter(|st| st.read_bytes != was && t.elapsed().as_secs() < num("--settle", 0) as u64) {
+            was = st.read_bytes;
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        eprintln!("settled after {:.0} s; drive {:.0} C", t.elapsed().as_secs_f64(), drive_temp());
+    }
     let (t0, s0) = (Instant::now(), m.store_stats());
     let mut logits = match opt("--dump") {
         Some(dir) => {
