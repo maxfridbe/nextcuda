@@ -45,11 +45,15 @@ int ns_llm_ergo_experts(ns_gpu* g, int type, const void* wptrs, const int32_t* f
  * wptrs [groups] (device addresses) and first [groups + 1] are HOST arrays, read before the call returns; xrow is on the device */
 int ns_llm_ergo_experts_many(ns_gpu* g, int type, const uint64_t* wptrs, const int32_t* first, const int32_t* xrow, const void* xq, float* y,
                              int64_t n_in, int64_t n_out, int64_t groups);
-/* What the Q8_1 rows q [T][C] (ns_nh_quantize) leave of x [T][C]: out = x - q, float32. Quantized in its turn it is a second
- * 8-bit part: a block of 32 with one large value keeps its small ones */
-int ns_llm_ergo_rest(ns_gpu* g, const float* x, const void* q, int64_t T, int64_t C, float* out);
-/* x[i] = max(x[i] + y[i], 0)^2, n values: the middle activation from the products of both parts */
-int ns_llm_ergo_relu2_sum(ns_gpu* g, float* x, const float* y, int64_t n);
+/* x [T][C] as Q8_1 rows in two parts (a, b: ns_nh_q8_1_bytes each) whose products add up: a as ns_nh_quantize's, b what a
+ * leaves of the values, and of their sum what its 16 bits leave. A block of 32 with one large value keeps its small ones */
+int ns_llm_ergo_parts(ns_gpu* g, const float* x, int64_t T, int64_t C, void* a, void* b);
+/* u [n][C] += y, the products of both parts, then the middle activation max(u, 0)^2, each row times the power of two that
+ * brings its largest value to 512 .. 1024 (into level [n]): Q8_1 blocks keep their scale in 16 bits, which the squares of small
+ * values fall out of */
+int ns_llm_ergo_middle(ns_gpu* g, float* u, const float* y, float* level, int64_t n, int64_t C);
+/* x [n][C] = (x + y) / level [n], what ns_llm_ergo_middle's rows gave */
+int ns_llm_ergo_unlevel(ns_gpu* g, float* x, const float* y, const float* level, int64_t n, int64_t C);
 /* A matrix [rows][cols] of Q8_0 or Q6_K blocks (from: 8, 14) to Q4_K or Q5_K (to: 12, 13) for the card: each value's
  * squared error weighted by its column's entry of imatrix [cols] (mean squares of the activations; null: all alike).
  * src and dst on the device, cols a multiple of 256 */

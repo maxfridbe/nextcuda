@@ -261,6 +261,18 @@ fn sim(a: &[String]) -> R<()> {
     Ok(())
 }
 
+/// STALL=FROM,TO: the machine said to be short of memory in those seconds of the run (on top of when it is), to see the
+/// cache pause and grow back at its real size
+fn stalled(keep_free: u64) -> Option<String> {
+    static AT: std::sync::OnceLock<(Instant, f64, f64)> = std::sync::OnceLock::new();
+    let (t0, from, to) = AT.get_or_init(|| {
+        let v: Vec<f64> = given("STALL").iter().flat_map(|v| v.split(',')).filter_map(|x| x.parse().ok()).collect();
+        (Instant::now(), v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0))
+    });
+    let t = t0.elapsed().as_secs_f64();
+    if t >= *from && t < *to { Some(format!("a stall made up, {t:.0} s in")) } else { nextcuda_llm_ergo::store::strain(keep_free) }
+}
+
 /// The store itself on a trace: every expert's bytes are touched as the CPU kernels would (one pass over them)
 fn run(a: &[String]) -> R<()> {
     let f = Gguf::open(Path::new(&a[0]))?;
@@ -272,7 +284,7 @@ fn run(a: &[String]) -> R<()> {
     let gpu = if opt("GPU", 0) != 0 { Gpu::open(0)? } else { Gpu::detached("none") };
     let d = Plan::default();
     // (a size asked for here is tried as asked: the caller runs it under a guard)
-    let plan = Plan { share: opt("SHARE", d.share), keep_free: (opt("KEEP_GIB", 26.0) * (1u64 << 30) as f64) as u64, ram_bytes: (gib * (1u64 << 30) as f64) as u64, vram_bytes: (opt("VRAM_GIB", 0.0) * (1u64 << 30) as f64) as u64, profile, fill: opt("FILL", 1) != 0, pinned: opt("PINNED", 1) != 0, readers: opt("READERS", 24), piece: opt("PIECE_KB", 2048usize) << 10, ..d };
+    let plan = Plan { share: opt("SHARE", d.share), keep_free: (opt("KEEP_GIB", 26.0) * (1u64 << 30) as f64) as u64, ram_bytes: (gib * (1u64 << 30) as f64) as u64, vram_bytes: (opt("VRAM_GIB", 0.0) * (1u64 << 30) as f64) as u64, profile, fill: opt("FILL", 1) != 0, pinned: opt("PINNED", 1) != 0, readers: opt("READERS", 24), piece: opt("PIECE_KB", 2048usize) << 10, strain: stalled, ..d };
     let mem = |what: &str| {
         let gb = |v: Option<u64>| v.map_or("?".into(), |v| format!("{:.2}", v as f64 / (1u64 << 30) as f64));
         println!("{what}: {} GiB of RAM available, {} GiB of VRAM free", gb(nextcuda_llm_ergo::store::available_ram()), gb(gpu.memory().ok().and_then(|m| m.1)));
@@ -301,7 +313,13 @@ fn run(a: &[String]) -> R<()> {
     let (mut sum, mut lock, mut tally, mut hit_only) = (0u64, 0f64, 0f64, (0f64, 0u64));
     let mut lat = Vec::new();
     let (b0, t0) = (s.stats(), Instant::now());
-    for r in &t.rows[..n.min(t.rows.len())] {
+    let mut had = s.slots().0;
+    for (k, r) in t.rows[..n.min(t.rows.len())].iter().enumerate() {
+        let (have, all) = s.slots();
+        if have != had && (have == all || k % 20 == 0) {
+            println!("token {k}, {:.0} s: RAM for {have} of {all} experts", t0.elapsed().as_secs_f64());
+            had = have;
+        }
         for (i, l) in ls.iter().enumerate() {
             let ids: Vec<usize> = r[i * used..(i + 1) * used].iter().map(|x| *x as usize).collect();
             let tl = Instant::now();

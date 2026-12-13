@@ -503,7 +503,7 @@ impl Ergo {
         let whole = 4 * 3 * g.n_embd + g.n_embd * 5 / 4 + 4 * g.experts.iter().max().unwrap_or(&0) + 64 * g.used;
         let part = 4 * (g.n_embd + 4 * g.heads * g.head + 2 * g.n_ff_shared.max(g.n_embd) + g.n_embd);
         let dense0 = 8 * g.n_ff / 4; // layer 0's wide rows, a quarter of a chunk at a time
-        (64u64 << 20) + (group * whole + CHUNK.min(group) * (part + dense0)) as u64 + (BATCH.max(group) * 4 * (g.n_ff_exp * 3 + g.n_embd * 3) + 4 * g.used * g.n_embd) as u64
+        (64u64 << 20) + (group * whole + CHUNK.min(group) * (part + dense0)) as u64 + (BATCH.max(group) * 4 * (g.n_ff_exp * 3 + g.n_embd * 4) + 4 * g.used * g.n_embd) as u64
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
@@ -567,11 +567,11 @@ impl Ergo {
     /// rows x [t][cols] in two 8-bit parts, the second what the first leaves: the last layers' rows have single values 57 to 79
     /// times their RMS, beside which one scale a block loses the others
     fn parts(&self, x: *const f32, cols: usize, t: usize) -> Result<[DevBuf; 2]> {
-        let a = self.quantize(x, cols, t)?;
-        let r = self.arena.f32(t * cols)?;
-        // SAFETY: t rows of cols floats and their blocks, r as long.
-        ffi::check(unsafe { (self.k.rest)(self.raw(), x, a.ptr(), t as i64, cols as i64, r.fp()) }, "what the 8-bit rows leave")?;
-        let b = self.quantize(r.fp(), cols, t)?;
+        // SAFETY: arithmetic only.
+        let size = unsafe { (self.k.q8_1_bytes)(cols as i64, t as i64) };
+        let (a, b) = (self.arena.bytes(size)?, self.arena.bytes(size)?);
+        // SAFETY: t rows of cols floats, a and b sized for their blocks.
+        ffi::check(unsafe { (self.k.parts)(self.raw(), x, t as i64, cols as i64, a.ptr(), b.ptr()) }, "quantizing rows in two parts")?;
         Ok([a, b])
     }
 
@@ -730,15 +730,19 @@ impl Ergo {
             let pr = self.up(&rows)?;
             let en = self.up(&norms)?;
             let (px, pw, pt, pi) = (self.up(&exps)?, self.up(&ws)?, self.up(&tp)?, self.up(&ids)?);
-            let (u, rest, dn) = (self.arena.f32(n * g.n_ff_exp)?, self.arena.f32(n * g.n_ff_exp)?, self.arena.f32(n * g.n_embd)?);
+            let (u, dn) = (self.arena.f32(n * g.n_ff_exp)?, self.arena.f32(n * g.n_embd)?);
+            // (the products of the rows' second parts: the middle's, then the outputs')
+            let (rest, level) = (self.arena.f32(n * g.n_ff_exp.max(g.n_embd))?, self.arena.f32(n)?);
             // SAFETY: n entries: the matrices staged above, the rows of hq, u [n][n_ff_exp], dn [n][n_embd], out [t][n_embd].
             unsafe {
                 for (hq, u) in hq.iter().zip([&u, &rest]) {
                     ffi::check((k.experts_many)(self.raw(), m.up.ty.code() as i32, ups.as_ptr(), first.as_ptr(), pr.ptr().cast(), hq.ptr(), u.fp(), g.n_embd as i64, g.n_ff_exp as i64, xs.len() as i64), "experts up")?;
                 }
-                ffi::check((k.relu2_sum)(self.raw(), u.fp(), rest.fp(), (n * g.n_ff_exp) as i64), "the experts' middle")?;
-                let uq = self.quantize(u.fp(), g.n_ff_exp, n)?;
-                ffi::check((k.experts_many)(self.raw(), m.down.ty.code() as i32, downs.as_ptr(), first.as_ptr(), std::ptr::null(), uq.ptr(), dn.fp(), g.n_ff_exp as i64, g.n_embd as i64, xs.len() as i64), "experts down")?;
+                ffi::check((k.middle)(self.raw(), u.fp(), rest.fp(), level.fp(), n as i64, g.n_ff_exp as i64), "the experts' middle")?;
+                for (uq, dn) in self.parts(u.fp(), g.n_ff_exp, n)?.iter().zip([&dn, &rest]) {
+                    ffi::check((k.experts_many)(self.raw(), m.down.ty.code() as i32, downs.as_ptr(), first.as_ptr(), std::ptr::null(), uq.ptr(), dn.fp(), g.n_ff_exp as i64, g.n_embd as i64, xs.len() as i64), "experts down")?;
+                }
+                ffi::check((k.unlevel)(self.raw(), dn.fp(), rest.fp(), level.fp(), n as i64, g.n_embd as i64), "the experts' outputs")?;
                 ffi::check((k.moe_combine)(self.raw(), out.fp(), dn.fp(), pt.ptr().cast(), pi.ptr().cast(), px.ptr().cast(), pw.fp(), en.fp(), t as i64, g.n_embd as i64, g.eps, 1),
                            "combining the experts")?;
             }

@@ -65,38 +65,87 @@ void go(const unsigned long long* wp, const int32_t* first, const int32_t* xrow,
     experts_k<T, NC, WR><<<grid, block, 0, q>>>(wp, first, xrow, x, y, n_in, n_out);
 }
 
-__global__ void __launch_bounds__(256) rest_k(const float* __restrict__ x, const Q8_1* __restrict__ q, int64_t n, float* __restrict__ out) {
-    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (int64_t) gridDim.x * 256) {
-        const Q8_1& b = q[i / 32];
-        out[i] = __fmaf_rn(-__half2float(__low2half(b.ds)), (float) b.qs[i & 31], x[i]);
+// a warp a block of 32
+__global__ void __launch_bounds__(256) parts_k(const float* __restrict__ x, Q8_1* __restrict__ a, Q8_1* __restrict__ b, int64_t nblk) {
+    const int lane = threadIdx.x & 31;
+    for (int64_t k = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5); k < nblk; k += (int64_t) gridDim.x * 8) {
+        float v = x[k * 32 + lane], sum = v;
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            Q8_1& to = part ? b[k] : a[k];
+            float top = fabsf(v);
+            for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+            // (rounded to the 16 bits first, so that what is left is against the scale the products use)
+            const __half2 ds = __floats2half2_rn(top / 127.f, sum);
+            const float d = __half2float(__low2half(ds));
+            const int q = d > 0.f ? (int) fminf(fmaxf(roundf(v / d), -127.f), 127.f) : 0;
+            to.qs[lane] = (int8_t) q;
+            if (lane == 0) to.ds = ds;
+            v = __fmaf_rn(-d, (float) q, v);
+            sum -= __half2float(__high2half(ds));
+        }
     }
 }
 
-__global__ void __launch_bounds__(256) relu2_sum_k(float* __restrict__ x, const float* __restrict__ y, int64_t n) {
-    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (int64_t) gridDim.x * 256) {
-        const float v = __fadd_rn(x[i], y[i]);
-        x[i] = v > 0.f ? v * v : 0.f;
+// a block a row
+__global__ void __launch_bounds__(256) middle_k(float* __restrict__ u, const float* __restrict__ y, float* __restrict__ level, int C) {
+    __shared__ float top[8];
+    u += (size_t) blockIdx.x * C;
+    y += (size_t) blockIdx.x * C;
+    float m = 0.f;
+    for (int i = threadIdx.x; i < C; i += 256) {
+        const float v = fmaxf(__fadd_rn(u[i], y[i]), 0.f);
+        u[i] = __fmul_rn(v, v);
+        m = fmaxf(m, u[i]);
     }
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((threadIdx.x & 31) == 0) top[threadIdx.x >> 5] = m;
+    __syncthreads();
+    m = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, top[i]);
+    int e = 0;
+    if (m > 0.f && isfinite(m)) frexpf(m, &e);
+    // (m in [2^(e-1), 2^e))
+    const float k = m > 0.f && isfinite(m) ? ldexpf(1.f, min(max(10 - e, -100), 100)) : 1.f;
+    if (threadIdx.x == 0) level[blockIdx.x] = k;
+    for (int i = threadIdx.x; i < C; i += 256) u[i] *= k;
+}
+
+__global__ void __launch_bounds__(256) unlevel_k(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ level, int C) {
+    const size_t at = (size_t) blockIdx.x * C;
+    const float k = 1.f / level[blockIdx.x];
+    for (int i = threadIdx.x; i < C; i += 256) x[at + i] = __fadd_rn(x[at + i], y[at + i]) * k;
 }
 
 unsigned grid_of(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) / 256, 1 << 16); }
 
 }  // namespace
 
-extern "C" int ns_llm_ergo_rest(ns_gpu* g, const float* x, const void* q, int64_t T, int64_t C, float* out) {
+extern "C" int ns_llm_ergo_parts(ns_gpu* g, const float* x, int64_t T, int64_t C, void* a, void* b) {
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
-    if (C % 32 != 0) return ns_fail("ns_llm_ergo_rest: the columns a multiple of 32");
-    if (T * C > 0) rest_k<<<grid_of(T * C), 256, 0, g->q>>>(x, (const Q8_1*) q, T * C, out);
+    if (C % 32 != 0) return ns_fail("ns_llm_ergo_parts: the columns a multiple of 32");
+    if (T * C > 0) parts_k<<<grid_of(T * C), 256, 0, g->q>>>(x, (Q8_1*) a, (Q8_1*) b, T * C / 32);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
 }
 
-extern "C" int ns_llm_ergo_relu2_sum(ns_gpu* g, float* x, const float* y, int64_t n) {
+extern "C" int ns_llm_ergo_middle(ns_gpu* g, float* u, const float* y, float* level, int64_t n, int64_t C) {
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
-    if (n > 0) relu2_sum_k<<<grid_of(n), 256, 0, g->q>>>(x, y, n);
+    if (n > 0) middle_k<<<(unsigned) n, 256, 0, g->q>>>(u, y, level, (int) C);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+extern "C" int ns_llm_ergo_unlevel(ns_gpu* g, float* x, const float* y, const float* level, int64_t n, int64_t C) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (n > 0) unlevel_k<<<(unsigned) n, 256, 0, g->q>>>(x, y, level, (int) C);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

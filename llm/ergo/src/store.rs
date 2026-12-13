@@ -330,7 +330,7 @@ fn meminfo(what: &str) -> Option<u64> {
 
 /// Why the cache should not grow now: under half of what is to stay free is left, or tasks stand still for memory
 /// (/proc/pressure/memory: the share of the last 10 seconds). Nothing is watched for a plan that keeps nothing free.
-fn strain(keep_free: u64) -> Option<String> {
+pub fn strain(keep_free: u64) -> Option<String> {
     if keep_free == 0 {
         return None;
     }
