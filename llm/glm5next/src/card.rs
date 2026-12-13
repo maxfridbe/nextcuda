@@ -39,6 +39,8 @@ pub struct Card {
     pub arena: Arena,
     /// for checks: small products a row at a time, as the shared ones split their work (so round) by the number of rows
     pub by_row: std::sync::atomic::AtomicBool,
+    /// what the matrices are made into at the load
+    pub dense: crate::dense::Spec,
     post: Mutex<Post>,
 }
 
@@ -59,7 +61,7 @@ pub(crate) use run;
 
 impl Card {
     pub fn new(gpu: &Arc<Gpu>, arena: usize) -> Result<Card> {
-        Ok(Card { gpu: gpu.clone(), k: ffi::api()?, arena: Arena::new(gpu, arena)?, by_row: false.into(), post: Mutex::new(Post { buf: HostBuf::new(gpu, 16 << 20)?, at: 0 }) })
+        Ok(Card { gpu: gpu.clone(), k: ffi::api()?, arena: Arena::new(gpu, arena)?, by_row: false.into(), dense: Default::default(), post: Mutex::new(Post { buf: HostBuf::new(gpu, 16 << 20)?, at: 0 }) })
     }
 
     /// `v` in the arena, without waiting for the card

@@ -73,7 +73,7 @@ impl Glm<'_> {
         let x = c.arena.f32(d + g.n_expert as usize)?;
         c.rms_to(cur, b.vec(Role::FfnNorm)?, &x, 1, d, eps)?;
         let y = c.arena.f32(d)?;
-        self.moe(l, &x, 1, &y, false, &mut |_, _| Ok(()))?;
+        self.moe(l, &x, 1, &y, None, &mut |_, _| Ok(()))?;
         run!(c, add(y.fp(), cur.fp(), d as i64))?;
         chain.copy_within(0, &y, 0, d * 4)?;
         let h = c.rms(&y, b.vec(Role::MtpHeadNorm)?, 1, d, eps)?;

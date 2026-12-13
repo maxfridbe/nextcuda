@@ -14,6 +14,7 @@ use nextcuda_gguf::{GType, Gguf};
 
 mod card;
 pub mod cpu;
+pub mod dense;
 pub mod engine;
 mod ffi;
 pub mod model;
@@ -65,11 +66,15 @@ pub struct Options {
     pub cross_cost: f32,
     /// copies a layer starts for the next on its router's guess
     pub ahead: usize,
+    /// experts the idle cores read into their caches for the next layer, on the same guess
+    pub warm: usize,
+    /// the dense matrices' types on the card (`dense::Spec`; empty: as the file has them)
+    pub dense: String,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { group: 2048, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_rows: 0, cross: 2, cross_cost: 2.6, ahead: 0 }
+        Options { group: 2048, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_rows: 0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, dense: String::new() }
     }
 }
 
@@ -168,8 +173,9 @@ pub struct Glm<'g> {
     output: Mat,
     /// 0, 1, 2 ...: the activation row of each (row, head)
     ident: DevBuf,
-    pub store: Store,
+    /// (before the store: its workers end before the experts they read go)
     pool: cpu::Pool,
+    pub store: Store,
     back: Mutex<HostBuf>,
     undo: Mutex<Undo>,
     stage: Mutex<moe::Stage>,
@@ -210,7 +216,15 @@ impl<'g> Glm<'g> {
         let (w, form) = if !plain(t.ty) {
             let w = DevBuf::new(&c.gpu, t.bytes as usize)?;
             w.write(0, &m.file.read(t).map_err(|x| e(x.to_string()))?)?;
-            (w, Form::Blocks(t.ty.code() as i32))
+            match c.dense.of(t) {
+                Some(ty) => {
+                    let to = DevBuf::new(&c.gpu, ty.bytes(t.elements()).ok_or_else(|| e("a type without a size"))? as usize)?;
+                    run!(c, requant(t.ty.code() as i32, w.ptr(), std::ptr::null(), (n / cols) as i64, cols as i64, ty.code() as i32, to.ptr()))?;
+                    c.gpu.sync()?;
+                    (to, Form::Blocks(ty.code() as i32))
+                }
+                None => (w, Form::Blocks(t.ty.code() as i32)),
+            }
         } else {
             let f = DevBuf::f32(&c.gpu, n)?;
             Glm::floats(c, m, l, r, &f)?;
@@ -301,7 +315,8 @@ impl<'g> Glm<'g> {
         let t = opt.group;
         // streams twice, normed and logits, mixes; one chunk's attention; the routed rows
         let arena = t * d * 4 * 9 + t * (g.n_expert as usize * 4 + 80) + (640 << 20) + t * 8 * d * 4;
-        let card = Card::new(gpu, arena)?;
+        let mut card = Card::new(gpu, arena)?;
+        card.dense = dense::Spec::parse(&opt.dense).map_err(e)?;
         let mut bl = Vec::new();
         for l in 0..blocks {
             bl.push(Glm::block(&card, &m, l)?);
@@ -615,15 +630,15 @@ impl<'g> Glm<'g> {
             let y = c.arena.f32(t * d)?;
             if self.store.layers[l].is_some() {
                 // the next layer's router on these streams, for what to fetch early
-                let ahead = small && self.opt.ahead > 0 && self.store.layers.get(l + 1).is_some_and(|m| m.is_some()) && l + 1 < g.n_layer as usize;
-                if ahead {
+                let ahead = small && self.opt.ahead + self.opt.warm > 0 && self.store.layers.get(l + 1).is_some_and(|m| m.is_some()) && l + 1 < g.n_layer as usize;
+                let guess = || {
                     let nb = &self.blocks[l + 1];
                     let (n2, p2, c2) = (c.arena.f32(t * d)?, c.arena.f32(t * 4)?, c.arena.f32(t * 16)?);
                     run!(c, hc_pre(x1.fp(), nb.mat(Role::HcFfnFn)?.w.ptr(), nb.vec(Role::HcFfnScale)?.fp(), nb.vec(Role::HcFfnBase)?.fp(), nb.vec(Role::FfnNorm)?.fp(), n2.fp(), p2.fp(), c2.fp(),
                                    part.fp(), t as i64, d as i64, eps, he, it))?;
-                    c.mul(nb.mat(Role::Router)?, &n2, &None, &normed.view(t * (d + ne) * 4, t * ne * 4)?, t)?;
-                }
-                self.moe(l, &normed, t, &y, ahead, tap)?;
+                    c.mul(nb.mat(Role::Router)?, &n2, &None, &normed.view(t * (d + ne) * 4, t * ne * 4)?, t)
+                };
+                self.moe(l, &normed, t, &y, if ahead { Some(&guess) } else { None }, tap)?;
             } else {
                 for r in (0..t).step_by(CHUNK) {
                     let n = CHUNK.min(t - r);

@@ -170,6 +170,7 @@ The llm kind's common options (`nextsycl_llm::COMMON_OPTIONS`); what each engine
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
+| `NS_GLM_WARM` | 2 | Experts the idle cores read into their caches for the next layer, on the same guess as NS_GLM_AHEAD (--opt-warm) | llm glm5next |
 | `NS_KV` | q8 | The caches' form, shown among the server's settings; glm5next keeps q8 (544 bytes a token and layer) whatever it says | glue serve; cli (passes it to the container) |
 | `NS_PREFILL_CHUNK` | the engine's | Tokens a prompt chunk, shown among the server's settings; glm5next takes NS_GLM_GROUP | glue serve; cli (passes it to the container) |
 | `NS_PROFILE` | off | Time the passes by section (1: GPU synced at each boundary; gpu: device timestamps, no syncs; deepseek2: 1 its decode passes, prompt its prompt passes) (--opt-profile) | llm glm5next, llm qwen35 (NS_Q35_PROFILE needs gpu), llm deepseek2, kernels:ns (gpu: profiling queues) |
@@ -191,8 +192,9 @@ GLM-5.3-Flash (`llm/glm5next`, `kernels/llm/glm5next`; docs/ports/glm5next.md).
 | `NS_GLM_AHEAD` | 0 | Experts a step copies to VRAM for the next layer, on what that layer's router says of this one's state (--opt-ahead) | llm glm5next |
 | `NS_GLM_CPU` | by processor | Debug: plain = the CPU's products by the plain definition, not AVX-512 VNNI (slow) | llm glm5next |
 | `NS_GLM_CPU_ROWS` | 0 | In a prompt's pass, experts that at most this many rows ask for are multiplied by the CPU (--opt-cpu-rows) | llm glm5next |
-| `NS_GLM_CROSS` | 2 | Experts missing in VRAM that a step copies there and multiplies on the card, at most, a layer (--opt-cross) | llm glm5next |
-| `NS_GLM_CROSS_COST` | 2.6 | How many experts the CPU multiplies while one crosses: more of the missing cross only while that many stay behind (--opt-cross-cost) | llm glm5next |
+| `NS_GLM_CROSS` | 1 | Experts missing in VRAM that a step copies there and multiplies on the card, at most, a layer (--opt-cross) | llm glm5next |
+| `NS_GLM_CROSS_COST` | 3 | How many experts the CPU multiplies while one crosses: more of the missing cross only while that many stay behind (--opt-cross-cost) | llm glm5next |
+| `NS_GLM_DENSE` | file | The dense matrices' types on the card: file (as stored), q5k, q4k, or a list such as q4k,attn_=q5k,output=file: faster, other numbers (--opt-dense) | llm glm5next |
 | `NS_GLM_DRAFT_ALL` | 0.6 | And while all of them together are at least this likely to be right (--opt-draft-all) | llm glm5next |
 | `NS_GLM_DRAFT_FLOOR` | 0.7 | A draft is verified when the draft block gives it at least this chance (--opt-draft-floor) | llm glm5next |
 | `NS_GLM_DRAFT_MAX` | 2 | Drafts a verify pass takes at most (--opt-draft-max) | llm glm5next |

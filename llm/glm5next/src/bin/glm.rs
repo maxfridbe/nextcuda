@@ -3,7 +3,8 @@
 //!                                 reference/glm5next's glm-ref: OUT/name/{tokens.i32, gen.tsv, logits.f32, <tensor>.f32 for names
 //!                                 that match one of --tap PREFIX,..}
 //!   glm MODEL rows FILE [--at N]  short passes against single rows from position N on: the logits' bits, and after a rollback
-//!   glm MODEL turns FILE [--n 256] [--turn 16] [--pols 0,1:0.7:0.6,..]   the drafting policies in turns along one answer
+//!   glm MODEL turns FILE,FILE.. [--n 256] [--turn 16] [--pols 0,1:0.7:0.6,..]   the policies in turns along the files' answers,
+//!                                 at most --n tokens each; a policy: DRAFTS[:FLOOR[:ALL[:CROSS[:COST[:AHEAD[:WARM]]]]]]
 //! --ctx N, --chunk N (the prompt N rows a pass), --max N --floor P --all P (drafts in `run`)
 use std::io::Write;
 use std::time::Instant;
@@ -200,46 +201,54 @@ fn main() -> R<()> {
             }
         }
         "turns" => {
-            let ids = t.ids(&a[2])?;
             let (n, turn) = (num("--n", 256.0) as usize, num("--turn", 16.0) as usize);
-            // DRAFTS[:FLOOR[:ALL[:CROSS[:COST[:AHEAD]]]]] each
-            let (cross, cost, ahead) = (m.opt.cross, m.opt.cross_cost, m.opt.ahead);
-            let pols: Vec<(String, Policy, usize, f32, usize)> = opt("--pols").unwrap_or_else(|| "0,1,2".into()).split(',').map(|p| {
+            let (cross, cost, ahead, warm) = (m.opt.cross, m.opt.cross_cost, m.opt.ahead, m.opt.warm);
+            let pols: Vec<(String, Policy, usize, f32, usize, usize)> = opt("--pols").unwrap_or_else(|| "0,1,2".into()).split(',').map(|p| {
                 let v: Vec<f32> = p.split(':').filter_map(|x| x.parse().ok()).collect();
                 (p.to_string(), Policy { max: v.first().map_or(0, |x| *x as usize), floor: v.get(1).copied().unwrap_or(0.7), all: v.get(2).copied().unwrap_or(0.6) },
-                 v.get(3).map_or(cross, |x| *x as usize), v.get(4).copied().unwrap_or(cost), v.get(5).map_or(ahead, |x| *x as usize))
+                 v.get(3).map_or(cross, |x| *x as usize), v.get(4).copied().unwrap_or(cost), v.get(5).map_or(ahead, |x| *x as usize), v.get(6).map_or(warm, |x| *x as usize))
             }).collect();
-            let mut last = Vec::new();
-            for part in ids.chunks(chunk) {
-                last = m.pass(&mut s, part, 1, quiet)?.pop().unwrap_or_default();
-            }
-            let mut x = argmax(&last);
             let mut sum = vec![(0usize, 0f64, 0usize, 0usize, 0usize); pols.len()];
             let mut k = 0;
             let mut all: Vec<(Vec<f64>, [f64; 12])> = vec![Default::default(); pols.len()];
-            while sum.iter().map(|x| x.0).sum::<usize>() < n {
-                // forwards, then backwards
-                let i = if (k / pols.len()) % 2 == 0 { k % pols.len() } else { pols.len() - 1 - k % pols.len() };
-                (m.opt.cross, m.opt.cross_cost, m.opt.ahead) = (pols[i].2, pols[i].3, pols[i].4);
-                *m.times.lock().unwrap() = Default::default();
-                let (t0, mut made) = (Instant::now(), 0);
-                while made < turn {
-                    let (y, d) = m.step(&mut s, x, pols[i].1, &mut argmax)?;
-                    made += y.len();
-                    sum[i] = (sum[i].0, sum[i].1, sum[i].2 + d, sum[i].3 + y.len() - 1, sum[i].4 + 1);
-                    x = *y.last().unwrap();
+            for file in a[2].split(',') {
+                let ids = t.ids(file)?;
+                m.reset(&mut s)?;
+                let mut last = Vec::new();
+                for part in ids.chunks(chunk) {
+                    last = m.pass(&mut s, part, 1, quiet)?.pop().unwrap_or_default();
                 }
-                sum[i].0 += made;
-                let w = t0.elapsed().as_secs_f64();
-                sum[i].1 += w;
-                all[i].0.push(made as f64 / w);
-                let t = *m.times.lock().unwrap();
-                for (a, b) in all[i].1.iter_mut().zip([t.passes as f64, t.rows as f64, t.pass * 1e3, t.wait * 1e3, t.cpu * 1e3, t.mult * 1e3, t.draft * 1e3, t.hot as f64, t.crossed as f64, t.cold as f64, t.early as f64, t.early_used as f64]) {
-                    *a += b;
+                let mut x = argmax(&last);
+                let (mut answer, mut over) = (Vec::new(), false);
+                while answer.len() < n && !over {
+                    // forwards, then backwards
+                    let i = if (k / pols.len()) % 2 == 0 { k % pols.len() } else { pols.len() - 1 - k % pols.len() };
+                    (m.opt.cross, m.opt.cross_cost, m.opt.ahead, m.opt.warm) = (pols[i].2, pols[i].3, pols[i].4, pols[i].5);
+                    *m.times.lock().unwrap() = Default::default();
+                    let (t0, mut made) = (Instant::now(), 0);
+                    while made < turn && !over {
+                        let (y, d) = m.step(&mut s, x, pols[i].1, &mut argmax)?;
+                        made += y.len();
+                        sum[i] = (sum[i].0, sum[i].1, sum[i].2 + d, sum[i].3 + y.len() - 1, sum[i].4 + 1);
+                        x = *y.last().unwrap();
+                        answer.extend(&y);
+                        over = y.iter().any(|y| [154820, 154827, 154829].contains(y));
+                    }
+                    sum[i].0 += made;
+                    let w = t0.elapsed().as_secs_f64();
+                    sum[i].1 += w;
+                    all[i].0.push(made as f64 / w);
+                    let t = *m.times.lock().unwrap();
+                    for (a, b) in all[i].1.iter_mut().zip([t.passes as f64, t.rows as f64, t.pass * 1e3, t.wait * 1e3, t.cpu * 1e3, t.mult * 1e3, t.draft * 1e3, t.hot as f64, t.crossed as f64, t.cold as f64, t.early as f64, t.early_used as f64]) {
+                        *a += b;
+                    }
+                    k += 1;
                 }
-                k += 1;
+                if opt("--text").is_some() {
+                    println!("== {file}: {} tokens\n{}", answer.len(), t.tok.decode(&answer));
+                }
             }
-            println!("{} tokens of text first; a pass: ms all / waiting / experts / their products / drafting; a layer: in VRAM / crossing / CPU / guessed / guessed right", ids.len());
+            println!("a pass: ms all / waiting / experts / their products / drafting; a layer: in VRAM / crossing / CPU / guessed / guessed right");
             for ((p, v), (r, t)) in pols.iter().zip(&sum).zip(&mut all) {
                 r.sort_by(f64::total_cmp);
                 let (n, l) = (t[0].max(1.0), t[0].max(1.0) * 42.0);

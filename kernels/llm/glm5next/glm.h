@@ -71,6 +71,10 @@ int ns_llm_glm5next_topk(ns_gpu* g, const float* score, int32_t* sel, int64_t T,
 /* y [T][C] += sum over j in [tp[t], tp[t+1]) of w[j] * rows[ent[j]] */
 int ns_llm_glm5next_combine(ns_gpu* g, float* y, const float* rows, const int32_t* tp, const int32_t* ent, const float* w, int64_t T, int64_t C);
 
+/* A matrix [rows][cols] of Q8_0 or Q6_K blocks (from: 8, 14) to Q4_K or Q5_K (to: 12, 13): each value's squared error weighted
+ * by its column's entry of imatrix [cols] (null: all alike). src and dst on the device, cols a multiple of 256 */
+int ns_llm_glm5next_requant(ns_gpu* g, int from, const void* src, const float* imatrix, int64_t rows, int64_t cols, int to, void* dst);
+
 #ifdef __cplusplus
 }
 #endif

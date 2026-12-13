@@ -266,6 +266,25 @@ impl<T> Out<T> {
     }
 }
 
+/// Has the idle cores read these experts into their caches, the first ones first, until the next product. (More than two
+/// do not stay there: measured.)
+///
+/// # Safety
+/// Each pointer holds `bytes` bytes as long as the pool lives.
+pub unsafe fn warm(pool: &Pool, of: &[*const u8], bytes: usize) {
+    const PART: usize = 32 << 10;
+    let (at, n): (Vec<usize>, usize) = (of.iter().map(|p| *p as usize).collect(), bytes.div_ceil(PART));
+    pool.start(at.len() * n, Box::new(move |i| {
+        let (from, to) = (i % n * PART, ((i % n + 1) * PART).min(bytes));
+        let mut v = 0u8;
+        for o in (from..to).step_by(64) {
+            // SAFETY: within the expert (the caller's word)
+            v ^= unsafe { ((at[i / n] + o) as *const u8).read_volatile() };
+        }
+        std::hint::black_box(v);
+    }));
+}
+
 /// out[row] += weight * expert(x[row]) over the jobs; x and out [rows][d]
 ///
 /// # Safety

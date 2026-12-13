@@ -33,6 +33,8 @@ pub struct Pool {
     threads: Vec<std::thread::JoinHandle<()>>,
     /// one `run` at a time
     one: Mutex<()>,
+    /// what `start` has the workers do
+    aside: Mutex<Option<Box<dyn Fn(usize) + Sync + Send>>>,
 }
 
 impl Pool {
@@ -52,22 +54,15 @@ impl Pool {
                 std::thread::Builder::new().name(format!("glm-cpu{i}")).spawn(move || worker(&sh)).expect("a thread")
             })
             .collect();
-        Pool { sh, threads, one: Mutex::new(()) }
+        Pool { sh, threads, one: Mutex::new(()), aside: Mutex::new(None) }
     }
 
     pub fn threads(&self) -> usize {
         self.threads.len() + 1
     }
 
-    /// f(0..parts) over the workers and this thread. Panics when a part did.
-    pub fn run(&self, parts: usize, f: &(dyn Fn(usize) + Sync)) {
-        if parts == 0 {
-            return;
-        }
-        let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
+    fn publish(&self, f: Task, parts: usize) -> Run {
         let sh = &*self.sh;
-        // SAFETY: only the lifetime is erased: this function returns after the last call of f has.
-        let f: Task = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Task>(f) };
         let run = {
             let mut g = sh.run.lock().unwrap();
             let run = Run { f, parts, gen: (sh.gen.load(Relaxed) + 1) & 0xffff_ffff };
@@ -78,6 +73,62 @@ impl Pool {
             run
         };
         sh.work.notify_all();
+        run
+    }
+
+    /// Has the workers do f(0..parts) while the caller goes on, until the next `run` or `start`: what they have not begun by
+    /// then is left undone
+    pub fn start(&self, parts: usize, f: Box<dyn Fn(usize) + Sync + Send>) {
+        let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop();
+        if parts == 0 || self.threads.is_empty() {
+            return;
+        }
+        let mut aside = self.aside.lock().unwrap_or_else(|e| e.into_inner());
+        let f: &(dyn Fn(usize) + Sync) = &**aside.insert(f);
+        // SAFETY: only the lifetime is erased: `stop` waits for the last call before the function goes (and the drop joins the
+        // workers before the fields do).
+        let f: Task = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Task>(f) };
+        self.publish(f, parts);
+    }
+
+    /// Takes back the parts of `start` that nobody has begun, and waits for the others
+    fn stop(&self) {
+        let mut aside = self.aside.lock().unwrap_or_else(|e| e.into_inner());
+        if aside.is_none() {
+            return;
+        }
+        let sh = &*self.sh;
+        let parts = sh.run.lock().unwrap().0.map_or(0, |r| r.parts);
+        loop {
+            let cur = sh.next.load(Acquire);
+            let i = (cur & 0xffff_ffff) as usize;
+            if i >= parts {
+                break;
+            }
+            if sh.next.compare_exchange(cur, (cur >> 32 << 32) | parts as u64, AcqRel, Acquire).is_ok() {
+                sh.left.fetch_sub(parts - i, AcqRel);
+                break;
+            }
+        }
+        while sh.left.load(Acquire) > 0 {
+            std::hint::spin_loop();
+        }
+        sh.failed.store(0, Relaxed);
+        *aside = None;
+    }
+
+    /// f(0..parts) over the workers and this thread. Panics when a part did.
+    pub fn run(&self, parts: usize, f: &(dyn Fn(usize) + Sync)) {
+        if parts == 0 {
+            return;
+        }
+        let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop();
+        let sh = &*self.sh;
+        // SAFETY: only the lifetime is erased: this function returns after the last call of f has.
+        let f: Task = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Task>(f) };
+        let run = self.publish(f, parts);
         work(sh, run);
         while sh.left.load(Acquire) > 0 {
             std::hint::spin_loop();

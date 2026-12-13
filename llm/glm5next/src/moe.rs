@@ -69,9 +69,9 @@ fn floats_mut(b: &mut [u8]) -> &mut [f32] {
 }
 
 impl Glm<'_> {
-    /// y [t][d] = the shared expert + the routed ones of x [t][d], behind which there is room for the scores and, with `ahead`,
-    /// lie the scores the next layer's router gives this layer's streams
-    pub(crate) fn moe(&self, l: usize, x: &DevBuf, t: usize, y: &DevBuf, ahead: bool, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<()> {
+    /// y [t][d] = the shared expert + the routed ones of x [t][d], behind which there is room for the scores and for
+    /// those that `ahead` has the next layer's router give this layer's streams
+    pub(crate) fn moe(&self, l: usize, x: &DevBuf, t: usize, y: &DevBuf, ahead: Option<&dyn Fn() -> Result<()>>, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<()> {
         let (g, c, b) = (&self.g, &self.card, &self.blocks[l]);
         let (d, ne) = (g.n_embd as usize, g.n_expert as usize);
         let t0 = Instant::now();
@@ -93,11 +93,21 @@ impl Glm<'_> {
             self.tell(l, &uses, tap)?;
             return self.bring(l, x, t, y, &uses, &mut stage);
         }
-        let (rows, rest) = back.as_mut_slice().split_at_mut(t * (d + if ahead { 2 * ne } else { ne }) * 4);
+        let (rows, rest) = back.as_mut_slice().split_at_mut(t * (d + ne) * 4);
         c.fetch(&x.view(0, rows.len())?, rows)?;
         let ready = c.gpu.ticket()?;
         // the card goes on with the shared expert while the host routes
         self.gated(b, shared, x, y, t)?;
+        let (rest, next) = rest.split_at_mut(t * d * 4);
+        let next = &mut next[..t * ne * 4];
+        let guessed = match ahead {
+            Some(f) => {
+                f()?;
+                c.fetch(&x.view(t * (d + ne) * 4, t * ne * 4)?, next)?;
+                c.gpu.ticket()?
+            }
+            None => None,
+        };
         if let Some(k) = ready {
             c.gpu.wait_ticket(k)?;
         }
@@ -139,6 +149,35 @@ impl Glm<'_> {
             c.gpu.await_ticket(k)?;
             self.resident(l, x, t, y, &new)?;
         }
+        // what the next layer's router says of this layer's streams, the most wanted first
+        let look = || -> Result<Vec<usize>> {
+            if let Some(k) = guessed {
+                c.gpu.wait_ticket(k)?;
+            }
+            let mut g2 = Vec::new();
+            route(floats(next), &stage.bias[l + 1], g.n_expert_used as usize, g.expert_norm, 1.0, &mut g2);
+            g2.sort_by(|a, b| b.w.total_cmp(&a.w));
+            let mut v: Vec<usize> = Vec::new();
+            g2.iter().for_each(|u| if !v.contains(&u.x) { v.push(u.x) });
+            Ok(v)
+        };
+        let mut guess = Vec::new();
+        let mut sent = Vec::new();
+        if self.opt.ahead > 0 && ahead.is_some() {
+            // the link is free as soon as the crossings are over: these arrive while the cores and then the card work
+            guess = look()?;
+            for &ex in &guess {
+                if sent.len() >= self.opt.ahead {
+                    break;
+                }
+                if self.store.vram(l + 1, ex).is_some() {
+                    continue;
+                }
+                let held = |bl: usize, o: usize| bl == l && uses.iter().any(|u| u.x == o) || bl == l + 1 && guess.contains(&o);
+                let Some((_, p, _)) = self.store.admit(l + 1, ex, &held, false) else { break };
+                sent.push((l + 1, ex, self.store.fill(l + 1, ex, p, None)?));
+            }
+        }
         let mut mult = 0.0;
         if !cold.is_empty() {
             let m = self.store.layers[l].as_ref().ok_or_else(|| e("a dense layer"))?;
@@ -156,24 +195,16 @@ impl Glm<'_> {
             crate::ffi::check(unsafe { (nextcuda_core::api()?.copy_to)(c.gpu.raw(), s.ptr(), sum.as_ptr().cast(), t * d * 4) }, "the CPU's experts to the card")?;
             run!(c, add(y.fp(), s.fp(), (t * d) as i64))?;
         }
-        if ahead {
-            // the cores are done with this layer: while the card works towards the next, the link is free
-            let mut guess = Vec::new();
-            route(&rows[t * (d + ne)..], &stage.bias[l + 1], g.n_expert_used as usize, g.expert_norm, 1.0, &mut guess);
-            guess.sort_by(|a, b| b.w.total_cmp(&a.w));
-            for u in &guess {
-                if stage.early.len() >= self.opt.ahead {
-                    break;
-                }
-                if self.store.vram(l + 1, u.x).is_some() {
-                    continue;
-                }
-                let held = |bl: usize, o: usize| bl == l && uses.iter().any(|u| u.x == o) || bl == l + 1 && guess.iter().any(|u| u.x == o);
-                let Some((_, p, _)) = self.store.admit(l + 1, u.x, &held, false) else { break };
-                let k = self.store.fill(l + 1, u.x, p, None)?;
-                stage.early.push((l + 1, u.x, k));
+        if self.opt.warm > 0 && ahead.is_some() {
+            if guess.is_empty() {
+                guess = look()?;
             }
+            let m = self.store.layers[l + 1].as_ref().ok_or_else(|| e("a dense layer"))?;
+            let of: Vec<*const u8> = guess.iter().filter(|x| self.store.vram(l + 1, **x).is_none()).take(self.opt.warm).map(|x| m.host(*x)).collect();
+            // SAFETY: whole experts in RAM, which outlives the pool.
+            unsafe { cpu::warm(&self.pool, &of, m.lay.at().2) };
         }
+        stage.early = sent;
         let mut tm = self.times.lock().unwrap_or_else(|x| x.into_inner());
         tm.wait += (t1 - t0).as_secs_f64();
         tm.mult += mult;

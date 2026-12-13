@@ -177,6 +177,68 @@ fn a_pool_runs_every_part_once() {
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.run(9, &|i| assert!(i != 4)))).is_err());
 }
 
+#[test]
+fn work_aside_ends_at_the_next_run() {
+    use std::sync::atomic::{AtomicUsize, Ordering::*};
+    let pool = Pool::new(3);
+    let begun = std::sync::Arc::new(AtomicUsize::new(0));
+    for k in 0..200 {
+        let b = begun.clone();
+        pool.start(1000, Box::new(move |_| {
+            b.fetch_add(1, SeqCst);
+        }));
+        if k % 3 == 0 {
+            std::thread::yield_now();
+        }
+        let n = AtomicUsize::new(0);
+        pool.run(17, &|_| {
+            n.fetch_add(1, SeqCst);
+        });
+        assert_eq!(n.load(SeqCst), 17);
+        let now = begun.load(SeqCst);
+        std::thread::yield_now();
+        assert_eq!(begun.load(SeqCst), now, "a part aside after the run that ended it");
+    }
+    assert!(begun.load(SeqCst) <= 200_000);
+}
+
+/// What reading the next experts in the idle time before them is worth: `cargo test --release -- --ignored --nocapture ahead`
+#[test]
+#[ignore]
+fn ahead() {
+    let l = Layout { d: 4096, n_ff: 2048, gu: IQ2_XXS, down: Q2_K, clamp: 10.0 };
+    let bytes = l.at().2;
+    let mut next = rng(11);
+    let one = [matrix(l.gu, l.n_ff, l.d, &mut next), matrix(l.gu, l.n_ff, l.d, &mut next), matrix(l.down, l.d, l.n_ff, &mut next)].concat();
+    let ne = 256;
+    let mut all = vec![0u8; ne * bytes];
+    all.chunks_exact_mut(bytes).for_each(|c| c.copy_from_slice(&one));
+    let x = floats(l.d, &mut next);
+    let pool = Pool::new(7);
+    let mut out = vec![0f32; l.d];
+    for idle in [600u64, 1500] {
+        for warm in 0..=4 {
+            let mut s = 0.0;
+            for layer in 0..200 {
+                let w: Vec<*const u8> = (0..4).map(|i| all[(layer * 4 + i) * 37 % ne * bytes..].as_ptr()).collect();
+                // SAFETY: whole experts of `all`
+                unsafe { super::warm(&pool, &w[..warm], bytes) };
+                let t = std::time::Instant::now();
+                while t.elapsed().as_micros() < idle as u128 {
+                    std::hint::spin_loop();
+                }
+                let jobs: Vec<Job> = w.iter().map(|w| Job { w: *w, weight: 0.1, row: 0 }).collect();
+                let t = std::time::Instant::now();
+                // SAFETY: as above
+                unsafe { experts(&pool, &jobs, &l, &x, &mut out) };
+                s += t.elapsed().as_secs_f64();
+            }
+            print!("idle {idle} us, {warm} of 4: {:.2} ms | ", s * 1e3 / 200.0);
+        }
+        println!();
+    }
+}
+
 /// The rate over more experts than the caches hold, as decode reads them, in pages of 4 KiB and of 2 MiB, and over two the
 /// L3 holds: `cargo test --release -- --ignored --nocapture rate`
 #[test]
