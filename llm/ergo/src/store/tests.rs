@@ -127,6 +127,30 @@ fn a_whole_layer_at_once_and_too_little_ram() {
 }
 
 #[test]
+fn a_prompt_takes_from_the_layers_behind_it() {
+    let p = model("prompt");
+    let f = Gguf::open(&p).unwrap();
+    let gpu = Gpu::detached("test");
+    let s = Store::open(&f, &gpu, small(75), &mut |_| {}).unwrap();
+    while s.filling() > 0 {
+        std::thread::yield_now();
+    }
+    // layers 1 to 4 share slots; layer 3's are the coldest, layer 1's in use
+    for _ in 0..50 {
+        for l in [1, 2, 4] {
+            s.count(l, &(0..EXPERTS).collect::<Vec<_>>()).unwrap();
+        }
+    }
+    let cold = |c: &Cache, prompt| s.layer_of[c.slots[s.victim(c, 2, f64::INFINITY, prompt).unwrap()].owner as usize];
+    let c = s.lock();
+    assert_eq!(cold(&c, false), 3);
+    assert!(cold(&c, true) <= 2);
+    drop(c);
+    drop(s);
+    std::fs::remove_file(p).unwrap();
+}
+
+#[test]
 fn the_wanted_stay_and_the_profile_returns() {
     let p = model("profile");
     let f = Gguf::open(&p).unwrap();

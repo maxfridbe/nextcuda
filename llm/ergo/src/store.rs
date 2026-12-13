@@ -166,6 +166,9 @@ struct Counters {
 
 const NONE: u32 = u32::MAX;
 
+/// A pass that wants more of a layer's experts than this is a prompt's: the layers after it want most of theirs too
+const PROMPT: usize = 64;
+
 struct Slot {
     /// page-aligned rooms for the two matrices
     up: usize,
@@ -401,8 +404,9 @@ impl Store {
     }
 
     /// The slot to give up for an expert of `layer`: an empty one, else the least wanted that no pass holds, as long as
-    /// it is less wanted than `worth`. Its own read may still be queued (taken back here) but not under way.
-    fn victim(&self, c: &Cache, layer: usize, worth: f64) -> Option<usize> {
+    /// it is less wanted than `worth`. Its own read may still be queued (taken back here) but not under way. A prompt's
+    /// pass takes from the layers behind it while it can: those ahead are about to be used by this same pass.
+    fn victim(&self, c: &Cache, layer: usize, worth: f64, prompt: bool) -> Option<usize> {
         let mut under_way: Vec<usize> = Vec::new();
         loop {
             let mut best: Option<(usize, f64)> = None;
@@ -414,7 +418,9 @@ impl Store {
                 if s.owner == NONE {
                     return Some(k);
                 }
-                let h = c.heat.of(s.owner as usize);
+                let ahead = prompt && self.layer_of[s.owner as usize] as usize > layer;
+                // (heat is at most 1: every expert ahead comes after every one behind)
+                let h = c.heat.of(s.owner as usize) + if ahead { 2.0 } else { 0.0 };
                 if best.is_none_or(|b| h < b.1) && !under_way.contains(&k) {
                     best = Some((k, h));
                 }
@@ -483,7 +489,7 @@ impl Store {
                     self.start(&mut c, old as usize, i, io::Rank::Now);
                     break old as usize;
                 }
-                if let Some(k) = self.victim(&c, layer, f64::INFINITY) {
+                if let Some(k) = self.victim(&c, layer, f64::INFINITY, held.len() > PROMPT) {
                     self.start(&mut c, k, i, io::Rank::Now);
                     break k;
                 }
@@ -521,7 +527,7 @@ impl Store {
             if self.vram[i].is_some() || c.at[i] != NONE {
                 continue;
             }
-            let Some(k) = self.victim(&c, layer, worth) else { break };
+            let Some(k) = self.victim(&c, layer, worth, false) else { break };
             self.start(&mut c, k, i, io::Rank::Early);
         }
         Ok(())
