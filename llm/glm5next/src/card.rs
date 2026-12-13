@@ -39,6 +39,9 @@ pub struct Card {
     pub arena: Arena,
     /// for checks: small products a row at a time, as the shared ones split their work (so round) by the number of rows
     pub by_row: std::sync::atomic::AtomicBool,
+    /// for measuring: the card's time by section (it is waited for at every boundary)
+    pub sections: Mutex<Option<Vec<(&'static str, f64)>>>,
+    last: Mutex<std::time::Instant>,
     /// what the matrices are made into at the load
     pub dense: crate::dense::Spec,
     post: Mutex<Post>,
@@ -61,7 +64,22 @@ pub(crate) use run;
 
 impl Card {
     pub fn new(gpu: &Arc<Gpu>, arena: usize) -> Result<Card> {
-        Ok(Card { gpu: gpu.clone(), k: ffi::api()?, arena: Arena::new(gpu, arena)?, by_row: false.into(), dense: Default::default(), post: Mutex::new(Post { buf: HostBuf::new(gpu, 16 << 20)?, at: 0 }) })
+        Ok(Card { gpu: gpu.clone(), k: ffi::api()?, arena: Arena::new(gpu, arena)?, by_row: false.into(), sections: Mutex::new(None), last: Mutex::new(std::time::Instant::now()), dense: Default::default(), post: Mutex::new(Post { buf: HostBuf::new(gpu, 16 << 20)?, at: 0 }) })
+    }
+
+    /// The time since the last boundary belongs to `name`, when sections are measured
+    pub fn section(&self, name: &'static str) -> Result<()> {
+        let mut s = self.sections.lock().unwrap_or_else(|x| x.into_inner());
+        let Some(v) = s.as_mut() else { return Ok(()) };
+        self.gpu.sync()?;
+        let mut last = self.last.lock().unwrap_or_else(|x| x.into_inner());
+        let d = last.elapsed().as_secs_f64();
+        *last = std::time::Instant::now();
+        match v.iter_mut().find(|x| x.0 == name) {
+            Some(x) => x.1 += d,
+            None => v.push((name, d)),
+        }
+        Ok(())
     }
 
     /// `v` in the arena, without waiting for the card
@@ -126,6 +144,7 @@ impl Card {
         let (r, c, n) = (m.rows as i64, m.cols as i64, t as i64);
         let act = || a.as_ref().map(|a| a.ptr().cast_const()).ok_or_else(|| Error("a product without its activations".into()));
         match m.form {
+            Form::Float if t > SMALL => run!(self, gemm_f32(m.w.fp(), x.fp(), y.fp(), n, r, c)),
             Form::Float => run!(self, gemv_f32(m.w.fp(), x.fp(), y.fp(), n, r, c)),
             Form::Blocks(ty) if t <= SMALL && self.by_row.load(std::sync::atomic::Ordering::Relaxed) => (0..t).try_for_each(|i| {
                 // SAFETY: a size, from two numbers.

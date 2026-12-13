@@ -27,6 +27,10 @@ int ns_llm_glm5next_hc_mean(ns_gpu* g, const float* x, float* y, int64_t T, int6
 
 /* y [T][R] = x [T][C] . W [R][C]^T with W half; T up to 8, C a multiple of 4 */
 int ns_llm_glm5next_gemv_half(ns_gpu* g, const void* W, const float* x, float* y, int64_t T, int64_t R, int64_t C);
+/* y [T][R] = x [T][C] . W [R][C]^T in float32, for many rows; C a multiple of 32 */
+int ns_llm_glm5next_gemm_f32(ns_gpu* g, const float* W, const float* x, float* y, int64_t T, int64_t R, int64_t C);
+/* y [T][H][R]: each head h's row x [t][h][C] times its own W [h][R][C]^T (half); C a multiple of 32 */
+int ns_llm_glm5next_heads(ns_gpu* g, const void* W, const float* x, float* y, int64_t T, int64_t H, int64_t R, int64_t C);
 /* y = x normalized to mean 0 and variance 1 (eps inside the root) * w + b, rows of C */
 int ns_llm_glm5next_layer_norm(ns_gpu* g, const float* x, const float* w, const float* b, float* y, int64_t T, int64_t C, float eps);
 

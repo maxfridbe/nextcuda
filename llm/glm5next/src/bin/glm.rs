@@ -5,6 +5,7 @@
 //!   glm MODEL rows FILE [--at N]  short passes against single rows from position N on: the logits' bits, and after a rollback
 //!   glm MODEL turns FILE,FILE.. [--n 256] [--turn 16] [--pols 0,1:0.7:0.6,..]   the policies in turns along the files' answers,
 //!                                 at most --n tokens each; a policy: DRAFTS[:FLOOR[:ALL[:CROSS[:COST[:AHEAD[:WARM]]]]]]
+//! --sections 1 (in `run`: reading's time on the card by section, slower as it is waited for)
 //! --ctx N, --chunk N (the prompt N rows a pass), --max N --floor P --all P (drafts in `run`)
 use std::io::Write;
 use std::time::Instant;
@@ -58,7 +59,7 @@ fn main() -> R<()> {
         o.profile = Some(std::path::Path::new(path).with_file_name("glm-5.3-flash.routes"));
     }
     let mut m = Glm::load(&f, &gpu, &o, &mut |s| eprintln!("{s}"))?;
-    let chunk = (num("--chunk", 2048.0) as usize).min(m.opt.group);
+    let chunk = (num("--chunk", m.opt.group as f64) as usize).min(m.opt.group);
     let mut s = m.session(ctx)?;
     let quiet = &mut |_: &str, _: &DevBuf| Ok(());
     let pol = Policy { max: num("--max", 0.0) as usize, floor: num("--floor", 0.7) as f32, all: num("--all", 0.6) as f32 };
@@ -76,6 +77,7 @@ fn main() -> R<()> {
                 m.reset(&mut s)?;
                 let mut lf = if all { Some(std::io::BufWriter::new(std::fs::File::create(format!("{dir}/logits.f32"))?)) } else { None };
                 *m.times.lock().unwrap() = Default::default();
+                m.sections(opt("--sections").is_some());
                 let (t0, mut last) = (Instant::now(), Vec::new());
                 for part in ids.chunks(chunk) {
                     let tap = &mut |name: &str, b: &DevBuf| {
@@ -95,6 +97,9 @@ fn main() -> R<()> {
                     last = rows.into_iter().last().unwrap_or_default();
                 }
                 let read = t0.elapsed().as_secs_f64();
+                for (n, s) in m.sections(false) {
+                    eprintln!("   {n}: {s:.2} s");
+                }
                 let rt = *m.times.lock().unwrap();
                 eprintln!("   reading: {:.2} s in the passes, {:.2} s of it the routed experts' part ({} crossed; {} on the CPU in {:.2} s meanwhile)", rt.pass, rt.read_experts, rt.brought, rt.read_cpu_n, rt.read_cpu);
                 let mut g = std::fs::File::create(format!("{dir}/gen.tsv"))?;

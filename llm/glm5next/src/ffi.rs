@@ -47,6 +47,8 @@ api! {
     idx_pool = "ns_llm_glm5next_idx_pool"(FM, F, F, P, FM, i64, i64, i64);
     idx_score = "ns_llm_glm5next_idx_score"(F, F, F, FM, i64, i64, i64, i64, i64, i64);
     topk = "ns_llm_glm5next_topk"(F, *mut i32, i64, i64, i64, i64);
+    gemm_f32 = "ns_llm_glm5next_gemm_f32"(F, F, FM, i64, i64, i64);
+    heads = "ns_llm_glm5next_heads"(P, F, FM, i64, i64, i64, i64);
     requant = "ns_llm_glm5next_requant"(c_int, P, F, i64, i64, c_int, M);
     combine = "ns_llm_glm5next_combine"(FM, F, I, I, F, i64, i64);
     rms_norm = "ns_nh_rms_norm"(F, F, FM, i64, i64, f32);

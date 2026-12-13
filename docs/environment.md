@@ -198,7 +198,7 @@ GLM-5.3-Flash (`llm/glm5next`, `kernels/llm/glm5next`; docs/ports/glm5next.md).
 | `NS_GLM_DRAFT_ALL` | 0.6 | And while all of them together are at least this likely to be right (--opt-draft-all) | llm glm5next |
 | `NS_GLM_DRAFT_FLOOR` | 0.7 | A draft is verified when the draft block gives it at least this chance (--opt-draft-floor) | llm glm5next |
 | `NS_GLM_DRAFT_MAX` | 2 | Drafts a verify pass takes at most (--opt-draft-max) | llm glm5next |
-| `NS_GLM_GROUP` | 2048 | Rows of a prompt each layer goes over before the next: an expert crosses to the card once for all of them (--opt-group) | llm glm5next |
+| `NS_GLM_GROUP` | 4096 | Rows of a prompt each layer goes over before the next: an expert crosses to the card once for all of them; 512 to 8192, more take room from the expert cache (--opt-group) | llm glm5next |
 | `NS_GLM_KEEP_FREE_GIB` | 12 | Refuse a load that would leave less of the machine's RAM free than this (--opt-keep-free-gib) | llm glm5next |
 | `NS_GLM_PROFILE` | glm-5.3-flash.routes beside the model | The routing counts of earlier runs, read at the start: which experts are held in VRAM (--opt-profile) | llm glm5next |
 | `NS_GLM_RESERVE_MIB` | 300 | VRAM kept free beside the weights, the caches and the experts (--opt-reserve-mib) | llm glm5next |

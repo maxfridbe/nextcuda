@@ -66,6 +66,26 @@ pub(crate) fn route(scores: &[f32], bias: &[f32], used: usize, norm: bool, scale
     }
 }
 
+/// As `route`, many rows on `threads` threads
+#[allow(clippy::too_many_arguments)]
+fn route_many(scores: &[f32], bias: &[f32], used: usize, norm: bool, scale: f32, threads: usize, out: &mut Vec<Use>) {
+    let n = bias.len();
+    let rows = (scores.len() / n).div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|s| {
+        let parts: Vec<_> = scores.chunks(rows * n).map(|p| s.spawn(move || {
+            let mut v = Vec::with_capacity(rows * used);
+            route(p, bias, used, norm, scale, &mut v);
+            v
+        })).collect();
+        for (i, p) in parts.into_iter().enumerate() {
+            match p.join() {
+                Ok(v) => out.extend(v.into_iter().map(|u| Use { row: u.row + i * rows, ..u })),
+                Err(x) => std::panic::resume_unwind(x),
+            }
+        }
+    });
+}
+
 fn floats(b: &[u8]) -> &[f32] {
     // SAFETY: page-locked memory starts on a page; any bits are a float.
     unsafe { std::slice::from_raw_parts(b.as_ptr().cast(), b.len() / 4) }
@@ -86,6 +106,9 @@ impl Glm<'_> {
         let scores = x.view(t * d * 4, t * ne * 4)?;
         let router = b.mat(Role::Router)?;
         c.mul(router, x, &None, &scores, t)?;
+        if t > SMALL {
+            c.section("router")?;
+        }
         let mut stage = self.stage.lock().unwrap_or_else(|x| x.into_inner());
         let mut back = self.back.lock().unwrap_or_else(|x| x.into_inner());
         let mut uses = Vec::with_capacity(t * g.n_expert_used as usize);
@@ -97,8 +120,10 @@ impl Glm<'_> {
                 self.gated(b, shared, &x.view(r * d * 4, n * d * 4)?, &y.view(r * d * 4, n * d * 4)?, n)?;
                 c.arena.rewind(mark);
             }
-            route(&scores.to_f32()?, &stage.bias[l], g.n_expert_used as usize, g.expert_norm, g.expert_scale as f32, &mut uses);
+            c.section("shared experts")?;
+            route_many(&scores.to_f32()?, &stage.bias[l], g.n_expert_used as usize, g.expert_norm, g.expert_scale as f32, self.pool.threads(), &mut uses);
             self.tell(l, &uses, tap)?;
+            c.section("router")?;
             return self.bring(l, x, t, y, &uses, &mut stage);
         }
         let (rows, rest) = back.as_mut_slice().split_at_mut(t * (d + ne) * 4);
@@ -428,6 +453,16 @@ mod tests {
         let mut v = Vec::new();
         route(&[0.0, 0.0, 2.0, 0.0], &[0.0, 0.0, -1.0, 0.0], 2, true, 2.5, &mut v);
         assert_eq!(v, [Use { row: 0, x: 0, w: 1.25 }, Use { row: 0, x: 1, w: 1.25 }]);
+    }
+
+    #[test]
+    fn many_rows_are_routed_as_one_by_one() {
+        let scores: Vec<f32> = (0..37 * 12).map(|i| ((i * 7919) % 101) as f32 / 20.0 - 2.5).collect();
+        let bias: Vec<f32> = (0..12).map(|i| i as f32 * 0.01).collect();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        route(&scores, &bias, 3, true, 2.5, &mut a);
+        route_many(&scores, &bias, 3, true, 2.5, 5, &mut b);
+        assert_eq!(a, b);
     }
 
     #[test]

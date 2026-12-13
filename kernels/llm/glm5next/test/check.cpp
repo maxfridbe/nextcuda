@@ -237,9 +237,24 @@ static void combine() {
     cmp("combine", dy.get(), x, 1e-6);
 }
 
+static void router() {
+    const int T = 77, R = 288, C = 4096;
+    V w = rv(R * C, .02f), x = rv(T * C); Dev dw(w), dx(x), dy(T * R * 4);
+    OK(ns_llm_glm5next_gemm_f32(g, dw.f(), dx.f(), dy.f(), T, R, C));
+    std::vector<double> y(T * R);
+    for (int t = 0; t < T; ++t) for (int r = 0; r < R; ++r) for (int c = 0; c < C; ++c) y[t * R + r] += (double) w[r * C + c] * x[t * C + c];
+    cmp("gemm_f32", dy.get(), y, 1e-6);
+    const int H = 6, N = 70, In = 256, Out = 96;
+    V v = rv(H * Out * In, .05f), z = rv(N * H * In); const auto vh = halves(v); Dev dv(vh), dz(z), du(N * H * Out * 4);
+    OK(ns_llm_glm5next_heads(g, dv.p, dz.f(), du.f(), N, H, Out, In));
+    std::vector<double> u(N * H * Out);
+    for (int t = 0; t < N; ++t) for (int h = 0; h < H; ++h) for (int r = 0; r < Out; ++r) for (int c = 0; c < In; ++c) u[(t * H + h) * Out + r] += (double) v[(h * Out + r) * In + c] * z[(t * H + h) * In + c];
+    cmp("heads", du.get(), u, 1e-6);
+}
+
 int main() {
     OK(ns_gpu_open(0, &g));
-    hc(); products(); kda(); middle(); attention(); indexer(); combine();
+    hc(); router(); products(); kda(); middle(); attention(); indexer(); combine();
     printf(bad ? "%d checks FAILED\n" : "all ok\n", bad);
     return bad != 0;
 }

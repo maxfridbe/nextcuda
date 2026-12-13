@@ -74,7 +74,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { group: 2048, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_share: 1.0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, dense: String::new() }
+        Options { group: 4096, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_share: 1.0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, dense: String::new() }
     }
 }
 
@@ -280,7 +280,7 @@ impl<'g> Glm<'g> {
                 let table = |m: &Mat| -> Result<DevBuf> {
                     let Form::Blocks(_) = m.form else { return Err(e("k_b and v_b must be of a block type")) };
                     let (h, one) = (g.n_head as usize, m.w.len / g.n_head as usize);
-                    let at: Vec<u64> = (0..CHUNK * h).map(|i| m.w.ptr() as u64 + (i % h * one) as u64).collect();
+                    let at: Vec<u64> = (0..SMALL * h).map(|i| m.w.ptr() as u64 + (i % h * one) as u64).collect();
                     let b = DevBuf::new(&c.gpu, at.len() * 8)?;
                     b.write(0, card::bytes(&at))?;
                     Ok(b)
@@ -305,7 +305,7 @@ impl<'g> Glm<'g> {
             return Err(e("this file's geometry is not the one the kernels are written for"));
         }
         let mut opt = opt.clone();
-        opt.group = opt.group.clamp(CHUNK, 4096);
+        opt.group = opt.group.clamp(CHUNK, 8192);
         let has_mtp = opt.draft && g.n_mtp > 0;
         let blocks = g.n_layer + has_mtp as u64;
         // the RAM first: it is what is refused most often
@@ -330,7 +330,7 @@ impl<'g> Glm<'g> {
         let out_norm = DevBuf::f32(gpu, d)?;
         Glm::floats(&card, &m, 0, Role::OutputNorm, &out_norm)?;
         let output = Glm::matrix(&card, &m, 0, Role::Output)?;
-        let n = CHUNK * g.n_head as usize;
+        let n = SMALL * g.n_head as usize;
         let ident = DevBuf::new(gpu, n * 4)?;
         ident.write(0, card::bytes(&(0..n as i32).collect::<Vec<_>>()))?;
         let kw = (g.kda_heads * g.kda_dim) as usize;
@@ -468,6 +468,7 @@ impl<'g> Glm<'g> {
         take(Role::KdaFA, &fa)?;
         take(Role::KdaGA, &ga)?;
         take(Role::KdaBeta, &beta)?;
+        c.section("kda: products in")?;
         let w = b.conv.as_ref().ok_or_else(|| e("no convolutions"))?;
         run!(c, conv(pj.fp(), n, st.conv[st.ci].fp(), w.fp(), qkv.fp(), st.conv[1 - st.ci].fp(), n, kw as i64, g.kda_conv as i32))?;
         tap(&format!("kda_q_conv-{l}"), &qkv.view(0, t * kw * 4)?)?;
@@ -476,16 +477,19 @@ impl<'g> Glm<'g> {
         c.mul(m, &fa, &c.act(m.form, &fa, t, m.cols)?, &gate, t)?;
         run!(c, kda_gate(gate.fp(), b.vec(Role::KdaDtBias)?.fp(), b.vec(Role::KdaA)?.fp(), beta.fp(), n, h, d, g.kda_gate_low as f32))?;
         tap(&format!("kda_beta-{l}"), &beta)?;
+        c.section("kda: convolutions, gates")?;
         let o = c.arena.f32(t * kw)?;
         let at = |i: usize| qkv.fp().wrapping_add(i * t * kw);
         let to = if whole { &st.s[st.si] } else { &st.s[1 - st.si] };
         run!(c, kda_scan(at(0), at(1), at(2), gate.fp(), beta.fp(), st.s[st.si].fp(), to.fp(), o.fp(), n, h))?;
         tap(&format!("kda_scan_out-{l}"), &o)?;
+        c.section("kda: scan")?;
         let g2 = c.mm(b.mat(Role::KdaGB)?, &ga, t)?;
         let y = c.arena.f32(t * kw)?;
         run!(c, kda_out(o.fp(), g2.fp(), b.vec(Role::KdaONorm)?.fp(), y.fp(), n, h, d, g.rms_eps as f32))?;
         let out = c.mm(b.mat(Role::KdaOut)?, &y, t)?;
         tap(&format!("kda_out-{l}"), &out)?;
+        c.section("kda: products out")?;
         Ok(out)
     }
 
@@ -511,21 +515,34 @@ impl<'g> Glm<'g> {
         let (kt, vt) = b.heads.as_ref().ok_or_else(|| e("no attention heads"))?;
         let heads = |m: &Mat, table: &DevBuf, x: &DevBuf, n_in: usize, n_out: usize| -> Result<DevBuf> {
             let Form::Blocks(ty) = m.form else { return Err(e("k_b and v_b must be of a block type")) };
-            let xq = c.quantized(x, t * h, n_in)?;
             let y = c.arena.f32(t * h * n_out)?;
+            if t > SMALL {
+                let mark = c.arena.mark();
+                let w = c.arena.bytes(h * n_out * n_in * 2)?;
+                run!(c, dequant_f16(ty, m.w.ptr(), (h * n_out * n_in) as i64, w.ptr()))?;
+                run!(c, heads(w.ptr(), x.fp(), y.fp(), n, h as i64, n_out as i64, n_in as i64))?;
+                // (the queue is in order: what takes this place next runs after the product)
+                c.arena.rewind(mark);
+                return Ok(y);
+            }
+            let xq = c.quantized(x, t * h, n_in)?;
             run!(c, mmvq_ptrs(ty, table.ptr(), self.ident.ptr().cast(), xq.ptr(), y.fp(), n_in as i64, n_out as i64, (t * h) as i64))?;
             Ok(y)
         };
         let qt = heads(b.mat(Role::MlaKB)?, kt, &q, hd, lat)?;
         let k = (g.idx_top_k / g.idx_pool) as usize;
+        c.section("mla: products in")?;
         let sel = self.select(l, x, &qr, t, &st.idx, pos, k, tap)?;
+        c.section("mla: indexer")?;
         let u = c.arena.f32(t * h * lat)?;
         let (sp, cp) = sel.as_ref().map_or((std::ptr::null(), std::ptr::null()), |(s, c)| (s.ptr().cast_const().cast(), c.ptr().cast_const().cast()));
         run!(c, attend(qt.fp(), st.rows.ptr(), u.fp(), n, h as i64, pos as i64, 1.0 / (hd as f32).sqrt(), sp, cp, k as i64))?;
+        c.section("mla: attention")?;
         let o = heads(b.mat(Role::MlaVB)?, vt, &u, lat, hd)?;
         tap(&format!("kqv_out-{l}"), &o)?;
         let out = c.mm(b.mat(Role::MlaOut)?, &o, t)?;
         tap(&format!("attn_out-{l}"), &out)?;
+        c.section("mla: products out")?;
         Ok(out)
     }
 
@@ -617,6 +634,7 @@ impl<'g> Glm<'g> {
                 pre(b, Role::HcAttnFn, Role::HcAttnScale, Role::HcAttnBase, Role::AttnNorm, x, r, n)?;
                 let xn = normed.view(r * row, n * row)?;
                 tap(&format!("attn_norm-{l}"), &xn)?;
+                c.section("hyper-connections")?;
                 let y = match &mut s.layers[l] {
                     State::Kda(k) => {
                         let y = self.kda(l, &xn, n, k, !small, undo.rows[l].as_ref().filter(|_| small), tap)?;
@@ -634,6 +652,7 @@ impl<'g> Glm<'g> {
                 pre(b, Role::HcFfnFn, Role::HcFfnScale, Role::HcFfnBase, Role::FfnNorm, x1, r, CHUNK.min(t - r))?;
             }
             tap(&format!("ffn_norm-{l}"), &normed.view(0, t * row)?)?;
+            c.section("hyper-connections")?;
             let y = c.arena.f32(t * d)?;
             if self.store.layers[l].is_some() {
                 // the next layer's router on these streams, for what to fetch early
@@ -655,6 +674,7 @@ impl<'g> Glm<'g> {
                 }
             }
             tap(&format!("ffn_out-{l}"), &y)?;
+            c.section(if self.store.layers[l].is_some() { "routed experts" } else { "dense layers" })?;
             run!(c, hc_post(y.fp(), x1.fp(), post.fp(), comb.fp(), x.fp(), t as i64, d as i64))?;
             tap(&format!("l_out-{l}"), &x.view(0, t * 4 * row)?)?;
         }
@@ -711,6 +731,11 @@ impl<'g> Glm<'g> {
         c.mul(um, x, &a, &up, t)?;
         run!(c, swiglu(gt.fp(), up.fp(), gt.fp(), (t * gm.rows) as i64, self.g.swiglu_limit as f32))?;
         c.mul(dm, &gt, &c.act(dm.form, &gt, t, dm.cols)?, y, t)
+    }
+
+    /// For measuring: from now on the card's time by section; what there was so far
+    pub fn sections(&self, on: bool) -> Vec<(&'static str, f64)> {
+        std::mem::replace(&mut *self.card.sections.lock().unwrap_or_else(|x| x.into_inner()), on.then(Vec::new)).unwrap_or_default()
     }
 
     /// For checks: each row's products apart from the others', so that its bits do not depend on how many there are

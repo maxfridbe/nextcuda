@@ -167,6 +167,46 @@ __global__ void __launch_bounds__(256) gemv_half_k(const __half* W, const float*
     }
 }
 
+// a block a tile of 32 rows of W and 32 of x, a thread an output: 32 columns of both at a time through shared memory
+__global__ void __launch_bounds__(1024) gemm_f32_k(const float* W, const float* x, float* y, int64_t T, int64_t R, int64_t C) {
+    __shared__ float ws[32][32], xs[32][32];
+    const int a = threadIdx.x & 31, b = threadIdx.x >> 5;
+    const int64_t r0 = (int64_t) blockIdx.x * 32, t0 = (int64_t) blockIdx.y * 32;
+    const bool hw = r0 + b < R, hx = t0 + b < T;
+    float s = 0.f;
+    for (int64_t c = 0; c < C; c += 32) {
+        ws[b][a] = hw ? W[(r0 + b) * C + c + a] : 0.f;
+        xs[b][a] = hx ? x[(t0 + b) * C + c + a] : 0.f;
+        __syncthreads();
+        float v = 0.f;   // (a sum of sums: 4096 terms one after the other round too much)
+#pragma unroll
+        for (int k = 0; k < 32; ++k) v = fmaf(ws[a][k], xs[b][k], v);
+        s += v;
+        __syncthreads();
+    }
+    if (r0 + a < R && hx) y[(t0 + b) * R + r0 + a] = s;
+}
+
+// The same for H heads, each with its own W [R][C] (in half): x [T][H][C] to y [T][H][R]
+__global__ void __launch_bounds__(1024) heads_k(const __half* W, const float* x, float* y, int64_t T, int64_t H, int64_t R, int64_t C) {
+    __shared__ float ws[32][32], xs[32][32];
+    const int a = threadIdx.x & 31, b = threadIdx.x >> 5;
+    const int64_t r0 = (int64_t) blockIdx.x * 32, t0 = (int64_t) blockIdx.y * 32, h = blockIdx.z;
+    const bool hw = r0 + b < R, hx = t0 + b < T;
+    float s = 0.f;
+    for (int64_t c = 0; c < C; c += 32) {
+        ws[b][a] = hw ? __half2float(W[(h * R + r0 + b) * C + c + a]) : 0.f;
+        xs[b][a] = hx ? x[((t0 + b) * H + h) * C + c + a] : 0.f;
+        __syncthreads();
+        float v = 0.f;
+#pragma unroll
+        for (int k = 0; k < 32; ++k) v = fmaf(ws[a][k], xs[b][k], v);
+        s += v;
+        __syncthreads();
+    }
+    if (r0 + a < R && hx) y[((t0 + b) * H + h) * R + r0 + a] = s;
+}
+
 __global__ void layer_norm_k(const float* x, const float* w, const float* b, float* y, int64_t C, float eps) {
     const int64_t r = blockIdx.x;
     const float* xr = x + r * C;
@@ -490,7 +530,7 @@ __global__ void __launch_bounds__(TKT) topk_k(const float* score, int32_t* sel, 
     const float* row = score + (int64_t) blockIdx.x * ld;
     const int64_t seg = (n + TKT - 1) / TKT, j0 = min((int64_t) id * seg, n), j1 = min(j0 + seg, n);
     const auto key = [](float f) {
-        const uint32_t u = __float_as_uint(f);
+        const uint32_t u = __float_as_uint(f == 0.f ? 0.f : f);   // (-0 equals 0)
         return u & 0x80000000u ? ~u : u | 0x80000000u;   // a larger float, a larger key
     };
     if (id == 0) { st[0] = 0; st[1] = 0; st[2] = (uint32_t) K; }
@@ -599,6 +639,20 @@ int ns_llm_glm5next_gemv_half(ns_gpu* g, const void* W, const float* x, float* y
     GLM_BEGIN(T <= 0);
     if (T > 8 || C % 4 != 0) return ns_fail("ns_llm_glm5next_gemv_half: up to 8 rows of a multiple of 4 values");
     gemv_half_k<<<(unsigned) R, 256, 0, g->q>>>((const __half*) W, x, y, (int) T, R, C);
+    GLM_END
+}
+
+int ns_llm_glm5next_gemm_f32(ns_gpu* g, const float* W, const float* x, float* y, int64_t T, int64_t R, int64_t C) {
+    GLM_BEGIN(T <= 0);
+    if (C % 32 != 0) return ns_fail("ns_llm_glm5next_gemm_f32: the columns a multiple of 32");
+    gemm_f32_k<<<dim3(blocks_for(R, 32), blocks_for(T, 32)), 1024, 0, g->q>>>(W, x, y, T, R, C);
+    GLM_END
+}
+
+int ns_llm_glm5next_heads(ns_gpu* g, const void* W, const float* x, float* y, int64_t T, int64_t H, int64_t R, int64_t C) {
+    GLM_BEGIN(T <= 0);
+    if (C % 32 != 0) return ns_fail("ns_llm_glm5next_heads: the columns a multiple of 32");
+    heads_k<<<dim3(blocks_for(R, 32), blocks_for(T, 32), (unsigned) H), 1024, 0, g->q>>>((const __half*) W, x, y, T, H, R, C);
     GLM_END
 }
 
