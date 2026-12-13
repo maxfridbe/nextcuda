@@ -264,7 +264,8 @@ int main(int argc, char** argv) {
                     GGML_ASSERT(llama_process(dc, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
                 }
             };
-            const int first = std::max(1, np - 1); // the prompt's own text: from its last token on
+            const char* df0 = getenv("ERGO_DRAFT_FROM"); // from this position on (default: the prompt's last token)
+            const int first = std::min(std::max(1, df0 ? atoi(df0) : np - 1), np - 1);
             inject(0, first);
             t0 = now();
             for (int p = first; p + 1 < (int) all.size(); ++p) {
