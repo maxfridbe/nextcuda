@@ -1,13 +1,17 @@
 //! The DSpark drafter against its reference, and what it buys.
 //!   ergo_draft MODEL DRAFTER check DIR [--max 64] [--drafter q4k]   the blocks of reference/ergo's draft.bin from its taps.f32
 //!   ergo_draft MODEL DRAFTER gen PROMPT_FILE [--n 64] [--ctx 2048] [--max 8] [--floor 0.5]
-//!     greedy without drafts, then with them: the tokens (the same, or it says where not) and the speed of both
+//!   ergo_draft MODEL DRAFTER record LIST OUT [--max 8] [--floor 0.5] [--ctx 2048]
+//!     LIST: name<TAB>prompt file (text, or *.i32 ids)<TAB>tokens to make[<TAB>inp: the prompt's ffn_inp-<layer>.f32 too]. Greedy with drafts, and in OUT/name what
+//!     reference/ergo's tools read: tokens.i32, taps.f32, route.u8, draft.bin (a block at every position of the answer),
+//!     and reject.u8: for every rejected row u32 position, u32 token, u8 [63][8] its experts
+//!     (gen:) greedy without drafts, then with them: the tokens (the same, or it says where not) and the speed of both
 use std::time::Instant;
 
-use nextcuda_core::Gpu;
+use nextcuda_core::{DevBuf, Gpu};
 use nextcuda_gguf::Gguf;
 use nextcuda_llm_ergo::dspark::{Drafter, Policy};
-use nextcuda_llm_ergo::{Ergo, Geometry, Options};
+use nextcuda_llm_ergo::{Ergo, Geometry, Options, Session};
 
 fn argmax(l: &[f32]) -> u32 {
     l.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1).then(y.0.cmp(&x.0))).map_or(0, |x| x.0 as u32)
@@ -52,6 +56,112 @@ fn check(m: &Ergo, d: &Drafter, dir: &str, max: usize, ctx: usize) -> Result<(),
     Ok(())
 }
 
+/// One pass with its rows' features [rows][taps][n_embd] and experts [rows][MoE layers][used]
+fn pass(m: &Ergo, d: &Drafter, s: &mut Session, rows: &[u32], n_out: usize, inp: Option<&str>) -> nextcuda_core::Result<(Vec<Vec<f32>>, Vec<f32>, Vec<u8>)> {
+    let (c, n, t, moe) = (m.g.n_embd, d.taps.len(), rows.len(), m.g.layers - m.g.dense_layers);
+    let (mut feats, mut route) = (vec![0f32; t * n * c], vec![0u8; t * moe * m.g.used]);
+    let mut tap = |name: &str, b: &DevBuf| {
+        let Some((kind, l)) = name.rsplit_once('-') else { return Ok(()) };
+        let l: usize = l.parse().unwrap_or(usize::MAX);
+        if let (Some(dir), "ffn_inp") = (inp, kind) {
+            std::fs::write(format!("{dir}/{name}.f32"), bytes4(&b.to_f32()?[..t * c], f32::to_le_bytes)).map_err(|x| nextcuda_core::Error(x.to_string()))?;
+        }
+        if kind == "ffn_moe_topk" {
+            let (x, u) = (b.to_f32()?, m.g.used);
+            for (r, ids) in x.chunks_exact(u).enumerate() {
+                let at = (r * moe + l - m.g.dense_layers) * u;
+                route[at..at + u].iter_mut().zip(ids).for_each(|(o, x)| *o = *x as u8);
+            }
+        } else if let (Some(i), true) = (d.taps.iter().position(|x| *x == l), kind == "l_out") {
+            let x = b.to_f32()?;
+            for (r, row) in x.chunks_exact(c).take(t).enumerate() {
+                feats[(r * n + i) * c..(r * n + i + 1) * c].copy_from_slice(row);
+            }
+        }
+        Ok(())
+    };
+    let l = m.pass(s, rows, n_out, Some(&mut tap))?;
+    Ok((l, feats, route))
+}
+
+fn bytes4<T: Copy>(v: &[T], f: impl Fn(T) -> [u8; 4]) -> Vec<u8> {
+    v.iter().flat_map(|x| f(*x)).collect()
+}
+
+fn record(m: &Ergo, d: &Drafter, list: &str, out: &str, pol: Policy, ctx: usize) -> Result<(), String> {
+    let tok = m.tokenizer()?;
+    let er = |x: nextcuda_core::Error| x.0;
+    let io = |x: std::io::Error| x.to_string();
+    for line in std::fs::read_to_string(list).map_err(|x| format!("{list}: {x}"))?.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let [name, file, n, ..] = f[..] else { continue };
+        let n: usize = n.parse().map_err(|_| format!("{line}: how many tokens?"))?;
+        let mut all: Vec<u32> = if file.ends_with(".i32") { words(file)?.into_iter().map(u32::from_le_bytes).collect() }
+                                else { tok.encode(&std::fs::read_to_string(file).map_err(|x| format!("{file}: {x}"))?) };
+        let np = all.len();
+        let dir = format!("{out}/{name}");
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        let (mut s, mut st) = (m.session(ctx).map_err(er)?, m.draft_state(d, ctx).map_err(er)?);
+        let t0 = Instant::now();
+        let (l, mut taps, mut route) = pass(m, d, &mut s, &all, 1, f.get(3).filter(|x| **x == "inp").map(|_| &dir[..])).map_err(er)?;
+        let prompt_s = t0.elapsed().as_secs_f64();
+        m.draft_feed_from(d, &mut st, &taps).map_err(er)?;
+        let (w, u) = (taps.len() / np, route.len() / np);
+        let mut reject = Vec::new();
+        if n > 0 {
+            all.push(argmax(&l[0]));
+        }
+        *m.times.lock().unwrap() = Default::default();
+        let (t0, mut passes, mut sent) = (Instant::now(), 0, 0);
+        while all.len() < np + n && !all[np..].iter().any(|t| tok.stop.contains(t)) && all.len() + d.block < ctx {
+            let p = all.len() - 1;
+            let block = m.draft(d, &st, all[p]).map_err(er)?;
+            let rows: Vec<u32> = std::iter::once(all[p]).chain(block[..pol.cut(&block)].iter().map(|x| x.0)).collect();
+            let (l, tp, rt) = pass(m, d, &mut s, &rows, rows.len(), None).map_err(er)?;
+            let mut k = 0;
+            for l in &l {
+                let y = argmax(l);
+                all.push(y);
+                k += 1;
+                if rows.get(k) != Some(&y) {
+                    break;
+                }
+            }
+            taps.extend_from_slice(&tp[..k * w]);
+            route.extend_from_slice(&rt[..k * u]);
+            for i in k..rows.len() {
+                reject.extend([(p + i) as u32, rows[i]].iter().flat_map(|x| x.to_le_bytes()));
+                reject.extend_from_slice(&rt[i * u..(i + 1) * u]);
+            }
+            m.rollback_to(&mut s, p + k).map_err(er)?;
+            m.draft_feed_from(d, &mut st, &tp[..k * w]).map_err(er)?;
+            (passes, sent) = (passes + 1, sent + rows.len() - 1);
+        }
+        let (gen_s, made) = (t0.elapsed().as_secs_f64(), all.len() - np);
+        println!("{name}: {np} prompt tokens in {prompt_s:.1} s; {made} made in {gen_s:.1} s, {:.3} tok/s, {passes} passes, {sent} drafts sent, {} taken; {:?}; {:?}",
+                 made.saturating_sub(1) as f64 / gen_s, made.saturating_sub(1 + passes), m.times.lock().unwrap(), m.store_stats());
+        std::fs::write(format!("{dir}/tokens.i32"), bytes4(&all, u32::to_le_bytes)).map_err(io)?;
+        std::fs::write(format!("{dir}/taps.f32"), bytes4(&taps, f32::to_le_bytes)).map_err(io)?;
+        std::fs::write(format!("{dir}/route.u8"), &route).map_err(io)?;
+        std::fs::write(format!("{dir}/reject.u8"), &reject).map_err(io)?;
+        std::fs::write(format!("{dir}/meta.txt"), format!("prompt {np}\ngenerated {made}\nrows {}\nmoe_layers {}\nprompt_s {prompt_s:.3}\ngen_s {gen_s:.3}\n", route.len() / u, m.g.layers - m.g.dense_layers)).map_err(io)?;
+        // a block at every position of the answer
+        let mut st = m.draft_state(d, ctx).map_err(er)?;
+        let mut o = Vec::new();
+        for p in np..(all.len() - 1).min(taps.len() / w + 1) {
+            let from = st.pos * w;
+            m.draft_feed_from(d, &mut st, &taps[from..p * w]).map_err(er)?;
+            let b = m.draft(d, &st, all[p]).map_err(er)?;
+            o.extend((p as u32).to_le_bytes());
+            o.extend(b.iter().flat_map(|x| x.0.to_le_bytes()));
+            o.extend(b.iter().flat_map(|x| x.1.to_le_bytes()));
+        }
+        std::fs::write(format!("{dir}/draft.bin"), &o).map_err(io)?;
+        println!("{}", tok.decode(&all[np..]));
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let [path, dpath, mode, what, ..] = &a[..] else { return Err("usage: ergo_draft MODEL DRAFTER check DIR | gen PROMPT_FILE".into()) };
@@ -65,6 +175,10 @@ fn run() -> Result<(), String> {
     let m = Ergo::load(std::path::Path::new(path), &Options::of_env(0, ctx, 1), &mut |s| eprintln!("{s}")).map_err(|x| x.0)?;
     if mode == "check" {
         return check(&m, &d, what, num("--max", 64), ctx);
+    }
+    if mode == "record" {
+        let pol = Policy { max: num("--max", 8), floor: opt("--floor").and_then(|v| v.parse().ok()).unwrap_or(0.5) };
+        return record(&m, &d, what, a.get(4).ok_or("record LIST OUT")?, pol, ctx);
     }
     let tok = m.tokenizer()?;
     let ids = tok.encode(&std::fs::read_to_string(what).map_err(|x| format!("{what}: {x}"))?);

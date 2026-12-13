@@ -234,6 +234,14 @@ impl Ergo {
         self.pass(s, tokens, n_out, Some(&mut tap))
     }
 
+    /// What the expert store has read and found so far
+    pub fn store_stats(&self) -> Option<store::Stats> {
+        match &self.source {
+            Source::Store { store, .. } => Some(store.stats()),
+            _ => None,
+        }
+    }
+
     /// x [t][c] times the constant `by` holds, in place
     fn scale(&self, d: &Drafter, x: &DevBuf, by: &DevBuf, t: usize, c: usize) -> Result<()> {
         // SAFETY: rows [t][c], c <= n_embd; 0 * norm(x) + by * x.
