@@ -86,6 +86,8 @@ struct Queue {
     guessing: usize,
     /// a pass has asked for something: the filling goes on beside it, with as few readers as the guesses
     passes: bool,
+    /// no more of the filling is started
+    hold: bool,
     stop: bool,
 }
 
@@ -244,6 +246,12 @@ impl Io {
         n
     }
 
+    /// Hold the filling, or let it go on (reads a pass asks for are never held)
+    pub fn hold_fill(&self, on: bool) {
+        self.s.q.lock().unwrap().hold = on;
+        self.s.work.notify_all();
+    }
+
     /// Pieces that went through the page cache after all
     pub fn cached(&self) -> u64 {
         self.s.cached.load(Relaxed)
@@ -289,7 +297,7 @@ fn reader(s: &Shared) {
                     break (j, false);
                 }
                 if !q.passes || q.guessing < GUESSING {
-                    if let Some(j) = q.q[Rank::Early as usize].pop_front().or_else(|| q.q[Rank::Fill as usize].pop_front()) {
+                    if let Some(j) = q.q[Rank::Early as usize].pop_front().or_else(|| if q.hold { None } else { q.q[Rank::Fill as usize].pop_front() }) {
                         q.guessing += 1;
                         break (j, true);
                     }

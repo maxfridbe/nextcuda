@@ -611,6 +611,11 @@ impl Store {
         self.lock().slots.iter().filter(|s| !s.read.ready()).count()
     }
 
+    /// Start no more of the background fill, or go on with it
+    pub fn hold_fill(&self, on: bool) {
+        self.io.hold_fill(on);
+    }
+
     pub fn stats(&self) -> Stats {
         let c = &self.c;
         let g = |a: &AtomicU64| a.load(Relaxed);
