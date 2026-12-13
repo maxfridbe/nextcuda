@@ -8,8 +8,9 @@
 
 use super::MAX_ROWS;
 
-/// ms the cores lose for an expert of 16 MB copied beside them (examples/split_bench.rs on a Xeon W-11955M, 7 threads)
-pub const CONTEND: f64 = 0.1;
+/// ms the cores lose for an expert of 16 MB copied beside them from PINNED memory (examples/split_bench.rs, a Xeon W-11955M, 7
+/// threads). From pageable memory, which the driver stages, they lose 0.63: set `Cost::contend` so, and expect little of the split
+pub const CONTEND: f64 = 0.13;
 
 /// Milliseconds
 #[derive(Clone, Debug, PartialEq)]
