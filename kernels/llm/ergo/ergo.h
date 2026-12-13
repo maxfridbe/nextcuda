@@ -1,0 +1,39 @@
+/* ergo.h: the Ergo engine's kernels (docs/ports/ergo.md) and their C ABI, bound by its crate by name
+ * (llm/ergo/src/ffi.rs). Float32 activations, row-major, queued on the GPU's stream; 0, or -1 with the reason in
+ * ns_last_error. The products from stored blocks, the activations' Q8_1 and the plain passes are nemotronh's
+ * (nh.h: ns_nh_mmvq, _mmvq_ptrs, _quantize, _relu2, _rms_norm, _gemv_f32). */
+#ifndef NS_ERGO_H
+#define NS_ERGO_H
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ns_gpu ns_gpu;
+
+/* Rotary positions in place: x [T][H][D], pairs (x[2i], x[2i+1]) -> (a c - b s, a s + b c), row t at position p0 + t;
+ * cs [positions][D/2][2] (cos, sin) on the device, made from float64 angles by the caller */
+int ns_llm_ergo_rope(ns_gpu* g, float* x, int64_t T, int64_t H, int64_t D, const float* cs, int64_t p0);
+/* The half cache kc / vc [Hkv][cap][D]: rows k [T][Hkv][D] (ks floats apart) and v (vs apart) at positions p0.., a
+ * position p in slot p % cap (a sliding layer needs only cap >= window + the rows a pass may take back or add - 1;
+ * with cap the whole context this is ns_nh_kv_store). T up to cap */
+int ns_llm_ergo_kv_store(ns_gpu* g, const float* k, int64_t ks, const float* v, int64_t vs, int64_t T, int64_t Hkv, int64_t D, int64_t cap,
+                         int64_t p0, void* kc, void* vc);
+/* Attention of rows q [T][Hq][D] at positions p0.. against that cache (rows stored first), scale 1/sqrt(D): position p
+ * sees the keys max(0, p - window + 1) ..= p, window 0: all. Any number of keys. D 128. out [T][Hq][D]. A row's result does not
+ * depend on the rows beside it */
+int ns_llm_ergo_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap, int64_t p0,
+                     int64_t window, float* out);
+/* out [T][C] = w * a / sqrt(mean(a^2) + eps) + s * h; out may be a or h */
+int ns_llm_ergo_resid(ns_gpu* g, const float* a, const float* w, const float* h, const float* s, float* out, int64_t T, int64_t C, float eps);
+/* out[t][C] (added to with `add`) = sum over e in [tp[t], tp[t+1]), j = ids[e], of w[j] * en[xs[j]] * rms_norm(dn[j]): each
+ * expert's output normalized on its own, times its norm's row (en [experts][C]), then its routing weight */
+int ns_llm_ergo_moe_combine(ns_gpu* g, float* out, const float* dn, const int32_t* tp, const int32_t* ids, const int32_t* xs, const float* w, const float* en,
+                            int64_t T, int64_t C, float eps, int add);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
