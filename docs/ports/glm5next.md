@@ -1,7 +1,7 @@
 # GLM-5.3-Flash (glm5-next) on one 16 GB card and 124 GB of RAM
 
 A port of nextsycl's `llm/glm5next` (Intel, SYCL) to CUDA: the whole model, all 288 experts of every layer, none skipped,
-substituted or pruned, in the file's own bits. It answers at 15 to 20 tokens a second on a laptop.
+substituted or pruned, in the file's own bits. It answers at about 20 tokens a second on a laptop and reads long prompts at 360 to 380.
 
 First the record: what was built and **measured** (RTX A5000 Laptop 16 GB on PCIe 4 at 12.5 GB/s, 7 cores with AVX-512
 VNNI/VBMI, 124 GB of DDR4-3200). Then the plan it started from, whose speeds were calculated.
@@ -12,12 +12,15 @@ VNNI/VBMI, 124 GB of DDR4-3200). Then the plan it started from, whose speeds wer
 
 - Every routed expert lies in page-locked RAM (81.6 GiB with the draft block's). The load reads them in 25 s and is done in
   31 s. If that would leave less than 12 GiB of RAM free, it refuses and says the numbers.
-- VRAM holds everything else and copies of the experts wanted most lately (a use counts half after 12 tokens): 786 of
-  12384 with a context of 16384.
+- VRAM holds everything else and copies of the experts wanted most lately (a use counts half after 12 tokens): 672 of
+  12384 with a context of 16384, and 247 more in the work memory that only prompts need. A prompt takes back as much of that as its length asks for.
 - **An answer's token**: about 3.2 of a layer's 8 experts are found in VRAM. One of the missing crosses PCIe and is multiplied on the card;
   the CPU multiplies the other 4 meanwhile. While the card does attention, idle cores read two experts ahead that the next layer's router will probably pick.
-- **Drafts**: the file's own draft block proposes up to 2 tokens, each only when it gives them 0.7 or more; the model checks them in one pass.
-- **A prompt** goes layer by layer in groups of up to 4096 tokens, so an expert crosses at most once a layer and a group. The CPU
+- **Drafts**: the file's own draft block proposes one token when it gives it 0.3 or more, and the model checks it together with the one before.
+- **The two tokens of such a pass go one behind the other** (`line.rs`): while the CPU multiplies one token's experts of a layer, the card does the
+  other's attention. A token's attention needs the one before it only as far as that layer's attention, not its experts. Here an expert crosses
+  only when the token misses 5 or more for each that does, since the other token waits for the copy too.
+- **A prompt** goes layer by layer in groups of up to 8192 tokens, so an expert crosses at most once a layer and a group. The CPU
   takes the experts that few tokens want, as many as it can do while the others cross.
 
 ## Is it right?
@@ -27,18 +30,20 @@ Against llama.cpp (commit 6790357d4) with the same weights, every position of th
 
 | Text | Positions | KL, mean | Same top token | llama.cpp against itself |
 |---|---|---|---|---|
-| Encyclopedia | 1045 | 0.0082 | 96.8 % | 0.0072, 97.0 % |
-| Chat | 579 | 0.0196 | 94.1 % | 0.0255, 93.1 % |
-| Code | 844 | 0.137 | 88.0 % | 0.151, 87.0 % |
-| Technical text | 4181 | 0.0183 | 94.0 % | 0.0195, 93.7 % |
+| Encyclopedia | 1045 | 0.0080 (0.0073 to 0.0090 in 8 runs) | 96.7 % | 0.0072, 97.0 % |
+| Chat | 579 | 0.0241 (0.0208 to 0.0278 in 4 runs) | 93.7 % | 0.0255, 93.1 % |
+| Code | 844 | 0.128 (0.114 to 0.135 in 4 runs) | 87.6 % | 0.151, 87.0 % |
+| Technical text | 4181 | 0.0186 (0.0183 to 0.0191 in 4 runs) | 93.8 % | 0.0195, 93.7 % |
 
 - The fourth text is long enough for the attention's indexer (it chooses among the tokens once there are more than 2048).
-- On the encyclopedia the difference was 0.0070 before the last speed work and 0.0082 after it. Only roundings changed; this model
-  magnifies them: one unit in the last place in layer 0 becomes about 1 in a logit at the end.
+- The runs differ by how the prompt is cut, and two runs with the same cut gave 0.0090 and 0.0073 on the encyclopedia: a single run
+  says nothing finer than about 0.001. This model magnifies roundings: one unit in the last place in layer 0 becomes about 1 in a logit at the end.
+- The newest prompt kernel (latent attention on the tensor cores) rounds its operands to 16 bits. Beside the exact kernel it replaced, run for run
+  over the same cuts: encyclopedia 0.0080 against 0.0079, technical text 0.0187 against 0.0184 (3 cuts), code 0.127 against 0.141 (3), chat 0.0243 against 0.0229 (3). Not told apart.
 - So **two identical greedy requests may be answered in different words**: where an expert is at that moment decides who rounds its product.
 - Passes of 2 to 6 tokens and every rollback give the same bits as single tokens, from position 40 and from 2100 (with no
   expert moving, products a row at a time, the draft block off).
-- 28 kernel checks against plain definitions in double precision pass.
+- 32 kernel checks against plain definitions in double precision pass.
 
 ## Speed
 
@@ -46,15 +51,15 @@ Against llama.cpp (commit 6790357d4) with the same weights, every position of th
 
 Five real answers (facts, two chats, code, arithmetic), greedy, context 16384, the settings taking turns of 16 tokens along the same answers.
 
-| tok/s, two runs each | experts in VRAM | no drafts | up to 1 draft | up to 2 (the default) |
-|---|---|---|---|---|
-| the file's own bits (the default) | 786 | 15.10, 15.14 | 17.74, 17.80 | **18.02, 18.12** |
-| dense part in Q5_K | 1110 | 17.03, 17.07 | 19.71, 19.78 | 19.80, 19.85 |
-| dense part in Q4_K (one run, with less room for experts) | 1091 | 17.82 | 20.12 | 19.71 |
+| tok/s, two runs each | no drafts | drafts |
+|---|---|---|
+| now (one draft from 0.3, one token behind the other, work memory lent) | 15.14, 15.42 | **19.62, 19.92** |
+| the same program with those turned off (2 drafts from 0.7, side by side) | 15.08, 15.28 | 17.74, 17.98 |
 
-Single turns range from 14 to 26 tok/s, by how well the text can be guessed; 86 to 93 % of the drafts were right.
+Single turns range from 14 to 24 tok/s, by how well the text can be guessed; 85 % of the drafts were right.
 
-- The file's own bits are the default. Fewer bits for the dense part (`NS_GLM_DENSE`) make room for more experts, and other numbers (measured before the last speed work, which moved the file's own row to 0.0082 / 0.0196 / 0.137):
+- What each step gave, single runs: one behind the other 18.0 (no gain by itself); the CPU's products beside the card's launches and fewer crossings 19.1; the lent memory about 1 %.
+- The file's own bits are the default. Fewer bits for the dense part (`NS_GLM_DENSE`) make room for more experts, and other numbers. These were measured before the speed work and with its older settings; Q5_K then gave 19.80 and 19.85 tok/s against 18.02 and 18.12:
 
 | Dense part | KL encyclopedia / chat / code |
 |---|---|
@@ -62,9 +67,9 @@ Single turns range from 14 to 26 tok/s, by how well the text can be guessed; 86 
 | Q5_K | 0.013 / 0.035 / 0.199 |
 | Q4_K | 0.026 / 0.056 / 0.344 |
 
-  With drafts Q4_K was no faster than Q5_K beyond the spread (20.1 and 19.7 against 19.9 and 19.2 tok/s in runs with the same room), at about twice the difference: Q5_K is the one to take.
-- Sampled at the server's default (temperature 1.0, top-p 0.95) 83 to 89 % of the drafts are right, and an answer is 3 to 7 % slower than a greedy one.
-- **Where a token's 66 ms go**, without drafts: 37 the experts, 23 waiting for the card, 6 the rest.
+  With drafts Q4_K was then no faster than Q5_K beyond the spread (20.1 and 19.7 against 19.9 and 19.2 tok/s in runs with the same room), at about twice the difference: Q5_K is the one to take.
+- Sampled at the server's default (temperature 1.0, top-p 0.95) 74 % of the drafts are right: 18.5 tok/s (one run).
+- **Where the time goes**: without drafts 65 ms a token: 35 the experts, 24 waiting for the card, 6 the rest. With a draft 86 ms for two tokens checked: 72 the experts, 14 waiting; and 5 for drafting.
 - **The ceiling** (calculated from those rates): with the experts alone, and nothing else taking time, about 25 tok/s. RAM delivers 40 GB/s, PCIe and RAM together 38.
   30 tok/s is out of reach on this machine with every expert kept and the file's bits.
 
@@ -72,23 +77,33 @@ Single turns range from 14 to 26 tok/s, by how well the text can be guessed; 86 
 
 | Tokens | 55 | 579 | 1045 | 4181 | 10268 |
 |---|---|---|---|---|---|
-| tok/s, draft block off | 40 | 147 | 183 | 233 | 231 |
-| tok/s, draft block on (the default) | 39 | 134 | | 225 | 224 |
+| tok/s, draft block on (two runs, within 1 %) | 41 | 169 | 224 | 363 | 383 |
+| before this round | 39 | 134 | | 225 | 224 |
 
-The first version read 579 tokens at 80 tok/s and 4181 at 142. What made the difference, at 4181 tokens unless noted:
+What made the difference, at 4181 tokens unless noted:
 
 | Change | tok/s |
 |---|---|
 | the CPU takes the experts few tokens want | 142 to 187; 80 to 143 at 579 tokens |
 | router and attention-head products made for many rows | 188 to 202 |
 | groups of 4096 tokens, not 2048 | 202 to 231 |
-| (groups of 8192: 249, not taken: 160 experts fewer in VRAM) | |
+| the 64 attention heads' products on the tensor cores | 225 to 265 |
+| groups of 8192 (the memory goes back to the experts for the answer) | 265 to 293 |
+| latent attention on the tensor cores (2.9 to 0.33 s), the router's product without its memory conflicts (0.93 to 0.44 s) | 293 to 365 |
 
-A request that comes while a long prompt is being read waits for the group's end: up to 18 s, with `NS_GLM_GROUP=2048` about 10 s (calculated).
-With `--parallel 2` the server reads three groups in a go beside an answer, which then pauses for up to 55 s (calculated): take 2048 there too.
+`NS_GLM_GROUP=16384` read 10268 tokens at 436 tok/s (one run), for about 20 experts fewer in VRAM. Of the 11.5 s that 4181 tokens take,
+6.7 are the routed experts, most of it PCIe (12.5 GB/s): 55 GB cross.
+
+A request that comes while a long prompt is being read waits for the group's end: up to 21 s (calculated), less with a smaller `NS_GLM_GROUP`.
+With `--parallel 2` the server reads three groups in a go beside an answer, which then pauses for up to a minute (calculated): take 2048 there.
 
 ### Tried and not kept
 
+- A better rule for which experts VRAM keeps (simulated on recorded answers, 786 places): ours finds 40.2 % of the uses there, the best of the others 40.3 %, with copies made after the use 41.5 %.
+  One that knows the future would find 56 to 62 %.
+- With the tokens one behind the other, an expert sent a layer ahead on the next router's guess: 17.0 with one and 15.8 with two, against 19.3 tok/s: 68 % of the guesses were right, but the card waited for the copies.
+- Two or more drafts there: 17.1 to 18.5 tok/s. A gate of 0.1 or 0.5 instead of 0.3: no difference.
+- 6 CPU threads instead of 7: the same speed, so RAM is what limits the experts.
 - Copying experts to VRAM on the router's guess, in answers: right 80 % of the time, but the card waits for the copy: 13.5 to 14.1 against 15.0 tok/s.
 - The same in prompts during attention: 4 to 5 % slower with the fewest copies, 16 to 46 % with many.
 - No expert or two a layer over PCIe instead of one: 14.6 and 14.0 against 15.0 tok/s without drafts.

@@ -12,7 +12,7 @@ commercial: true
 license_note: 'GLM-5.3-Flash (Z.AI, MIT); the abliterated weights and this GGUF of them are MIT too.'
 title: GLM-5.3-Flash 320B Uncensored IQ2 (one 16 GB card + 128 GB of RAM; 16K)
 about: 'Z.AI''s 320B mixture of experts whole (288 experts a layer, none pruned) at about 2 bits (96.5 GB: IQ2_XXS / Q2_K experts with an imatrix, Q8_0 dense) with its own draft block. From the "Uncensored" weights: their makers removed the refusals, so it answers what the original declines. Thinks before it answers. Text only'
-summary: 'Z.AI''s 320B GLM-5.3-Flash whole, none of its experts pruned, in a 2-bit quant (96.5 GB) of the uncensored weights, on one 16 GB card: about tg 18 tok/s and 130 to 230 tok/s for prompts on an RTX A5000 Laptop. It keeps every expert in memory, so it needs a machine with 128 GB of RAM, most of it free; it thinks before it answers; text only.'
+summary: 'Z.AI''s 320B GLM-5.3-Flash whole, none of its experts pruned, in a 2-bit quant (96.5 GB) of the uncensored weights, on one 16 GB card: about tg 20 tok/s and 170 to 380 tok/s for prompts on an RTX A5000 Laptop. It keeps every expert in memory, so it needs a machine with 128 GB of RAM, most of it free; it thinks before it answers; text only.'
 gpus: '0'
 vram_gib: 15.0
 ctx: '16384'
