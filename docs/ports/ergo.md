@@ -1,0 +1,94 @@
+# Amazon Ergo (arch `ergo`, 1.1T MoE)
+
+Read from transformers `models/ergo/modeling_ergo.py` (the reference), llama.cpp `src/models/ergo.cpp` and
+`conversion/ergo.py` (what the GGUF holds), and the GGUF's own header, 2026-12-12. Where they differ in form, the GGUF
+form below is what the engine runs.
+
+## Forward pass
+
+d 8192, 64 layers, 64 query heads of 128, 8 key/value heads, 256 experts of 4096 (8 a token), shared expert 8192, dense
+layer 0 of 32768, vocabulary 262144, eps 1e-12 everywhere. `rms(x, w) = w * x / sqrt(mean(x^2) + eps)`, no mean
+subtraction, no bias anywhere but the router's selection bias. All float32 but the products' weights.
+
+```text
+h = token_embd[token]                                  # no embedding scale
+for l in 0..64:
+    a  = rms(h, attn_norm)
+    q | k | v = split(attn_qkv . a, 8192 | 1024 | 1024)     # in that order, one fused matrix [10240 x 8192]
+    q  = rms(q per head of 128, attn_q_norm)           # one 128-wide weight shared by the heads
+    k  = rms(k per head of 128, attn_k_norm)           # v has no norm
+    if (l + 1) % 4 != 0:  q, k = rope(q), rope(k)      # sliding layers only; global layers have NO positions
+    o  = softmax(q . k^T / sqrt(128) + mask) . v       # each kv head serves 8 query heads
+    a  = attn_output . o
+    f  = rms(a, post_attention_norm) + attn_resid_scale * h          # elementwise scales
+    n  = rms(f, ffn_norm)
+    if l == 0:
+        m = ffn_down . relu(ffn_up . n)^2
+    else:
+        p   = sigmoid(ffn_gate_inp . n)                              # [256]
+        S   = top 8 of (p + exp_probs_b)                             # the bias selects only
+        w_e = p_e / sum(p over S) * 2.8284271                        # weights from the UNbiased p
+        m   = sum over e in S of w_e * rms(down_e . relu(up_e . n)^2, ffn_post_exp_norm[e])
+            + rms(ffn_down_shexp . relu(ffn_up_shexp . n)^2, ffn_post_shexp_norm)
+    h = rms(m, post_ffw_norm) + ffn_resid_scale * f
+logits = output . rms(h, output_norm)                  # output is not tied to token_embd
+```
+
+- **Each expert's output is normalized on its own, before its weight**: experts cannot be summed first. The norm is the
+  RMS over the expert's full 8192 outputs, then its own 8192-wide row of `ffn_post_exp_norm`.
+- Sliding layers (l % 4 != 3): window 512 counting the token itself: position p sees keys `p-511 ..= p`
+  (llama.cpp LLAMA_SWA_TYPE_STANDARD masks when p1 - p0 >= 512; transformers the same).
+- Rope: theta 1e6, all 128 dims, **interleaved pairs** (x[2i], x[2i+1]), angle `pos * theta^(-2i/128)`:
+  (a, b) -> (a cos - b sin, a sin + b cos). ggml's plain rope (LLAMA_ROPE_TYPE_NORM), not NEOX. The converter does not
+  permute. transformers computes the angles in float64; float32 loses phase at long positions: tabulate from f64.
+- Residual gate: the reference has `out = sigmoid(w) * norm_out + sqrt(1 + sigmoid(w)) * exp(-softplus(w)/2) * residual`.
+  In the GGUF `sigmoid(w)` is already multiplied into the two post norms' weights, and the residual factor is the
+  `*_resid_scale` tensor. Nothing else is to be applied.
+- `global_attention_scale` (checkpoints with an extended context): the converter refuses such checkpoints, so this GGUF
+  has none.
+- top 8 of 256: ties do not matter in practice; the order of the 8 does not change the sum beyond rounding.
+- The reference clamps nothing; llama.cpp clamps the weight sum at 6.1e-5 (never reached in practice).
+- relu^2 of the shared / routed up products can pass 65504: keep it float32 (or bf16), never fp16.
+
+## DSpark taps
+The draft model (`dflash`, 5 layers, block 8) reads the hidden rows after target layers [2, 17, 32, 47, 62]: whether "after
+layer k" is `h` leaving layer k or entering it, and the rest of its graph, is agent draft's part of this file to confirm.
+The engine offers `h` leaving any listed layer, before the output norm.
+
+## Tensors (GGUF dims, fastest first: [inputs, outputs])
+
+| tensor | dims | type | bytes |
+|---|---|---|---|
+| token_embd.weight | 8192, 262144 | Q8_0 | 2,281,701,376 |
+| output.weight | 8192, 262144 | Q8_0 | 2,281,701,376 |
+| output_norm.weight | 8192 | F32 | |
+| blk.L.attn_qkv.weight | 8192, 10240 | Q8_0 | 89,128,960 |
+| blk.L.attn_output.weight | 8192, 8192 | Q8_0 | 71,303,168 |
+| blk.L.attn_norm / post_attention_norm / attn_resid_scale .weight | 8192 | F32 | |
+| blk.L.attn_q_norm / attn_k_norm .weight | 128 | F32 | |
+| blk.L.ffn_norm / post_ffw_norm / ffn_resid_scale .weight | 8192 | F32 | |
+| blk.0.ffn_up / ffn_down .weight | 8192, 32768 / 32768, 8192 | Q8_0 | 285,212,672 each |
+| blk.L.ffn_gate_inp.weight (L >= 1, as all below) | 8192, 256 | F32 | 8,388,608 |
+| blk.L.exp_probs_b.bias | 256 | F32 | |
+| blk.L.ffn_up_exps.weight | 8192, 4096, 256 | IQ1_M (29); L 1-3, 62-63: IQ2_XXS (16) | 7,340,032 / 8,650,752 an expert |
+| blk.L.ffn_down_exps.weight | 4096, 8192, 256 | IQ2_XXS | 8,650,752 an expert |
+| blk.L.ffn_post_exp_norm.weight | 8192, 256 | F32 | 8,388,608 |
+| blk.L.ffn_up_shexp / ffn_down_shexp .weight | 8192, 8192 | Q8_0 | 71,303,168 each |
+| blk.L.ffn_post_shexp_norm.weight | 8192 | F32 | |
+
+Layers 1-8 read from shard 1; the types of 62-63 are from the model card until shard 7 arrives. IQ1_M block: 56 bytes for
+256 values; IQ2_XXS: 66. Expert e of a tensor is contiguous at `offset + e * stride`; experts are not aligned to 4096 in
+the file (tensor offsets are multiples of 32), so O_DIRECT reads need a head and tail of slack.
+
+Sums: an expert 15,990,784 bytes (17,301,504 in the five IQ2_XXS layers); 504 expert uses a token = 8.11 GB; all experts
+about 260 GB. Dense part of a layer 303.0 MB of Q8_0 + 16.8 MB of F32 (router, expert norms), x 63 =
+20.2 GB; layer 0 730.9 MB; output 2.28 GB; embeddings (host) 2.28 GB. The GPU's part is **23.2 GB at Q8_0: it does not
+fit 16 GB**, at 4.5 bits a weight about 12.9 GB.
+
+## Tokenizer and chat
+`tokenizer.ggml.model = llama` (sentencepiece with scores and byte tokens `<0xNN>`), no BOS added, no space prefix, spaces
+as U+2581. End of turn 248 = `<ctrl100>`. Format: `Label<ctrl0>text<ctrl100>` joined by newlines, labels System / User /
+Assistant / CodeExecutor; an assistant turn is `<ctrl1>reasoning<ctrl2>answer` then `<ctrl3>{"name":..,"arguments":..}<ctrl4>`
+a tool call. Without a system turn the template writes its default one. Prompt end: `\nAssistant<ctrl0><ctrl1>`, plus
+`<ctrl2>` with reasoning off. Tools: JSON list at the end of the first system turn. `<ctrl0>` = 7 ... `<ctrl98>` = 105,
+`<ctrl99>` = 247, `<ctrl100>` = 248.
