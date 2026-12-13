@@ -176,44 +176,28 @@ The llm kind's common options (`nextsycl_llm::COMMON_OPTIONS`); what each engine
 
 ### glm5next
 
-GLM-5.3 (`llm/glm5next`, `kernels/llm/glm5next`; docs/glm5next.md).
+GLM-5.3-Flash (`llm/glm5next`, `kernels/llm/glm5next`; docs/ports/glm5next.md).
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
-| `NS_ARENA_MIB` | max(1 GiB, ~660 KiB a token of the prompt chunk) | MiB of each GPU's arena for the prompt path's temporaries (--opt-arena-mib) | llm glm5next |
-| `NS_DECODE_DIRECT` | 0 | Experiment: 1 = decode reads host-slot experts in place instead of making them resident | llm glm5next |
-| `NS_DECODE_LANES` | 4 | Experiment: lanes a row in decode's grouped MoE kernels (also a verify pass's) | llm glm5next |
-| `NS_DENSE_F16` | 1 | Experiment: 0 = only the experts take the fp16 XMX prompt path, not the dense matrices | llm glm5next |
-| `NS_DRAFTS` | 1 | Drafts a verify pass checks: 1, or 2 (the draft block chained on its own output) (--opt-drafts) | llm glm5next |
-| `NS_ESIMD_MAX` | the GPU's limit (B70 256, B65 128) | Experiment: most tokens of an expert the ESIMD gate/up kernel takes; 0 = never | llm glm5next |
-| `NS_EXPERT_PROFILE` | none (cli service sets /cache/expert-profile.txt) | File of layer expert weight lines (qwen4: Basalt's binary profile): which experts fill VRAM first at load; the server writes decode's requests to it at stop (--opt-expert-profile) | llm glm5next, serve (llm server, saves it) |
-| `NS_FREE_MISSES` | 0 | Debug: 1 = decode's expert misses read resident slots instead (WRONG output; the speed with no copies) | llm glm5next |
-| `NS_FUSED_DOWN_MAX` | 128 | Experiment: most tokens of an expert the fused down kernel takes in prompt chunks (Q2_K only); 0 = never | llm glm5next |
-| `NS_FUSED_MAX` | 64 | Experiment: most tokens of an expert the fused gate/up kernel takes in prompt chunks (oneMKL above); 0 = never | llm glm5next |
-| `NS_HC_FUSED` | 1 | Experiment: 0 = the hyper-connection pre-mix as separate steps, not the fused two-launch kernel | llm glm5next |
-| `NS_KDA_COLS` | by GPU size (4 at 200+ compute units, else 8) | Experiment: columns a sub-group in the KDA scan kernel: 1, 2, 4 or 8 | kernels:llm glm5next |
-| `NS_KV` | q8 | The MLA latent cache's form: q8 (544 bytes a token and layer) or f16 (1,024) (--opt-kv) | llm glm5next; cli (passes it to the container) |
-| `NS_LEND` | 1 | 0 = the prompt arena does not hold experts while no chunk needs it (--opt-lend) | llm glm5next |
-| `NS_MLA_DEC` | 1 | Experiment: 0 = decode widths take the generic MLA attention kernel, not the 512-latent decode one | kernels:llm glm5next |
-| `NS_MLA_HG` | 1 head a work-group | Experiment: 4 = 4 heads a work-group in prompt-chunk MLA attention (measured slower) | kernels:llm glm5next |
-| `NS_MLA_KERNEL` | 0 | Experiment: 1 = prompt chunks take the per-row MLA attention kernel, not the GEMM path | llm glm5next |
-| `NS_MMVQ_IQ_FIRST` | 0 | Experiment: 1 = decode mat-vec tries the IQ kernels before the tuned dense ones | kernels:llm glm5next |
-| `NS_NGRAM` | 0 | Up to K (1..4) tokens drafted from the context's repeats (prompt lookup); 0 = the draft block's (--opt-ngram) | llm glm5next |
-| `NS_PIPELINE` | 1 | 0 = a long prompt's chunks on two GPUs run in turn, not pipelined (--opt-pipeline) | llm glm5next |
-| `NS_PIPE_TRACE` | 0 | Debug: each pipeline stage's time a chunk and the GPUs' free VRAM | llm glm5next; cli (passes it to the container) |
-| `NS_PREFETCH` | 8 | Experts swapped in ahead of their layer, at most, a layer; 0 = none (--opt-prefetch) | llm glm5next |
-| `NS_PREFETCH_P` | 0.6 | Experiment: chance of use from which a guessed expert is fetched ahead | llm glm5next |
-| `NS_PREFILL_CHUNK` | 6144 (64..8192) | Tokens a prompt chunk (--opt-prefill-chunk) | llm glm5next; cli (passes it to the container) |
-| `NS_PROFILE_PART` | all parts | Debug: with NS_PROFILE, only part (GPU) i's sections | llm glm5next |
-| `NS_PROMPT_DEQUANT` | 0 | Experiment: 1 = prompt chunks take the float32 expanded-GEMM MoE path | llm glm5next |
-| `NS_PROMPT_F16_MIN` | 1024 | Experiment: prompt chunks of this many tokens or more multiply in fp16 on the XMX units; 0 = never | llm glm5next |
-| `NS_PROMPT_LANES` | 32 | Experiment: lanes a row in prompt chunks' grouped MoE kernels | llm glm5next |
-| `NS_SPEC_DRAFT_TEMP` | 1.0 | The draft distribution's temperature relative to the request's (--opt-spec-draft-temp) | llm glm5next |
-| `NS_SPEC_SAMPLING` | 1 | 0 = argmax drafts, accepted when the sampled token is them, instead of speculative sampling (--opt-spec-sampling) | llm glm5next |
-| `NS_SPLIT_COPY` | 1 | Experiment: 0 = an arriving expert's gate/up waits until its down is in too | llm glm5next |
-| `NS_SWAP_WAIT` | 0 | Experiment: 1 = decode's expert swaps wait for the GPU's queued work first (not needed) | llm glm5next |
-| `NS_TRACE_EXPERTS` | off | Debug: FILE to append every decode expert request to (GPU, tick, layer, experts) for offline policy studies | llm glm5next |
-| `NS_TRACE_GUESS` | off | Debug: FILE to append the next two layers' router guesses on this layer's input (16 best a row), for scoring prefetch | llm glm5next |
+| `GLM_GEN_RE` | none | Glm-ref: the same for the generated rows | reference/glm5next |
+| `GLM_LIST` | none | Glm-ref: the texts, name<TAB>file<TAB>tokens to generate<TAB>logits | reference/glm5next |
+| `GLM_OUT` | none | Glm-ref: the directory it writes to | reference/glm5next |
+| `GLM_RE` | none | Glm-ref: a pattern of graph tensor names to write for the text's rows | reference/glm5next |
+| `GLM_REF` | ~/models/nextcuda/glm53-iq2/ref | Where the pinned llama.cpp is built | reference/glm5next |
+| `GLM_STRINGS` | none | Glm-ref: a JSON list of strings to tokenize | reference/glm5next |
+| `NS_GLM_CPU` | by processor | Debug: plain = the CPU's products by the plain definition, not AVX-512 VNNI (slow) | llm glm5next |
+| `NS_GLM_CPU_ROWS` | 0 | In a prompt's pass, experts that at most this many rows ask for are multiplied by the CPU (--opt-cpu-rows) | llm glm5next |
+| `NS_GLM_CROSS` | 2 | Experts missing in VRAM that a step copies there and multiplies on the card, at most, a layer (--opt-cross) | llm glm5next |
+| `NS_GLM_CROSS_COST` | 2.6 | How many experts the CPU multiplies while one crosses: more of the missing cross only while that many stay behind (--opt-cross-cost) | llm glm5next |
+| `NS_GLM_DRAFT_ALL` | 0.6 | And while all of them together are at least this likely to be right (--opt-draft-all) | llm glm5next |
+| `NS_GLM_DRAFT_FLOOR` | 0.7 | A draft is verified when the draft block gives it at least this chance (--opt-draft-floor) | llm glm5next |
+| `NS_GLM_DRAFT_MAX` | 2 | Drafts a verify pass takes at most (--opt-draft-max) | llm glm5next |
+| `NS_GLM_GROUP` | 2048 | Rows of a prompt each layer goes over before the next: an expert crosses to the card once for all of them (--opt-group) | llm glm5next |
+| `NS_GLM_KEEP_FREE_GIB` | 12 | Refuse a load that would leave less of the machine's RAM free than this (--opt-keep-free-gib) | llm glm5next |
+| `NS_GLM_PROFILE` | glm-5.3-flash.routes beside the model | The routing counts of earlier runs, read at the start: which experts are held in VRAM (--opt-profile) | llm glm5next |
+| `NS_GLM_RESERVE_MIB` | 300 | VRAM kept free beside the weights, the caches and the experts (--opt-reserve-mib) | llm glm5next |
+| `NS_GLM_THREADS` | the physical cores | CPU threads for the experts that are not in VRAM (--opt-threads) | llm glm5next |
 
 ### qwen4exp
 

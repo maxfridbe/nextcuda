@@ -551,9 +551,10 @@ pub struct ToolCall {
     pub args: Vec<(String, String)>,
 }
 
-/// GLM-5.3's chat template (`tokenizer.chat_template`), its text-only, tool-free path: `[gMASK]<sop>`, the effort
-/// line, the turns, then `<|assistant|><think>` to generate.
-pub fn glm_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> String {
+/// GLM-5.3's chat template (`tokenizer.chat_template`), text only: `[gMASK]<sop>`, the effort line, with `tools` a system
+/// turn listing them and the call format, the turns (an assistant's calls as `<tool_call>NAME<arg_key>..</arg_key>
+/// <arg_value>..</arg_value></tool_call>`, results in one `<|observation|>` turn), then `<|assistant|><think>` to generate.
+pub fn glm_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
     let effort = effort.level();
     let mut s = String::from("[gMASK]<sop>");
     s += match effort {
@@ -561,7 +562,15 @@ pub fn glm_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> Stri
         Effort::High => "<|system|>Reasoning Effort: High",
         _ => "<|system|>Reasoning Effort: Max",
     };
-    for m in messages {
+    if !tools.is_empty() {
+        s += "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for t in tools {
+            s += &glm_tool(t);
+            s += "\n";
+        }
+        s += "</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
+    }
+    for (k, m) in messages.iter().enumerate() {
         match m.role {
             "system" => {
                 s += "<|system|>";
@@ -576,12 +585,47 @@ pub fn glm_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> Stri
                 s += m.reasoning.unwrap_or("");
                 s += "</think>";
                 s += m.content.trim();
+                for c in m.calls {
+                    s += "<tool_call>";
+                    s += &c.name;
+                    for (k, v) in &c.args {
+                        s += &format!("<arg_key>{k}</arg_key><arg_value>{v}</arg_value>");
+                    }
+                    s += "</tool_call>";
+                }
+            }
+            "tool" => {
+                if k == 0 || messages[k - 1].role != "tool" {
+                    s += "<|observation|>";
+                }
+                s += "<tool_response>";
+                s += m.content;
+                s += "</tool_response>";
             }
             _ => {}
         }
     }
     s += "<|assistant|><think>";
     s
+}
+
+/// A tool as GLM's template lists it: the function itself, without `defer_loading` and `strict`
+fn glm_tool(t: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(t) else { return t.to_string() };
+    let f = v.get("function").unwrap_or(&v);
+    let Some(o) = f.as_object() else { return t.to_string() };
+    let parts: Vec<String> = o.iter().filter(|(k, _)| *k != "defer_loading" && *k != "strict").map(|(k, v)| format!("\"{k}\": {}", spaced_json(v))).collect();
+    format!("{{{}}}", parts.join(", "))
+}
+
+/// JSON as Python's json.dumps writes it (a space after `,` and `:`), what the templates' `tojson` gives
+fn spaced_json(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::Array(a) => format!("[{}]", a.iter().map(spaced_json).collect::<Vec<_>>().join(", ")),
+        Value::Object(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}: {}", Value::from(k.as_str()), spaced_json(v))).collect::<Vec<_>>().join(", ")),
+        _ => v.to_string(),
+    }
 }
 
 /// DeepSeek-V3 / R1's chat template (`tokenizer.chat_template`), its text-only, tool-free path: the BOS token, the
@@ -1498,7 +1542,7 @@ pub fn inkling_channels(raw: &str) -> (String, String, bool) {
 /// The template's call-format instructions after the tool list
 const QWEN_TOOL_FORMAT: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
 
-/// The tool calls in a Qwen answer (`<tool_call><function=NAME><parameter=P>\nvalue\n</parameter>...`): the text
+/// The tool calls in an answer (Qwen's `<tool_call><function=NAME><parameter=P>\nvalue\n</parameter>...`, GLM's, or JSON): the text
 /// before the first call, and each call's name and raw parameter values (a value's single leading and trailing
 /// newline dropped, as the template writes them)
 pub fn qwen_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
@@ -1515,6 +1559,21 @@ pub fn qwen_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
             let args = v["arguments"].as_object().map(|o| o.iter().map(|(k, x)| (k.clone(), x.as_str().map_or_else(|| x.to_string(), str::to_string))).collect())
                 .unwrap_or_default();
             if !name.is_empty() {
+                calls.push(ToolCall { name, args });
+            }
+        } else if !body.contains("<function=") {
+            // GLM's: NAME<arg_key>K</arg_key><arg_value>V</arg_value>...
+            let at = body.find("<arg_key>").unwrap_or(body.len());
+            let (name, mut p) = (body[..at].trim().to_string(), &body[at..]);
+            let mut args = Vec::new();
+            while let Some((k, r)) = p.split_once("<arg_key>").and_then(|x| x.1.split_once("</arg_key>")) {
+                let Some((_, v)) = r.split_once("<arg_value>") else { break };
+                let (v, r) = v.split_once("</arg_value>").unwrap_or((v, ""));
+                args.push((k.trim().to_string(), v.to_string()));
+                p = r;
+            }
+            // (a name is one word: text between the marks is no call)
+            if !name.is_empty() && !name.contains(char::is_whitespace) {
                 calls.push(ToolCall { name, args });
             }
         } else if let Some(f) = body.find("<function=") {
@@ -1635,6 +1694,14 @@ mod tests {
     fn the_template() {
         let m = [Message { role: "user", content: "Hi", ..Default::default() }];
         assert_eq!(glm_chat(&m, Effort::Low, &[]), "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>Hi<|assistant|><think>");
+        // a tool's round trip: listed, called, answered
+        let call = crate::ToolCall { name: "weather".into(), args: vec![("city".into(), "Den Haag".into()), ("days".into(), "2".into())] };
+        let (c, calls) = ([call.clone()], "<tool_call>weather<arg_key>city</arg_key><arg_value>Den Haag</arg_value><arg_key>days</arg_key><arg_value>2</arg_value></tool_call>");
+        let m = [Message { role: "user", content: "Hi", ..Default::default() }, Message { role: "assistant", calls: &c, ..Default::default() }, Message { role: "tool", content: "rain", ..Default::default() }];
+        let p = glm_chat(&m, Effort::High, &[r#"{"type":"function","function":{"name":"weather","strict":true,"parameters":{"type":"object","required":["city","days"]}}}"#.into()]);
+        assert!(p.contains("<tools>\n{\"name\": \"weather\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\", \"days\"]}}\n</tools>\n\nFor each"));
+        assert!(p.ends_with(&format!("<|user|>Hi<|assistant|><think></think>{calls}<|observation|><tool_response>rain</tool_response><|assistant|><think>")));
+        assert_eq!(crate::qwen_tool_calls(&format!("Let me look.{calls}")), ("Let me look.".to_string(), vec![call]));
     }
 }
 
