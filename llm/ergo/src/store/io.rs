@@ -2,9 +2,9 @@
 //! reaches its speed only from 8 to 16 reads at once, and one layer misses a few experts at a time. What a pass
 //! waits for goes before what is read early.
 
-use super::{Mat, Repack};
+use super::Mat;
 use nextcuda_core::DevBuf;
-use nextcuda_gguf::{GType, Gguf};
+use nextcuda_gguf::Gguf;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -43,8 +43,6 @@ impl Pending {
 pub enum To {
     /// the slot's page-aligned start: the matrix lands at the file's offset modulo a page, with whole pages around it
     Pages(usize),
-    /// 64-byte aligned, in the CPU kernels' layout
-    Repacked(usize, Repack),
     Device(DevBuf),
 }
 
@@ -59,7 +57,7 @@ struct Job {
 
 enum What {
     Pages { to: usize, need: usize },
-    Whole { to: Arc<To>, shape: (GType, usize, usize) },
+    Device(DevBuf),
 }
 
 /// Which reads go first
@@ -162,7 +160,7 @@ impl Io {
                         jobs.push(job(from + o as u64, n, What::Pages { to: p + o, need: n.min(need - o) }));
                     }
                 }
-                to => jobs.push(job(at, m.stride, What::Whole { to: Arc::new(to), shape: (m.ty, m.rows, m.cols) })),
+                To::Device(d) => jobs.push(job(at, m.stride, What::Device(d))),
             }
         }
         let done = Arc::new(Pending { pieces: jobs.len(), s: Mutex::new((jobs.len(), None)), cv: Condvar::new() });
@@ -278,24 +276,12 @@ fn run(s: &Shared, b: &mut Scratch, j: &Job) -> Result<(), String> {
             let dst = unsafe { std::slice::from_raw_parts_mut(*to as *mut u8, j.len) };
             pages(s, j.shard, j.at, dst, *need)
         }
-        What::Whole { to, shape } => {
+        What::Device(d) => {
             let head = (j.at % PAGE as u64) as usize;
             let w = b.get((head + j.len).next_multiple_of(PAGE));
             pages(s, j.shard, j.at - head as u64, w, head + j.len)?;
-            let src = &w[head..head + j.len];
-            match &**to {
-                To::Repacked(p, f) => {
-                    // SAFETY: as above, `len` bytes.
-                    let dst = unsafe { std::slice::from_raw_parts_mut(*p as *mut u8, j.len) };
-                    f(shape.0, shape.1, shape.2, src, dst);
-                    Ok(())
-                }
-                To::Device(d) => {
-                    let _one = s.upload.lock().unwrap_or_else(|x| x.into_inner());
-                    d.write(0, src).map_err(|x| x.0)
-                }
-                To::Pages(_) => unreachable!("read in pieces"),
-            }
+            let _one = s.upload.lock().unwrap_or_else(|x| x.into_inner());
+            d.write(0, &w[head..head + j.len]).map_err(|x| x.0)
         }
     }
 }

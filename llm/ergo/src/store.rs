@@ -3,8 +3,7 @@
 //! one (`heat`). The hottest of earlier runs (the saved `Profile`) live in VRAM for good and take no RAM.
 //!
 //! - A slot keeps its matrices at the file's offset modulo a page, so the drive writes straight into it: no copy, and
-//!   nothing in the page cache. With a `repack` (the CPU kernels' own layout, of the same size) each matrix passes
-//!   through a reader's buffer instead. VRAM always has the file's bytes.
+//!   nothing in the page cache. The CPU kernels take the file's bytes as they are, at any alignment.
 //! - `ensure` starts the reads a layer needs and returns at once; the caller computes what is there and takes the
 //!   others as they come (`Guard::next`). The experts stay put while the guard lives.
 //! - `prefetch` reads early, behind every read a pass waits for.
@@ -30,9 +29,6 @@ mod tests;
 pub use heat::Policy;
 pub use profile::Profile;
 
-/// A matrix into the CPU kernels' layout: (type, rows, columns, the file's bytes, as many bytes out, 64-byte aligned)
-pub type Repack = fn(GType, usize, usize, &[u8], &mut [u8]);
-
 fn e(s: impl Into<String>) -> Error {
     Error(s.into())
 }
@@ -54,7 +50,6 @@ pub struct Plan {
     pub fill: bool,
     /// page-locked RAM: the GPU can read the slots in place
     pub pinned: bool,
-    pub repack: Option<Repack>,
     /// reads in flight, and the bytes of each
     pub readers: usize,
     pub piece: usize,
@@ -64,7 +59,7 @@ pub struct Plan {
 
 impl Default for Plan {
     fn default() -> Plan {
-        Plan { ram_bytes: u64::MAX, keep_free: 10 << 30, vram_bytes: 0, profile: None, policy: Policy::default(), fill: true, pinned: false, repack: None, readers: 24, piece: 2 << 20, trace: None }
+        Plan { ram_bytes: u64::MAX, keep_free: 10 << 30, vram_bytes: 0, profile: None, policy: Policy::default(), fill: true, pinned: false, readers: 24, piece: 2 << 20, trace: None }
     }
 }
 
@@ -201,7 +196,6 @@ pub struct Store {
     cache: Mutex<Cache>,
     c: Counters,
     trace: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
-    repack: Option<Repack>,
     pinned: bool,
     // in this order: the readers stop before the memory they write goes
     io: io::Io,
@@ -333,7 +327,7 @@ impl Store {
             None => None,
         };
         let heat = heat::Heat::new(plan.policy, layer_of.clone(), &rates);
-        let s = Store { layers, layer_of, class_of, classes, vram, cache: Mutex::new(Cache { slots, at: vec![NONE; total], heat, profile }), c: Counters::default(), trace, repack: plan.repack, pinned: plan.pinned, io, _hot: hot_buf, _slabs: slabs };
+        let s = Store { layers, layer_of, class_of, classes, vram, cache: Mutex::new(Cache { slots, at: vec![NONE; total], heat, profile }), c: Counters::default(), trace, pinned: plan.pinned, io, _hot: hot_buf, _slabs: slabs };
         if plan.fill {
             let mut c = s.lock();
             let mut free: Vec<std::ops::Range<usize>> = s.classes.iter().map(|k| k.slots.clone()).collect();
@@ -359,9 +353,9 @@ impl Store {
         self.layers.get(l)?.as_ref()
     }
 
-    /// Whether a kernel may read `Place::Ram` addresses over PCIe, in the file's layout
+    /// Whether a kernel may read `Place::Ram` addresses over PCIe
     pub fn gpu_readable(&self) -> bool {
-        self.pinned && self.repack.is_none()
+        self.pinned
     }
 
     fn index(&self, layer: usize, x: usize) -> Result<usize> {
@@ -391,14 +385,10 @@ impl Store {
                 self.c.early_wasted.fetch_add(1, Relaxed);
             }
         }
-        let to = |p: usize| match self.repack {
-            Some(f) => io::To::Repacked(p, f),
-            None => io::To::Pages(p),
-        };
         let x = i - m.first;
         s.owner = i as u32;
         s.early = rank == io::Rank::Early;
-        s.read = self.io.read(vec![(&m.up, x, to(s.up)), (&m.down, x, to(s.down))], rank);
+        s.read = self.io.read(vec![(&m.up, x, io::To::Pages(s.up)), (&m.down, x, io::To::Pages(s.down))], rank);
         c.at[i] = k as u32;
         self.c.read_bytes.fetch_add(m.bytes(), Relaxed);
     }
@@ -507,8 +497,7 @@ impl Store {
     fn hold(&self, g: &mut Guard<'_>, s: &mut Slot, layer: usize, x: usize, k: u32) {
         s.pins += 1;
         let m = self.layers[layer].as_ref().expect("a MoE layer");
-        let skew = |m: &Mat| if self.repack.is_some() { 0 } else { m.skew(x) };
-        let place = Place::Ram { up: (s.up + skew(&m.up)) as *const u8, down: (s.down + skew(&m.down)) as *const u8 };
+        let place = Place::Ram { up: (s.up + m.up.skew(x)) as *const u8, down: (s.down + m.down.skew(x)) as *const u8 };
         g.held.push(Held { x, slot: k, place, read: Some(s.read.clone()), taken: false });
     }
 

@@ -46,23 +46,11 @@ fn truth(f: &Gguf) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
         .collect()
 }
 
-fn flip(_: GType, _: usize, _: usize, src: &[u8], dst: &mut [u8]) {
-    dst.iter_mut().zip(src.iter().rev()).for_each(|(d, s)| *d = !s);
-}
-
-fn same(p: Place, want: &(Vec<u8>, Vec<u8>), repacked: bool) -> bool {
-    let (up, down, ram) = match p {
-        Place::Ram { up, down } => (up, down, true),
-        Place::Vram { up, down } => (up, down, false),
-    };
+fn same(p: Place, want: &(Vec<u8>, Vec<u8>)) -> bool {
+    let (Place::Ram { up, down } | Place::Vram { up, down }) = p;
     [(up, &want.0), (down, &want.1)].into_iter().all(|(p, w)| {
         // SAFETY: the detached GPU's memory is the host's; the guard holds the expert.
-        let got = unsafe { std::slice::from_raw_parts(p, w.len()) };
-        if ram && repacked {
-            got.iter().zip(w.iter().rev()).all(|(a, b)| *a == !b)
-        } else {
-            got == &w[..]
-        }
+        (unsafe { std::slice::from_raw_parts(p, w.len()) }) == &w[..]
     })
 }
 
@@ -77,14 +65,14 @@ fn bytes_are_the_files_under_concurrent_passes() {
     let f = Gguf::open(&p).unwrap();
     let want = truth(&f);
     let gpu = Gpu::detached("test");
-    for (k, repack) in [None, Some(flip as Repack)].into_iter().enumerate() {
-        let plan = Plan { repack, vram_bytes: 500_000, ..small(75) };
+    for k in 0..2 {
+        let plan = Plan { vram_bytes: 500_000, ..small(75) };
         let s = Store::open(&f, &gpu, plan, &mut |_| {}).unwrap();
         std::thread::scope(|sc| {
             for t in 0..3 {
                 let (s, want) = (&s, &want);
                 sc.spawn(move || {
-                    let mut r = Rng(77 + t as u64 * 1000 + k as u64);
+                    let mut r = Rng(77 + t as u64 * 1000 + k);
                     for round in 0..400 {
                         let l = 1 + r.below(LAYERS - 1);
                         let ids: Vec<usize> = (0..6).map(|_| r.below(EXPERTS)).collect();
@@ -93,7 +81,7 @@ fn bytes_are_the_files_under_concurrent_passes() {
                         s.prefetch(1 + l % (LAYERS - 1), &ahead, 9.0).unwrap();
                         let mut seen = Vec::new();
                         while let Some((x, at)) = g.next().unwrap() {
-                            assert!(same(at, &want[l][x], repack.is_some()), "layer {l} expert {x} round {round}");
+                            assert!(same(at, &want[l][x]), "layer {l} expert {x} round {round}");
                             seen.push(x);
                         }
                         if round % 7 == 0 {
@@ -101,7 +89,7 @@ fn bytes_are_the_files_under_concurrent_passes() {
                         }
                         // still there after the others' passes
                         for &x in &ids {
-                            assert!(same(g.place(x).unwrap(), &want[l][x], repack.is_some()), "held: layer {l} expert {x}");
+                            assert!(same(g.place(x).unwrap(), &want[l][x]), "held: layer {l} expert {x}");
                         }
                         seen.sort_unstable();
                         let mut d = ids.clone();
@@ -130,7 +118,7 @@ fn a_whole_layer_at_once_and_too_little_ram() {
     let all: Vec<usize> = (0..EXPERTS).collect();
     for l in 1..LAYERS {
         let g = s.ensure(l, &all).unwrap();
-        assert!(all.iter().all(|&x| same(g.place(x).unwrap(), &want[l][x], false)));
+        assert!(all.iter().all(|&x| same(g.place(x).unwrap(), &want[l][x])));
     }
     assert!(s.ensure(0, &[0]).is_err() && s.ensure(1, &[EXPERTS]).is_err());
     drop(s);
