@@ -1,0 +1,4 @@
+facts	prompts/facts.txt	160	0
+code	prompts/code.txt	160	0
+prose	prompts/prose.txt	130	0
+code_think	prompts/code_think.txt	130	0

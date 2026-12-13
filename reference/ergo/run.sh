@@ -4,7 +4,8 @@
 set -e
 H=$(cd "$(dirname "$0")" && pwd); M=${ERGO_MODELS:-$HOME/models/nextcuda/ergo}; F=${MODEL:-Ergo-E100-IQ1_S-00001-of-00003.gguf}; K=$1; L=$(realpath "$2"); O=$(realpath -m "$3"); shift 3
 mkdir -p "$O"
-E=(-e ERGO_LIST=/list -e ERGO_OUT=/out -e ERGO_STRINGS=/src/strings.json); [ -z "$DRAFT" ] || E+=(-e ERGO_DRAFT=/m/Ergo-dspark-Q8_0.gguf); [ -z "$DRAFT_FROM" ] || E+=(-e ERGO_DRAFT_FROM=$DRAFT_FROM)
+E=(-e ERGO_LIST=/list -e ERGO_OUT=/out -e ERGO_STRINGS=/src/strings.json); [ -z "$DRAFT" ] || E+=(-e ERGO_DRAFT=/m/Ergo-dspark-Q8_0.gguf)
+[ -z "$AHEAD" ] || E+=(-e ERGO_AHEAD=1)
 G=(); P=(flock /tmp/ergo-ram.lock); N=(-ngl 0)
 if [ "$K" = cuda ]; then
   D=${NVIDIA_USERSPACE:-$HOME/nvdriver-assets/NVIDIA-580.178.04} # the driver's own libraries (libcuda, the ptx jit)

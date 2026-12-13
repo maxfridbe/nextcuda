@@ -85,7 +85,8 @@ def cmd_draft(dirs, a):
         for j in (0, 1):
             print(f"   stop at {'product' if j else 'confidence'} <: " + "  ".join(f"{th}:{walk(till(th, j), a.draft)[0] / base:.2f}x({walk(till(th, j), a.draft)[1]:.2f})" for th in (.2, .3, .4, .5, .6, .7, .8)))
 
-ap = argparse.ArgumentParser(); ap.add_argument("cmd"); ap.add_argument("dirs", nargs="+")
-for k, v in (("dense", 60.), ("expert", .22), ("row", .0), ("draft", 25.)): ap.add_argument("--" + k, type=float, default=v)
-a = ap.parse_args()
-cmd_routes(a.dirs) if a.cmd == "routes" else cmd_draft(a.dirs, a)
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(); ap.add_argument("cmd"); ap.add_argument("dirs", nargs="+")
+    for k, v in (("dense", 60.), ("expert", .22), ("row", .0), ("draft", 25.)): ap.add_argument("--" + k, type=float, default=v)
+    a = ap.parse_args()
+    cmd_routes(a.dirs) if a.cmd == "routes" else cmd_draft(a.dirs, a)

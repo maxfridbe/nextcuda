@@ -1,0 +1,152 @@
+//! The CPU's share of a decode layer's experts (after nextsycl's deepseek2 `cpu.rs`, and Strata's CPU tier): experts in
+//! pinned host memory are multiplied where they are, by the host's cores, instead of being copied over PCIe - the
+//! link is decode's bottleneck (about 1 GB of experts a token at ~24 GB/s), the host's memory is not, and the two run
+//! at once. The products are this crate's own (blocks.rs: the formats and the plain products; x86.rs: AVX2 and
+//! AVX-512), for the types Nemotron's experts are stored in; a layer of another type leaves every expert to the GPU.
+//! Where AVX-512 is there both vector forms of each type's product are timed once and the faster kept: on Zen 4,
+//! whose 512-bit units are two 256-bit halves, the AVX2 forms were the faster for every type (measured 2026-11-13).
+
+mod blocks;
+mod grids;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
+#[cfg(test)]
+mod tests;
+
+pub use blocks::{format, row_bytes, Quant};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Which of the products' paths this CPU runs
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Isa {
+    Scalar,
+    Avx2,
+    Avx512,
+}
+
+impl Isa {
+    /// The widest this CPU has, no wider than `NS_NH_CPU_ISA` (scalar, avx2, avx512) asks
+    pub fn detect() -> Isa {
+        #[cfg(target_arch = "x86_64")]
+        let have = if x86::has_avx512() {
+            Isa::Avx512
+        } else if x86::has_avx2() {
+            Isa::Avx2
+        } else {
+            Isa::Scalar
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let have = Isa::Scalar;
+        have.min(Isa::cap_of(std::env::var("NS_NH_CPU_ISA").ok().as_deref()))
+    }
+
+    /// The widest path NS_NH_CPU_ISA allows: "scalar", "avx2", else (unset, "avx512", anything else) no cap
+    fn cap_of(v: Option<&str>) -> Isa {
+        match v {
+            Some("scalar") => Isa::Scalar,
+            Some("avx2") => Isa::Avx2,
+            _ => Isa::Avx512,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Isa::Scalar => "scalar",
+            Isa::Avx2 => "AVX2",
+            Isa::Avx512 => "AVX-512",
+        }
+    }
+}
+
+/// The CPU's products, on the widest vector path this CPU has
+pub struct Cpu {
+    pub isa: Isa,
+    /// each type's vector product and the path it is (empty: the plain products)
+    #[cfg(target_arch = "x86_64")]
+    kernels: Vec<(i32, x86::Kernel, Isa)>,
+}
+
+/// The types the CPU multiplies
+pub const TYPES: [i32; 7] = [blocks::IQ2_XXS, blocks::IQ2_S, blocks::IQ3_XXS, blocks::IQ1_S, blocks::IQ4_NL, blocks::Q2_0, blocks::Q8_0];
+
+impl Cpu {
+    /// The products, chosen once: None with NS_NH_CPU=0
+    pub fn get() -> Option<&'static Cpu> {
+        static G: std::sync::OnceLock<Option<Cpu>> = std::sync::OnceLock::new();
+        G.get_or_init(|| if std::env::var("NS_NH_CPU").is_ok_and(|v| v == "0") { None } else { Some(Cpu::new(Isa::detect(), true)) }).as_ref()
+    }
+
+    /// The products on `isa`; with `timed`, AVX-512's types each on the faster of their two vector forms
+    pub fn new(isa: Isa, timed: bool) -> Cpu {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let kernels = TYPES
+                .iter()
+                .filter_map(|&ty| {
+                    let (k2, k5) = (x86::kernel_avx2(ty)?, x86::kernel_avx512(ty)?);
+                    Some(match isa {
+                        Isa::Scalar => return None,
+                        Isa::Avx2 => (ty, k2, Isa::Avx2),
+                        Isa::Avx512 if !timed => (ty, k5, Isa::Avx512),
+                        Isa::Avx512 => {
+                            if time(ty, k5) < time(ty, k2) {
+                                (ty, k5, Isa::Avx512)
+                            } else {
+                                (ty, k2, Isa::Avx2)
+                            }
+                        }
+                    })
+                })
+                .collect();
+            Cpu { isa, kernels }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = timed;
+            Cpu { isa }
+        }
+    }
+
+    /// Each type's path, for the log: "IQ2_S AVX2, ..."
+    pub fn paths(&self) -> String {
+        #[cfg(target_arch = "x86_64")]
+        if !self.kernels.is_empty() {
+            return self.kernels.iter().map(|(ty, _, isa)| format!("{} {}", blocks::name(*ty), isa.name())).collect::<Vec<_>>().join(", ");
+        }
+        "plain".into()
+    }
+
+    /// Whether the CPU multiplies `ty` (a GGUF type code)
+    pub fn supports(&self, ty: i32) -> bool {
+        format(ty).is_some()
+    }
+
+    /// x quantized as `ty`'s products take it
+    pub fn quantize(&self, ty: i32, x: &[f32]) -> Quant {
+        blocks::quantize(ty, x)
+    }
+
+    /// y[i] = row i of the matrix at w (rows of `cols`, type `ty`) . xq, for as many rows as y holds
+    ///
+    /// # Safety
+    /// w points at y.len() rows of `ty`'s blocks, each `row_bytes(ty, cols)` long.
+    pub unsafe fn rows(&self, ty: i32, w: *const u8, cols: usize, xq: &Quant, y: &mut [f32]) {
+        let (qk, bytes, act) = format(ty).expect("a type the CPU multiplies");
+        let (nb, rb) = (cols / qk, cols / qk * bytes);
+        assert!(cols.is_multiple_of(qk) && xq.act == act && xq.qs.len() == cols, "type {ty}: {cols} values against an activation of {}", xq.qs.len());
+        #[cfg(target_arch = "x86_64")]
+        {
+            if let Some(&(_, k, _)) = self.kernels.iter().find(|k| k.0 == ty) {
+                for (i, o) in y.iter_mut().enumerate() {
+                    // SAFETY: detect() chose this path only where the CPU has it; the caller's matrix holds the rows,
+                    // each nb blocks, and xq as many blocks' values (checked above).
+                    *o = unsafe { k(w.add(i * rb), nb, xq) };
+                }
+                return;
+            }
+        }
+        let k = blocks::kernel(ty);
+        for (i, o) in y.iter_mut().enumerate() {
+            // SAFETY: the caller's matrix holds the rows.
+            *o = k(unsafe { std::slice::from_raw_parts(w.add(i
