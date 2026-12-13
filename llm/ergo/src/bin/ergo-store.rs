@@ -266,7 +266,9 @@ fn run(a: &[String]) -> R<()> {
     let n: usize = a.get(3).map_or(Ok(t.rows.len()), |v| v.parse())?;
     let profile = std::env::var("PROFILE").ok().map(Into::into);
     let gpu = if std::env::var("GPU").is_ok() { Gpu::open(0)? } else { Gpu::detached("none") };
-    let plan = Plan { ram_bytes: (gib * (1u64 << 30) as f64) as u64, vram_bytes: (env("VRAM_GIB", 0.0) * (1u64 << 30) as f64) as u64, profile, fill: env("FILL", 1) != 0, pinned: env("PINNED", 1) != 0, readers: env("READERS", 24), piece: env("PIECE_KB", 2048usize) << 10, ..Plan::default() };
+    let d = Plan::default();
+    // (a size asked for here is tried as asked: the caller runs it under a guard)
+    let plan = Plan { share: env("SHARE", d.share), keep_free: (env("KEEP_GIB", 26.0) * (1u64 << 30) as f64) as u64, ram_bytes: (gib * (1u64 << 30) as f64) as u64, vram_bytes: (env("VRAM_GIB", 0.0) * (1u64 << 30) as f64) as u64, profile, fill: env("FILL", 1) != 0, pinned: env("PINNED", 1) != 0, readers: env("READERS", 24), piece: env("PIECE_KB", 2048usize) << 10, ..d };
     let mem = |what: &str| {
         let gb = |v: Option<u64>| v.map_or("?".into(), |v| format!("{:.2}", v as f64 / (1u64 << 30) as f64));
         println!("{what}: {} GiB of RAM available, {} GiB of VRAM free", gb(nextcuda_llm_ergo::store::available_ram()), gb(gpu.memory().ok().and_then(|m| m.1)));

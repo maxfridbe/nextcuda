@@ -56,7 +56,7 @@ fn same(p: Place, want: &(Vec<u8>, Vec<u8>)) -> bool {
 
 /// RAM for about `n` experts
 fn small(n: usize) -> Plan {
-    Plan { ram_bytes: n as u64 * 110_000, keep_free: 0, readers: 6, piece: 12 << 10, ..Plan::default() }
+    Plan { ram_bytes: n as u64 * 110_000, keep_free: 0, share: 1.0, readers: 6, piece: 12 << 10, ..Plan::default() }
 }
 
 #[test]
