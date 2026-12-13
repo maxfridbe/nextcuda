@@ -188,6 +188,7 @@ GLM-5.3-Flash (`llm/glm5next`, `kernels/llm/glm5next`; docs/ports/glm5next.md).
 | `GLM_RE` | none | Glm-ref: a pattern of graph tensor names to write for the text's rows | reference/glm5next |
 | `GLM_REF` | ~/models/nextcuda/glm53-iq2/ref | Where the pinned llama.cpp is built | reference/glm5next |
 | `GLM_STRINGS` | none | Glm-ref: a JSON list of strings to tokenize | reference/glm5next |
+| `NS_GLM_AHEAD` | 0 | Experts a step copies to VRAM for the next layer, on what that layer's router says of this one's state (--opt-ahead) | llm glm5next |
 | `NS_GLM_CPU` | by processor | Debug: plain = the CPU's products by the plain definition, not AVX-512 VNNI (slow) | llm glm5next |
 | `NS_GLM_CPU_ROWS` | 0 | In a prompt's pass, experts that at most this many rows ask for are multiplied by the CPU (--opt-cpu-rows) | llm glm5next |
 | `NS_GLM_CROSS` | 2 | Experts missing in VRAM that a step copies there and multiplies on the card, at most, a layer (--opt-cross) | llm glm5next |

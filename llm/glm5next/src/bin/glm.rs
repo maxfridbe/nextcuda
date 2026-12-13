@@ -56,7 +56,7 @@ fn main() -> R<()> {
     if o.profile.is_none() {
         o.profile = Some(std::path::Path::new(path).with_file_name("glm-5.3-flash.routes"));
     }
-    let m = Glm::load(&f, &gpu, &o, &mut |s| eprintln!("{s}"))?;
+    let mut m = Glm::load(&f, &gpu, &o, &mut |s| eprintln!("{s}"))?;
     let chunk = (num("--chunk", 2048.0) as usize).min(m.opt.group);
     let mut s = m.session(ctx)?;
     let quiet = &mut |_: &str, _: &DevBuf| Ok(());
@@ -163,9 +163,12 @@ fn main() -> R<()> {
         "turns" => {
             let ids = t.ids(&a[2])?;
             let (n, turn) = (num("--n", 256.0) as usize, num("--turn", 16.0) as usize);
-            let pols: Vec<(String, Policy)> = opt("--pols").unwrap_or_else(|| "0,1,2".into()).split(',').map(|p| {
+            // DRAFTS[:FLOOR[:ALL[:CROSS[:COST[:AHEAD]]]]] each
+            let (cross, cost, ahead) = (m.opt.cross, m.opt.cross_cost, m.opt.ahead);
+            let pols: Vec<(String, Policy, usize, f32, usize)> = opt("--pols").unwrap_or_else(|| "0,1,2".into()).split(',').map(|p| {
                 let v: Vec<f32> = p.split(':').filter_map(|x| x.parse().ok()).collect();
-                (p.to_string(), Policy { max: v.first().map_or(0, |x| *x as usize), floor: v.get(1).copied().unwrap_or(0.7), all: v.get(2).copied().unwrap_or(0.6) })
+                (p.to_string(), Policy { max: v.first().map_or(0, |x| *x as usize), floor: v.get(1).copied().unwrap_or(0.7), all: v.get(2).copied().unwrap_or(0.6) },
+                 v.get(3).map_or(cross, |x| *x as usize), v.get(4).copied().unwrap_or(cost), v.get(5).map_or(ahead, |x| *x as usize))
             }).collect();
             let mut last = Vec::new();
             for part in ids.chunks(chunk) {
@@ -174,9 +177,12 @@ fn main() -> R<()> {
             let mut x = argmax(&last);
             let mut sum = vec![(0usize, 0f64, 0usize, 0usize, 0usize); pols.len()];
             let mut k = 0;
+            let mut all: Vec<(Vec<f64>, [f64; 12])> = vec![Default::default(); pols.len()];
             while sum.iter().map(|x| x.0).sum::<usize>() < n {
                 // forwards, then backwards
                 let i = if (k / pols.len()) % 2 == 0 { k % pols.len() } else { pols.len() - 1 - k % pols.len() };
+                (m.opt.cross, m.opt.cross_cost, m.opt.ahead) = (pols[i].2, pols[i].3, pols[i].4);
+                *m.times.lock().unwrap() = Default::default();
                 let (t0, mut made) = (Instant::now(), 0);
                 while made < turn {
                     let (y, d) = m.step(&mut s, x, pols[i].1, &mut argmax)?;
@@ -185,13 +191,22 @@ fn main() -> R<()> {
                     x = *y.last().unwrap();
                 }
                 sum[i].0 += made;
-                sum[i].1 += t0.elapsed().as_secs_f64();
+                let w = t0.elapsed().as_secs_f64();
+                sum[i].1 += w;
+                all[i].0.push(made as f64 / w);
+                let t = *m.times.lock().unwrap();
+                for (a, b) in all[i].1.iter_mut().zip([t.passes as f64, t.rows as f64, t.pass * 1e3, t.wait * 1e3, t.cpu * 1e3, t.mult * 1e3, t.draft * 1e3, t.hot as f64, t.crossed as f64, t.cold as f64, t.early as f64, t.early_used as f64]) {
+                    *a += b;
+                }
                 k += 1;
             }
-            for (p, v) in pols.iter().zip(&sum) {
-                println!("{:12} {:6.2} tokens/s; {} tokens in {} steps, {} of {} drafts right", p.0, v.0 as f64 / v.1, v.0, v.4, v.3, v.2);
+            println!("{} tokens of text first; a pass: ms all / waiting / experts / their products / drafting; a layer: in VRAM / crossing / CPU / guessed / guessed right", ids.len());
+            for ((p, v), (r, t)) in pols.iter().zip(&sum).zip(&mut all) {
+                r.sort_by(f64::total_cmp);
+                let (n, l) = (t[0].max(1.0), t[0].max(1.0) * 42.0);
+                println!("{:18} {:6.2} tokens/s (turns {:.1} .. {:.1} .. {:.1}); {} tokens in {} steps, {} of {} drafts right; {:.2} rows {:.1} / {:.1} / {:.1} / {:.1} / {:.1} ms; {:.2} / {:.2} / {:.2} / {:.2} / {:.2}",
+                         p.0, v.0 as f64 / v.1, r[0], r[r.len() / 2], r[r.len() - 1], v.0, v.4, v.3, v.2, t[1] / n, t[2] / n, t[3] / n, t[4] / n, t[5] / n, t[6] / n, t[7] / l, t[8] / l, t[9] / l, t[10] / l, t[11] / l);
             }
-            println!("{:?}", m.times.lock().unwrap());
         }
         _ => return Err("run, rows or turns".into()),
     }
