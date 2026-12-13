@@ -266,6 +266,8 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_PLE_DEBUG` | unset | 1: each n-gram gather's rows and milliseconds on stderr | llm qwen4 |
 | `NS_QW4_SELECT_SPLIT` | 1 | 0: the indexer's top-k a block a row; 1: llamAmpere's two-stage split (chunks keep their top k in parallel, one block a row picks from the candidates; exact) once a row has 16 k groups | llm qwen4 |
 | `NS_QW4_IDX_MMA` | 1 | 0: the indexer's scores on the float cores (a warp a row and group); 1: on the tensor cores (prompt rows 32 x 64 groups a block, decode rows 8 x 128) | llm qwen4 |
+| `NS_QW4_IDX_TC` | on | A prompt's indexer scores by Basalt's scorer (block_scores_bf16_kernel, on our half keys): 32 rows' 4 heads as A fragments in registers, stages of 64 groups double-buffered through registers, two blocks an SM, only a row's complete groups written. 5070 115K: 0.92 -> 0.33 s, ~6,200 -> ~6,450 tok/s; KL unchanged. `0`: the 32 x 64 tiles below | llm qwen4 |
+| `NS_QW4_IDX_TILES` | 8 | With `NS_QW4_IDX_TC=0`: the 32 x 64 tiles a block of the tensor-core scores (the rows' queries loaded once for them; only the tiles below the block's last row's complete groups) | llm qwen4 |
 | `NS_QW4_KV` | f16 | The attention cache: f16 half rows, or sjk4 (also sjkvarn4, 4) llamAmpere's SJ-KVaRN 4/4 sealed records (~6 KiB a token against 28). The Ampere card preset sets sjk4 | llm qwen4 |
 | `NS_QW4_SJ_TAIL` | 4096 | sjk4: the newest positions kept as f16 rows, never sealed (llamAmpere's staging tail; at least 16) | llm qwen4 |
 | `NS_QW4_SJ_RING` | tail + chunk + 384 | sjk4: the f16 ring's rows (at least the tail, a prompt pass and three groups) | llm qwen4 |
