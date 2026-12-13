@@ -242,6 +242,8 @@ pub struct Options {
     pub ram_gib: Option<f64>,
     /// page-lock that RAM: the card then takes a part of a short pass's experts over PCIe while the CPU multiplies the rest
     pub pinned: bool,
+    /// that sharing between the card and the CPU; false: the CPU multiplies every expert in RAM (to measure what it gives)
+    pub split: bool,
     /// the CPU's threads for experts (0: the physical cores)
     pub threads: usize,
     /// the routing counts of earlier runs, which the store fills by; written when the engine goes
@@ -266,6 +268,19 @@ enum Source {
 
 /// Rows of a pass whose experts in RAM the CPU multiplies; longer ones are the GPU's, every expert copied up once
 const SMALL: usize = 8;
+
+/// Copies out of the store under way: whatever ends the function (an error too), they are waited for before the store's guard,
+/// declared before this, lets go of their sources and places
+struct Landing<'a>(Option<&'a Gpu>);
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.0 {
+            // (an error here: the card is lost, and nothing reads the memory any more)
+            let _ = g.sync();
+        }
+    }
+}
 
 /// The physical cores that are online (a second thread of a core adds nothing to products bound by memory)
 fn cores() -> usize {
@@ -445,7 +460,7 @@ impl Ergo {
         log(format!("ergo: loaded in {load_s:.0} s"));
         let guesses = Mutex::new(vec![Default::default(); g.layers]);
         let mut m = Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
-        if matches!(&m.source, Source::Store { store, .. } if store.gpu_readable()) {
+        if o.split && matches!(&m.source, Source::Store { store, .. } if store.gpu_readable()) {
             // (the fill's reads and their decryption would be timed with them: none starts meanwhile, those under way end)
             let hold = |on: bool| if let Source::Store { store, .. } = &m.source { store.hold_fill(on) };
             hold(true);
@@ -764,6 +779,7 @@ impl Ergo {
         }
         // of those in RAM by now, the ones the card takes over PCIe while the CPU multiplies the others
         let mut crossing = None;
+        let mut flying = Landing(None);
         let mut plan = None;
         if let Some(cost) = cost {
             let here: Vec<usize> = left.iter().copied().filter(|x| guard.ready(*x)).collect();
@@ -779,15 +795,22 @@ impl Ergo {
         if !hot.is_empty() {
             let mut gpu: Vec<Entry> = ent.iter().filter(|v| hot.iter().any(|h| h.0 == v.1)).copied().collect();
             let mut it = hot.iter().copied();
+            flying.0 = plan.is_some().then_some(&*self.gpu);
             self.routed(m, hq, &mut gpu, t, out, &mut || Ok(it.next()))?;
             if plan.is_some() {
                 crossing = self.gpu.ticket()?;
             }
         }
         // (before the guard lets go of what is being copied)
-        let landed = |crossing: Option<i64>| crossing.map_or(Ok(()), |tk| self.gpu.wait_ticket(tk));
+        let landed = |crossing: Option<i64>, mut flying: Landing| -> Result<()> {
+            if let Some(tk) = crossing {
+                self.gpu.wait_ticket(tk)?;
+                flying.0 = None;
+            }
+            Ok(())
+        };
         if left.is_empty() {
-            landed(crossing)?;
+            landed(crossing, flying)?;
             return Ok(false);
         }
         let tc = Instant::now();
@@ -822,7 +845,7 @@ impl Ergo {
         if let Some((cost, s)) = plan.filter(|_| all_here) {
             cost.lock().unwrap().took(&s, Some(tc.elapsed().as_secs_f64() * 1e3), None);
         }
-        landed(crossing)?;
+        landed(crossing, flying)?;
         Ok(true)
     }
 
@@ -967,10 +990,12 @@ impl Ergo {
                     ids.sort_unstable();
                     ids.dedup();
                     let mut guard = store.ensure(l, &ids)?;
+                    let mut flying = Landing(Some(&*self.gpu));
                     self.routed(m, &hq, &mut ent, t, &out, &mut || guard.next())?;
                     // (copies from page-locked RAM return before they are done: the guard holds the experts until then)
                     if let Some(tk) = self.gpu.ticket()? {
                         self.gpu.wait_ticket(tk)?;
+                        flying.0 = None;
                     }
                 }
             }
