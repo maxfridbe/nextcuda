@@ -8,13 +8,20 @@ use nextcuda_core::{At, DevBuf, EngineOption, Gpu, Result};
 use nextcuda_gguf::Gguf;
 use nextcuda_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, EngineKind, GpuInfo, LoadOptions, Sampler, Session, SessionState, Tap};
 
-use crate::{e, Ergo, Options, BACK, CHUNK};
+use crate::{e, Ergo, Options, BACK};
 
 pub const ARCH: &str = "ergo";
 
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "reserve-mib", env: "NS_ERGO_RESERVE_MIB", value: "MIB", help: "VRAM kept free beside the weights and caches (default 400)", at: At::Load },
-    EngineOption { name: "dense", env: "NS_ERGO_DENSE", value: "file|q4k", help: "the dense matrices as the file has them, or Q4_K (made once, beside the model; the routed experts stay as they are)", at: At::Load },
+    EngineOption { name: "dense", env: "NS_ERGO_DENSE", value: "SPEC", help: "the dense matrices' types on the card: file (as stored), q4k, q5k, or a list such as q4k,attn_output=q5k,output=file; the routed experts stay as they are", at: At::Load },
+    EngineOption { name: "imatrix", env: "NS_ERGO_IMATRIX", value: "FILE", help: "the importance matrix the smaller dense matrices' errors are weighted by (default: ergo-imatrix.gguf beside the model)", at: At::Load },
+    EngineOption { name: "ram-gib", env: "NS_ERGO_RAM_GIB", value: "GIB", help: "RAM for experts (default: what is available but 10)", at: At::Load },
+    EngineOption { name: "threads", env: "NS_ERGO_THREADS", value: "N", help: "CPU threads for the experts in RAM (default: the physical cores)", at: At::Load },
+    EngineOption { name: "experts", env: "NS_ERGO_EXPERTS", value: "store|file", help: "file: every expert copied to the GPU from the mapped file, the slow path the others are checked against", at: At::Load },
+    EngineOption { name: "profile", env: "NS_ERGO_PROFILE", value: "FILE", help: "the routing counts of earlier runs, read at the start and written at the end: which experts are held from the start", at: At::Load },
+    EngineOption { name: "group", env: "NS_ERGO_GROUP", value: "ROWS", help: "rows of a prompt each layer goes over before the next: an expert is brought once for all of them (default 2048)", at: At::Load },
+    EngineOption { name: "ahead", env: "NS_ERGO_AHEAD", value: "0..3", help: "layers ahead whose routers guess which experts to read from the file early (default 0)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -41,8 +48,22 @@ impl Options {
     /// The options of the environment (`--opt-NAME`) for a context of `ctx`
     pub fn of_env(gpu: usize, ctx: usize, sessions: usize) -> Options {
         let reserve_mib = std::env::var("NS_ERGO_RESERVE_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
-        let dense_q4k = std::env::var("NS_ERGO_DENSE").is_ok_and(|v| v == "q4k");
-        Options { gpu, ctx, sessions, reserve_mib, dense_q4k }
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Options {
+            gpu,
+            ctx,
+            sessions,
+            reserve_mib,
+            dense: var("NS_ERGO_DENSE").unwrap_or_else(|| "file".into()),
+            imatrix: var("NS_ERGO_IMATRIX").map(Into::into),
+            store: var("NS_ERGO_EXPERTS").is_none_or(|v| v != "file"),
+            ram_gib: var("NS_ERGO_RAM_GIB").and_then(|v| v.parse().ok()),
+            threads: var("NS_ERGO_THREADS").and_then(|v| v.parse().ok()).unwrap_or(0),
+            profile: var("NS_ERGO_PROFILE").map(Into::into),
+            group: var("NS_ERGO_GROUP").and_then(|v| v.parse().ok()).unwrap_or(2048),
+            ahead: var("NS_ERGO_AHEAD").and_then(|v| v.parse().ok()).unwrap_or(0),
+            serial: var("NS_ERGO_SERIAL").is_some_and(|v| v == "1"),
+        }
     }
 }
 
@@ -249,7 +270,7 @@ impl Engine for Served {
         false
     }
     fn prefill_chunk(&self) -> usize {
-        CHUNK
+        self.m.group
     }
     fn max_verify(&self) -> usize {
         BACK

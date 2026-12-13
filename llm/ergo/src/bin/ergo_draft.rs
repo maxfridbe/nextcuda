@@ -26,11 +26,8 @@ fn check(m: &Ergo, d: &Drafter, dir: &str, max: usize, ctx: usize) -> Result<(),
     let (mut n, mut same, mut first, mut off, mut worst, mut s) = (0, 0, 0, 0f64, 0f64, 0f64);
     for b in blocks.chunks_exact(1 + 2 * d.block).take(max) {
         let p = u32::from_le_bytes(b[0]) as usize;
-        while st.pos < p {
-            let t = (p - st.pos).min(nextcuda_llm_ergo::CHUNK);
-            m.draft_feats(d, &taps[st.pos * width..(st.pos + t) * width]).map_err(|x| x.0)?;
-            m.draft_feed(d, &mut st, t).map_err(|x| x.0)?;
-        }
+        let from = st.pos * width;
+        m.draft_feed_from(d, &mut st, &taps[from..p * width]).map_err(|x| x.0)?;
         let t0 = Instant::now();
         let got = m.draft(d, &st, toks[p]).map_err(|x| x.0)?;
         s += t0.elapsed().as_secs_f64();

@@ -14,9 +14,11 @@
 //! memory, which the kernels read in place.
 
 mod dense;
+pub mod cpu;
 pub mod dspark;
 pub mod engine;
 pub mod ffi;
+pub mod store;
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
@@ -25,8 +27,11 @@ use std::time::Instant;
 use nextcuda_core::{Arena, DevBuf, Error, Gpu, HostBuf, Result};
 use nextcuda_gguf::{GType, Gguf, Tensor};
 
-/// Rows a pass takes at most
+/// Rows attention and the dense matrices take at once; a pass may have more (`Options::group`): each layer then goes over
+/// all of them, a chunk at a time, before the next one starts, so that an expert is brought once for all the pass's rows
 pub const CHUNK: usize = 512;
+/// How many layers ahead the routers are asked for a guess, at most
+const LEADS: usize = 3;
 /// Rows a sliding layer's cache keeps beyond its window and a pass: what a rollback may step back
 const BACK: usize = 64;
 
@@ -152,6 +157,8 @@ struct Moe {
     down: Experts,
     /// each expert's output norm [experts][n_embd]
     exp_norm: DevBuf,
+    /// the same, for the experts the CPU multiplies
+    exp_norm_host: Vec<f32>,
     sh_up: Mat,
     sh_down: Mat,
     sh_norm: DevBuf,
@@ -204,6 +211,9 @@ pub struct Times {
     pub route: f64,
     pub experts: f64,
     pub head: f64,
+    /// the routers' guesses 1, 2, 3 layers ahead: experts guessed, and those then routed to
+    pub guessed: [u64; LEADS],
+    pub right: [u64; LEADS],
 }
 
 pub struct Options {
@@ -213,12 +223,56 @@ pub struct Options {
     pub sessions: usize,
     /// MiB of VRAM kept free beside everything else
     pub reserve_mib: u64,
-    /// the Q8_0 dense matrices as Q4_K (made once, beside the model) instead of as the file has them
-    pub dense_q4k: bool,
+    /// the dense matrices' types on the card, "file" as the file has them (`dense::Spec`)
+    pub dense: String,
+    /// the importance matrix their errors are weighted by (None: the one beside the model)
+    pub imatrix: Option<std::path::PathBuf>,
+    /// the experts in the store's RAM and VRAM, the CPU multiplying the RAM's in short passes; false: each copied to the GPU
+    /// from the mapped file (slow; what the store and the CPU are checked against)
+    pub store: bool,
+    /// GiB of RAM for experts (None: what the machine has available, 10 GiB left free)
+    pub ram_gib: Option<f64>,
+    /// the CPU's threads for experts (0: the physical cores)
+    pub threads: usize,
+    /// the routing counts of earlier runs, which the store fills by; written when the engine goes
+    pub profile: Option<std::path::PathBuf>,
+    /// rows of a pass at most (a prompt's layers each go over this many before the next layer)
+    pub group: usize,
+    /// layers ahead whose routers guess, so that the experts only the file has are read early (0: none)
+    pub ahead: usize,
+    /// the shared expert's work waited for before the CPU starts on the routed ones: to measure what doing both at once gives
+    pub serial: bool,
+}
+
+/// Where the experts' bytes come from
+enum Source {
+    /// the model's files, mapped
+    Map(Vec<memmap2::Mmap>),
+    Store { store: store::Store, pool: cpu::Pool, profile: Option<std::path::PathBuf> },
+}
+
+/// Rows of a pass whose experts in RAM the CPU multiplies; longer ones are the GPU's, every expert copied up once
+const SMALL: usize = 8;
+
+/// The physical cores that are online (a second thread of a core adds nothing to products bound by memory)
+fn cores() -> usize {
+    let mut seen = std::collections::HashSet::new();
+    for d in std::fs::read_dir("/sys/devices/system/cpu").into_iter().flatten().flatten() {
+        if let Ok(s) = std::fs::read_to_string(d.path().join("topology/thread_siblings_list")) {
+            seen.insert(s);
+        }
+    }
+    if seen.is_empty() { std::thread::available_parallelism().map_or(4, |n| n.get()) } else { seen.len() }
 }
 
 pub struct Ergo {
     pub g: Geometry,
+    /// rows of a pass at most
+    pub group: usize,
+    ahead: usize,
+    serial: bool,
+    /// the latest guesses for each layer, by lead (what they are scored on)
+    guesses: Mutex<Vec<[Vec<usize>; LEADS]>>,
     file: Arc<Gguf>,
     gpu: Arc<Gpu>,
     k: &'static ffi::Api,
@@ -231,8 +285,9 @@ pub struct Ergo {
     arena: Arena,
     /// an expert batch's VRAM: matrices copied here before the GPU multiplies them
     stage: DevBuf,
-    /// the model's files, mapped: the experts' bytes
-    maps: Vec<memmap2::Mmap>,
+    source: Source,
+    /// a short pass's rows and scores on their way to the CPU, and the CPU's sums on their way back
+    swap: Mutex<HostBuf>,
     /// small uploads, queued without a wait; a wrap waits for the GPU once
     ring: Mutex<(HostBuf, usize)>,
     pub times: Mutex<Times>,
@@ -244,7 +299,7 @@ pub type Tap<'a> = &'a mut dyn FnMut(&str, &DevBuf) -> Result<()>;
 
 /// What goes where, from the free memory the device reports: each dense matrix in VRAM until `room` is used up
 struct Placer {
-    dense: Option<dense::Dense>,
+    dense: dense::Maker,
     room: u64,
     vram: u64,
     host: u64,
@@ -270,7 +325,8 @@ impl Ergo {
         let kv = Self::kv_bytes(&g, ctx) * o.sessions.max(1) as u64;
         let max_stride = |s: &str| f.tensors.iter().filter(|t| t.name.ends_with(s)).map(|t| t.bytes / t.shape[0].max(1)).max().unwrap_or(0);
         let stage_need = g.used as u64 * (max_stride(".ffn_up_exps.weight") + max_stride(".ffn_down_exps.weight"));
-        let arena_need = Self::arena_bytes(&g);
+        let group = o.group.max(1);
+        let arena_need = Self::arena_bytes(&g, group);
         let rope_need = (ctx * g.head * 4) as u64;
         // what is not a matrix of blocks stays in VRAM whatever the room: the kernels read it word by word
         let small: u64 = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && t.name != "token_embd.weight" && plain(t.ty)).map(|t| t.bytes).sum();
@@ -278,8 +334,8 @@ impl Ergo {
         if free < taken + small {
             return Err(e(format!("ergo: {:.1} GiB free on {}; a context of {ctx} needs {:.1} beside the weights", gib(free), gpu.name, gib(taken + small))));
         }
-        let small_dense = if o.dense_q4k { Some(dense::Dense::open(&f, &dense::path(path), log)?) } else { None };
-        let mut pl = Placer { dense: small_dense, room: free - taken - small, vram: 0, host: 0 };
+        let maker = dense::Maker::open(dense::Spec::parse(&o.dense).map_err(e)?, path, o.imatrix.clone(), log)?;
+        let mut pl = Placer { dense: maker, room: free - taken - small, vram: 0, host: 0 };
         log(format!("ergo: {} layers, {} experts ({} a token) of {:.1} GiB, {:.1} GiB dense; {:.1} GiB free on {}: {:.1} for caches and buffers, {:.1} for matrices",
                     g.layers, g.expert_count(), g.used, gib(exps), gib(dense), gib(free), gpu.name, gib(taken), gib(pl.room)));
         // the head first (read once a token, all of it), then the layers in order
@@ -294,12 +350,13 @@ impl Ergo {
             } else {
                 let bias = f.tensor(&format!("blk.{l}.exp_probs_b.bias")).ok_or_else(|| e(format!("layer {l}: no exp_probs_b.bias")))?;
                 let bias: Vec<f32> = f.read(bias).map_err(|x| e(x.0))?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-                let m = Moe {
+                let mut m = Moe {
                     router: mat(&f, &gpu, k, &w("ffn_gate_inp"), &mut pl)?,
                     bias,
                     up: experts(&f, &w("ffn_up_exps"))?,
                     down: experts(&f, &w("ffn_down_exps"))?,
                     exp_norm: vec(&w("ffn_post_exp_norm"))?,
+                    exp_norm_host: Vec::new(),
                     sh_up: mat(&f, &gpu, k, &w("ffn_up_shexp"), &mut pl)?,
                     sh_down: mat(&f, &gpu, k, &w("ffn_down_shexp"), &mut pl)?,
                     sh_norm: vec(&w("ffn_post_shexp_norm"))?,
@@ -308,6 +365,9 @@ impl Ergo {
                 if m.router.ty != GType::F32 || m.router.rows != n || m.bias.len() != n || m.exp_norm.len != n * g.n_embd * 4 || (m.up.rows, m.up.cols) != (g.n_ff_exp, g.n_embd)
                     || (m.down.rows, m.down.cols) != (g.n_embd, g.n_ff_exp) {
                     return Err(e(format!("layer {l}: the experts' shapes are not the metadata's ({n} experts, a router of {}, {} biases)", m.router.rows, m.bias.len())));
+                }
+                if o.store {
+                    m.exp_norm_host = m.exp_norm.to_f32()?;
                 }
                 for x in [&m.up, &m.down] {
                     // SAFETY: arithmetic only.
@@ -348,15 +408,31 @@ impl Ergo {
             }
         }
         let rope = DevBuf::from_f32(&gpu, &cs)?;
-        // SAFETY: the model's files, which nothing writes while a model is served from them.
-        let maps = f.paths.iter().map(|p| std::fs::File::open(p).and_then(|h| unsafe { memmap2::Mmap::map(&h) })).collect::<std::io::Result<Vec<_>>>().map_err(e)?;
         let stage = DevBuf::new(&gpu, stage_need as usize)?;
         let arena = Arena::new(&gpu, arena_need as usize)?;
         let ring = Mutex::new((HostBuf::new(&gpu, 8 << 20)?, 0));
+        let swap = Mutex::new(HostBuf::new(&gpu, SMALL * (2 * g.n_embd + (1 + LEADS) * g.experts.iter().max().unwrap_or(&0)) * 4)?);
         gpu.sync()?;
+        let source = if o.store {
+            let (ups, downs) = (layers.iter().filter_map(|l: &Layer| if let Ffn::Moe(m) = &l.ffn { Some((m.up.ty, m.down.ty)) } else { None }), "experts in a type the CPU does not multiply");
+            for (u, d) in ups {
+                if !cpu::supports(u.code() as i32) || !cpu::supports(d.code() as i32) {
+                    return Err(e(format!("{downs}: {} / {}", u.name(), d.name())));
+                }
+            }
+            let plan = store::Plan { ram_bytes: o.ram_gib.map_or(u64::MAX, |v| (v * (1u64 << 30) as f64) as u64), vram_bytes: pl.room, profile: o.profile.clone(), ..Default::default() };
+            let store = store::Store::open(&f, &gpu, plan, log)?;
+            let pool = cpu::Pool::new(if o.threads == 0 { cores() } else { o.threads });
+            log(format!("ergo: {} threads for experts in RAM ({})", pool.threads(), cpu::path()));
+            Source::Store { store, pool, profile: o.profile.clone() }
+        } else {
+            // SAFETY: the model's files, which nothing writes while a model is served from them.
+            Source::Map(f.paths.iter().map(|p| std::fs::File::open(p).and_then(|h| unsafe { memmap2::Mmap::map(&h) })).collect::<std::io::Result<Vec<_>>>().map_err(e)?)
+        };
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("ergo: loaded in {load_s:.0} s"));
-        Ok(Ergo { g, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, maps, ring, times: Default::default(), load_s })
+        let guesses = Mutex::new(vec![Default::default(); g.layers]);
+        Ok(Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s })
     }
 
     /// The rows a layer's cache holds for a conversation of `ctx`
@@ -368,11 +444,13 @@ impl Ergo {
         (0..g.layers).map(|l| (2 * g.heads_kv * Self::kv_cap(g, l, ctx) * g.head * 2) as u64).sum()
     }
 
-    /// A pass's buffers: the rows, their attention and shared expert, and one batch of expert products
-    fn arena_bytes(g: &Geometry) -> u64 {
-        let row = 4 * (4 * g.n_embd + 4 * g.heads * g.head + 2 * g.n_ff_shared.max(g.n_embd) + g.n_embd);
-        let dense0 = 8 * g.n_ff / 4; // layer 0's wide rows, a quarter of a pass at a time
-        (64u64 << 20) + (CHUNK * (row + dense0)) as u64 + (BATCH * 4 * (g.n_ff_exp * 2 + g.n_embd)) as u64
+    /// A pass's buffers: the rows of the whole pass (the stream, its norm in floats and in blocks, the experts' sum, the
+    /// routing), a chunk's attention and shared expert, and one batch of expert products
+    fn arena_bytes(g: &Geometry, group: usize) -> u64 {
+        let whole = 4 * 3 * g.n_embd + g.n_embd * 5 / 4 + 4 * g.experts.iter().max().unwrap_or(&0) + 64 * g.used;
+        let part = 4 * (g.n_embd + 4 * g.heads * g.head + 2 * g.n_ff_shared.max(g.n_embd) + g.n_embd);
+        let dense0 = 8 * g.n_ff / 4; // layer 0's wide rows, a quarter of a chunk at a time
+        (64u64 << 20) + (group * whole + CHUNK.min(group) * (part + dense0)) as u64 + (BATCH.max(group) * 4 * (g.n_ff_exp * 2 + g.n_embd)) as u64
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
@@ -494,15 +572,8 @@ impl Ergo {
         self.mul(down, &self.quantize(u.fp(), up.rows, t)?, t)
     }
 
-    /// Expert x's matrix in the mapped file
-    fn in_file(&self, ex: &Experts, x: usize) -> &[u8] {
-        let t = self.file.tensor(&ex.tensor).unwrap();
-        let at = t.offset as usize + x * ex.stride;
-        &self.maps[t.shard][at..at + ex.stride]
-    }
-
     /// Each row's chosen experts and their weights, by the router's scores [t][experts]
-    fn route(&self, m: &Moe, scores: &[f32], t: usize) -> Vec<(usize, usize, f32)> {
+    fn route(&self, m: &Moe, scores: &[f32], t: usize) -> Vec<Entry> {
         let (g, n) = (&self.g, m.bias.len());
         let mut ent = Vec::with_capacity(t * g.used);
         for (r, row) in scores.chunks_exact(n).enumerate() {
@@ -517,89 +588,268 @@ impl Ergo {
         ent
     }
 
-    /// The routed experts on the normed rows h: sum of weight * norm(expert(h)) [t][n_embd]
-    fn routed(&self, m: &Moe, hq: &DevBuf, ent: &mut [(usize, usize, f32)], t: usize) -> Result<DevBuf> {
+    /// The routed experts' products on the GPU for rows hq (Q8_1 blocks): weight * norm(expert(h)) added to out [t][n_embd].
+    /// `next` hands over the experts of `ent` one by one, (id, its matrices, whether they are in VRAM already)
+    fn routed(&self, m: &Moe, hq: &DevBuf, ent: &mut [Entry], t: usize, out: &DevBuf, next: &mut dyn FnMut() -> Result<Option<(usize, store::Place)>>) -> Result<()> {
         let (g, k) = (&self.g, self.k);
-        let out = self.arena.f32(t * g.n_embd)?;
-        out.fill(0)?;
         // by expert, so that a matrix is copied up once for all its rows; batches of as many experts as the staging buffer
         // holds and as many entries as the arena has rows for
         ent.sort_by_key(|x| (x.1, x.0));
         let pair = m.up.stride.next_multiple_of(256) + m.down.stride.next_multiple_of(256);
         let per = (self.stage.len / pair).max(1);
-        let mut a = 0;
-        while a < ent.len() {
-            let (mut b, mut xs): (usize, Vec<usize>) = (a, Vec::new());
-            while b < ent.len() && b - a < BATCH {
-                if xs.last() != Some(&ent[b].1) {
-                    if xs.len() == per {
-                        break;
-                    }
-                    xs.push(ent[b].1);
-                }
-                b += 1;
-            }
+        let uses = |x: usize| {
+            let a = ent.partition_point(|v| v.1 < x);
+            a..a + ent[a..].iter().take_while(|v| v.1 == x).count()
+        };
+        let mut held = next()?;
+        while held.is_some() {
+            let (mut xs, mut bt): (Vec<(usize, u64, u64)>, Vec<Entry>) = (Vec::new(), Vec::new());
             let mark = self.arena.mark();
-            for (i, x) in xs.iter().enumerate() {
-                for (ex, off) in [(&m.up, 0), (&m.down, m.up.stride.next_multiple_of(256))] {
-                    let src = self.in_file(ex, *x);
-                    // SAFETY: a pageable source, staged by the driver before the call returns, into its slot of the
-                    // staging buffer, on the GPU's stream (after the batch before has read it).
-                    ffi::check(unsafe { (nextcuda_core::api()?.copy_to)(self.raw(), self.stage.ptr().cast::<u8>().add(i * pair + off).cast(), src.as_ptr().cast(), src.len()) }, "copying an expert")?;
+            while let Some((x, place)) = held {
+                let r = uses(x);
+                if xs.len() == per || (!bt.is_empty() && bt.len() + r.len() > BATCH) {
+                    break;
                 }
+                bt.extend_from_slice(&ent[r]);
+                xs.push(match place {
+                    store::Place::Vram { up, down } => (x, up as u64, down as u64),
+                    store::Place::Ram { up, down } => {
+                        let at = self.stage.ptr().cast::<u8>().wrapping_add(xs.len() * pair);
+                        let dn = at.wrapping_add(m.up.stride.next_multiple_of(256));
+                        for (to, src, n) in [(at, up, m.up.stride), (dn, down, m.down.stride)] {
+                            // SAFETY: a pageable source, staged by the driver before the call returns, into its slot of the
+                            // staging buffer, on the GPU's stream (after the batch before has read it).
+                            ffi::check(unsafe { (nextcuda_core::api()?.copy_to)(self.raw(), to.cast(), src.cast(), n) }, "copying an expert")?;
+                        }
+                        (x, at as u64, dn as u64)
+                    }
+                });
+                held = next()?;
             }
-            let bt = &ent[a..b];
             let n = bt.len();
-            let slot = |x: usize| xs.iter().position(|y| *y == x).unwrap();
-            let base = self.stage.ptr() as u64;
-            let ups: Vec<u64> = bt.iter().map(|x| base + (slot(x.1) * pair) as u64).collect();
-            let downs: Vec<u64> = ups.iter().map(|p| p + m.up.stride.next_multiple_of(256) as u64).collect();
+            // (bt has each expert's entries together, in the order of xs)
+            let ups: Vec<u64> = xs.iter().map(|x| x.1).collect();
+            let downs: Vec<u64> = xs.iter().map(|x| x.2).collect();
+            let mut first = vec![0i32];
+            for r in bt.chunk_by(|a, b| a.1 == b.1) {
+                first.push(first[first.len() - 1] + r.len() as i32);
+            }
             let rows: Vec<i32> = bt.iter().map(|x| x.0 as i32).collect();
-            let seq: Vec<i32> = (0..n as i32).collect();
             let exps: Vec<i32> = bt.iter().map(|x| x.1 as i32).collect();
             let ws: Vec<f32> = bt.iter().map(|x| x.2).collect();
             // each row's entries of this batch
             let mut tp = vec![0i32; t + 1];
             bt.iter().for_each(|x| tp[x.0 + 1] += 1);
             (0..t).for_each(|r| tp[r + 1] += tp[r]);
-            let mut ids: Vec<i32> = seq.clone();
+            let mut ids: Vec<i32> = (0..n as i32).collect();
             ids.sort_by_key(|j| bt[*j as usize].0);
-            let (pu, pd, pr, ps) = (self.up(&ups)?, self.up(&downs)?, self.up(&rows)?, self.up(&seq)?);
+            let pr = self.up(&rows)?;
             let (px, pw, pt, pi) = (self.up(&exps)?, self.up(&ws)?, self.up(&tp)?, self.up(&ids)?);
             let (u, dn) = (self.arena.f32(n * g.n_ff_exp)?, self.arena.f32(n * g.n_embd)?);
             // SAFETY: n entries: the matrices staged above, the rows of hq, u [n][n_ff_exp], dn [n][n_embd], out [t][n_embd].
             unsafe {
-                ffi::check((k.mmvq_ptrs)(self.raw(), m.up.ty.code() as i32, pu.ptr(), pr.ptr().cast(), hq.ptr(), u.fp(), g.n_embd as i64, g.n_ff_exp as i64, n as i64), "experts up")?;
+                ffi::check((k.experts_many)(self.raw(), m.up.ty.code() as i32, ups.as_ptr(), first.as_ptr(), pr.ptr().cast(), hq.ptr(), u.fp(), g.n_embd as i64, g.n_ff_exp as i64, xs.len() as i64), "experts up")?;
                 self.relu2(u.fp(), n * g.n_ff_exp)?;
                 let uq = self.quantize(u.fp(), g.n_ff_exp, n)?;
-                ffi::check((k.mmvq_ptrs)(self.raw(), m.down.ty.code() as i32, pd.ptr(), ps.ptr().cast(), uq.ptr(), dn.fp(), g.n_ff_exp as i64, g.n_embd as i64, n as i64), "experts down")?;
+                ffi::check((k.experts_many)(self.raw(), m.down.ty.code() as i32, downs.as_ptr(), first.as_ptr(), std::ptr::null(), uq.ptr(), dn.fp(), g.n_ff_exp as i64, g.n_embd as i64, xs.len() as i64), "experts down")?;
                 ffi::check((k.moe_combine)(self.raw(), out.fp(), dn.fp(), pt.ptr().cast(), pi.ptr().cast(), px.ptr().cast(), pw.fp(), m.exp_norm.fp(), t as i64, g.n_embd as i64, g.eps, 1),
                            "combining the experts")?;
             }
             self.arena.rewind(mark);
-            a = b;
         }
-        Ok(out)
+        Ok(())
     }
 
-    fn moe(&self, l: usize, m: &Moe, h: &DevBuf, t: usize, tap: &mut Option<Tap>) -> Result<DevBuf> {
+    /// A short pass's experts: those in RAM by the CPU on the rows x [t][n_embd], into sum; those in VRAM by the GPU meanwhile
+    #[allow(clippy::too_many_arguments)]
+    fn split(&self, l: usize, m: &Moe, (store, pool): (&store::Store, &cpu::Pool), hq: &DevBuf, x: &[f32], ent: &mut [Entry], t: usize, out: &DevBuf, sum: &mut [f32]) -> Result<bool> {
+        let g = &self.g;
+        let mut ids: Vec<usize> = ent.iter().map(|x| x.1).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut guard = store.ensure(l, &ids)?;
+        let (mut hot, mut left): (Vec<_>, Vec<usize>) = (Vec::new(), Vec::new());
+        for x in ids {
+            if store.tier(l, x) == store::Tier::Vram { hot.push((x, guard.place(x)?)) } else { left.push(x) }
+        }
+        if !hot.is_empty() {
+            let mut gpu: Vec<Entry> = ent.iter().filter(|v| hot.iter().any(|h| h.0 == v.1)).copied().collect();
+            let mut it = hot.iter().copied();
+            self.routed(m, hq, &mut gpu, t, out, &mut || Ok(it.next()))?;
+        }
+        if left.is_empty() {
+            return Ok(false);
+        }
+        sum.fill(0.0);
+        while !left.is_empty() {
+            // all that is in memory by now; when nothing is, the first that comes
+            let mut jobs = Vec::new();
+            let mut take = |x: usize, p: store::Place| {
+                if let store::Place::Ram { up, down } = p {
+                    let norm = m.exp_norm_host[x * g.n_embd..][..g.n_embd].as_ptr();
+                    jobs.extend(ent.iter().filter(|v| v.1 == x).map(|v| cpu::Job { up, down, norm, w: v.2, row: v.0 }));
+                }
+            };
+            let (now, later): (Vec<usize>, Vec<usize>) = left.iter().partition(|x| guard.ready(**x));
+            for x in &now {
+                take(*x, guard.place(*x)?);
+            }
+            left = later;
+            if now.is_empty() {
+                while let Some((x, p)) = guard.next()? {
+                    if let Some(i) = left.iter().position(|y| *y == x) {
+                        take(x, p);
+                        left.swap_remove(i);
+                        break;
+                    }
+                }
+            }
+            // SAFETY: whole matrices of the layer's types, held by the guard; a norm row each.
+            unsafe { cpu::experts(pool, &jobs, m.up.ty.code() as i32, m.down.ty.code() as i32, g.n_ff_exp, g.n_embd, x, g.eps, sum) };
+        }
+        Ok(true)
+    }
+
+    /// The shared expert on the normed rows h, normed
+    fn shared(&self, m: &Moe, h: &DevBuf, t: usize) -> Result<DevBuf> {
+        let n = self.g.n_embd;
+        let y = self.arena.f32(t * n)?;
+        let mark = self.arena.mark();
+        let x = self.mlp(&m.sh_up, &m.sh_down, &self.quantize(h.fp(), n, t)?, t)?;
+        self.rms(x.fp(), &m.sh_norm, &y, t, n)?;
+        // (the GPU's queue runs in order: what takes this room next runs after the norm has read it)
+        self.arena.rewind(mark);
+        Ok(y)
+    }
+
+    /// The guesses for layer l scored against its routing, and the next layers' experts the routers ahead name read early
+    fn look(&self, l: usize, ent: &[Entry], ahead: &[(usize, &Moe, DevBuf)], scores: &[u8], t: usize, store: &store::Store) -> Result<()> {
+        if self.ahead == 0 {
+            return Ok(());
+        }
+        let mut all = self.guesses.lock().unwrap();
+        let worth: Vec<f64> = {
+            let mut tm = self.times.lock().unwrap();
+            for (k, ids) in all[l].iter_mut().enumerate() {
+                tm.guessed[k] += ids.len() as u64;
+                tm.right[k] += ids.iter().filter(|x| ent.iter().any(|v| v.1 == **x)).count() as u64;
+                ids.clear();
+            }
+            // a guess is worth as much as guesses this far ahead have been right (half, before there are any)
+            (0..LEADS).map(|k| (tm.right[k] + 8) as f64 / (tm.guessed[k] + 16) as f64).collect()
+        };
+        let mut at = 0;
+        for (n, m, s) in ahead {
+            let mut e = self.route(m, floats(&scores[at..at + s.len]), t);
+            at += s.len;
+            e.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let mut ids: Vec<usize> = Vec::new();
+            e.iter().for_each(|x| if !ids.contains(&x.1) { ids.push(x.1) });
+            store.prefetch(*n, &ids, worth[n - l - 1])?;
+            all[*n][n - l - 1] = ids;
+        }
+        Ok(())
+    }
+
+    fn moe(&self, l: usize, m: &Moe, stream: &DevBuf, h: &DevBuf, t: usize, tap: &mut Option<Tap>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let t0 = Instant::now();
         let scores = self.arena.f32(t * g.experts[l])?;
         // SAFETY: the router float32 [experts][n_embd], h [t][n_embd].
         ffi::check(unsafe { (k.gemv_f32)(self.raw(), m.router.buf.fp(), h.fp(), scores.fp(), t as i64, g.experts[l] as i64, g.n_embd as i64) }, "the router")?;
+        let small = t <= SMALL && matches!(self.source, Source::Store { .. });
+        // the routers of the next layers on this layer's rows, each after its own norm
+        let ahead: Vec<(usize, &Moe, DevBuf)> = if small {
+            (l + 1..(l + 1 + self.ahead).min(g.layers)).filter_map(|n| if let Ffn::Moe(m) = &self.layers[n].ffn { Some((n, m)) } else { None }).map(|(n, next)| {
+                let x = self.arena.f32(t * g.n_embd)?;
+                let s = self.arena.f32(t * g.experts[n])?;
+                self.rms(stream.fp(), &self.layers[n].ffn_norm, &x, t, g.n_embd)?;
+                // SAFETY: the router float32 [experts][n_embd], x [t][n_embd].
+                ffi::check(unsafe { (k.gemv_f32)(self.raw(), next.router.buf.fp(), x.fp(), s.fp(), t as i64, g.experts[n] as i64, g.n_embd as i64) }, "a router ahead")?;
+                Ok((n, &**next, s))
+            }).collect::<Result<_>>()?
+        } else {
+            Vec::new()
+        };
+        let mut swap = self.swap.lock().unwrap();
+        let (xb, sb) = (t * g.n_embd * 4, t * g.experts[l] * 4);
+        let ready = if small {
+            // the scores and the rows on their way to the CPU before the shared expert's work is queued
+            let to = swap.as_mut_slice().as_mut_ptr();
+            let api = nextcuda_core::api()?;
+            // SAFETY: pinned room for both (SMALL rows), read after the ticket below.
+            unsafe {
+                ffi::check((api.copy_from)(self.raw(), to.cast(), h.ptr(), xb), "the rows to the host")?;
+                ffi::check((api.copy_from)(self.raw(), to.add(xb).cast(), scores.ptr(), sb), "the scores to the host")?;
+                let mut at = xb + sb;
+                for (_, _, s) in &ahead {
+                    ffi::check((api.copy_from)(self.raw(), to.add(at).cast(), s.ptr(), s.len), "the guesses to the host")?;
+                    at += s.len;
+                }
+            }
+            self.gpu.ticket()?
+        } else {
+            None
+        };
         let hq = self.quantize(h.fp(), g.n_embd, t)?;
-        let sh0 = self.mlp(&m.sh_up, &m.sh_down, &hq, t)?;
-        let sh = self.arena.f32(t * g.n_embd)?;
-        self.rms(sh0.fp(), &m.sh_norm, &sh, t, g.n_embd)?;
-        let mut ent = self.route(m, &scores.to_f32()?, t);
+        let out = self.arena.f32(t * g.n_embd)?;
+        out.fill(0)?;
+        let sh = if small || tap.is_some() { Some(self.shared(m, h, t)?) } else { None };
+        if self.serial {
+            self.gpu.sync()?;
+        }
+        let gb: usize = ahead.iter().map(|x| x.2.len).sum();
+        let (a, b) = swap.as_mut_slice().split_at_mut(if small { xb + sb + gb } else { 0 });
+        let mut ent = if small {
+            if let Some(tk) = ready {
+                self.gpu.wait_ticket(tk)?;
+            }
+            self.route(m, floats(&a[xb..xb + sb]), t)
+        } else {
+            self.route(m, &scores.to_f32()?, t)
+        };
         if let Some(tap) = tap {
             // (ids as floats: the tap's one type)
             tap(&format!("ffn_moe_topk-{l}"), &self.up(&ent.iter().map(|x| x.1 as f32).collect::<Vec<_>>())?)?;
             tap(&format!("ffn_moe_weights_scaled-{l}"), &self.up(&ent.iter().map(|x| x.2).collect::<Vec<_>>())?)?;
         }
         let t1 = Instant::now();
-        let out = self.routed(m, &hq, &mut ent, t)?;
+        match &self.source {
+            Source::Map(maps) => {
+                let mut ids: Vec<usize> = ent.iter().map(|x| x.1).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let at = |ex: &Experts, x: usize| {
+                    let t = self.file.tensor(&ex.tensor).unwrap();
+                    maps[t.shard][t.offset as usize + x * ex.stride..][..ex.stride].as_ptr()
+                };
+                let mut it = ids.into_iter().map(|x| (x, store::Place::Ram { up: at(&m.up, x), down: at(&m.down, x) }));
+                self.routed(m, &hq, &mut ent, t, &out, &mut || Ok(it.next()))?;
+            }
+            Source::Store { store, pool, .. } => {
+                for r in ent.chunk_by(|a, b| a.0 == b.0) {
+                    store.count(l, &r.iter().map(|x| x.1).collect::<Vec<_>>())?;
+                }
+                if small {
+                    self.look(l, &ent, &ahead, &a[xb + sb..], t, store)?;
+                    let sum = &mut floats_mut(b)[..t * g.n_embd];
+                    if self.split(l, m, (store, pool), &hq, floats(&a[..xb]), &mut ent, t, &out, sum)? {
+                        let s = self.arena.f32(t * g.n_embd)?;
+                        // SAFETY: pinned rows, not written again before the next layer's ticket, which is after this copy.
+                        unsafe {
+                            ffi::check((nextcuda_core::api()?.copy_to)(self.raw(), s.ptr(), sum.as_ptr().cast(), xb), "the CPU's experts to the GPU")?;
+                            ffi::check((k.add)(self.raw(), out.fp(), s.fp(), (t * g.n_embd) as i64), "adding the CPU's experts")?;
+                        }
+                    }
+                } else {
+                    let mut ids: Vec<usize> = ent.iter().map(|x| x.1).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    let mut guard = store.ensure(l, &ids)?;
+                    self.routed(m, &hq, &mut ent, t, &out, &mut || guard.next())?;
+                }
+            }
+        }
         {
             let mut tm = self.times.lock().unwrap();
             tm.route += (t1 - t0).as_secs_f64();
@@ -607,18 +857,28 @@ impl Ergo {
         }
         if let Some(tap) = tap {
             tap(&format!("ffn_moe_out-{l}"), &out)?;
-            tap(&format!("ffn_shexp_out-{l}"), &sh)?;
+            tap(&format!("ffn_shexp_out-{l}"), sh.as_ref().unwrap())?;
         }
-        // SAFETY: t * n_embd floats each.
-        ffi::check(unsafe { (k.add)(self.raw(), out.fp(), sh.fp(), (t * g.n_embd) as i64) }, "adding the shared expert")?;
+        for r in (0..t).step_by(CHUNK) {
+            let c = (t - r).min(CHUNK);
+            let (at, n) = (r * g.n_embd * 4, c * g.n_embd * 4);
+            let mark = self.arena.mark();
+            let part = match &sh {
+                Some(s) => s.view(at, n)?,
+                None => self.shared(m, &h.view(at, n)?, c)?,
+            };
+            // SAFETY: c * n_embd floats each.
+            ffi::check(unsafe { (k.add)(self.raw(), out.view(at, n)?.fp(), part.fp(), (c * g.n_embd) as i64) }, "adding the shared expert")?;
+            self.arena.rewind(mark);
+        }
         Ok(out)
     }
 
     /// One pass of at most CHUNK rows: the last `n_out` rows' logits
     pub fn pass(&self, s: &mut Session, tokens: &[u32], n_out: usize, mut tap: Option<Tap>) -> Result<Vec<Vec<f32>>> {
         let (g, t, pos) = (&self.g, tokens.len(), s.pos);
-        if t == 0 || t > CHUNK {
-            return Err(e(format!("a pass of {t} rows; it takes 1 to {CHUNK}")));
+        if t == 0 || t > self.group {
+            return Err(e(format!("a pass of {t} rows; it takes 1 to {}", self.group)));
         }
         if pos + t > s.max_ctx {
             return Err(e(format!("the context is full ({} of {})", pos + t, s.max_ctx)));
@@ -627,9 +887,9 @@ impl Ergo {
         self.arena.reset();
         let h = self.embed(tokens)?;
         let n = self.arena.f32(t * g.n_embd)?;
-        let resid = |a: &DevBuf, w: &DevBuf, sc: &DevBuf| {
-            // SAFETY: rows [t][n_embd]; h = norm(a) * w + sc * h in place.
-            ffi::check(unsafe { (self.k.resid)(self.raw(), a.fp(), w.fp(), h.fp(), sc.fp(), h.fp(), t as i64, g.n_embd as i64, g.eps) }, "a residual")
+        let resid = |a: &DevBuf, w: &DevBuf, sc: &DevBuf, h: &DevBuf| {
+            // SAFETY: rows [h's][n_embd]; h = norm(a) * w + sc * h in place.
+            ffi::check(unsafe { (self.k.resid)(self.raw(), a.fp(), w.fp(), h.fp(), sc.fp(), h.fp(), (h.floats() / g.n_embd) as i64, g.n_embd as i64, g.eps) }, "a residual")
         };
         for (l, ly) in self.layers.iter().enumerate() {
             let mark = self.arena.mark();
@@ -637,9 +897,13 @@ impl Ergo {
             if let Some(tap) = &mut tap {
                 tap(&format!("attn_norm-{l}"), &n)?;
             }
-            let a = self.attention(l, &s.kv[l], &n, t, pos)?;
-            resid(&a, &ly.attn_post, &ly.attn_resid)?;
-            self.arena.rewind(mark);
+            for r in (0..t).step_by(CHUNK) {
+                let c = (t - r).min(CHUNK);
+                let (at, len) = (r * g.n_embd * 4, c * g.n_embd * 4);
+                let a = self.attention(l, &s.kv[l], &n.view(at, len)?, c, pos + r)?;
+                resid(&a, &ly.attn_post, &ly.attn_resid, &h.view(at, len)?)?;
+                self.arena.rewind(mark);
+            }
             if let Some(tap) = &mut tap {
                 tap(&format!("ffn_inp-{l}"), &h)?;
             }
@@ -658,12 +922,12 @@ impl Ergo {
                     }
                     o
                 }
-                Ffn::Moe(m) => self.moe(l, m, &n, t, &mut tap)?,
+                Ffn::Moe(m) => self.moe(l, m, &h, &n, t, &mut tap)?,
             };
             if let Some(tap) = &mut tap {
                 tap(&format!("ffn_out-{l}"), &m)?;
             }
-            resid(&m, &ly.ffn_post, &ly.ffn_resid)?;
+            resid(&m, &ly.ffn_post, &ly.ffn_resid, &h)?;
             self.arena.rewind(mark);
             if let Some(tap) = &mut tap {
                 tap(&format!("l_out-{l}"), &h)?;
@@ -700,7 +964,7 @@ impl Ergo {
     /// Rows of any length in passes, `stop(read)` asked between them: (tokens read, the last pass's last `n_out` logits)
     pub fn feed(&self, s: &mut Session, tokens: &[u32], n_out: usize, stop: &dyn Fn(usize) -> bool) -> Result<(usize, Vec<Vec<f32>>)> {
         let (mut out, mut done) = (Vec::new(), 0);
-        for c in tokens.chunks(CHUNK) {
+        for c in tokens.chunks(self.group) {
             if done > 0 && stop(done) {
                 break;
             }
@@ -730,8 +994,32 @@ impl Ergo {
     }
 }
 
-/// Expert products a batch makes at once (entries: a row and an expert)
-const BATCH: usize = 512;
+impl Drop for Ergo {
+    fn drop(&mut self) {
+        if let Source::Store { store, profile: Some(p), .. } = &self.source {
+            // (a profile only makes the next start faster: without one it starts cold)
+            let _ = store.save_profile(p);
+        }
+    }
+}
+
+/// A row, its expert and the expert's weight
+type Entry = (usize, usize, f32);
+
+fn floats(b: &[u8]) -> &[f32] {
+    assert!(b.as_ptr().cast::<f32>().is_aligned() && b.len().is_multiple_of(4));
+    // SAFETY: aligned (checked), any bits are a float.
+    unsafe { std::slice::from_raw_parts(b.as_ptr().cast(), b.len() / 4) }
+}
+
+fn floats_mut(b: &mut [u8]) -> &mut [f32] {
+    assert!(b.as_ptr().cast::<f32>().is_aligned() && b.len().is_multiple_of(4));
+    // SAFETY: aligned (checked), any bits are a float.
+    unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().cast(), b.len() / 4) }
+}
+
+/// Expert products a batch makes at once (entries: a row and an expert; more when one expert has more)
+const BATCH: usize = 2048;
 
 fn plain(ty: GType) -> bool {
     matches!(ty, GType::F32 | GType::F16 | GType::BF16)
@@ -770,15 +1058,14 @@ fn mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, name: &str, pl: &mut Placer) -> R
     if unsafe { (k.mmvq_supported)(t.ty.code() as i32) } == 0 {
         return Err(e(format!("{name}: {} is not a type the products take", t.ty.name())));
     }
-    let small = match &mut pl.dense {
-        Some(d) => d.read(t)?,
-        None => None,
-    };
-    let ty = if small.is_some() { GType::Q4K } else { t.ty };
-    let raw = match small {
-        Some(v) => v,
-        None => f.read(t).map_err(|x| e(x.0))?,
-    };
+    let raw = f.read(t).map_err(|x| e(x.0))?;
+    if let (Some(ty), n) = (pl.dense.spec.of(t), pl.dense.spec.bytes(t)) {
+        if n <= pl.room {
+            pl.room -= n;
+            pl.vram += n;
+            return Ok(Mat { buf: pl.dense.make(gpu, k, f, t, &raw, ty)?, _host: None, ty, rows: rows as usize, cols: cols as usize });
+        }
+    }
     let n = raw.len() as u64;
     let (buf, host) = if n <= pl.room {
         pl.room -= n;
@@ -792,7 +1079,7 @@ fn mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, name: &str, pl: &mut Placer) -> R
         h.as_mut_slice().copy_from_slice(&raw);
         (h.device_view(0, raw.len())?, Some(h))
     };
-    Ok(Mat { buf, _host: host, ty, rows: rows as usize, cols: cols as usize })
+    Ok(Mat { buf, _host: host, ty: t.ty, rows: rows as usize, cols: cols as usize })
 }
 
 /// A layer's stacked experts [experts, rows, cols], as the file holds them

@@ -1,10 +1,11 @@
-//! ergo MODEL.gguf [--prompt TEXT | --ids 1,2,3] [--raw] [--think] [--n 32] [--ctx 2048] [--dump DIR]: a prompt, greedy, the answer
+//! ergo MODEL.gguf [--prompt TEXT | --ids 1,2,3] [--raw] [--think] [--n 32] [--ctx 2048] [--dump DIR [--force DIR]]: a prompt, greedy, the answer
 //! streamed. --score OUT reads the file --text names teacher-forced and writes each position's top log-probabilities, compared
-//! with another run's by --against. --dump writes every tapped tensor of the prompt's pass as DIR/NAME.f32 (compared by reference/ergo)
+//! with another run's by --against. --dump writes every tapped tensor of the prompt's pass as DIR/NAME.f32 (compared by reference/ergo);
+//! with --force every layer starts from that other dump's rows
 use std::io::Write;
 use std::time::Instant;
 
-use nextcuda_llm_ergo::{Ergo, Options, Tap, CHUNK};
+use nextcuda_llm_ergo::{Ergo, Options, Tap};
 use nextcuda_tok::{ergo_chat, Effort, Message};
 
 fn argmax(l: &[f32]) -> u32 {
@@ -36,18 +37,11 @@ fn score(m: &Ergo, ctx: usize, ids: &[u32], out: &str, other: Option<String>) ->
     };
     let (mut text, mut nll, mut n, mut same, mut kl) = (String::new(), 0f64, 0usize, 0usize, 0f64);
     for win in ids.chunks(ctx) {
-        if let Some(out) = opt("--score") {
-        let ids = match opt("--text") {
-            Some(p) => tok.encode(&std::fs::read_to_string(&p).map_err(|x| format!("{p}: {x}"))?),
-            None => ids,
-        };
-        return score(&m, ctx, &ids[..ids.len().min(num("--max", usize::MAX))], &out, opt("--against"));
-    }
-    let mut s = m.session(ctx).map_err(|x| x.0)?;
-        for (ci, c) in win.chunks(CHUNK).enumerate() {
+            let mut s = m.session(ctx).map_err(|x| x.0)?;
+        for (ci, c) in win.chunks(m.group).enumerate() {
             let rows = m.pass(&mut s, c, c.len(), None).map_err(|x| x.0)?;
             for (j, l) in rows.iter().enumerate() {
-                let Some(next) = win.get(ci * CHUNK + j + 1) else { continue };
+                let Some(next) = win.get(ci * m.group + j + 1) else { continue };
                 let (t, lp) = top(l, *next);
                 nll -= lp as f64;
                 if let Some(o) = other.as_ref().and_then(|o| o.get(n)) {
@@ -95,17 +89,33 @@ fn run() -> Result<(), String> {
         None => tok.encode(&ergo_chat(&[Message { role: "user", content: &prompt, ..Default::default() }], if has("--think") { Effort::High } else { Effort::Off }, &[])),
     };
     eprintln!("prompt: {} tokens {:?}", ids.len(), &ids[..ids.len().min(40)]);
+    if let Some(out) = opt("--score") {
+        let ids = match opt("--text") {
+            Some(p) => tok.encode(&std::fs::read_to_string(&p).map_err(|x| format!("{p}: {x}"))?),
+            None => ids,
+        };
+        return score(&m, ctx, &ids[..ids.len().min(num("--max", usize::MAX))], &out, opt("--against"));
+    }
     let mut s = m.session(ctx).map_err(|x| x.0)?;
     let t0 = Instant::now();
     let mut logits = match opt("--dump") {
         Some(dir) => {
             std::fs::create_dir_all(&dir).map_err(|x| x.to_string())?;
+            let force = opt("--force");
             let mut put = |name: &str, b: &nextcuda_core::DevBuf| -> nextcuda_core::Result<()> {
                 let v = b.to_f32()?;
-                std::fs::write(format!("{dir}/{name}.f32"), v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(|x| nextcuda_core::Error(x.to_string()))
+                std::fs::write(format!("{dir}/{name}.f32"), v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(|x| nextcuda_core::Error(x.to_string()))?;
+                // a layer's error on its own: what goes into the next layer is the other dump's
+                if let Some(from) = force.as_ref().filter(|_| name.starts_with("l_out-")) {
+                    let raw = std::fs::read(format!("{from}/{name}.f32")).map_err(|x| nextcuda_core::Error(format!("{from}/{name}.f32: {x}")))?;
+                    // (a shorter prompt's rows are the first of a longer one's: every layer looks back only)
+                    let raw = raw.get(..v.len() * 4).ok_or_else(|| nextcuda_core::Error(format!("{from}/{name}.f32: {} bytes, not {}", raw.len(), v.len() * 4)))?;
+                    b.write(0, raw)?;
+                }
+                Ok(())
             };
             let tap: Tap = &mut put;
-            let l = m.pass(&mut s, &ids[..ids.len().min(CHUNK)], 1, Some(tap)).map_err(|x| x.0)?;
+            let l = m.pass(&mut s, &ids[..ids.len().min(m.group)], 1, Some(tap)).map_err(|x| x.0)?;
             std::fs::write(format!("{dir}/result_output.f32"), l[0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(|x| x.to_string())?;
             l
         }

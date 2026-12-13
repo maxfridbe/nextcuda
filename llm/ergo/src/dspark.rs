@@ -19,6 +19,8 @@ use super::*;
 /// What the cached values are divided by
 const VS: f32 = 64.0;
 const MASK: u32 = 4;
+/// Rows the drafter's caches are fed at once
+const FEED: usize = 64;
 
 struct Api {
     embed: unsafe extern "C" fn(*mut c_void, i32, *const c_void, i64, *const i32, i64, i64, *mut f32) -> i32,
@@ -68,8 +70,10 @@ pub struct Drafter {
     pub block: usize,
     rank: usize,
     ff: usize,
-    /// a pass's features [CHUNK][taps][n_embd]
+    /// features [FEED][taps][n_embd] about to be fed
     feats: DevBuf,
+    /// a longer pass's features, a tap after another [taps][rows][n_embd], in host memory (a prompt's are 160 KB a row)
+    wide: Mutex<(usize, Vec<u8>)>,
     zero: DevBuf,
     down: DevBuf,
     up: DevBuf,
@@ -166,7 +170,8 @@ impl Drafter {
             w2,
             conf: vec("conf_proj.weight")?,
             conf_b,
-            feats: DevBuf::f32(gpu, CHUNK * taps.len() * g.n_embd)?,
+            feats: DevBuf::f32(gpu, FEED * taps.len() * g.n_embd)?,
+            wide: Default::default(),
             taps: taps.iter().map(|t| t - 1).collect(),
             block,
             rank,
@@ -193,7 +198,12 @@ impl Ergo {
     pub fn pass_tapped(&self, d: &Drafter, s: &mut Session, tokens: &[u32], n_out: usize) -> Result<Vec<Vec<f32>>> {
         let (c, n, t) = (self.g.n_embd * 4, d.taps.len(), tokens.len());
         let names: Vec<String> = d.taps.iter().map(|l| format!("l_out-{l}")).collect();
+        let mut wide = d.wide.lock().unwrap();
+        wide.0 = if t > FEED { t } else { 0 };
+        let need = if t > FEED { n * t * c } else { 0 };
+        wide.1.resize(need, 0);
         let mut tap = |name: &str, h: &DevBuf| match names.iter().position(|x| x == name) {
+            Some(i) if t > FEED => h.read(0, &mut wide.1[i * t * c..(i + 1) * t * c]),
             Some(i) => d.feats.copy_2d(i * c, n * c, h, 0, c, c, t),
             None => Ok(()),
         };
@@ -222,8 +232,38 @@ impl Ergo {
         }
     }
 
-    /// The first `t` rows of the last tapped pass (or `feats`' [t][taps][n_embd]), at st.pos.., into the drafter's caches
+    /// The first `t` rows of the last tapped pass, at st.pos.., into the drafter's caches
     pub fn draft_feed(&self, d: &Drafter, st: &mut DraftState, t: usize) -> Result<()> {
+        let mut wide = d.wide.lock().unwrap();
+        let (c, n) = (self.g.n_embd * 4, d.taps.len());
+        if wide.0 == 0 {
+            return self.feed_rows(d, st, t);
+        }
+        let rows = wide.0;
+        let mut part = Vec::with_capacity(FEED * n * c);
+        for r in (0..t).step_by(FEED) {
+            part.clear();
+            for q in r..(r + FEED).min(t) {
+                (0..n).for_each(|i| part.extend_from_slice(&wide.1[(i * rows + q) * c..(i * rows + q + 1) * c]));
+            }
+            d.feats.write(0, &part)?;
+            self.feed_rows(d, st, (t - r).min(FEED))?;
+        }
+        *wide = Default::default();
+        Ok(())
+    }
+
+    /// Features from elsewhere (a reference's) [rows][taps][n_embd], at st.pos.., into the drafter's caches
+    pub fn draft_feed_from(&self, d: &Drafter, st: &mut DraftState, rows: &[f32]) -> Result<()> {
+        let w = d.taps.len() * self.g.n_embd;
+        for part in rows.chunks(FEED * w) {
+            d.feats.write(0, bytes_of(part))?;
+            self.feed_rows(d, st, part.len() / w)?;
+        }
+        Ok(())
+    }
+
+    fn feed_rows(&self, d: &Drafter, st: &mut DraftState, t: usize) -> Result<()> {
         if t == 0 {
             return Ok(());
         }
@@ -240,11 +280,6 @@ impl Ergo {
         }
         st.pos += t;
         Ok(())
-    }
-
-    /// Features from elsewhere (a reference's) as the last tapped pass's
-    pub fn draft_feats(&self, d: &Drafter, rows: &[f32]) -> Result<()> {
-        d.feats.write(0, bytes_of(rows))
     }
 
     /// The block's tokens after `tail` (the committed token at st.pos, not passed yet) and each one's confidence. The whole
@@ -345,7 +380,7 @@ impl Ergo {
     /// A prompt into the model and the drafter: the last row's logits
     pub fn draft_prompt(&self, d: &Drafter, s: &mut Session, st: &mut DraftState, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut out = Vec::new();
-        for c in tokens.chunks(CHUNK) {
+        for c in tokens.chunks(self.group) {
             out = self.pass_tapped(d, s, c, 1)?.pop().unwrap_or_default();
             self.draft_feed(d, st, c.len())?;
         }
