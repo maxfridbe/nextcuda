@@ -415,6 +415,7 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `DRAFT_DEBUG` | unset | Reference (`reference/ergo`): `run.sh`: passed on as `ERGO_DRAFT_DEBUG` | llm ergo (check) |
 | `NVIDIA_USERSPACE` | ~/nvdriver-assets/NVIDIA-580.178.04 | Reference (`reference/ergo`): `run.sh cuda`: the directory of the driver's libraries | llm ergo (check) |
 | `ERGO_REF` | ~/models/nextcuda/ergo/ref | Reference (`reference/ergo`): `build.sh`: where the patched llama.cpp is built | llm ergo (check) |
+| `ERGO_CONTAINER` | ergo-ref-PID | Reference (`reference/ergo`): `run.sh`: its container's name, so that a memory guard around it can end it | llm ergo (check) |
 | `NS_NH_RESERVE_MIB` | 700 | MiB of VRAM kept free beside the weights (--opt-reserve-mib) | llm nemotronh |
 | `NS_NH_RESIDENT_ROWS` | 128 | prompt rows a pass keeps resident without borrowing (at most the chunk) | llm nemotronh |
 | `NS_NH_RING` | 1 | 0: small uploads written directly, not through the pinned ring (8 MiB) without a sync each | llm nemotronh |
