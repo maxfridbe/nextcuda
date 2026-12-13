@@ -34,8 +34,7 @@ fn matrix(ty: i32, rows: usize, cols: usize, next: &mut impl FnMut() -> u64) -> 
 fn plain(ty: i32, row: &[u8], a: &Act) -> f64 {
     let mut v = vec![0f32; a.qs.len() * 256];
     blocks::dequant(ty, row, &mut v);
-    let q = a.qs.iter().flat_map(|b| b.0);
-    v.iter().zip(q).enumerate().map(|(i, (w, q))| *w as f64 * (q as f64 - if a.bias { 128.0 } else { 0.0 }) * a.d[i / 256] as f64).sum()
+    v.iter().enumerate().map(|(i, w)| *w as f64 * a.value(i)).sum()
 }
 
 #[test]
@@ -50,6 +49,11 @@ fn products_match_the_plain_definition() {
                 .map(|r| {
                     // the last row all at its largest value: the widest sums
                     let x: Vec<f32> = (0..cols).map(|_| if r == 10 { 1.0 } else { (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0 }).collect();
+                    // some rows with single values far above the others, whose blocks take a second part
+                    let mut x = x;
+                    if r % 3 == 1 {
+                        (0..cols).step_by(700).for_each(|i| x[i] *= 100.0);
+                    }
                     if positive { Act::positive(&x.iter().map(|v| v.max(0.0) * v).collect::<Vec<_>>()) } else { Act::signed(&x) }
                 })
                 .collect();
@@ -69,6 +73,28 @@ fn products_match_the_plain_definition() {
             }
         }
     }
+}
+
+#[test]
+fn a_block_with_an_outlier_keeps_its_small_values() {
+    let mut next = rng(3);
+    for positive in [false, true] {
+        let mut x: Vec<f32> = (0..4096).map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
+        if positive {
+            x.iter_mut().for_each(|v| *v = v.max(0.0));
+        }
+        x[700] = 70.0;
+        x[4095] = 40.0;
+        let off = |a: &Act| {
+            let e: f64 = x.iter().enumerate().map(|(i, v)| (*v as f64 - a.value(i)).powi(2)).sum();
+            (e / x.iter().map(|v| *v as f64 * *v as f64).sum::<f64>()).sqrt()
+        };
+        let (one, two) = (Act::new(&x, !positive, f32::INFINITY), Act::new(&x, !positive, LOSS));
+        assert_eq!((one.parts().1, two.parts()), (0, (16, 2)));
+        assert!(off(&two) < 0.2 * off(&one), "{} then {}", off(&one), off(&two));
+    }
+    let none = Act::signed(&[0.0; 512]);
+    assert!((0..512).all(|i| none.value(i) == 0.0));
 }
 
 #[test]
