@@ -10,7 +10,7 @@ commercial: true
 license_note: 'A separate agreement with Amazon is needed to offer it as a Model as a Service business when the yearly revenue of the licensee and its affiliates passes US$20 million; the licence text goes with every copy, and its acceptable use policy applies.'
 title: Amazon Ergo 1.1T IQ2_XXS (one 16 GB card, experts streamed)
 about: 'Amazon''s 1.1T mixture of experts whole (256 experts a layer, none pruned) at about 2 bits (285 GB: IQ1_M / IQ2_XXS experts, Q8_0 dense, made Q4_K on the card at the load), with its DSpark drafter. Needs about 128 GB of RAM and a fast NVMe drive: what neither VRAM nor RAM holds is read while it answers. Text only'
-summary: 'Amazon''s 1.1T mixture-of-experts Ergo whole, none of its experts pruned, in a 2-bit quant (285 GB) on one 16 GB card. It has the knowledge of a very large model but answers slowly, a few tokens a second at best, and needs about 128 GB of RAM and a fast NVMe drive; text only.'
+summary: 'Amazon''s 1.1T mixture-of-experts Ergo whole, none of its experts pruned, in a 2-bit quant (285 GB) on one 16 GB card. It has the knowledge of a very large model but answers slowly, about 2 tokens a second after 12 to 18 seconds, and needs about 128 GB of RAM and a fast NVMe drive; text only.'
 gpus: '0'
 vram_gib: 15.0
 ctx: '8192'

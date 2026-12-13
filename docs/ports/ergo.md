@@ -104,9 +104,9 @@ experts' count and types of each layer from the tensors, not from the metadata.
   importance matrix); what finds no room stays in pinned host memory and is read over PCIe. The routed experts are never changed.
 - **Experts** in the store (`src/store.rs`): the hottest in VRAM, the next in RAM, the rest read from the file when routed to.
 - **Short passes** (up to 8 rows: decoding, drafts): the router's scores and the rows go to the host, then the GPU computes the
-  shared expert and the experts in VRAM while the CPU multiplies those in RAM where they are (`src/cpu`). A cost model timed
-  at load sends some of the RAM's experts over PCIe instead (`NS_ERGO_SPLIT`); one a layer may stay in VRAM in place of a colder one
-  (`NS_ERGO_KEEP`). The next layer's router, run on this layer's rows, names experts to read early (`NS_ERGO_AHEAD`): a guess
+  shared expert and the experts in VRAM while the CPU multiplies those in RAM where they are (`src/cpu`). With `NS_ERGO_SPLIT=1`
+  a cost model timed at load sends some of the RAM's experts over PCIe instead, and one a layer may stay in VRAM in place of a colder
+  one (`NS_ERGO_KEEP`). The next layer's router, run on this layer's rows, names experts to read early (`NS_ERGO_AHEAD`): a guess
   never changes a result.
 - **Long passes** (prompts): every layer goes over the whole group of rows (`NS_ERGO_GROUP`) before the next one starts, so an
   expert is read and copied up once for all of them; the GPU makes all products.
@@ -136,13 +136,14 @@ llama.cpp PR #33485 at a pinned commit (`reference/ergo`), the same file on both
 | 30 | 0.4 - 0.7 | 0.27 - 0.45 | 0.001 - 0.002 |
 | 10 | 0.2 - 0.4 | 0.10 - 0.41 | under 0.001 |
 
-  LAYER50
+  The sixth row of layer 50 is 5 % off on both our paths for another reason: the eighth expert is ahead of the ninth by 1e-5 there
+  (by 4e-4 to 8e-3 in the other rows), and our float32 router takes the other one. llama.cpp takes the float64 sum's.
 - **Top tokens**: E100, 208 generated tokens over five prompts, teacher-forced: 196 the same, the other 12 where llama.cpp's two best
   are 0.00 to 1.09 logits apart. On prompt rows llama.cpp agrees with itself in 91 to 92 % when two layers move between CPU
   and GPU. The whole file, 1025 rows of an encyclopedia text, our dense part at Q4_K: 980 the same (95.6 %).
 
 ## What the Q4_K dense part costs
-The unpruned file, 2047 positions a text, against our own run with the dense part as stored (Q8_0):
+Every routed expert is used as it is in the file. The unpruned file, 2047 positions a text, against our own run with the dense part as stored (Q8_0):
 
 | dense part | text | perplexity | top token the same | KL |
 |---|---|---|---|---|
@@ -156,3 +157,33 @@ against 2.314). Two identical runs of the decode path differ by up to 0.013 nats
 VRAM differs, and the card and the CPU round differently), so smaller differences between settings say nothing.
 
 The pruned E100 has perplexity 10.0 on the same wikitext.
+
+## Speed
+One RTX A5000 Laptop (16 GB, PCIe 4 at about 10 GB/s an expert), 7 cores with AVX-512, 125 GiB of RAM, one NVMe drive (6.7 GB/s cool,
+about 3.2 throttled). The unpruned file, Q4_K dense, 88 GiB of experts in RAM, a context of 4096, greedy.
+
+| same 300 tokens forced, 1 token a pass, no drafts | tok/s, two runs | ms a token | of them waiting for the drive |
+|---|---|---|---|
+| the CPU multiplies every expert in RAM | 2.17, 1.98 | 483 | 90 |
+| shared with the card, with its VRAM cache | 2.20, 2.07 | 468 | 152 |
+
+Sharing shortens the step by a fifth, but the reads no longer hide behind it: 3 % in all, within the noise.
+
+| `nextcuda llm generate`, 200 tokens | prose, two runs | code |
+|---|---|---|
+| shared + VRAM cache | 2.50, 2.16 | 1.74 |
+| shared + VRAM cache + drafter | 2.34, 1.86 | 1.94 |
+| drafter (the default) | 2.10, 2.18 | 2.00 |
+
+- A run's text differs from its repeat's, even greedily (where an expert is decides who rounds its product), and so do the experts it
+  needs: differences of 10 % between single runs say nothing.
+- **Where a token's time goes** (the default without drafts): 350 ms the CPU's products, 90 waiting for the drive, 27 the routers and
+  attention. 504 experts a token, 8.1 GB of weights; 93 % are in RAM, 6 % come from the drive (1.1 GB, the early reads among them).
+- **Drafts**: taken in turns of 8 tokens along one answer, with the drafter loaded in both, +6 % on prose, +8 % chat, +13 % reasoning,
+  +16 % code.
+- **Look-ahead** of one layer: 5 % on prose, 9 % on code, measured the same way (with sharing on).
+- **Prompts** of 60 to 120 tokens are read at 3 to 5 tok/s (the drive), 1025 tokens at 16.7 tok/s: each expert is read once for all
+  rows. The first word of an answer comes after 12 to 18 s.
+- **llama.cpp** on the same file and machine: 0.72 tok/s with the GPU, 0.42 without (24 tokens after a 17-token prompt, 7 threads, its
+  page cache still warming: a longer run would be faster).
+LONGRUN
