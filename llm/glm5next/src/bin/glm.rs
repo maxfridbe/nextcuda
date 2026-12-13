@@ -4,8 +4,9 @@
 //!                                 that match one of --tap PREFIX,..}
 //!   glm MODEL rows FILE [--at N]  short passes against single rows from position N on: the logits' bits, and after a rollback
 //!   glm MODEL turns FILE,FILE.. [--n 256] [--turn 16] [--pols 0,1:0.7:0.6,..]   the policies in turns along the files' answers,
-//!                                 at most --n tokens each; a policy: DRAFTS[:FLOOR[:ALL[:CROSS[:COST[:AHEAD[:WARM]]]]]]
+//!                                 at most --n tokens each; a policy: DRAFTS[:FLOOR[:ALL[:CROSS[:COST[:AHEAD[:WARM[:LINE[:LCOST]]]]]]]]
 //!                                 [--temp T --top-p P --seed N]: sampled answers instead of the likeliest tokens
+//!   glm MODEL drafts FILE,FILE.. [--n 128]   how sure the draft block is and how often it is right, gate or no gate
 //! --sections 1 (in `run`: reading's time on the card by section, slower as it is waited for)
 //! --ctx N, --chunk N (the prompt N rows a pass), --max N --floor P --all P (drafts in `run`)
 use std::io::Write;
@@ -63,7 +64,7 @@ fn main() -> R<()> {
     let chunk = (num("--chunk", m.opt.group as f64) as usize).min(m.opt.group);
     let mut s = m.session(ctx)?;
     let quiet = &mut |_: &str, _: &DevBuf| Ok(());
-    let pol = Policy { max: num("--max", 0.0) as usize, floor: num("--floor", 0.7) as f32, all: num("--all", 0.6) as f32 };
+    let pol = Policy { max: num("--max", 0.0) as usize, floor: num("--floor", 0.3) as f32, all: num("--all", 0.0) as f32 };
     match what.as_str() {
         "run" => {
             let (list, out) = (std::fs::read_to_string(&a[2])?, &a[3]);
@@ -209,13 +210,54 @@ fn main() -> R<()> {
                 return Err(format!("{bad} differ").into());
             }
         }
+        "drafts" => {
+            // greedy answers a token a pass, and at each what the draft block would have said, however unsure: FILE<TAB>(chance, right) x 3
+            let n = num("--n", 128.0) as usize;
+            for file in a[2].split(',') {
+                m.reset(&mut s)?;
+                let mut last = Vec::new();
+                for part in t.ids(file)?.chunks(chunk) {
+                    last = m.pass(&mut s, part, 1, quiet)?.pop().unwrap_or_default();
+                }
+                let (mut ids, mut said) = (vec![argmax(&last)], Vec::new());
+                *m.times.lock().unwrap() = Default::default();
+                let t0 = Instant::now();
+                while ids.len() < n && ![154820, 154827, 154829].contains(ids.last().unwrap()) {
+                    let x = *ids.last().unwrap();
+                    said.push(m.draft(&mut s, x, 3, 0.0, 0.0)?);
+                    ids.push(argmax(&m.pass(&mut s, &[x], 1, quiet)?[0]));
+                }
+                let (tm, w) = (*m.times.lock().unwrap(), t0.elapsed().as_secs_f64());
+                let p = tm.passes.max(1) as f64 / 1e3;
+                eprintln!("{file}: {} tokens, {:.1} ms a step: pass {:.1}, of it waiting {:.1} (launching {:.1}), experts {:.1}, products {:.1}, head {:.1}; three drafts {:.1}",
+                          ids.len(), w / p, tm.pass / p, tm.wait / p, tm.launch / p, tm.cpu / p, tm.mult / p, tm.head / p, tm.draft / p);
+                for (i, d) in said.iter().enumerate() {
+                    let mut right = true;
+                    let v: Vec<String> = d.iter().enumerate().filter(|(k, _)| i + k + 1 < ids.len()).map(|(k, (x, p))| { right &= ids[i + k + 1] == *x; format!("{p:.4}\t{}", right as u8) }).collect();
+                    println!("draft\t{file}\t{}", v.join("\t"));
+                }
+            }
+            let (a, b) = m.dense_bytes();
+            let (free, all) = (gpu.memory()?, m.store.places());
+            eprintln!("dense matrices: {:.2} GB a token, the draft block's {:.2}; {all} experts; VRAM {free:?}", a as f64 / 1e9, b as f64 / 1e9);
+            let (x, y) = (DevBuf::new(&gpu, 64 << 20)?, DevBuf::new(&gpu, 64 << 20)?);
+            gpu.sync()?;
+            let t0 = Instant::now();
+            for _ in 0..200 {
+                y.copy_within(0, &x, 0, 64 << 20)?;
+            }
+            gpu.sync()?;
+            eprintln!("VRAM: copies read and write {:.0} GB/s in all", 400.0 * (64 << 20) as f64 / 1e9 / t0.elapsed().as_secs_f64());
+        }
         "turns" => {
             let (n, turn) = (num("--n", 256.0) as usize, num("--turn", 16.0) as usize);
+            let line = (m.opt.line, m.opt.line_cost);
             let (cross, cost, ahead, warm) = (m.opt.cross, m.opt.cross_cost, m.opt.ahead, m.opt.warm);
-            let pols: Vec<(String, Policy, usize, f32, usize, usize)> = opt("--pols").unwrap_or_else(|| "0,1,2".into()).split(',').map(|p| {
+            let pols: Vec<(String, Policy, usize, f32, usize, usize, (bool, f32))> = opt("--pols").unwrap_or_else(|| "0,1,2".into()).split(',').map(|p| {
                 let v: Vec<f32> = p.split(':').filter_map(|x| x.parse().ok()).collect();
-                (p.to_string(), Policy { max: v.first().map_or(0, |x| *x as usize), floor: v.get(1).copied().unwrap_or(0.7), all: v.get(2).copied().unwrap_or(0.6) },
-                 v.get(3).map_or(cross, |x| *x as usize), v.get(4).copied().unwrap_or(cost), v.get(5).map_or(ahead, |x| *x as usize), v.get(6).map_or(warm, |x| *x as usize))
+                (p.to_string(), Policy { max: v.first().map_or(0, |x| *x as usize), floor: v.get(1).copied().unwrap_or(0.3), all: v.get(2).copied().unwrap_or(0.0) },
+                 v.get(3).map_or(cross, |x| *x as usize), v.get(4).copied().unwrap_or(cost), v.get(5).map_or(ahead, |x| *x as usize), v.get(6).map_or(warm, |x| *x as usize),
+                 (v.get(7).map_or(line.0, |x| *x != 0.0), v.get(8).map_or(line.1, |x| *x as f32)))
             }).collect();
             let (temp, top_p, mut seed) = (num("--temp", 0.0) as f32, num("--top-p", 0.95) as f32, nextcuda_llm::sampling::Rng(num("--seed", 1.0) as u64));
             let mut pick = move |l: &[f32]| nextcuda_llm::sampling::sample(l, temp, top_p, &mut seed);
@@ -230,11 +272,13 @@ fn main() -> R<()> {
                     last = m.pass(&mut s, part, 1, quiet)?.pop().unwrap_or_default();
                 }
                 let mut x = pick(&last);
+                m.sections(opt("--sections").is_some());
                 let (mut answer, mut over) = (Vec::new(), false);
                 while answer.len() < n && !over {
                     // forwards, then backwards
                     let i = if (k / pols.len()) % 2 == 0 { k % pols.len() } else { pols.len() - 1 - k % pols.len() };
                     (m.opt.cross, m.opt.cross_cost, m.opt.ahead, m.opt.warm) = (pols[i].2, pols[i].3, pols[i].4, pols[i].5);
+                    (m.opt.line, m.opt.line_cost) = pols[i].6;
                     *m.times.lock().unwrap() = Default::default();
                     let (t0, mut made) = (Instant::now(), 0);
                     while made < turn && !over {
@@ -255,6 +299,9 @@ fn main() -> R<()> {
                     }
                     k += 1;
                 }
+                for (name, x) in m.sections(false) {
+                    println!("   {name}: {:.2} ms a token", x * 1e3 / answer.len() as f64);
+                }
                 if opt("--text").is_some() {
                     println!("== {file}: {} tokens\n{}", answer.len(), t.tok.decode(&answer));
                 }
@@ -270,7 +317,7 @@ fn main() -> R<()> {
         _ => return Err("run, rows or turns".into()),
     }
     let (peak, len, spills) = m.work();
-    println!("work memory: {} of {} MiB used, {spills} times not enough", peak >> 20, len >> 20);
+    println!("work memory: at most {} MiB used ({} open now), {spills} times not enough", peak >> 20, len >> 20);
     if let Some(p) = opt("--save-profile") {
         println!("{} experts counted", m.store.save_profile(std::path::Path::new(&p))?);
     }

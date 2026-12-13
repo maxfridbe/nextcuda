@@ -290,3 +290,38 @@ fn rate() {
         unsafe { std::alloc::dealloc(all, lay) };
     }
 }
+
+#[test]
+fn the_leads_jobs_run_one_after_the_other_and_a_drop_waits() {
+    let lead = super::Lead::new();
+    let mut v = vec![0u64; 1000];
+    for i in 1..=50u64 {
+        // SAFETY: waited for, or dropped, before `v` is read.
+        let d = unsafe { lead.start(Box::new(|| v.iter_mut().for_each(|x| *x += i))) };
+        if i % 2 == 0 {
+            d.wait();
+        } else {
+            drop(d);
+        }
+    }
+    assert!(v.iter().all(|x| *x == 50 * 51 / 2));
+}
+
+#[test]
+fn a_leads_panic_reaches_the_one_who_waits_and_the_lead_goes_on() {
+    let lead = super::Lead::new();
+    // SAFETY: nothing is borrowed.
+    let d = unsafe { lead.start(Box::new(|| panic!("as asked"))) };
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.wait())).is_err());
+    let mut ran = false;
+    // SAFETY: waited for before `ran` is read.
+    unsafe { lead.start(Box::new(|| ran = true)) }.wait();
+    assert!(ran);
+}
+
+#[test]
+fn the_sum_of_exponentials_is_the_plain_one() {
+    let x: Vec<f32> = (0..1003).map(|i| (i * 37 % 101) as f32 * -0.2).collect();
+    let want: f64 = x.iter().map(|x| (*x as f64).exp()).sum();
+    assert!((super::sum_exp(&x, 0.0) as f64 / want - 1.0).abs() < 1e-5);
+}

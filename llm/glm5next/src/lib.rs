@@ -17,6 +17,7 @@ pub mod cpu;
 pub mod dense;
 pub mod engine;
 mod ffi;
+mod line;
 pub mod model;
 mod moe;
 pub mod mtp;
@@ -40,6 +41,8 @@ const CHUNK: usize = 512;
 /// Rows a verify pass takes at most: the indexer's ring of 8 positions must still hold the unfinished pool (up to 3) after
 /// the rows that were not kept
 pub const VERIFY: usize = 6;
+/// Bytes of work memory that passes of so few rows take (more is got when it must be)
+const DECODE_WORK: usize = 64 << 20;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -68,13 +71,19 @@ pub struct Options {
     pub ahead: usize,
     /// experts the idle cores read into their caches for the next layer, on the same guess
     pub warm: usize,
+    /// the work memory holds experts while there is no prompt to read
+    pub lend: bool,
+    /// `cross_cost` in such a pass, where the next row waits for the copy too
+    pub line_cost: f32,
+    /// the rows of a verify pass one behind the other (line.rs), not side by side
+    pub line: bool,
     /// the dense matrices' types on the card (`dense::Spec`; empty: as the file has them)
     pub dense: String,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { group: 4096, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_share: 1.0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, dense: String::new() }
+        Options { group: 8192, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_share: 1.0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, line: true, line_cost: 5.0, lend: true, dense: String::new() }
     }
 }
 
@@ -149,6 +158,8 @@ pub struct Times {
     pub cpu: f64,
     /// of `cpu`: the products alone
     pub mult: f64,
+    /// of `wait`: until everything up to the router was launched
+    pub launch: f64,
     /// experts copied on a guess, and those of them the next layer asked for
     pub early: u64,
     pub early_used: u64,
@@ -170,6 +181,8 @@ pub struct Times {
 pub struct Glm<'g> {
     pub g: model::Geometry,
     file: &'g Gguf,
+    /// all of the work memory; a pass has its first part, as far as it needs, the rest holds experts then
+    work: Option<DevBuf>,
     embd: nextcuda_gguf::Tensor,
     card: Card,
     blocks: Vec<Block>,
@@ -179,6 +192,7 @@ pub struct Glm<'g> {
     ident: DevBuf,
     /// (before the store: its workers end before the experts they read go)
     pool: cpu::Pool,
+    lead: cpu::Lead,
     pub store: Store,
     back: Mutex<HostBuf>,
     undo: Mutex<Undo>,
@@ -305,7 +319,7 @@ impl<'g> Glm<'g> {
             return Err(e("this file's geometry is not the one the kernels are written for"));
         }
         let mut opt = opt.clone();
-        opt.group = opt.group.clamp(CHUNK, 8192);
+        opt.group = opt.group.clamp(CHUNK, 16384);
         let has_mtp = opt.draft && g.n_mtp > 0;
         let blocks = g.n_layer + has_mtp as u64;
         // the RAM first: it is what is refused most often
@@ -319,9 +333,7 @@ impl<'g> Glm<'g> {
         }
         let d = g.n_embd as usize;
         let t = opt.group;
-        // streams twice, normed and logits, mixes; one chunk's attention; the routed rows
-        let arena = t * d * 4 * 9 + t * (g.n_expert as usize * 4 + 80) + (320 << 20) + t * 2 * d * 4;
-        let mut card = Card::new(gpu, arena)?;
+        let mut card = Card::new(gpu, g.work(t))?;
         card.dense = dense::Spec::parse(&opt.dense).map_err(e)?;
         let mut bl = Vec::new();
         for l in 0..blocks {
@@ -349,16 +361,25 @@ impl<'g> Glm<'g> {
         }).collect::<Result<Vec<_>>>()?;
         gpu.sync()?;
         let threads = if opt.threads > 0 { opt.threads } else { physical_cores() };
-        let mut s = Glm { g, file, embd, card, blocks: bl, out_norm, output, ident, store, pool: cpu::Pool::new(threads), back: Mutex::new(back), undo: Mutex::new(Undo { of: 0, rows: undo }),
+        let mut s = Glm { g, file, work: None, embd, card, blocks: bl, out_norm, output, ident, store, pool: cpu::Pool::new(threads), lead: cpu::Lead::new(), back: Mutex::new(back), undo: Mutex::new(Undo { of: 0, rows: undo }),
                           stage: Mutex::new(stage), wide: Mutex::new(wide), serial: AtomicU64::new(1), opt, has_mtp, load_s: 0.0, load_bytes: 0, times: Mutex::new(Times::default()), listen: false.into() };
         s.stage.get_mut().unwrap_or_else(|x| x.into_inner()).bias = biases;
         let free = gpu.memory()?.1.unwrap_or(0);
         let state = s.session_bytes(s.opt.ctx) * s.opt.sessions.max(1) as u64;
         let hot = free.saturating_sub(s.opt.reserve + state) as usize;
         let hot = s.store.warm(gpu, hot.min(s.opt.expert_bytes.unwrap_or(usize::MAX)))?;
+        let lent = if s.opt.lend && hot > 0 {
+            let all = s.card.arena.swap(DevBuf::new(gpu, 256)?);
+            let n = s.store.more(all.view(DECODE_WORK, all.len - DECODE_WORK)?);
+            drop(s.card.arena.swap(all.view(0, all.len)?));
+            s.work = Some(all);
+            n
+        } else {
+            0
+        };
         s.load_bytes = file.total_bytes();
         s.load_s = t0.elapsed().as_secs_f64();
-        log(format!("glm5next: loaded in {:.1} s; {hot} of {} experts also in VRAM, {:.2} GiB a session of {}, {} CPU threads ({})", s.load_s, s.store.experts * s.store.layers.iter().flatten().count(),
+        log(format!("glm5next: loaded in {:.1} s; {hot} of {} experts also in VRAM ({lent} more while it answers), {:.2} GiB a session of {}, {} CPU threads ({})", s.load_s, s.store.experts * s.store.layers.iter().flatten().count(),
                     s.session_bytes(s.opt.ctx) as f64 / (1u64 << 30) as f64, s.opt.ctx, threads, cpu::path()));
         Ok(s)
     }
@@ -443,25 +464,28 @@ impl<'g> Glm<'g> {
         Ok(y)
     }
 
-    /// The recurrent half-layer on x [t][n_embd] at the state's position
-    fn kda(&self, l: usize, x: &DevBuf, t: usize, st: &Kda, whole: bool, undo: Option<&DevBuf>, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<DevBuf> {
+    /// The recurrent half-layer on x [t][n_embd] at the state's position. `undo`: where a short pass leaves what it can be taken back with, its
+    /// rows and the first of these among them (rows after the first one go on from the state the one before has left)
+    fn kda(&self, l: usize, x: &DevBuf, t: usize, st: &Kda, whole: bool, undo: Option<(&DevBuf, usize, usize)>, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<DevBuf> {
         let (g, c, b) = (&self.g, &self.card, &self.blocks[l]);
         let (h, d, kw, n) = (g.kda_heads as i64, g.kda_dim as i64, self.kw(), t as i64);
         let own;
-        let room = match undo {
+        let (room, all, r0) = match undo {
             Some(u) => u,
             None => {
                 own = c.arena.f32(t * (7 * kw + h as usize))?;
-                &own
+                (&own, t, 0)
             }
         };
-        let part = |i: usize, k: usize| room.view(i * t * kw * 4, k * t * kw * 4);
+        let (a0, later) = (all as i64, r0 > 0);
+        // row r0 of matrix i, and as far behind it as rows of `k` matrices reach
+        let part = |i: usize, k: usize| room.view((i * all + r0) * kw * 4, ((k - 1) * all + t) * kw * 4);
         let (pj, qkv, gate) = (part(0, 3)?, part(3, 3)?, part(6, 1)?);
-        let beta = room.view(7 * t * kw * 4, t * h as usize * 4)?;
+        let beta = room.view((7 * all * kw + r0 * h as usize) * 4, t * h as usize * 4)?;
         // one form of the activations serves every product of the same kind
         let a = c.act(b.mat(Role::KdaQ)?.form, x, t, g.n_embd as usize)?;
         for (i, r) in [Role::KdaQ, Role::KdaK, Role::KdaV].into_iter().enumerate() {
-            c.mul(b.mat(r)?, x, &a, &pj.view(i * t * kw * 4, t * kw * 4)?, t)?;
+            c.mul(b.mat(r)?, x, &a, &pj.view(i * all * kw * 4, t * kw * 4)?, t)?;
         }
         let take = |r: Role, y: &DevBuf| c.mul(b.mat(r)?, x, &a, y, t);
         let (fa, ga) = (c.arena.f32(t * g.kda_rank as usize)?, c.arena.f32(t * g.kda_rank as usize)?);
@@ -470,18 +494,26 @@ impl<'g> Glm<'g> {
         take(Role::KdaBeta, &beta)?;
         c.section("kda: products in")?;
         let w = b.conv.as_ref().ok_or_else(|| e("no convolutions"))?;
-        run!(c, conv(pj.fp(), n, st.conv[st.ci].fp(), w.fp(), qkv.fp(), st.conv[1 - st.ci].fp(), n, kw as i64, g.kda_conv as i32))?;
+        let from = if later { &st.conv[1 - st.ci] } else { &st.conv[st.ci] };
+        run!(c, conv(pj.fp(), a0, from.fp(), w.fp(), qkv.fp(), st.conv[1 - st.ci].fp(), n, kw as i64, g.kda_conv as i32))?;
         tap(&format!("kda_q_conv-{l}"), &qkv.view(0, t * kw * 4)?)?;
-        run!(c, l2_norm(qkv.fp(), 2 * n * h, d, 1e-6))?;
+        if all == t {
+            run!(c, l2_norm(qkv.fp(), 2 * n * h, d, 1e-6))?;
+        } else {
+            for i in 0..2 {
+                run!(c, l2_norm(qkv.fp().wrapping_add(i * all * kw), n * h, d, 1e-6))?;
+            }
+        }
         let m = b.mat(Role::KdaFB)?;
         c.mul(m, &fa, &c.act(m.form, &fa, t, m.cols)?, &gate, t)?;
         run!(c, kda_gate(gate.fp(), b.vec(Role::KdaDtBias)?.fp(), b.vec(Role::KdaA)?.fp(), beta.fp(), n, h, d, g.kda_gate_low as f32))?;
         tap(&format!("kda_beta-{l}"), &beta)?;
         c.section("kda: convolutions, gates")?;
         let o = c.arena.f32(t * kw)?;
-        let at = |i: usize| qkv.fp().wrapping_add(i * t * kw);
+        let at = |i: usize| qkv.fp().wrapping_add(i * all * kw);
         let to = if whole { &st.s[st.si] } else { &st.s[1 - st.si] };
-        run!(c, kda_scan(at(0), at(1), at(2), gate.fp(), beta.fp(), st.s[st.si].fp(), to.fp(), o.fp(), n, h))?;
+        let from = if later { to } else { &st.s[st.si] };
+        run!(c, kda_scan(at(0), at(1), at(2), gate.fp(), beta.fp(), from.fp(), to.fp(), o.fp(), n, h))?;
         tap(&format!("kda_scan_out-{l}"), &o)?;
         c.section("kda: scan")?;
         let g2 = c.mm(b.mat(Role::KdaGB)?, &ga, t)?;
@@ -499,6 +531,8 @@ impl<'g> Glm<'g> {
         let (g, c, b) = (&self.g, &self.card, &self.blocks[l]);
         let (h, hd, lat, ql, n, d) = (g.n_head as usize, g.head_dim as usize, g.kv_lora as usize, g.q_lora as usize, t as i64, g.n_embd as usize);
         let eps = g.rms_eps as f32;
+        let u = c.arena.f32(t * h * lat)?;
+        let m0 = c.arena.mark();
         let mq = b.mat(Role::MlaQA)?;
         let a = c.act(mq.form, x, t, d)?;
         let (qa, kv) = (c.arena.f32(t * ql)?, c.arena.f32(t * lat)?);
@@ -520,7 +554,9 @@ impl<'g> Glm<'g> {
                 let mark = c.arena.mark();
                 let w = c.arena.bytes(h * n_out * n_in * 2)?;
                 run!(c, dequant_f16(ty, m.w.ptr(), (h * n_out * n_in) as i64, w.ptr()))?;
-                run!(c, heads(w.ptr(), x.fp(), y.fp(), n, h as i64, n_out as i64, n_in as i64))?;
+                let xh = c.arena.bytes(t * h * n_in * 2)?;
+                run!(c, to_half(x.fp(), xh.ptr(), (t * h * n_in) as i64))?;
+                run!(c, heads(w.ptr(), xh.ptr(), y.fp(), n, h as i64, n_out as i64, n_in as i64))?;
                 // (the queue is in order: what takes this place next runs after the product)
                 c.arena.rewind(mark);
                 return Ok(y);
@@ -534,9 +570,15 @@ impl<'g> Glm<'g> {
         c.section("mla: products in")?;
         let sel = self.select(l, x, &qr, t, &st.idx, pos, k, tap)?;
         c.section("mla: indexer")?;
-        let u = c.arena.f32(t * h * lat)?;
         let (sp, cp) = sel.as_ref().map_or((std::ptr::null(), std::ptr::null()), |(s, c)| (s.ptr().cast_const().cast(), c.ptr().cast_const().cast()));
-        run!(c, attend(qt.fp(), st.rows.ptr(), u.fp(), n, h as i64, pos as i64, 1.0 / (hd as f32).sqrt(), sp, cp, k as i64))?;
+        let scale = 1.0 / (hd as f32).sqrt();
+        if t > SMALL {
+            run!(c, attend_many(qt.fp(), st.rows.ptr(), u.fp(), n, h as i64, pos as i64, scale, sp, cp, k as i64))?;
+        } else {
+            run!(c, attend(qt.fp(), st.rows.ptr(), u.fp(), n, h as i64, pos as i64, scale, sp, cp, k as i64))?;
+        }
+        // (the queue is in order: what takes the places of all but u next runs after the attention)
+        c.arena.rewind(m0);
         c.section("mla: attention")?;
         let o = heads(b.mat(Role::MlaVB)?, vt, &u, lat, hd)?;
         tap(&format!("kqv_out-{l}"), &o)?;
@@ -595,7 +637,8 @@ impl<'g> Glm<'g> {
             self.mtp_catch_up(s, tokens[0])?;
         }
         s.broken = true;
-        let r = self.layers(s, tokens, n_out, tap);
+        let lined = self.opt.line && tokens.len() > 1 && tokens.len() <= VERIFY && !self.listening();
+        let r = if lined { self.line(s, tokens, n_out) } else { self.layers(s, tokens, n_out, tap) };
         s.broken = r.is_err();
         r
     }
@@ -605,7 +648,7 @@ impl<'g> Glm<'g> {
         let (t, d, pos, t0) = (tokens.len(), g.n_embd as usize, s.pos, Instant::now());
         let small = t <= VERIFY;
         let (eps, he, it) = (g.rms_eps as f32, g.hc_eps as f32, g.hc_iters as i32);
-        c.arena.reset();
+        self.begin(t)?;
         self.store.tick(t);
         let row = d * 4;
         let streams = [c.arena.f32(t * 4 * d)?, c.arena.f32(t * 4 * d)?];
@@ -637,7 +680,7 @@ impl<'g> Glm<'g> {
                 c.section("hyper-connections")?;
                 let y = match &mut s.layers[l] {
                     State::Kda(k) => {
-                        let y = self.kda(l, &xn, n, k, !small, undo.rows[l].as_ref().filter(|_| small), tap)?;
+                        let y = self.kda(l, &xn, n, k, !small, undo.rows[l].as_ref().filter(|_| small).map(|u| (u, t, 0)), tap)?;
                         if !small {
                             k.ci = 1 - k.ci;
                         }
@@ -678,18 +721,45 @@ impl<'g> Glm<'g> {
             run!(c, hc_post(y.fp(), x1.fp(), post.fp(), comb.fp(), x.fp(), t as i64, d as i64))?;
             tap(&format!("l_out-{l}"), &x.view(0, t * 4 * row)?)?;
         }
-        if small {
+        drop(undo);
+        c.arena.rewind(m0);
+        self.head(s, tokens, &streams[0], n_out, small.then_some(id), t0, tap)
+    }
+
+    /// The work memory for a pass of `t` rows, empty: as much as they need, experts in the rest
+    fn begin(&self, t: usize) -> Result<()> {
+        let c = &self.card;
+        if let Some(w) = &self.work {
+            let need = if t <= SMALL { DECODE_WORK } else { self.g.work(t).clamp(DECODE_WORK, w.len) };
+            if self.store.lend(need - DECODE_WORK) {
+                // (what the card still does may use this memory one way, copies under way the other)
+                c.gpu.sync()?;
+                if let Some(k) = self.store.last_copy() {
+                    c.gpu.wait_ticket(k)?;
+                }
+                drop(c.arena.swap(w.view(0, need)?));
+            }
+        }
+        c.arena.reset();
+        Ok(())
+    }
+
+    /// The end of a pass whose streams are x [t][4][d]: the last `n_out` rows' logits. `id`: a short pass's, which left its recurrent
+    /// states beside the old ones
+    #[allow(clippy::too_many_arguments)]
+    fn head(&self, s: &mut Session, tokens: &[u32], x: &DevBuf, n_out: usize, id: Option<u64>, t0: Instant, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<Vec<Vec<f32>>> {
+        let (g, c) = (&self.g, &self.card);
+        let (t, d, pos, eps) = (tokens.len(), g.n_embd as usize, s.pos, g.rms_eps as f32);
+        let row = d * 4;
+        if id.is_some() {
             for l in &mut s.layers {
                 if let State::Kda(k) = l {
                     (k.si, k.ci) = (1 - k.si, 1 - k.ci);
                 }
             }
         }
-        drop(undo);
-        // the head
-        c.arena.rewind(m0);
         let mean = c.arena.f32(t * d)?;
-        run!(c, hc_mean(streams[0].fp(), mean.fp(), t as i64, d as i64))?;
+        run!(c, hc_mean(x.fp(), mean.fp(), t as i64, d as i64))?;
         if let Some(m) = &mut s.mtp {
             m.leave(&mean, pos, tokens)?;
         }
@@ -712,7 +782,7 @@ impl<'g> Glm<'g> {
             c.gpu.sync()?;
         }
         s.pos += t;
-        s.last = small.then_some((pos, t, id));
+        s.last = id.map(|id| (pos, t, id));
         let mut tm = self.times.lock().unwrap_or_else(|x| x.into_inner());
         tm.passes += 1;
         tm.rows += t as u64;
@@ -736,6 +806,13 @@ impl<'g> Glm<'g> {
     /// For measuring: from now on the card's time by section; what there was so far
     pub fn sections(&self, on: bool) -> Vec<(&'static str, f64)> {
         std::mem::replace(&mut *self.card.sections.lock().unwrap_or_else(|x| x.into_inner()), on.then(Vec::new)).unwrap_or_default()
+    }
+
+    /// Bytes of dense matrices a token reads on the card, the draft block's apart
+    pub fn dense_bytes(&self) -> (usize, usize) {
+        let of = |b: &Block| b.mats.values().map(|m| m.w.len).sum::<usize>();
+        let n = self.g.n_layer as usize;
+        (self.blocks[..n].iter().map(of).sum::<usize>() + self.output.w.len, self.blocks[n..].iter().map(of).sum())
     }
 
     /// The work memory: bytes used at most so far, all there are, and how often something did not fit

@@ -29,13 +29,21 @@ pub(crate) struct Stage {
     next: usize,
     /// experts on their way on a guess: block, expert, ticket
     early: Vec<(usize, usize, i64)>,
+    /// experts whose places the card may still read when the next ones are copied: block, expert
+    pub fresh: Vec<(usize, usize)>,
     /// the routers' biases, by block
     pub bias: Vec<Vec<f32>>,
 }
 
 impl Stage {
     pub fn new(gpu: &Arc<Gpu>, room: usize) -> Result<Stage> {
-        Ok(Stage { buf: DevBuf::new(gpu, room * STAGES)?, room, free: vec![None; STAGES], next: 0, early: Vec::new(), bias: Vec::new() })
+        Ok(Stage { buf: DevBuf::new(gpu, room * STAGES)?, room, free: vec![None; STAGES], next: 0, early: Vec::new(), fresh: Vec::new(), bias: Vec::new() })
+    }
+
+    /// Before a pass: what the one before was about is done
+    pub fn clear(&mut self) {
+        self.early.clear();
+        self.fresh.clear();
     }
 }
 
@@ -86,12 +94,12 @@ fn route_many(scores: &[f32], bias: &[f32], used: usize, norm: bool, scale: f32,
     });
 }
 
-fn floats(b: &[u8]) -> &[f32] {
+pub(crate) fn floats(b: &[u8]) -> &[f32] {
     // SAFETY: page-locked memory starts on a page; any bits are a float.
     unsafe { std::slice::from_raw_parts(b.as_ptr().cast(), b.len() / 4) }
 }
 
-fn floats_mut(b: &mut [u8]) -> &mut [f32] {
+pub(crate) fn floats_mut(b: &mut [u8]) -> &mut [f32] {
     // SAFETY: as above.
     unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().cast(), b.len() / 4) }
 }
@@ -106,9 +114,7 @@ impl Glm<'_> {
         let scores = x.view(t * d * 4, t * ne * 4)?;
         let router = b.mat(Role::Router)?;
         c.mul(router, x, &None, &scores, t)?;
-        if t > SMALL {
-            c.section("router")?;
-        }
+        c.section("router")?;
         let mut stage = self.stage.lock().unwrap_or_else(|x| x.into_inner());
         let mut back = self.back.lock().unwrap_or_else(|x| x.into_inner());
         let mut uses = Vec::with_capacity(t * g.n_expert_used as usize);
@@ -123,7 +129,7 @@ impl Glm<'_> {
             c.section("shared experts")?;
             route_many(&scores.to_f32()?, &stage.bias[l], g.n_expert_used as usize, g.expert_norm, g.expert_scale as f32, self.pool.threads(), &mut uses);
             self.tell(l, &uses, tap)?;
-            c.section("router")?;
+            c.section("routing in RAM")?;
             return self.bring(l, x, t, y, &uses, &mut stage);
         }
         let (rows, rest) = back.as_mut_slice().split_at_mut(t * (d + ne) * 4);
@@ -131,6 +137,7 @@ impl Glm<'_> {
         let ready = c.gpu.ticket()?;
         // the card goes on with the shared expert while the host routes
         self.gated(b, shared, x, y, t)?;
+        c.section("shared experts")?;
         let (rest, next) = rest.split_at_mut(t * d * 4);
         let next = &mut next[..t * ne * 4];
         let guessed = match ahead {
@@ -141,6 +148,7 @@ impl Glm<'_> {
             }
             None => None,
         };
+        let launched = Instant::now();
         if let Some(k) = ready {
             c.gpu.wait_ticket(k)?;
         }
@@ -159,7 +167,9 @@ impl Glm<'_> {
                 c.gpu.await_ticket(k)?;
             }
         }
+        c.section("router")?;
         self.resident(l, x, t, y, &hot)?;
+        c.section("experts in VRAM")?;
         // of those missing the most wanted cross to the card, to stay there, as many as arrive while the CPU has the others
         let mut miss: Vec<usize> = cold.iter().map(|u| u.x).collect();
         miss.sort_unstable();
@@ -240,6 +250,7 @@ impl Glm<'_> {
         stage.early = sent;
         let mut tm = self.times.lock().unwrap_or_else(|x| x.into_inner());
         tm.wait += (t1 - t0).as_secs_f64();
+        tm.launch += (launched - t0).as_secs_f64();
         tm.mult += mult;
         tm.early += early.0;
         tm.early_used += early.1;
@@ -260,7 +271,7 @@ impl Glm<'_> {
     }
 
     /// y += the experts in VRAM, all in three launches
-    fn resident(&self, l: usize, x: &DevBuf, t: usize, y: &DevBuf, uses: &[Use]) -> Result<()> {
+    pub(crate) fn resident(&self, l: usize, x: &DevBuf, t: usize, y: &DevBuf, uses: &[Use]) -> Result<()> {
         if uses.is_empty() {
             return Ok(());
         }
@@ -274,11 +285,11 @@ impl Glm<'_> {
         let row: Vec<i32> = uses.iter().chain(uses).map(|u| u.row as i32).collect();
         let xq = c.quantized(x, t, d)?;
         let mid = c.arena.f32(2 * n * ff)?;
-        run!(c, mmvq_ptrs(m.lay.gu, c.up(&gu)?.ptr(), c.up(&row)?.ptr().cast(), xq.ptr(), mid.fp(), d as i64, ff as i64, 2 * n as i64))?;
+        run!(c, mmvq_ptrs(m.lay.gu, c.pull(&gu)?.ptr(), c.pull(&row)?.ptr().cast(), xq.ptr(), mid.fp(), d as i64, ff as i64, 2 * n as i64))?;
         run!(c, swiglu(mid.fp(), mid.fp().wrapping_add(n * ff), mid.fp(), (n * ff) as i64, m.lay.clamp))?;
         let mq = c.quantized(&mid, n, ff)?;
         let o = c.arena.f32(n * d)?;
-        run!(c, mmvq_ptrs(m.lay.down, c.up(&dn)?.ptr(), self.ident.ptr().cast(), mq.ptr(), o.fp(), ff as i64, d as i64, n as i64))?;
+        run!(c, mmvq_ptrs(m.lay.down, c.pull(&dn)?.ptr(), self.ident.ptr().cast(), mq.ptr(), o.fp(), ff as i64, d as i64, n as i64))?;
         self.sum(y, &o, t, uses)
     }
 
@@ -295,7 +306,7 @@ impl Glm<'_> {
             (ent[k], w[k]) = (j as i32, u.w);
             at[u.row] += 1;
         }
-        run!(c, combine(y.fp(), o.fp(), c.up(&tp)?.ptr().cast(), c.up(&ent)?.ptr().cast(), c.up(&w)?.fp(), t as i64, self.g.n_embd as i64))
+        run!(c, combine(y.fp(), o.fp(), c.pull(&tp)?.ptr().cast(), c.pull(&ent)?.ptr().cast(), c.pull(&w)?.fp(), t as i64, self.g.n_embd as i64))
     }
 
     /// y += the routed experts of a prompt's rows: each expert to the card once, its rows multiplied together there; some that
@@ -354,7 +365,10 @@ impl Glm<'_> {
                     t.elapsed().as_secs_f64()
                 })
             });
+            let mark = c.arena.mark();
             let brought = self.stream(l, x, t, y, &by, &card_x, st)?;
+            // (the queue is in order: what takes these places next runs after the products)
+            c.arena.rewind(mark);
             Ok((brought, cores.map_or(Ok(0.0), |h| h.join()).map_err(|_| e("the CPU's experts panicked"))?))
         })?;
         let all = t1.elapsed().as_secs_f64();

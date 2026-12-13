@@ -17,16 +17,19 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "keep-free-gib", env: "NS_GLM_KEEP_FREE_GIB", value: "GIB", help: "refuse a load that would leave less of the machine's RAM free than this (default 12)", at: At::Load },
     EngineOption { name: "threads", env: "NS_GLM_THREADS", value: "N", help: "CPU threads for the experts that are not in VRAM (default: the physical cores)", at: At::Load },
     EngineOption { name: "profile", env: "NS_GLM_PROFILE", value: "FILE", help: "the routing counts of earlier runs, read at the start: which experts are held in VRAM (default: glm-5.3-flash.routes beside the model)", at: At::Load },
-    EngineOption { name: "group", env: "NS_GLM_GROUP", value: "ROWS", help: "rows of a prompt each layer goes over before the next: an expert crosses to the card once for all of them (512 to 8192, default 4096)", at: At::Load },
+    EngineOption { name: "group", env: "NS_GLM_GROUP", value: "ROWS", help: "rows of a prompt each layer goes over before the next: an expert crosses to the card once for all of them (512 to 16384, default 8192)", at: At::Load },
     EngineOption { name: "cpu-share", env: "NS_GLM_CPU_SHARE", value: "X", help: "of a prompt's experts, how many the CPU multiplies while the others cross PCIe: 1 as many as should take as long (the default), 0 none", at: At::Load },
     EngineOption { name: "cross", env: "NS_GLM_CROSS", value: "N", help: "experts missing in VRAM that a step copies there and multiplies on the card, at most, a layer (default 1; 0: the CPU multiplies them all and VRAM stays as it is)", at: At::Load },
     EngineOption { name: "cross-cost", env: "NS_GLM_CROSS_COST", value: "X", help: "how many experts the CPU multiplies while one crosses: more of the missing cross only while that many stay behind (default 3)", at: At::Load },
     EngineOption { name: "ahead", env: "NS_GLM_AHEAD", value: "N", help: "experts a step copies to VRAM for the next layer, on what that layer's router says of this one's state (default 0)", at: At::Load },
     EngineOption { name: "warm", env: "NS_GLM_WARM", value: "N", help: "experts the idle cores read into their caches for the next layer, on the same guess (default 2)", at: At::Load },
+    EngineOption { name: "line-cost", env: "NS_GLM_LINE_COST", value: "X", help: "in such a verify pass: a missing expert crosses to the card when the row lacks this many for each that does (default 5)", at: At::Load },
+    EngineOption { name: "lend", env: "NS_GLM_LEND", value: "0|1", help: "the work memory that only prompts need holds experts while it answers (default 1)", at: At::Load },
+    EngineOption { name: "line", env: "NS_GLM_LINE", value: "0|1", help: "the rows of a verify pass one behind the other: the card does one row's dense part while the CPU has the experts of another (default 1; 0: side by side)", at: At::Load },
     EngineOption { name: "dense", env: "NS_GLM_DENSE", value: "SPEC", help: "the dense matrices' types on the card: file (as stored, the default), q5k, q4k, or a list such as q4k,attn_=q5k,output=file - faster with room for more experts, other numbers (docs/ports/glm5next.md has what it costs)", at: At::Load },
-    EngineOption { name: "draft-max", env: "NS_GLM_DRAFT_MAX", value: "N", help: "drafts a verify pass takes at most (default 2, at most 5; 0: none)", at: At::Load },
-    EngineOption { name: "draft-floor", env: "NS_GLM_DRAFT_FLOOR", value: "P", help: "a draft is verified when the draft block gives it at least this chance (default 0.7)", at: At::Load },
-    EngineOption { name: "draft-all", env: "NS_GLM_DRAFT_ALL", value: "P", help: "and while all of them together are at least this likely to be right (default 0.6)", at: At::Load },
+    EngineOption { name: "draft-max", env: "NS_GLM_DRAFT_MAX", value: "N", help: "drafts a verify pass takes at most (default 1, at most 5; 0: none)", at: At::Load },
+    EngineOption { name: "draft-floor", env: "NS_GLM_DRAFT_FLOOR", value: "P", help: "a draft is verified when the draft block gives it at least this chance (default 0.3)", at: At::Load },
+    EngineOption { name: "draft-all", env: "NS_GLM_DRAFT_ALL", value: "P", help: "and while all of them together are at least this likely to be right (default 0)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -65,6 +68,9 @@ impl Options {
             cross_cost: var("NS_GLM_CROSS_COST").unwrap_or(d.cross_cost),
             ahead: var("NS_GLM_AHEAD").unwrap_or(d.ahead),
             warm: var("NS_GLM_WARM").unwrap_or(d.warm),
+            line_cost: var("NS_GLM_LINE_COST").unwrap_or(d.line_cost),
+            lend: var("NS_GLM_LEND").map_or(d.lend, |v: usize| v != 0),
+            line: var("NS_GLM_LINE").map_or(d.line, |v: usize| v != 0),
             dense: var("NS_GLM_DENSE").unwrap_or_default(),
             ..d
         }
@@ -81,7 +87,7 @@ pub struct Policy {
 
 impl Policy {
     pub fn of_env() -> Policy {
-        Policy { max: var("NS_GLM_DRAFT_MAX").unwrap_or(2).min(VERIFY - 1), floor: var("NS_GLM_DRAFT_FLOOR").unwrap_or(0.7), all: var("NS_GLM_DRAFT_ALL").unwrap_or(0.6) }
+        Policy { max: var("NS_GLM_DRAFT_MAX").unwrap_or(1).min(VERIFY - 1), floor: var("NS_GLM_DRAFT_FLOOR").unwrap_or(0.3), all: var("NS_GLM_DRAFT_ALL").unwrap_or(0.0) }
     }
 }
 

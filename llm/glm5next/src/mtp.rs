@@ -91,6 +91,7 @@ impl Glm<'_> {
         }
         // (the last rows apart, in a short part: what is drafted from them goes through the decode products)
         let mut r = 0;
+        self.begin(n)?;
         while r < n {
             self.card.arena.reset();
             let k = if n - r <= SMALL { n - r } else { CHUNK.min(n - r - 1) };
@@ -138,6 +139,7 @@ impl Glm<'_> {
             l = self.mtp_out(&cur, &m.chain)?;
             m.chain_pos = Some(pos + 1);
         }
+        self.card.section("draft block")?;
         self.times.lock().unwrap_or_else(|x| x.into_inner()).draft += t0.elapsed().as_secs_f64();
         Ok(out)
     }
@@ -151,6 +153,5 @@ pub fn top(l: &[f32]) -> (u32, f32) {
             (k, m) = (i, *v);
         }
     }
-    let z: f32 = l.iter().map(|v| (v - m).exp()).sum();
-    (k as u32, 1.0 / z)
+    (k as u32, 1.0 / crate::cpu::sum_exp(l, m))
 }

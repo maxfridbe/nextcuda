@@ -117,6 +117,13 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    /// Bytes of work memory for a prompt's pass of `t` rows: streams twice, normed and logits, mixes; one chunk's
+    /// attention; the routed rows
+    pub fn work(&self, t: usize) -> usize {
+        let d = self.n_embd as usize;
+        t * d * 4 * 11 + t * (self.n_expert as usize * 4 + 80) + (320 << 20)
+    }
+
     pub fn is_mla(&self, layer: u64) -> bool {
         self.mla.get(layer as usize).copied().unwrap_or(false)
     }

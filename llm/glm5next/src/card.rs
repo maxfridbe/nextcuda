@@ -90,6 +90,29 @@ impl Card {
         Ok(d)
     }
 
+    /// As `up`, but read from RAM by a kernel: the link's copy queue may have whole experts in front
+    pub fn pull<T: Copy>(&self, v: &[T]) -> Result<DevBuf> {
+        let b = bytes(v);
+        let d = self.arena.bytes(b.len().max(4))?;
+        let mut p = self.post.lock().unwrap_or_else(|x| x.into_inner());
+        if b.len() > p.buf.len / 4 || !b.len().is_multiple_of(4) {
+            drop(p);
+            self.send(&d, b)?;
+            return Ok(d);
+        }
+        if p.at + b.len() > p.buf.len {
+            // what is queued may still read from it
+            self.gpu.sync()?;
+            p.at = 0;
+        }
+        let at = p.at;
+        p.at = (at + b.len()).next_multiple_of(64);
+        p.buf.as_mut_slice()[at..at + b.len()].copy_from_slice(b);
+        // (page-locked memory has the same address on the card; type 0 is float: the bits as they are)
+        run!(self, dequant_f32(0, p.buf.as_slice()[at..].as_ptr().cast(), (b.len() / 4) as i64, d.fp()))?;
+        Ok(d)
+    }
+
     pub fn send(&self, d: &DevBuf, b: &[u8]) -> Result<()> {
         d.bounds(0, b.len())?;
         let mut p = self.post.lock().unwrap_or_else(|x| x.into_inner());

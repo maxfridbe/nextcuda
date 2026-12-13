@@ -194,6 +194,8 @@ static void attention() {
         const V all = u.get(); cmp(mode == 0 ? "attend, dense" : mode == 1 ? "attend, selected" : "attend, both", all, w, 1e-5);
         for (int t = 0; t < T; ++t) OK(ns_llm_glm5next_attend(g, dq.f(t * H * 512), c.p, u.f(t * H * 512), 1, H, p0 + t, scale, mode ? ds.i(t * K) : nullptr, mode ? dc.i(t) : nullptr, K));
         same("attend", u.get().data(), all.data(), all.size());
+        OK(ns_llm_glm5next_attend_many(g, dq.f(), c.p, u.f(), T, H, p0, scale, mode ? ds.i() : nullptr, mode ? dc.i() : nullptr, K));
+        cmp(mode == 0 ? "attend_many, dense" : mode == 1 ? "attend_many, selected" : "attend_many, both", u.get(), w, 2e-3);
     }
 }
 
@@ -245,8 +247,9 @@ static void router() {
     for (int t = 0; t < T; ++t) for (int r = 0; r < R; ++r) for (int c = 0; c < C; ++c) y[t * R + r] += (double) w[r * C + c] * x[t * C + c];
     cmp("gemm_f32", dy.get(), y, 1e-6);
     const int H = 6, N = 70, In = 256, Out = 96;
-    V v = rv(H * Out * In, .05f), z = rv(N * H * In); const auto vh = halves(v); Dev dv(vh), dz(z), du(N * H * Out * 4);
-    OK(ns_llm_glm5next_heads(g, dv.p, dz.f(), du.f(), N, H, Out, In));
+    V v = rv(H * Out * In, .05f), z = rv(N * H * In); for (float& q : z) q = std::round(q * 128) / 128;
+    const auto vh = halves(v), zh = halves(z); Dev dv(vh), dz(zh), du(N * H * Out * 4);
+    OK(ns_llm_glm5next_heads(g, dv.p, dz.p, du.f(), N, H, Out, In));
     std::vector<double> u(N * H * Out);
     for (int t = 0; t < N; ++t) for (int h = 0; h < H; ++h) for (int r = 0; r < Out; ++r) for (int c = 0; c < In; ++c) u[(t * H + h) * Out + r] += (double) v[(h * Out + r) * In + c] * z[(t * H + h) * In + c];
     cmp("heads", du.get(), u, 1e-6);

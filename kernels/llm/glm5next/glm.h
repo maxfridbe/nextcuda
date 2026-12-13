@@ -29,8 +29,8 @@ int ns_llm_glm5next_hc_mean(ns_gpu* g, const float* x, float* y, int64_t T, int6
 int ns_llm_glm5next_gemv_half(ns_gpu* g, const void* W, const float* x, float* y, int64_t T, int64_t R, int64_t C);
 /* y [T][R] = x [T][C] . W [R][C]^T in float32, for many rows; C a multiple of 32 */
 int ns_llm_glm5next_gemm_f32(ns_gpu* g, const float* W, const float* x, float* y, int64_t T, int64_t R, int64_t C);
-/* y [T][H][R]: each head h's row x [t][h][C] times its own W [h][R][C]^T (half); C a multiple of 32 */
-int ns_llm_glm5next_heads(ns_gpu* g, const void* W, const float* x, float* y, int64_t T, int64_t H, int64_t R, int64_t C);
+/* y [T][H][R]: each head h's row x [t][h][C] times its own W [h][R][C]^T, both half; C a multiple of 8 */
+int ns_llm_glm5next_heads(ns_gpu* g, const void* W, const void* x, float* y, int64_t T, int64_t H, int64_t R, int64_t C);
 /* y = x normalized to mean 0 and variance 1 (eps inside the root) * w + b, rows of C */
 int ns_llm_glm5next_layer_norm(ns_gpu* g, const float* x, const float* w, const float* b, float* y, int64_t T, int64_t C, float eps);
 
@@ -61,6 +61,9 @@ int ns_llm_glm5next_latent_put(ns_gpu* g, const float* x, void* rows, int64_t n)
 int64_t ns_llm_glm5next_attend_max(void);
 int ns_llm_glm5next_attend(ns_gpu* g, const float* qa, const void* cache, float* u, int64_t T, int64_t H, int64_t pos0, float scale, const int32_t* sel,
                            const int32_t* cnt, int64_t K);
+/* The same for a prompt's many rows, the operands rounded to half: H a multiple of 64, any number of positions */
+int ns_llm_glm5next_attend_many(ns_gpu* g, const float* qa, const void* cache, float* u, int64_t T, int64_t H, int64_t pos0, float scale, const int32_t* sel,
+                                const int32_t* cnt, int64_t K);
 
 /* The indexer. pooled [j][D] for each pool of 4 positions that rows pos0 .. pos0 + T - 1 finish: their keys ik weighted by
  * softmax(ig + ape [4][D] (half)) per value; ring [8][2 D] holds the last 8 positions' ik | ig, before and after */

@@ -8,6 +8,9 @@
 #include <cuda_fp16.h>
 #include <cmath>
 
+extern "C" int ns_hgemm_batch(cudaStream_t s, const void* W, int64_t ldw, int64_t sw, const void* X, int64_t ldx, int64_t sx, float* Y, int64_t ldy, int64_t sy,
+                              int64_t m, int64_t n, int64_t k, float alpha, int64_t batch, int64_t gq);
+
 namespace {
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -169,42 +172,22 @@ __global__ void __launch_bounds__(256) gemv_half_k(const __half* W, const float*
 
 // a block a tile of 32 rows of W and 32 of x, a thread an output: 32 columns of both at a time through shared memory
 __global__ void __launch_bounds__(1024) gemm_f32_k(const float* W, const float* x, float* y, int64_t T, int64_t R, int64_t C) {
-    __shared__ float ws[32][32], xs[32][32];
+    __shared__ float ws[32][32], xs[32][32];   // (W's by column: a warp reads 32 of its rows at once, from 32 banks)
     const int a = threadIdx.x & 31, b = threadIdx.x >> 5;
     const int64_t r0 = (int64_t) blockIdx.x * 32, t0 = (int64_t) blockIdx.y * 32;
     const bool hw = r0 + b < R, hx = t0 + b < T;
     float s = 0.f;
     for (int64_t c = 0; c < C; c += 32) {
-        ws[b][a] = hw ? W[(r0 + b) * C + c + a] : 0.f;
+        ws[a][b] = hw ? W[(r0 + b) * C + c + a] : 0.f;
         xs[b][a] = hx ? x[(t0 + b) * C + c + a] : 0.f;
         __syncthreads();
         float v = 0.f;   // (a sum of sums: 4096 terms one after the other round too much)
 #pragma unroll
-        for (int k = 0; k < 32; ++k) v = fmaf(ws[a][k], xs[b][k], v);
+        for (int k = 0; k < 32; ++k) v = fmaf(ws[k][a], xs[b][k], v);
         s += v;
         __syncthreads();
     }
     if (r0 + a < R && hx) y[(t0 + b) * R + r0 + a] = s;
-}
-
-// The same for H heads, each with its own W [R][C] (in half): x [T][H][C] to y [T][H][R]
-__global__ void __launch_bounds__(1024) heads_k(const __half* W, const float* x, float* y, int64_t T, int64_t H, int64_t R, int64_t C) {
-    __shared__ float ws[32][32], xs[32][32];
-    const int a = threadIdx.x & 31, b = threadIdx.x >> 5;
-    const int64_t r0 = (int64_t) blockIdx.x * 32, t0 = (int64_t) blockIdx.y * 32, h = blockIdx.z;
-    const bool hw = r0 + b < R, hx = t0 + b < T;
-    float s = 0.f;
-    for (int64_t c = 0; c < C; c += 32) {
-        ws[b][a] = hw ? __half2float(W[(h * R + r0 + b) * C + c + a]) : 0.f;
-        xs[b][a] = hx ? x[((t0 + b) * H + h) * C + c + a] : 0.f;
-        __syncthreads();
-        float v = 0.f;
-#pragma unroll
-        for (int k = 0; k < 32; ++k) v = fmaf(ws[a][k], xs[b][k], v);
-        s += v;
-        __syncthreads();
-    }
-    if (r0 + a < R && hx) y[((t0 + b) * H + h) * R + r0 + a] = s;
 }
 
 __global__ void layer_norm_k(const float* x, const float* w, const float* b, float* y, int64_t C, float eps) {
@@ -464,6 +447,144 @@ __global__ void __launch_bounds__(256) attend_k(const float* qa, const uint8_t* 
     }
 }
 
+// The same for a prompt's rows, on the tensor cores (half operands, float sums). A block a row, a warp 8 heads of its 64: the cells
+// go through shared memory 16 at a time (as half, a row's 16-byte chunks swizzled so that 8 rows' reads meet no bank twice);
+// their scores, the softmax against the largest score so far - the sums are scaled down when a larger one comes - and the
+// weighted cells, read transposed. The heads' vectors and the sums stay in registers
+constexpr int TILE = 16;
+
+__device__ __forceinline__ void ldm(uint32_t (&r)[4], const void* smem) {
+    const uint32_t s = (uint32_t) __cvta_generic_to_shared(smem);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+__device__ __forceinline__ void ldm_trans(uint32_t (&r)[4], const void* smem) {
+    const uint32_t s = (uint32_t) __cvta_generic_to_shared(smem);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+// c [16][8] += a [16][16] . b [8][16]^T
+__device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t halves(float a, float b) {
+    return (uint32_t) __half_as_ushort(__float2half_rn(a)) | (uint32_t) __half_as_ushort(__float2half_rn(b)) << 16;
+}
+
+__global__ void __launch_bounds__(256, 1) attend_many_k(const float* qa, const uint8_t* cache, float* u, int64_t H, int64_t pos0, float scale, const int32_t* sel,
+                                                        const int32_t* cnt, int64_t K) {
+    __shared__ __align__(16) uint32_t cell[TILE][LAT / 2];
+    __shared__ __align__(16) __half ps[8][8][TILE];
+    const int64_t t = blockIdx.x / (H / 64), p = pos0 + t;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, j = (lane & 3) * 2;
+    const int64_t h0 = (blockIdx.x % (H / 64)) * 64 + w * 8;
+    const int ns = cnt ? cnt[t] : -1;
+    const int64_t tail = 4 * ((p + 1) / 4);
+    const int n = (int) (ns < 0 ? p + 1 : 4 * (int64_t) ns + (p + 1 - tail));
+    constexpr int E = LAT / 16;
+    uint32_t q[E][2];
+    float acc[E][4];
+    {
+        const float* r = qa + (t * H + h0 + g) * LAT + j;
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            q[e][0] = halves(r[16 * e], r[16 * e + 1]);
+            q[e][1] = halves(r[16 * e + 8], r[16 * e + 9]);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[e][k] = 0.f;
+        }
+    }
+    // heads j and j + 1 of the warp's: the largest score yet, and this lane's part of the sum
+    float m0 = -INFINITY, m1 = -INFINITY, s0 = 0.f, s1 = 0.f;
+    for (int at = 0; at < n; at += TILE) {
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int b = threadIdx.x * 2 + k, r = b >> 5, ch = b & 31, i = at + r;   // 16 values of cell r: two chunks
+            uint32_t v[8] = {};
+            if (i < n) {
+                const int64_t c = ns < 0 ? i : i < 4 * ns ? 4 * (int64_t) sel[t * K + i / 4] + i % 4 : tail + (i - 4 * ns);
+                const uint8_t* row = cache + c * LAT_BYTES;
+                const float d = __half2float(((const __half*) row)[ch >> 1]);
+                const int4 z = ((const int4*) (row + 32))[ch];
+                const int x[4] = {z.x, z.y, z.z, z.w};
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int y = x[e >> 1] >> (16 * (e & 1));
+                    v[e] = halves(d * (float) (int8_t) y, d * (float) (int8_t) (y >> 8));
+                }
+            }
+            *(uint4*) &cell[r][((2 * ch) ^ (r & 7)) * 4] = make_uint4(v[0], v[1], v[2], v[3]);
+            *(uint4*) &cell[r][((2 * ch + 1) ^ (r & 7)) * 4] = make_uint4(v[4], v[5], v[6], v[7]);
+        }
+        __syncthreads();
+        float c[4] = {0.f, 0.f, 0.f, 0.f};   // cells g and g + 8, heads j and j + 1
+        uint32_t a[4];
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            const int r = lane & 15, ch = 2 * e + (lane >> 4);
+            ldm(a, &cell[r][(ch ^ (r & 7)) * 4]);
+            mma(c, a, q[e][0], q[e][1]);
+        }
+        const bool in0 = at + g < n, in1 = at + g + 8 < n;
+        c[0] = in0 ? c[0] * scale : -INFINITY;
+        c[1] = in0 ? c[1] * scale : -INFINITY;
+        c[2] = in1 ? c[2] * scale : -INFINITY;
+        c[3] = in1 ? c[3] * scale : -INFINITY;
+        float n0 = fmaxf(c[0], c[2]), n1 = fmaxf(c[1], c[3]);
+#pragma unroll
+        for (int o = 16; o > 2; o >>= 1) {
+            n0 = fmaxf(n0, __shfl_xor_sync(0xffffffffu, n0, o));
+            n1 = fmaxf(n1, __shfl_xor_sync(0xffffffffu, n1, o));
+        }
+        n0 = fmaxf(n0, m0);
+        n1 = fmaxf(n1, m1);
+        if (__any_sync(0xffffffffu, n0 > m0 || n1 > m1)) {
+            const float f0 = expf(m0 - n0), f1 = expf(m1 - n1);
+            s0 *= f0;
+            s1 *= f1;
+#pragma unroll
+            for (int e = 0; e < E; ++e) {
+                acc[e][0] *= f0;
+                acc[e][1] *= f1;
+                acc[e][2] *= f0;
+                acc[e][3] *= f1;
+            }
+            m0 = n0;
+            m1 = n1;
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) c[k] = expf(c[k] - (k & 1 ? m1 : m0));
+        ps[w][j][g] = __float2half_rn(c[0]);
+        ps[w][j + 1][g] = __float2half_rn(c[1]);
+        ps[w][j][g + 8] = __float2half_rn(c[2]);
+        ps[w][j + 1][g + 8] = __float2half_rn(c[3]);
+        s0 += c[0] + c[2];
+        s1 += c[1] + c[3];
+        __syncwarp();
+        const uint32_t b0 = *(const uint32_t*) &ps[w][g][j], b1 = *(const uint32_t*) &ps[w][g][j + 8];
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            const int r = (lane & 7) + 8 * (lane >> 4), ch = 2 * e + ((lane >> 3) & 1);
+            ldm_trans(a, &cell[r][(ch ^ (r & 7)) * 4]);
+            mma(acc[e], a, b0, b1);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 2; o >>= 1) {
+        s0 += __shfl_xor_sync(0xffffffffu, s0, o);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+    }
+    float* r = u + (t * H + h0 + j) * LAT + g;
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+        r[16 * e] = acc[e][0] / s0;
+        r[LAT + 16 * e] = acc[e][1] / s1;
+        r[16 * e + 8] = acc[e][2] / s0;
+        r[LAT + 16 * e + 8] = acc[e][3] / s1;
+    }
+}
+
 // ---- the indexer
 
 __global__ void idx_pool_k(const float* ring, const float* ik, const float* ig, const __half* ape, float* pooled, int64_t pos0, int64_t j0, int64_t n, int64_t D) {
@@ -649,10 +770,10 @@ int ns_llm_glm5next_gemm_f32(ns_gpu* g, const float* W, const float* x, float* y
     GLM_END
 }
 
-int ns_llm_glm5next_heads(ns_gpu* g, const void* W, const float* x, float* y, int64_t T, int64_t H, int64_t R, int64_t C) {
+// (the prompt products' half GEMM, a product a head)
+int ns_llm_glm5next_heads(ns_gpu* g, const void* W, const void* x, float* y, int64_t T, int64_t H, int64_t R, int64_t C) {
     GLM_BEGIN(T <= 0);
-    if (C % 32 != 0) return ns_fail("ns_llm_glm5next_heads: the columns a multiple of 32");
-    heads_k<<<dim3(blocks_for(R, 32), blocks_for(T, 32), (unsigned) H), 1024, 0, g->q>>>((const __half*) W, x, y, T, H, R, C);
+    if (int r = ns_hgemm_batch(g->q, W, C, R * C, x, H * C, C, y, H * R, R, T, R, C, 1.f, H, 1)) return r;
     GLM_END
 }
 
@@ -664,7 +785,8 @@ int ns_llm_glm5next_layer_norm(ns_gpu* g, const float* x, const float* w, const 
 
 int ns_llm_glm5next_conv(ns_gpu* g, const float* x, int64_t xt, const float* state, const float* w, float* out, float* state_out, int64_t T, int64_t D, int k) {
     GLM_BEGIN(T <= 0);
-    if (k < 2 || k > 8 || state == state_out || T > xt) return ns_fail("ns_llm_glm5next_conv: 2 to 8 taps, another buffer for the new state");
+    // (the new state may go over the old one: a thread has read its column before it writes it)
+    if (k < 2 || k > 8 || T > xt) return ns_fail("ns_llm_glm5next_conv: 2 to 8 taps, no more rows than their stride");
     conv_k<<<blocks_for(3 * D, 256), 256, 0, g->q>>>(x, xt, state, w, out, state_out, T, D, k);
     GLM_END
 }
@@ -722,6 +844,14 @@ int ns_llm_glm5next_attend(ns_gpu* g, const float* qa, const void* cache, float*
     if (!cnt && pos0 + T > MAXN) return ns_fail("ns_llm_glm5next_attend: rows past 2560 positions need the indexer's selection");
     if (cnt && 4 * K + 3 > MAXN) return ns_fail("ns_llm_glm5next_attend: too many pools a row");
     attend_k<<<(unsigned) (T * (H / HG)), 256, 0, g->q>>>(qa, (const uint8_t*) cache, u, H, pos0, scale, sel, cnt, K);
+    GLM_END
+}
+
+int ns_llm_glm5next_attend_many(ns_gpu* g, const float* qa, const void* cache, float* u, int64_t T, int64_t H, int64_t pos0, float scale, const int32_t* sel,
+                                const int32_t* cnt, int64_t K) {
+    GLM_BEGIN(T <= 0);
+    if (H % 64 != 0) return ns_fail("ns_llm_glm5next_attend_many: a multiple of 64 heads");
+    attend_many_k<<<(unsigned) (T * (H / 64)), 256, 0, g->q>>>(qa, (const uint8_t*) cache, u, H, pos0, scale, sel, cnt, K);
     GLM_END
 }
 

@@ -52,6 +52,11 @@ pub struct Store {
     pub layers: Vec<Option<Moe>>,
     /// VRAM: places of `room` bytes, and each expert's place [block][expert]
     hot: Option<DevBuf>,
+    /// more places, in the work memory, while no long prompt needs it (`lend`)
+    tail: Option<DevBuf>,
+    open: std::sync::atomic::AtomicUsize,
+    /// the last copy's ticket
+    copied: std::sync::atomic::AtomicI64,
     room: usize,
     at: Vec<AtomicU32>,
     heat: Mutex<Heat>,
@@ -192,16 +197,65 @@ impl Store {
         }
         let room = layers.iter().flatten().map(|m: &Moe| m.at.2.next_multiple_of(256)).max().unwrap_or(0);
         let all = layers.len() * n;
-        Ok(Store { experts: n, layers, hot: None, room, at: (0..all).map(|_| AtomicU32::new(NONE)).collect(), heat: Mutex::new(Heat { of: vec![0.0; all], clock: 0.0, owner: Vec::new(), used: Vec::new() }), uses: (0..all).map(|_| AtomicU64::new(0)).collect(), before: vec![0.0; all] })
+        Ok(Store { experts: n, layers, hot: None, tail: None, open: 0.into(), copied: (-1).into(), room, at: (0..all).map(|_| AtomicU32::new(NONE)).collect(), heat: Mutex::new(Heat { of: vec![0.0; all], clock: 0.0, owner: Vec::new(), used: Vec::new() }), uses: (0..all).map(|_| AtomicU64::new(0)).collect(), before: vec![0.0; all] })
     }
 
     /// experts VRAM holds
     pub fn places(&self) -> usize {
-        self.hot.as_ref().map_or(0, |h| h.len / self.room.max(1))
+        self.open.load(Relaxed)
     }
 
     pub fn room(&self) -> usize {
         self.room
+    }
+
+    /// Places in `b` beside the others: how many
+    pub fn more(&mut self, b: DevBuf) -> usize {
+        let n = b.len.saturating_sub(255) / self.room.max(1);
+        let h = self.heat.get_mut().unwrap_or_else(|x| x.into_inner());
+        if h.owner.is_empty() || n == 0 {
+            return 0;
+        }
+        h.owner.extend((0..n).map(|_| NONE));
+        h.used.extend((0..n).map(|_| None));
+        self.tail = Some(b);
+        n
+    }
+
+    /// Opens as many places of `more` as leave its first `keep` bytes alone, and closes the others: true when that changed
+    /// something. Nothing on the card may use that memory before (opening) or after (closing) without waiting for the ticket `last_copy`
+    pub fn lend(&self, keep: usize) -> bool {
+        let mut h = self.heat();
+        let Some(tail) = &self.tail else { return false };
+        let first = self.hot.as_ref().map_or(0, |b| b.len / self.room.max(1));
+        let to = first + tail.len.saturating_sub(keep.saturating_add(255)) / self.room.max(1);
+        let was = self.open.swap(to, Relaxed);
+        for p in to..was.max(to) {
+            let o = std::mem::replace(&mut h.owner[p], NONE);
+            h.used[p] = None;
+            if o != NONE {
+                self.at[o as usize].store(NONE, Relaxed);
+            }
+        }
+        was != to
+    }
+
+    pub fn last_copy(&self) -> Option<i64> {
+        Some(self.copied.load(Relaxed)).filter(|t| *t >= 0)
+    }
+
+    /// Place `p`: its buffer, the offset in it, its address
+    fn place(&self, p: usize) -> Option<(&DevBuf, usize, u64)> {
+        let hot = self.hot.as_ref()?;
+        let n = hot.len / self.room;
+        let (b, o) = if p < n {
+            (hot, p * self.room)
+        } else {
+            // (from the end: a pass that needs little of that memory takes its beginning)
+            let b = self.tail.as_ref()?;
+            (b, b.len.checked_sub((p - n + 1) * self.room)? & !255)
+        };
+        Some((b, o, b.ptr() as u64 + o as u64))
     }
 
     /// `bytes` of VRAM filled with the most used experts of earlier runs (without counts: the blocks' first, in turn)
@@ -223,6 +277,7 @@ impl Store {
             gpu.wait_ticket(t)?;
         }
         self.hot = Some(hot);
+        self.open = n.into();
         let h = self.heat.get_mut().unwrap_or_else(|x| x.into_inner());
         h.owner = order[..n].iter().map(|i| *i as u32).collect();
         h.used = vec![None; n];
@@ -266,31 +321,42 @@ impl Store {
     /// A place for expert `x` of block `l`, which is about to be copied there: that of the coldest expert, when that is
     /// colder (not asked when the expert is only a guess: !`sure`) and not `held` (block, expert). Its address, its number, and the ticket its old content is needed until
     pub fn admit(&self, l: usize, x: usize, held: &dyn Fn(usize, usize) -> bool, sure: bool) -> Option<(u64, usize, Option<i64>)> {
-        let hot = self.hot.as_ref()?;
+        self.hot.as_ref()?;
         let mut h = self.heat();
+        let open = self.open.load(Relaxed);
         let i = l * self.experts + x;
         let free = |o: usize| !held(o / self.experts, o % self.experts);
-        let (p, cold) = h.owner.iter().enumerate().filter(|(_, o)| free(**o as usize)).map(|(p, o)| (p, h.of[*o as usize])).min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let (p, cold) = h.owner[..open].iter().enumerate().filter(|(_, o)| **o == NONE || free(**o as usize)).map(|(p, o)| (p, if *o == NONE { -1.0 } else { h.of[*o as usize] })).min_by(|a, b| a.1.total_cmp(&b.1))?;
         if sure && cold >= h.of[i] {
             return None;
         }
-        self.at[h.owner[p] as usize].store(NONE, Relaxed);
+        if h.owner[p] != NONE {
+            self.at[h.owner[p] as usize].store(NONE, Relaxed);
+        }
         h.owner[p] = i as u32;
         self.at[i].store(p as u32, Relaxed);
-        Some((hot.ptr() as u64 + (p * self.room) as u64, p, h.used[p].take()))
+        Some((self.place(p)?.2, p, h.used[p].take()))
     }
 
     /// Copies expert `x` of block `l` into place `p`: the ticket
     pub fn fill(&self, l: usize, x: usize, p: usize, after: Option<i64>) -> Result<i64> {
-        let (hot, m) = (self.hot.as_ref().ok_or_else(|| e("no places"))?, self.layers[l].as_ref().ok_or_else(|| e("a dense layer"))?);
-        hot.copy_from_host_async(p * self.room, &m.ram, x * m.at.2, m.at.2, after.as_slice())
+        let ((b, o, _), m) = (self.place(p).ok_or_else(|| e("no places"))?, self.layers[l].as_ref().ok_or_else(|| e("a dense layer"))?);
+        let t = b.copy_from_host_async(o, &m.ram, x * m.at.2, m.at.2, after.as_slice())?;
+        self.copied.store(t, Relaxed);
+        Ok(t)
     }
 
     /// The place of the expert at `a` is read until ticket `t`
     pub fn busy(&self, a: u64, t: Option<i64>) {
-        let Some(b) = self.hot.as_ref() else { return };
-        let o = (a as usize).wrapping_sub(b.ptr() as usize) / self.room;
-        if let Some(u) = self.heat().used.get_mut(o) {
+        let Some(hot) = &self.hot else { return };
+        let n = hot.len / self.room;
+        let o = (a as usize).wrapping_sub(hot.ptr() as usize);
+        let p = match &self.tail {
+            _ if o < hot.len => o / self.room,
+            Some(b) if (a as usize).wrapping_sub(b.ptr() as usize) < b.len => n + (b.ptr() as usize + b.len - a as usize) / self.room - 1,
+            _ => return,
+        };
+        if let Some(u) = self.heat().used.get_mut(p) {
             *u = t;
         }
     }
@@ -298,7 +364,10 @@ impl Store {
     /// Expert `x` of block `l` in VRAM, if it is there
     pub fn vram(&self, l: usize, x: usize) -> Option<u64> {
         let p = self.at[l * self.experts + x].load(Relaxed);
-        Some(self.hot.as_ref().filter(|_| p != NONE)?.ptr() as u64 + p as u64 * self.room as u64)
+        if p == NONE {
+            return None;
+        }
+        Some(self.place(p as usize)?.2)
     }
 
     /// The counts of earlier runs: little-endian f32 [blocks][experts] behind "GLMR" and the two numbers
@@ -327,5 +396,47 @@ impl Store {
         }
         std::fs::write(p, b)?;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod lend_tests {
+    use super::*;
+
+    /// 4 places and 3 more that can be lent, 2 blocks of 8 experts
+    fn store(gpu: &Arc<Gpu>) -> Store {
+        let heat = Heat { of: vec![0.0; 16], clock: 0.0, owner: (0..4).collect(), used: vec![None; 4] };
+        let mut s = Store { experts: 8, layers: Vec::new(), hot: Some(DevBuf::new(gpu, 4 * 256).unwrap()), tail: None, open: 4.into(), copied: (-1).into(), room: 256,
+                            at: (0..16).map(|i| AtomicU32::new(if i < 4 { i } else { NONE })).collect(), heat: Mutex::new(heat), uses: (0..16).map(|_| AtomicU64::new(0)).collect(), before: vec![0.0; 16] };
+        assert_eq!(s.more(DevBuf::new(gpu, 3 * 256 + 255).unwrap()), 3);
+        s
+    }
+
+    #[test]
+    fn lent_places_fill_before_anything_is_dropped_and_go_back_with_what_they_hold() {
+        let s = store(&Gpu::detached("test"));
+        assert_eq!(s.places(), 4);
+        assert!(s.lend(0) && !s.lend(0), "the second time nothing changes");
+        assert_eq!(s.places(), 7);
+        let got: Vec<u64> = (0..3).map(|x| s.admit(1, x, &|_, _| false, true).unwrap().0).collect();
+        assert!((0..4).all(|x| s.vram(0, x).is_some()) && (0..3).all(|x| s.vram(1, x) == Some(got[x])));
+        // a pass that needs one place's room takes the beginning of that memory
+        assert!(s.lend(256));
+        assert_eq!((0..3).filter(|x| s.vram(1, *x).is_some()).count(), 2);
+        let low = *got.iter().min().unwrap();
+        assert!((0..3).all(|x| s.vram(1, x) != Some(low)));
+        s.lend(usize::MAX);
+        assert!((0..3).all(|x| s.vram(1, x).is_none()) && (0..4).all(|x| s.vram(0, x).is_some()));
+        assert_eq!(s.places(), 4);
+    }
+
+    #[test]
+    fn a_place_is_marked_busy_by_its_address_on_both_sides() {
+        let s = store(&Gpu::detached("test"));
+        s.lend(0);
+        for p in 0..7 {
+            s.busy(s.place(p).unwrap().2, Some(p as i64));
+        }
+        assert_eq!(s.heat().used, (0..7).map(Some).collect::<Vec<_>>());
     }
 }

@@ -13,7 +13,7 @@ mod pool;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
-pub use pool::Pool;
+pub use pool::{Lead, Pool};
 
 /// Rows of a matrix a part of the work takes
 const ROWS: usize = 256;
@@ -213,6 +213,17 @@ fn exp(x: f32) -> f32 {
     let p = p * x + 5.000_000_1e-1;
     let y = p * x * x + x + 1.0;
     y * f32::from_bits((r.to_bits() << 23).wrapping_add(0x3f80_0000))
+}
+
+/// The sum of e^(x - m)
+pub fn sum_exp(x: &[f32], m: f32) -> f32 {
+    let mut s = [0f32; 16];
+    for c in x.chunks(16) {
+        for (s, x) in s.iter_mut().zip(c) {
+            *s += exp(x - m);
+        }
+    }
+    s.iter().sum()
 }
 
 /// gate = silu(min(gate, c)) * clamp(up, -c, c)

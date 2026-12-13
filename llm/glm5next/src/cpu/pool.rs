@@ -184,6 +184,121 @@ fn worker(sh: &Shared) {
     }
 }
 
+/// A thread that does one job at a time while the caller goes on (the card's launches, say): a job starts within a
+/// microsecond or so when the one before was not long ago
+pub struct Lead {
+    sh: Arc<LeadShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+type Once = Box<dyn FnOnce() + Send>;
+
+struct LeadShared {
+    job: Mutex<(Option<Once>, bool)>,
+    work: Condvar,
+    /// jobs given, jobs done; whether the last one panicked
+    given: AtomicU64,
+    done: AtomicU64,
+    failed: AtomicUsize,
+}
+
+/// A job under way: dropping it waits for its end, so what it borrows outlives it
+pub struct Doing<'a> {
+    lead: &'a Lead,
+    over: bool,
+}
+
+impl Lead {
+    pub fn new() -> Lead {
+        let sh = Arc::new(LeadShared { job: Mutex::new((None, false)), work: Condvar::new(), given: 0.into(), done: 0.into(), failed: 0.into() });
+        let s = sh.clone();
+        let thread = std::thread::Builder::new().name("glm-lead".into()).spawn(move || s.serve()).expect("a thread");
+        Lead { sh, thread: Some(thread) }
+    }
+
+    /// Starts `f`; one job at a time (the one before must have been waited for)
+    ///
+    /// # Safety
+    /// The result is dropped or waited for, not forgotten, before anything `f` borrows goes.
+    pub unsafe fn start<'a>(&'a self, f: Box<dyn FnOnce() + Send + 'a>) -> Doing<'a> {
+        let sh = &*self.sh;
+        assert_eq!(sh.given.load(Relaxed), sh.done.load(Acquire), "one job at a time");
+        // SAFETY: only the lifetime is erased: `Doing` ends after the job does (the caller's word).
+        let f: Once = unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'a>, Once>(f) };
+        sh.job.lock().unwrap_or_else(|x| x.into_inner()).0 = Some(f);
+        sh.given.fetch_add(1, Release);
+        sh.work.notify_one();
+        Doing { lead: self, over: false }
+    }
+}
+
+impl Default for Lead {
+    fn default() -> Lead {
+        Lead::new()
+    }
+}
+
+impl Doing<'_> {
+    fn end(&mut self) -> bool {
+        let sh = &*self.lead.sh;
+        while !self.over && sh.done.load(Acquire) != sh.given.load(Relaxed) {
+            std::hint::spin_loop();
+        }
+        !std::mem::replace(&mut self.over, true) && sh.failed.swap(0, Relaxed) > 0
+    }
+    /// Waits for the job's end. Panics when it did
+    pub fn wait(mut self) {
+        if self.end() {
+            panic!("the experts' products panicked");
+        }
+    }
+}
+
+impl Drop for Doing<'_> {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+impl LeadShared {
+    fn serve(&self) {
+        loop {
+            let t = Instant::now();
+            while self.given.load(Acquire) == self.done.load(Relaxed) && t.elapsed() < Duration::from_micros(500) {
+                for _ in 0..32 {
+                    std::hint::spin_loop();
+                }
+            }
+            let f = {
+                let mut g = self.job.lock().unwrap_or_else(|x| x.into_inner());
+                loop {
+                    if let Some(f) = g.0.take() {
+                        break f;
+                    }
+                    if g.1 {
+                        return;
+                    }
+                    g = self.work.wait(g).unwrap_or_else(|x| x.into_inner());
+                }
+            };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                self.failed.fetch_add(1, Relaxed);
+            }
+            self.done.fetch_add(1, Release);
+        }
+    }
+}
+
+impl Drop for Lead {
+    fn drop(&mut self) {
+        self.sh.job.lock().unwrap_or_else(|x| x.into_inner()).1 = true;
+        self.sh.work.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 impl Drop for Pool {
     fn drop(&mut self) {
         self.sh.run.lock().unwrap().1 = true;
