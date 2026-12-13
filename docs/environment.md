@@ -398,9 +398,21 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_ERGO_DRAFTER` | Ergo-dspark-Q8_0.gguf beside the model | The DSpark drafter's GGUF; `none`: no drafts (--opt-drafter) | llm ergo |
 | `NS_ERGO_DRAFTER_DENSE` | q4k | The drafter's matrices' types on the card, as `NS_ERGO_DENSE`: they change how often it is right, never the text (--opt-drafter-dense) | llm ergo |
 | `NS_ERGO_DRAFT_MAX` | 7 | Drafts a verify pass takes at most; 0: none (--opt-draft-max) | llm ergo |
-| `NS_ERGO_DRAFT_FLOOR` | 0.5 | A draft is verified while the drafter's chance of reaching it and it being right is at least this (--opt-draft-floor) | llm ergo |
+| `NS_ERGO_DRAFT_FLOOR` | 0.7 | A draft is verified while the drafter's chance of reaching it and it being right is at least this (--opt-draft-floor) | llm ergo |
 | `NS_ERGO_CPU` | | `plain`: the CPU's products without AVX-512, to check it | llm ergo |
 | `NS_ERGO_RESERVE_MIB` | 400 | MiB of VRAM kept free beside the weights and caches (--opt-reserve-mib) | llm ergo |
+| `ERGO_LIST` | none | Reference (`reference/ergo`): the texts `ergo-ref` runs: lines of name, prompt file, tokens to generate, level | llm ergo (check) |
+| `ERGO_OUT` | none | Reference (`reference/ergo`): the directory of its dumps, one a text | llm ergo (check) |
+| `ERGO_STRINGS` | none | Reference (`reference/ergo`): a JSON list of strings whose token ids it writes to tokenizer.json | llm ergo (check) |
+| `ERGO_AHEAD` | unset | Reference (`reference/ergo`): set: it writes what the next layers' routers say on each layer's rows | llm ergo (check) |
+| `ERGO_DRAFT` | none | Reference (`reference/ergo`): the drafter's GGUF: it drafts at every position of a text | llm ergo (check) |
+| `ERGO_DRAFT_DEBUG` | unset | Reference (`reference/ergo`): that many first passes: the drafter's largest values and NaNs | llm ergo (check) |
+| `ERGO_MODELS` | ~/models/nextcuda/ergo | Reference (`reference/ergo`): `run.sh`: the directory of the models | llm ergo (check) |
+| `MODEL` | Ergo-E100-IQ1_S-00001-of-00003.gguf | Reference (`reference/ergo`): `run.sh`: the first shard | llm ergo (check) |
+| `DRAFTER` | Ergo-dspark-Q8_0.gguf | Reference (`reference/ergo`): `run.sh` with DRAFT=1: the drafter's file | llm ergo (check) |
+| `DRAFT_DEBUG` | unset | Reference (`reference/ergo`): `run.sh`: passed on as `ERGO_DRAFT_DEBUG` | llm ergo (check) |
+| `NVIDIA_USERSPACE` | ~/nvdriver-assets/NVIDIA-580.178.04 | Reference (`reference/ergo`): `run.sh cuda`: the directory of the driver's libraries | llm ergo (check) |
+| `ERGO_REF` | ~/models/nextcuda/ergo/ref | Reference (`reference/ergo`): `build.sh`: where the patched llama.cpp is built | llm ergo (check) |
 | `NS_NH_RESERVE_MIB` | 700 | MiB of VRAM kept free beside the weights (--opt-reserve-mib) | llm nemotronh |
 | `NS_NH_RESIDENT_ROWS` | 128 | prompt rows a pass keeps resident without borrowing (at most the chunk) | llm nemotronh |
 | `NS_NH_RING` | 1 | 0: small uploads written directly, not through the pinned ring (8 MiB) without a sync each | llm nemotronh |

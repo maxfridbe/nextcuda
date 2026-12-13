@@ -32,9 +32,10 @@ use nextcuda_gguf::{GType, Gguf, Tensor};
 pub const CHUNK: usize = 512;
 /// How many layers ahead the routers are asked for a guess, at most
 const LEADS: usize = 3;
-/// Experts a row's guess names, best first, and how many neighbours in that order are trusted alike
-const WIDE: usize = 16;
-const RANKS: usize = 4;
+/// Experts a row's guess names, best first, and how many neighbours in that order are trusted alike. (Simulated on the big
+/// file's routing: 6 gain 9 to 11 % a token, 8 one point more, and beyond that only the reading grows, which heats the drive)
+const WIDE: usize = 6;
+const RANKS: usize = 2;
 /// Rows a sliding layer's cache keeps beyond its window and a pass: what a rollback may step back
 const BACK: usize = 64;
 
@@ -217,7 +218,7 @@ pub struct Times {
     pub head: f64,
     /// experts in RAM that short passes sent over PCIe
     pub crossed: u64,
-    /// the routers' guesses 1, 2, 3 layers ahead, by their order (first 4, next 4 ...): experts guessed, and those then
+    /// the routers' guesses 1, 2, 3 layers ahead, by their order (first 2, next 2 ...): experts guessed, and those then
     /// routed to
     pub guessed: [[u64; WIDE / RANKS]; LEADS],
     pub right: [[u64; WIDE / RANKS]; LEADS],
@@ -445,7 +446,13 @@ impl Ergo {
         let guesses = Mutex::new(vec![Default::default(); g.layers]);
         let mut m = Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
         if matches!(&m.source, Source::Store { store, .. } if store.gpu_readable()) {
-            let c = m.timed_split()?;
+            // (the fill's reads and their decryption would be timed with them: none starts meanwhile, those under way end)
+            let hold = |on: bool| if let Source::Store { store, .. } = &m.source { store.hold_fill(on) };
+            hold(true);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let c = m.timed_split();
+            hold(false);
+            let c = c?;
             log(format!("ergo: an expert in RAM takes the CPU {:.2} ms at 1 row, {:.2} at 8; over PCIe {:.2} and {:.2}", c.cpu[0], c.cpu[7], c.copy + c.gpu[0], c.copy + c.gpu[7]));
             if let Source::Store { cost, .. } = &mut m.source {
                 *cost = Some(Mutex::new(c));

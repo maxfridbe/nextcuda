@@ -268,6 +268,16 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   matrices the silo does not all take gets float rows from the decode norms (the shared products need them). The chat template's channels (a `to=self` message, then `to=user`) come back as
   `reasoning_content` and `content` (nextsycl_tok::muse_channels).
 
+- **ergo** - Amazon Ergo (1.1T, `ergo`; the graph, the files and the numbers: [ports/ergo.md](ports/ergo.md)): 64 layers
+  of 64 / 8 heads, three sliding over 512 tokens for each global one, learned residual scales, a squared-ReLU shared
+  expert and 8 of 256 routed experts (up, relu^2, down; 16 MB each at 2 bits, 242 GiB in all). The dense part is made Q4_K on the
+  card while loading (`src/dense.rs`, weighted by the importance matrix) and lies in VRAM with the hottest experts; the
+  store (`src/store.rs`) caches experts in page-locked RAM and reads the others from the drive past the page cache,
+  guesses behind demands. Decoding, the CPU multiplies a layer's experts in RAM where they lie (`src/cpu`, AVX-512) and
+  the card takes a part of them over PCIe by a cost model (`src/cpu/split.rs`), the shared expert meanwhile; a prompt
+  goes layer by layer over up to 2048 rows, an expert brought once for all of them. The DSpark drafter (`src/dspark.rs`)
+  proposes, the model's own logits decide.
+
 - **nemotronh** - NVIDIA Nemotron 3.5 Super VL 120B-A12B (`nemotron_h_moe`, llama.cpp's nemotron-h graph): 88
   pre-norm residual blocks of three kinds - 40 Mamba-2 mixers (an input projection to z | x B C | dt, a causal conv +
   SiLU, the selective scan with 128 heads of 64 in 8 groups and a state of 128, a SiLU(z)-gated group RMS norm), 40
