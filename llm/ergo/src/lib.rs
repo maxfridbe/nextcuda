@@ -445,7 +445,13 @@ impl Ergo {
         let guesses = Mutex::new(vec![Default::default(); g.layers]);
         let mut m = Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
         if matches!(&m.source, Source::Store { store, .. } if store.gpu_readable()) {
-            let c = m.timed_split()?;
+            // (the fill's reads and their decryption would be timed with them: none starts meanwhile, those under way end)
+            let hold = |on: bool| if let Source::Store { store, .. } = &m.source { store.hold_fill(on) };
+            hold(true);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let c = m.timed_split();
+            hold(false);
+            let c = c?;
             log(format!("ergo: an expert in RAM takes the CPU {:.2} ms at 1 row, {:.2} at 8; over PCIe {:.2} and {:.2}", c.cpu[0], c.cpu[7], c.copy + c.gpu[0], c.copy + c.gpu[7]));
             if let Source::Store { cost, .. } = &mut m.source {
                 *cost = Some(Mutex::new(c));

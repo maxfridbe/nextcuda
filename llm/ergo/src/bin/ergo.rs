@@ -96,7 +96,7 @@ fn parity(m: &Ergo, ctx: usize, dir: &str, names: &str) -> Result<(), String> {
             }
         }
         println!("{name}: prompt {same} of {n} top tokens ({:.1} tok/s with every row's logits), generated {ok} of {} ({:.2} tok/s){}", n as f64 / pt, toks.len() - n,
-                 (toks.len() - n - 1) as f64 / t1.elapsed().as_secs_f64(), if miss.is_empty() { String::new() } else { format!("; differs at {}", miss.join(", ")) });
+                 (toks.len() - n).saturating_sub(1) as f64 / t1.elapsed().as_secs_f64(), if miss.is_empty() { String::new() } else { format!("; differs at {}", miss.join(", ")) });
     }
     eprintln!("{:?}", m.times.lock().unwrap());
     Ok(())
