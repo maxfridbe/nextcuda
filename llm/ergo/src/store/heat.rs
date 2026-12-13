@@ -19,6 +19,8 @@ impl Default for Policy {
 pub struct Heat {
     p: Policy,
     grow: f64,
+    /// 1 / the tokens that the recent uses and the prior stand for
+    per: f64,
     raw: Vec<f64>,
     prior: Vec<f64>,
     layer_of: Vec<u32>,
@@ -30,8 +32,11 @@ pub struct Heat {
 impl Heat {
     /// `rates`: uses a token in earlier runs, by expert; `layer_of`: an expert's layer
     pub fn new(p: Policy, layer_of: Vec<u32>, rates: &[f64]) -> Heat {
+        let grow = (std::f64::consts::LN_2 / p.half_life.max(1e-3)).exp();
+        // uses that halve every `half_life` tokens add up to those of this many
+        let per = 1.0 / (grow / (grow - 1.0) + p.prior);
         let layers = layer_of.iter().max().map_or(0, |l| *l as usize + 1);
-        Heat { p, grow: (std::f64::consts::LN_2 / p.half_life.max(1e-3)).exp(), raw: vec![0.0; layer_of.len()], prior: rates.iter().map(|r| r * p.prior).collect(), layer_of, step: vec![1.0; layers], inv: vec![1.0; layers] }
+        Heat { p, grow, per, raw: vec![0.0; layer_of.len()], prior: rates.iter().map(|r| r * p.prior).collect(), layer_of, step: vec![1.0; layers], inv: vec![1.0; layers] }
     }
 
     /// One token's experts in one layer (indices over all layers; `first`: the layer's first, `n` its experts)
@@ -48,8 +53,9 @@ impl Heat {
         }
     }
 
+    /// Expected uses a token (at most 1)
     pub fn of(&self, x: usize) -> f64 {
-        self.raw[x] * self.inv[self.layer_of[x] as usize] + self.prior[x]
+        (self.raw[x] * self.inv[self.layer_of[x] as usize] + self.prior[x]) * self.per
     }
 
     pub fn policy(&self) -> Policy {

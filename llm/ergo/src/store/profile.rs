@@ -4,8 +4,8 @@ use super::{experts, Moe};
 use nextcuda_gguf::Gguf;
 use std::path::Path;
 
-/// Earlier runs weigh at most this many tokens, so a new kind of work shows within a few runs
-const CAP: f64 = 200_000.0;
+/// Earlier runs weigh at most this many tokens: a session of as many halves their say, so new work shows soon
+const CAP: f64 = 10_000.0;
 const HEAD: &str = "nextcuda ergo routing 1";
 
 pub struct Profile {

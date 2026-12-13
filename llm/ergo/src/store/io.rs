@@ -11,11 +11,16 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const PAGE: usize = 4096;
+/// Readers that may be at early reads at once: enough for most of the drive's speed, few enough that a read a pass
+/// waits for does not queue behind them in the drive
+const GUESSING: usize = 6;
 const O_DIRECT: i32 = 0o40000;
 
 /// The pieces of one expert still to come
 #[derive(Default)]
 pub struct Pending {
+    /// the expert (the store's index)
+    of: usize,
     pieces: usize,
     s: Mutex<(usize, Option<String>)>,
     cv: Condvar,
@@ -75,6 +80,11 @@ pub enum Rank {
 struct Queue {
     /// by rank
     q: [VecDeque<Job>; 3],
+    /// readers waiting for work, and readers at a read nobody waits for yet
+    idle: usize,
+    guessing: usize,
+    /// a pass has asked for something: the filling goes on beside it, with as few readers as the guesses
+    passes: bool,
     stop: bool,
 }
 
@@ -144,8 +154,8 @@ impl Io {
         Ok(Io { s, piece: piece.next_multiple_of(PAGE).max(PAGE), threads })
     }
 
-    /// Reads to wait for together: each (matrix, expert, where to)
-    pub fn read(&self, what: Vec<(&Mat, usize, To)>, rank: Rank) -> Arc<Pending> {
+    /// The reads of expert `of`, to wait for together: each (matrix, expert in it, where to)
+    pub fn read(&self, of: usize, what: Vec<(&Mat, usize, To)>, rank: Rank) -> Arc<Pending> {
         let mut jobs = Vec::new();
         for (m, x, to) in what {
             let at = m.offset + (x * m.stride) as u64;
@@ -163,22 +173,28 @@ impl Io {
                 To::Device(d) => jobs.push(job(at, m.stride, What::Device(d))),
             }
         }
-        let done = Arc::new(Pending { pieces: jobs.len(), s: Mutex::new((jobs.len(), None)), cv: Condvar::new() });
+        let done = Arc::new(Pending { of, pieces: jobs.len(), s: Mutex::new((jobs.len(), None)), cv: Condvar::new() });
+        let n = jobs.len();
         let mut q = self.s.q.lock().unwrap();
         q.q[rank as usize].extend(jobs.into_iter().map(|(shard, at, len, what)| Job { shard, at, len, what, done: done.clone() }));
+        q.passes |= rank == Rank::Now;
+        let wake = n.min(q.idle);
         drop(q);
-        self.s.work.notify_all();
+        (0..wake).for_each(|_| self.s.work.notify_one());
         done
     }
 
     /// A pass now waits for these reads
     pub fn hurry(&self, p: &Arc<Pending>) {
         let mut q = self.s.q.lock().unwrap();
+        q.passes = true;
         for r in [Rank::Early as usize, Rank::Fill as usize] {
             let (go, stay) = std::mem::take(&mut q.q[r]).into_iter().partition::<VecDeque<_>, _>(|j| Arc::ptr_eq(&j.done, p));
             q.q[r] = stay;
             q.q[0].extend(go);
         }
+        drop(q);
+        self.s.work.notify_all();
     }
 
     /// Take back a read if none of its pieces has started; whether it was (its memory is then free, `p` failed)
@@ -202,21 +218,27 @@ impl Io {
         false
     }
 
-    /// The early reads of which no piece has started are dropped (their `Pending`s fail); one under way is finished
-    pub fn forget_early(&self) {
+    /// The early reads of the experts `which` says, of which no piece has started, are dropped (their `Pending`s
+    /// fail); one under way is finished. How many were.
+    pub fn forget_early(&self, which: impl Fn(usize) -> bool) -> usize {
         let mut q = self.s.q.lock().unwrap();
+        if q.q[Rank::Early as usize].is_empty() {
+            return 0;
+        }
         let mut gone = VecDeque::new();
         let mut early = std::mem::take(&mut q.q[Rank::Early as usize]);
         while let Some(p) = early.front().map(|j| j.done.clone()) {
             // a read's pieces are queued side by side
             let n = early.iter().take_while(|j| Arc::ptr_eq(&j.done, &p)).count();
-            let to = if n == p.pieces { &mut gone } else { &mut q.q[Rank::Early as usize] };
+            let to = if n == p.pieces && which(p.of) { &mut gone } else { &mut q.q[Rank::Early as usize] };
             to.extend(early.drain(..n));
         }
         drop(q);
+        let n = gone.len();
         for j in gone {
             self.s.finish(&j.done, Err(DROPPED.into()));
         }
+        n
     }
 
     /// How many experts have finished; `wait_more` returns when there are more than that
@@ -252,20 +274,31 @@ impl Scratch {
 fn reader(s: &Shared) {
     let mut b = Scratch::default();
     loop {
-        let j = {
+        let (j, guess) = {
             let mut q = s.q.lock().unwrap();
             loop {
-                if let Some(j) = q.q.iter_mut().find_map(|r| r.pop_front()) {
-                    break j;
+                if let Some(j) = q.q[Rank::Now as usize].pop_front() {
+                    break (j, false);
+                }
+                if !q.passes || q.guessing < GUESSING {
+                    if let Some(j) = q.q[Rank::Early as usize].pop_front().or_else(|| q.q[Rank::Fill as usize].pop_front()) {
+                        q.guessing += 1;
+                        break (j, true);
+                    }
                 }
                 if q.stop {
                     return;
                 }
+                q.idle += 1;
                 q = s.work.wait(q).unwrap();
+                q.idle -= 1;
             }
         };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s, &mut b, &j))).unwrap_or_else(|_| Err("a reader panicked".into()));
         s.finish(&j.done, r);
+        if guess {
+            s.q.lock().unwrap().guessing -= 1;
+        }
     }
 }
 

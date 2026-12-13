@@ -39,6 +39,11 @@ int main() {
             const int j = n / 2; int32_t one[2] = {0, 1}; OK(ns_llm_ergo_experts_many(g, e.ty, &pp[(N - 1) * n + j], one, (int32_t*) dv + j, xq, y, e.in, e.out, 1)); OK(ns_copy_from(g, c.data(), y, e.out * 4)); OK(ns_sync(g));
             const bool same = !memcmp(c.data(), &b[j * e.out], e.out * 4); bad += !(worst < 1e-5) || !same;
             printf("  %dr %.3f -> %.3f ms (%.0e%s)", R, t[0], t[1], worst, same ? "" : " ALONE DIFFERS"); }
+        // the few-row kernel, groups of 1 to 8 rows: mmvq_ptrs's bits
+        { const int32_t f[9] = {0, 1, 3, 6, 10, 15, 21, 28, 36}; std::vector<int32_t> xr(36); std::vector<uint64_t> p(8), pp(36); for (int i = 0; i < 8; ++i) { p[i] = (uint64_t) (w + i * mb); for (int j = f[i]; j < f[i + 1]; ++j) pp[j] = p[i], xr[j] = (j * 5) % 8; }
+          OK(ns_copy_to(g, dv, xr.data(), 144)); OK(ns_copy_to(g, dv + 4096, f, 36)); OK(ns_copy_to(g, dv + 8192, p.data(), 64)); OK(ns_copy_to(g, dv + 12288, pp.data(), 288)); OK(ns_sync(g)); OK(ns_nh_quantize(g, x, 8, e.in, xq));
+          OK(ns_nh_mmvq_ptrs(g, e.ty, dv + 12288, (int32_t*) dv, xq, y, e.in, e.out, 36)); OK(ns_llm_ergo_experts(g, e.ty, dv + 8192, (int32_t*) (dv + 4096), (int32_t*) dv, xq, y2, e.in, e.out, 8, 8));
+          std::vector<float> a(36 * e.out), b(a.size()); OK(ns_copy_from(g, a.data(), y, a.size() * 4)); OK(ns_copy_from(g, b.data(), y2, b.size() * 4)); OK(ns_sync(g)); const bool same = !memcmp(a.data(), b.data(), a.size() * 4); bad += !same; printf("  few, uneven: %s", same ? "same bits" : "DIFFER"); }
         printf("\n"); }
     printf(bad ? "FAILED %d\n" : "ok\n", bad); return bad != 0;
 }

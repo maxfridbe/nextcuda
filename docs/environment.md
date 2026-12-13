@@ -390,6 +390,7 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_ERGO_SERIAL` | | 1: the CPU's experts wait for the GPU's shared expert, to measure what doing both at once gives | llm ergo |
 | `NS_ERGO_IMATRIX` | ergo-imatrix.gguf beside the model | The importance matrix the errors of `NS_ERGO_DENSE` are weighted by; without one they are unweighted (--opt-imatrix) | llm ergo |
 | `NS_ERGO_EXPERTS` | store | `file`: every routed expert copied to the GPU from the mapped file: slow, what the store and the CPU's products are checked against (--opt-experts) | llm ergo |
+| `NS_ERGO_PINNED` | 0 | 1: the experts' RAM page-locked; in short passes the card then takes a part of them over PCIe while the CPU multiplies the rest, by timings made at load. That RAM cannot be swapped out: leave enough beside it (--opt-pinned) | llm ergo |
 | `NS_ERGO_PROFILE` | none | file of the routing counts of earlier runs, read at the start (the hottest experts go to VRAM, the next to RAM) and written when the engine goes (--opt-profile) | llm ergo |
 | `NS_ERGO_RAM_GIB` | what is available but 10 | GiB of RAM for experts (--opt-ram-gib) | llm ergo |
 | `NS_ERGO_THREADS` | the physical cores | CPU threads for the experts in RAM (--opt-threads) | llm ergo |
