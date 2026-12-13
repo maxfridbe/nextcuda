@@ -6,6 +6,7 @@
 
 pub mod blocks;
 pub mod grids;
+pub mod split;
 mod pool;
 #[cfg(target_arch = "x86_64")]
 mod x86;

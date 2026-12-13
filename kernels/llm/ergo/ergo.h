@@ -32,6 +32,13 @@ int ns_llm_ergo_resid(ns_gpu* g, const float* a, const float* w, const float* h,
  * expert's output normalized on its own, times its norm's row (en [experts][C]), then its routing weight */
 int ns_llm_ergo_moe_combine(ns_gpu* g, float* out, const float* dn, const int32_t* tp, const int32_t* ids, const int32_t* xs, const float* w, const float* en,
                             int64_t T, int64_t C, float eps, int add);
+/* The products of a layer's experts, each read once for all the rows that take it: group e's matrix [n_out][n_in] of
+ * `type` (a GGUF type ns_nh_mmvq takes) at wptrs[e], on the device, times rows xrow[first[e]] .. xrow[first[e + 1] - 1]
+ * of xq (Q8_1, ns_nh_quantize; xrow null: row j for entry j, as for a middle vector an entry): y [entries][n_out].
+ * most: the largest count of rows of a group, up to 8 (a longer group goes as several with the same pointer). The arrays are
+ * the device's. Rows give the same bits alone and together */
+int ns_llm_ergo_experts(ns_gpu* g, int type, const void* wptrs, const int32_t* first, const int32_t* xrow, const void* xq, float* y, int64_t n_in,
+                        int64_t n_out, int64_t groups, int most);
 /* A matrix [rows][cols] of Q8_0 or Q6_K blocks (from: 8, 14) to Q4_K or Q5_K (to: 12, 13) for the card: each value's
  * squared error weighted by its column's entry of imatrix [cols] (mean squares of the activations; null: all alike).
  * src and dst on the device, cols a multiple of 256 */
