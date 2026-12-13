@@ -8,6 +8,9 @@
 
 use super::MAX_ROWS;
 
+/// ms the cores lose for an expert of 16 MB copied beside them (examples/split_bench.rs on a Xeon W-11955M, 7 threads)
+pub const CONTEND: f64 = 0.1;
+
 /// Milliseconds
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cost {
@@ -55,6 +58,26 @@ impl Cost {
     /// expert, the card's product of one at some row counts
     pub fn new(cpu: &[(usize, f64)], copy: f64, gpu: &[(usize, f64)]) -> Cost {
         Cost { cpu: by_rows(cpu), cpu_base: 0.05, contend: 0.0, copy, gpu: by_rows(gpu), gpu_base: 0.1, cpu_over: 1.0, gpu_over: 1.0 }
+    }
+
+    /// The timing at load. Either closure does `n` experts for `rows` rows of made-up activations and waits for the results:
+    /// `cores` by `cpu::experts`, `card` by the copies and products a layer would make. Their experts must be others at each
+    /// call (or lie far apart), or the cores read their caches instead of the memory. The best of three, after one to warm up
+    pub fn timed(n: usize, mut cores: impl FnMut(usize), mut card: impl FnMut(usize)) -> Cost {
+        fn best(n: usize, rows: usize, f: &mut dyn FnMut(usize)) -> (usize, f64) {
+            let one = |f: &mut dyn FnMut(usize)| {
+                let t = std::time::Instant::now();
+                f(rows);
+                t.elapsed().as_secs_f64() * 1e3 / n as f64
+            };
+            (rows, (0..3).map(|_| one(f)).fold(f64::MAX, f64::min))
+        }
+        cores(1);
+        card(1);
+        let c: Vec<_> = [1, 2, 4, 8].iter().map(|&r| best(n, r, &mut cores)).collect();
+        let g: Vec<_> = [1, 8].iter().map(|&r| best(n, r, &mut card)).collect();
+        // the card's timing has the copy in it; CONTEND is measured with both at work, which a load need not repeat
+        Cost { contend: CONTEND, gpu_base: 0.0, cpu_base: 0.0, ..Cost::new(&c, 0.0, &g) }
     }
 
     fn of(t: &[f64; MAX_ROWS], rows: usize) -> f64 {
@@ -140,6 +163,13 @@ mod tests {
         assert!(c.split(&[1, 1, 8, 1, 1, 1], 0.0, 0.0, 9).card.starts_with(&[2]));
         assert!(c.split(&[1; 8], 0.0, 50.0, 9).card.is_empty());
         assert!(c.split(&[1; 8], 0.0, 0.0, 0).card.is_empty());
+    }
+
+    #[test]
+    fn a_timing_is_per_expert() {
+        let wait = |ms: f64| std::thread::sleep(std::time::Duration::from_secs_f64(ms / 1e3));
+        let c = Cost::timed(4, |r| wait(2.0 * r as f64), |_| wait(8.0));
+        assert!(c.cpu[0] >= 0.5 && c.cpu[0] < 1.5 && c.cpu[7] >= 4.0 && c.copy + c.gpu[0] >= 2.0, "{c:?}");
     }
 
     #[test]
