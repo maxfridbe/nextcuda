@@ -19,13 +19,15 @@ pub(crate) struct Stage {
     /// the ticket after which each place may be written again
     free: Vec<Option<i64>>,
     next: usize,
+    /// experts on their way on a guess: block, expert, ticket
+    early: Vec<(usize, usize, i64)>,
     /// the routers' biases, by block
     pub bias: Vec<Vec<f32>>,
 }
 
 impl Stage {
     pub fn new(gpu: &Arc<Gpu>, room: usize) -> Result<Stage> {
-        Ok(Stage { buf: DevBuf::new(gpu, room * STAGES)?, room, free: vec![None; STAGES], next: 0, bias: Vec::new() })
+        Ok(Stage { buf: DevBuf::new(gpu, room * STAGES)?, room, free: vec![None; STAGES], next: 0, early: Vec::new(), bias: Vec::new() })
     }
 }
 
@@ -67,8 +69,9 @@ fn floats_mut(b: &mut [u8]) -> &mut [f32] {
 }
 
 impl Glm<'_> {
-    /// y [t][d] = the shared expert + the routed ones of x [t][d], behind which there is room for the scores
-    pub(crate) fn moe(&self, l: usize, x: &DevBuf, t: usize, y: &DevBuf, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<()> {
+    /// y [t][d] = the shared expert + the routed ones of x [t][d], behind which there is room for the scores and, with `ahead`,
+    /// lie the scores the next layer's router gives this layer's streams
+    pub(crate) fn moe(&self, l: usize, x: &DevBuf, t: usize, y: &DevBuf, ahead: bool, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<()> {
         let (g, c, b) = (&self.g, &self.card, &self.blocks[l]);
         let (d, ne) = (g.n_embd as usize, g.n_expert as usize);
         let t0 = Instant::now();
@@ -90,7 +93,7 @@ impl Glm<'_> {
             self.tell(l, &uses, tap)?;
             return self.bring(l, x, t, y, &uses, &mut stage);
         }
-        let (rows, rest) = back.as_mut_slice().split_at_mut(t * (d + ne) * 4);
+        let (rows, rest) = back.as_mut_slice().split_at_mut(t * (d + if ahead { 2 * ne } else { ne }) * 4);
         c.fetch(&x.view(0, rows.len())?, rows)?;
         let ready = c.gpu.ticket()?;
         // the card goes on with the shared expert while the host routes
@@ -100,10 +103,19 @@ impl Glm<'_> {
         }
         let t1 = Instant::now();
         let rows = floats(rows);
-        route(&rows[t * d..], &stage.bias[l], g.n_expert_used as usize, g.expert_norm, g.expert_scale as f32, &mut uses);
+        route(&rows[t * d..t * (d + ne)], &stage.bias[l], g.n_expert_used as usize, g.expert_norm, g.expert_scale as f32, &mut uses);
         self.tell(l, &uses, tap)?;
         self.store.count(l, uses.iter().map(|u| (u.x, u.row)), t);
         let (hot, mut cold): (Vec<Use>, Vec<Use>) = uses.iter().partition(|u| self.store.vram(l, u.x).is_some());
+        // (those that came early may still be on their way)
+        let mut early = (0, 0);
+        for (bl, ex, k) in std::mem::take(&mut stage.early) {
+            early.0 += 1;
+            if bl == l && hot.iter().any(|u| u.x == ex) {
+                early.1 += 1;
+                c.gpu.await_ticket(k)?;
+            }
+        }
         self.resident(l, x, t, y, &hot)?;
         // of those missing the most wanted cross to the card, to stay there, as many as arrive while the CPU has the others
         let mut miss: Vec<usize> = cold.iter().map(|u| u.x).collect();
@@ -116,8 +128,8 @@ impl Glm<'_> {
         }
         let (mut come, mut last) = (Vec::new(), None);
         for &ex in &miss[..n] {
-            // (no work queued since the ticket above reads the places of other layers: nothing to wait for)
-            let Some((_, p, _)) = self.store.admit(l, ex, &|o| uses.iter().any(|u| u.x == o)) else { break };
+            // (no work queued since the ticket above reads the places of other layers: nothing to wait for; the copies are in order)
+            let Some((_, p, _)) = self.store.admit(l, ex, &|bl, o| bl == l && uses.iter().any(|u| u.x == o), true) else { break };
             last = Some(self.store.fill(l, ex, p, None)?);
             come.push(ex);
         }
@@ -127,6 +139,7 @@ impl Glm<'_> {
             c.gpu.await_ticket(k)?;
             self.resident(l, x, t, y, &new)?;
         }
+        let mut mult = 0.0;
         if !cold.is_empty() {
             let m = self.store.layers[l].as_ref().ok_or_else(|| e("a dense layer"))?;
             // one expert's rows next to each other share a read of it
@@ -135,14 +148,37 @@ impl Glm<'_> {
             let sum = floats_mut(&mut rest[..t * d * 4]);
             sum.fill(0.0);
             // SAFETY: whole experts of this layer's layout, in RAM as long as the store.
+            let t2 = Instant::now();
             unsafe { cpu::experts(&self.pool, &jobs, &m.lay, &rows[..t * d], sum) };
+            mult = t2.elapsed().as_secs_f64();
             let s = c.arena.f32(t * d)?;
             // SAFETY: page-locked, and not written again before the next layer's ticket, which comes after this copy.
             crate::ffi::check(unsafe { (nextcuda_core::api()?.copy_to)(c.gpu.raw(), s.ptr(), sum.as_ptr().cast(), t * d * 4) }, "the CPU's experts to the card")?;
             run!(c, add(y.fp(), s.fp(), (t * d) as i64))?;
         }
+        if ahead {
+            // the cores are done with this layer: while the card works towards the next, the link is free
+            let mut guess = Vec::new();
+            route(&rows[t * (d + ne)..], &stage.bias[l + 1], g.n_expert_used as usize, g.expert_norm, 1.0, &mut guess);
+            guess.sort_by(|a, b| b.w.total_cmp(&a.w));
+            for u in &guess {
+                if stage.early.len() >= self.opt.ahead {
+                    break;
+                }
+                if self.store.vram(l + 1, u.x).is_some() {
+                    continue;
+                }
+                let held = |bl: usize, o: usize| bl == l && uses.iter().any(|u| u.x == o) || bl == l + 1 && guess.iter().any(|u| u.x == o);
+                let Some((_, p, _)) = self.store.admit(l + 1, u.x, &held, false) else { break };
+                let k = self.store.fill(l + 1, u.x, p, None)?;
+                stage.early.push((l + 1, u.x, k));
+            }
+        }
         let mut tm = self.times.lock().unwrap_or_else(|x| x.into_inner());
         tm.wait += (t1 - t0).as_secs_f64();
+        tm.mult += mult;
+        tm.early += early.0;
+        tm.early_used += early.1;
         tm.cpu += t1.elapsed().as_secs_f64();
         tm.hot += hot.len() as u64;
         tm.cold += cold.len() as u64;
@@ -234,7 +270,7 @@ impl Glm<'_> {
                 }
                 brought += 1;
                 // what the last rows want keeps a place in VRAM
-                if let Some((a, p, after)) = self.store.admit(l, n, &|o| !by[o].is_empty()) {
+                if let Some((a, p, after)) = self.store.admit(l, n, &|bl, o| bl == l && !by[o].is_empty(), true) {
                     coming.push_back((a, Some((None, self.store.fill(l, n, p, after)?))));
                     continue;
                 }

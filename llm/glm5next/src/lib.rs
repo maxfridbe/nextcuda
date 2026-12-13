@@ -63,11 +63,13 @@ pub struct Options {
     /// missing experts of a step that cross to the card at most, and what one costs in experts of the CPU's
     pub cross: usize,
     pub cross_cost: f32,
+    /// copies a layer starts for the next on its router's guess
+    pub ahead: usize,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { group: 2048, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_rows: 0, cross: 2, cross_cost: 2.6 }
+        Options { group: 2048, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_rows: 0, cross: 2, cross_cost: 2.6, ahead: 0 }
     }
 }
 
@@ -140,6 +142,11 @@ pub struct Times {
     /// waiting for the card before a layer's routing, the CPU's products, all of a pass, reading the head
     pub wait: f64,
     pub cpu: f64,
+    /// of `cpu`: the products alone
+    pub mult: f64,
+    /// experts copied on a guess, and those of them the next layer asked for
+    pub early: u64,
+    pub early_used: u64,
     pub pass: f64,
     pub head: f64,
     pub draft: f64,
@@ -309,7 +316,7 @@ impl<'g> Glm<'g> {
         let undo = (0..g.n_layer).map(|l| if g.is_mla(l) { Ok(None) } else { DevBuf::f32(gpu, VERIFY * (7 * kw + g.kda_heads as usize)).map(Some) }).collect::<Result<Vec<_>>>()?;
         let stage = moe::Stage::new(gpu, store.room())?;
         let embd = m.tensor(0, Role::TokenEmbd).ok_or_else(|| e("token_embd is missing"))?.clone();
-        let back = HostBuf::new(gpu, (SMALL * (2 * d + g.n_expert as usize) + g.n_vocab as usize * SMALL) * 4)?;
+        let back = HostBuf::new(gpu, (SMALL * (2 * d + 2 * g.n_expert as usize) + g.n_vocab as usize * SMALL) * 4)?;
         let biases = (0..blocks).map(|l| match m.tensor(l, Role::RouterBias) {
             None => Ok(Vec::new()),
             Some(t) => {
@@ -564,7 +571,8 @@ impl<'g> Glm<'g> {
         let row = d * 4;
         let streams = [c.arena.f32(t * 4 * d)?, c.arena.f32(t * 4 * d)?];
         // the routed half's rows and their scores lie together: one copy brings both to the host
-        let normed = c.arena.f32(t * (d + g.n_expert as usize))?;
+        let ne = g.n_expert as usize;
+        let normed = c.arena.f32(t * (d + 2 * ne))?;
         let (post, comb, part) = (c.arena.f32(t * 4)?, c.arena.f32(t * 16)?, c.arena.f32(t * 800)?);
         let m0 = c.arena.mark();
         let x0 = self.embed(tokens)?;
@@ -606,7 +614,16 @@ impl<'g> Glm<'g> {
             tap(&format!("ffn_norm-{l}"), &normed.view(0, t * row)?)?;
             let y = c.arena.f32(t * d)?;
             if self.store.layers[l].is_some() {
-                self.moe(l, &normed, t, &y, tap)?;
+                // the next layer's router on these streams, for what to fetch early
+                let ahead = small && self.opt.ahead > 0 && self.store.layers.get(l + 1).is_some_and(|m| m.is_some()) && l + 1 < g.n_layer as usize;
+                if ahead {
+                    let nb = &self.blocks[l + 1];
+                    let (n2, p2, c2) = (c.arena.f32(t * d)?, c.arena.f32(t * 4)?, c.arena.f32(t * 16)?);
+                    run!(c, hc_pre(x1.fp(), nb.mat(Role::HcFfnFn)?.w.ptr(), nb.vec(Role::HcFfnScale)?.fp(), nb.vec(Role::HcFfnBase)?.fp(), nb.vec(Role::FfnNorm)?.fp(), n2.fp(), p2.fp(), c2.fp(),
+                                   part.fp(), t as i64, d as i64, eps, he, it))?;
+                    c.mul(nb.mat(Role::Router)?, &n2, &None, &normed.view(t * (d + ne) * 4, t * ne * 4)?, t)?;
+                }
+                self.moe(l, &normed, t, &y, ahead, tap)?;
             } else {
                 for r in (0..t).step_by(CHUNK) {
                     let n = CHUNK.min(t - r);

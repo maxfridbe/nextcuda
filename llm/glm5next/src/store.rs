@@ -264,14 +264,14 @@ impl Store {
     }
 
     /// A place for expert `x` of block `l`, which is about to be copied there: that of the coldest expert, when that is
-    /// colder and not one of the block's `held`. Its address, its number, and the ticket its old content is needed until
-    pub fn admit(&self, l: usize, x: usize, held: &dyn Fn(usize) -> bool) -> Option<(u64, usize, Option<i64>)> {
+    /// colder (not asked when the expert is only a guess: !`sure`) and not `held` (block, expert). Its address, its number, and the ticket its old content is needed until
+    pub fn admit(&self, l: usize, x: usize, held: &dyn Fn(usize, usize) -> bool, sure: bool) -> Option<(u64, usize, Option<i64>)> {
         let hot = self.hot.as_ref()?;
         let mut h = self.heat();
-        let (i, lo) = (l * self.experts + x, l * self.experts);
-        let free = |o: usize| !(lo..lo + self.experts).contains(&o) || !held(o - lo);
+        let i = l * self.experts + x;
+        let free = |o: usize| !held(o / self.experts, o % self.experts);
         let (p, cold) = h.owner.iter().enumerate().filter(|(_, o)| free(**o as usize)).map(|(p, o)| (p, h.of[*o as usize])).min_by(|a, b| a.1.total_cmp(&b.1))?;
-        if cold >= h.of[i] {
+        if sure && cold >= h.of[i] {
             return None;
         }
         self.at[h.owner[p] as usize].store(NONE, Relaxed);

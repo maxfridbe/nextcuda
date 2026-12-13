@@ -1,0 +1,29 @@
+# GLM-5.3-Flash 320B (all 288 experts a layer) on one 16 GB card with 124 GB of RAM or more
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# The engine (llm/glm5next) keeps every expert in page-locked RAM (81.6 GiB), the rest and a moving cache of experts in
+# VRAM; the CPU multiplies what is not there. It refuses to load when RAM is short. Its numbers: docs/ports/glm5next.md
+id: glm-5.3-flash-iq2-16g
+kind: llm
+family: GLM
+released: 2026-08-30            # the original model's (zai-org/GLM-5.3-Flash); this file: 2026-09-03
+arch: glm5-next
+license: mit
+commercial: true
+license_note: 'GLM-5.3-Flash (Z.AI, MIT); the abliterated weights and this GGUF of them are MIT too.'
+title: GLM-5.3-Flash 320B Uncensored IQ2 (one 16 GB card + 128 GB of RAM; 16K)
+about: 'Z.AI''s 320B mixture of experts whole (288 experts a layer, none pruned) at about 2 bits (96.5 GB: IQ2_XXS / Q2_K experts with an imatrix, Q8_0 dense) with its own draft block. From the "Uncensored" weights: their makers removed the refusals, so it answers what the original declines. Thinks before it answers. Text only'
+summary: 'Z.AI''s 320B GLM-5.3-Flash whole, none of its experts pruned, in a 2-bit quant (96.5 GB) of the uncensored weights, on one 16 GB card. It keeps every expert in memory, so it needs a machine with 128 GB of RAM, most of it free; it thinks before it answers; text only.'
+gpus: '0'
+vram_gib: 15.0
+ctx: '16384'
+tools: true                     # GLM's <tool_call> form
+tasks: false
+env: {}
+files:
+  model:
+    key: glm53-flash-iq2-ds4
+    url: https://huggingface.co/DogContext/GLM-5.3-Flash-Uncensored-Q2-ds4/resolve/235989b3a2f4ede83c05c9bdb29130ea3f77e3bb/GLM-5.3-Flash-Uncensored-IQ2-imatrix-MTP-ds4.gguf
+    size: 96505818432
+    sha256: 1b3a7d5c36d507bbcb7c99995740772114c5d0ec628a68b8263237b883f98e4e
+    path: glm53-iq2/GLM-5.3-Flash-Uncensored-IQ2-imatrix-MTP-ds4.gguf
+guide: guides/chat.md
