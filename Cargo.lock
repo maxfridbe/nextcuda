@@ -1402,6 +1402,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextcuda-llm-glm5next"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-gguf",
+ "nextcuda-llm",
+ "nextcuda-tok",
+]
+
+[[package]]
 name = "nextcuda-llm-inkling2"
 version = "0.0.0"
 dependencies = [

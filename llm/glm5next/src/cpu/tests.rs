@@ -1,0 +1,207 @@
+//! The products against the plain definitions (blocks.rs) on made-up blocks: every bit pattern of a block is a valid one
+//! but for its half scales.
+
+use super::blocks::{IQ2_XXS, Q2_K};
+use super::*;
+
+fn rng(seed: u64) -> impl FnMut() -> u64 {
+    let mut r = seed | 1;
+    move || {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        r
+    }
+}
+
+fn floats(n: usize, next: &mut impl FnMut() -> u64) -> Vec<f32> {
+    (0..n).map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect()
+}
+
+fn matrix(ty: i32, rows: usize, cols: usize, next: &mut impl FnMut() -> u64) -> Vec<u8> {
+    let mut w: Vec<u8> = (0..rows * blocks::row_bytes(ty, cols)).map(|_| (next() >> 32) as u8).collect();
+    for b in w.chunks_exact_mut(blocks::block(ty).unwrap()) {
+        // scales of 2^-8 to 2^-5
+        for at in if ty == Q2_K { vec![80, 82] } else { vec![0] } {
+            b[at..at + 2].copy_from_slice(&(0x1c00 + (next() as u16 & 0x0fff)).to_le_bytes());
+        }
+    }
+    w
+}
+
+/// what a product of the quantized activation should be, in double
+fn plain(ty: i32, row: &[u8], a: &Act, cols: usize) -> f64 {
+    let mut v = vec![0f32; cols];
+    blocks::dequant(ty, row, &mut v);
+    v.iter().enumerate().map(|(i, w)| *w as f64 * a.value(i)).sum()
+}
+
+#[test]
+fn products_match_the_plain_definition() {
+    let mut next = rng(99);
+    for ty in [IQ2_XXS, Q2_K] {
+        for cols in [4096, 2048, 512] {
+            let n = 24;
+            let w = matrix(ty, n, cols, &mut next);
+            let rb = blocks::row_bytes(ty, cols);
+            let acts: Vec<Act> = (0..11)
+                .map(|r| {
+                    // the last row all at its largest value: the widest sums
+                    let mut x = if r == 10 { vec![1.0; cols] } else { floats(cols, &mut next) };
+                    // some rows with single values far above the others, whose blocks take a second part
+                    if r % 3 == 1 {
+                        (0..cols).step_by(700).for_each(|i| x[i] *= 100.0);
+                    }
+                    Act::new(ty, &x, LOSS)
+                })
+                .collect();
+            let mut alone = Vec::new();
+            for r in 1..=acts.len() {
+                let x: Vec<&Act> = acts[acts.len() - r..].iter().collect();
+                let mut y = vec![vec![0f32; n]; r];
+                let out: Vec<*mut f32> = y.iter_mut().map(|v| v.as_mut_ptr()).collect();
+                // SAFETY: n rows each side
+                unsafe { rows(ty, w.as_ptr(), n, cols, &x, &out) };
+                for (y, x) in y.iter().zip(&x) {
+                    let want: Vec<f64> = (0..n).map(|i| plain(ty, &w[i * rb..(i + 1) * rb], x, cols)).collect();
+                    let top = want.iter().fold(0f64, |m, v| m.max(v.abs()));
+                    for (i, (y, want)) in y.iter().zip(&want).enumerate() {
+                        assert!((*y as f64 - want).abs() <= 3e-6 * top, "type {ty}, {cols} columns, {r} rows, row {i}: {y} for {want}");
+                    }
+                }
+                // the same bits alone and beside others
+                let last = y.pop().unwrap();
+                if r == 1 {
+                    alone = last;
+                } else {
+                    assert_eq!(last, alone);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_block_with_an_outlier_keeps_its_small_values() {
+    let mut next = rng(3);
+    for ty in [IQ2_XXS, Q2_K] {
+        let mut x = floats(4096, &mut next);
+        x[700] = 70.0;
+        x[4095] = 40.0;
+        let off = |a: &Act| {
+            let e: f64 = x.iter().enumerate().map(|(i, v)| (*v as f64 - a.value(i)).powi(2)).sum();
+            (e / x.iter().map(|v| *v as f64 * *v as f64).sum::<f64>()).sqrt()
+        };
+        let (one, two) = (Act::new(ty, &x, f32::INFINITY), Act::new(ty, &x, LOSS));
+        assert_eq!((one.parts().1, two.parts()), (0, (16, 2)));
+        assert!(off(&two) < 0.2 * off(&one), "{} then {}", off(&one), off(&two));
+        let none = Act::new(ty, &[0.0; 512], LOSS);
+        assert!((0..512).all(|i| none.value(i) == 0.0));
+    }
+}
+
+#[test]
+fn the_exponential_is_the_exponential() {
+    for i in -86_900..86_900 {
+        let x = i as f32 * 0.001;
+        let (got, want) = (exp(x) as f64, (x as f64).exp());
+        assert!((got / want - 1.0).abs() < 3e-7, "{x}: {got} for {want}");
+    }
+}
+
+#[test]
+fn experts_match_float_arithmetic() {
+    let l = Layout { d: 1024, n_ff: 512, gu: IQ2_XXS, down: Q2_K, clamp: 10.0 };
+    let (d, n_ff, rows, ne) = (l.d, l.n_ff, 3, 5);
+    let mut next = rng(5);
+    let x: Vec<f32> = floats(rows * d, &mut next).iter().map(|v| v * 4.0).collect();
+    let es: Vec<[Vec<u8>; 3]> = (0..ne).map(|_| [matrix(l.gu, n_ff, d, &mut next), matrix(l.gu, n_ff, d, &mut next), matrix(l.down, d, n_ff, &mut next)]).collect();
+    let flat: Vec<Vec<u8>> = es.iter().map(|e| e.concat()).collect();
+    assert_eq!(flat[0].len(), l.at().2);
+    let mut jobs = Vec::new();
+    let mut want = vec![1f64; rows * d];
+    let mul = |ty: i32, w: &[u8], n: usize, x: &[f64]| -> Vec<f64> {
+        let mut v = vec![0f32; n * x.len()];
+        blocks::dequant(ty, w, &mut v);
+        v.chunks(x.len()).map(|r| r.iter().zip(x).map(|(a, b)| *a as f64 * b).sum()).collect()
+    };
+    let mut clamped = 0;
+    for e in 0..ne {
+        for row in 0..rows {
+            if (e + row) % 3 == 0 {
+                continue;
+            }
+            let weight = 0.1 + e as f32;
+            jobs.push(Job { w: flat[e].as_ptr(), weight, row });
+            let xr: Vec<f64> = x[row * d..(row + 1) * d].iter().map(|v| *v as f64).collect();
+            let (g, u) = (mul(l.gu, &es[e][0], n_ff, &xr), mul(l.gu, &es[e][1], n_ff, &xr));
+            clamped += u.iter().filter(|v| v.abs() > 10.0).count();
+            let h: Vec<f64> = g.iter().zip(&u).map(|(g, u)| g.min(10.0) / (1.0 + (-g.min(10.0)).exp()) * u.clamp(-10.0, 10.0)).collect();
+            mul(l.down, &es[e][2], d, &h).iter().enumerate().for_each(|(c, y)| want[row * d + c] += weight as f64 * y);
+        }
+    }
+    assert!(clamped > 0, "the clamp is not tested");
+    let mut first = Vec::new();
+    for threads in [1, 7] {
+        let pool = Pool::new(threads);
+        let mut out = vec![1f32; rows * d];
+        // SAFETY: the experts above
+        unsafe { experts(&pool, &jobs, &l, &x, &mut out) };
+        let (mut e2, mut w2) = (0f64, 0f64);
+        for (o, w) in out.iter().zip(&want) {
+            e2 += (*o as f64 - w).powi(2);
+            w2 += w * w;
+        }
+        // what the 8-bit activations leave
+        assert!((e2 / w2).sqrt() < 0.02, "{}", (e2 / w2).sqrt());
+        if threads == 1 {
+            first = out;
+        } else {
+            assert_eq!(first, out);
+        }
+    }
+}
+
+#[test]
+fn a_pool_runs_every_part_once() {
+    let pool = Pool::new(7);
+    for n in [1, 3, 1000] {
+        for _ in 0..200 {
+            let c: Vec<std::sync::atomic::AtomicUsize> = (0..n).map(|_| 0.into()).collect();
+            pool.run(n, &|i| {
+                c[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+            assert!(c.iter().all(|c| c.load(std::sync::atomic::Ordering::Relaxed) == 1));
+        }
+    }
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.run(9, &|i| assert!(i != 4)))).is_err());
+}
+
+/// The rate over more experts than the caches hold, as decode reads them: `cargo test --release -- --ignored --nocapture rate`
+#[test]
+#[ignore]
+fn rate() {
+    let l = Layout { d: 4096, n_ff: 2048, gu: IQ2_XXS, down: Q2_K, clamp: 10.0 };
+    let bytes = l.at().2;
+    let mut next = rng(11);
+    let one = [matrix(l.gu, l.n_ff, l.d, &mut next), matrix(l.gu, l.n_ff, l.d, &mut next), matrix(l.down, l.d, l.n_ff, &mut next)].concat();
+    let ne = 256;
+    let mut all = vec![0u8; ne * bytes];
+    all.chunks_exact_mut(bytes).for_each(|c| c.copy_from_slice(&one));
+    for rows in [1usize, 2, 4] {
+        let x = floats(rows * l.d, &mut next);
+        for threads in [1, 7] {
+            let pool = Pool::new(threads);
+            let mut out = vec![0f32; x.len()];
+            let t = std::time::Instant::now();
+            let layers = if threads == 1 { 16 } else { 96 };
+            for layer in 0..layers {
+                let jobs: Vec<Job> = (0..8 * rows).map(|i| Job { w: all[(layer * 8 + i / rows) * 37 % ne * bytes..].as_ptr(), weight: 0.1, row: i % rows }).collect();
+                // SAFETY: whole experts of `all`
+                unsafe { experts(&pool, &jobs, &l, &x, &mut out) };
+            }
+            let s = t.elapsed().as_secs_f64();
+            println!("{rows} row(s), {threads} thread(s): {:.2} ms a layer of 8 experts, {:.1} GB/s of weights", s * 1e3 / layers as f64, (layers * 8 * bytes) as f64 / s / 1e9);
+        }
+    }
+}
