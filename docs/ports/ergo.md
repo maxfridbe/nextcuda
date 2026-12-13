@@ -158,6 +158,15 @@ VRAM differs, and the card and the CPU round differently), so smaller difference
 
 The pruned E100 has perplexity 10.0 on the same wikitext.
 
+On a chat answer it costs more. The 103 positions of one answer (`core/early/`), against llama.cpp on the same file, two runs each:
+
+| dense part | top token as llama.cpp's | KL from llama.cpp |
+|---|---|---|
+| as stored | 100, 100 of 103 | 0.020, 0.028 |
+| Q4_K (the default) | 94, 95 of 103 | 0.083, 0.084 |
+
+One short text, so a hint of the size only. The dense part as stored is 21.6 GiB and does not fit a 16 GB card.
+
 ## Speed
 One RTX A5000 Laptop (16 GB, PCIe 4 at about 10 GB/s an expert), 7 cores with AVX-512, 125 GiB of RAM, one NVMe drive (6.7 GB/s cool,
 about 3.2 throttled). The unpruned file, Q4_K dense, 88 GiB of experts in RAM, a context of 4096, greedy.
