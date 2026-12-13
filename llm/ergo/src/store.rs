@@ -41,9 +41,11 @@ fn gib(b: u64) -> f64 {
 }
 
 pub struct Plan {
-    /// RAM for experts; never more than leaves `keep_free` of what the machine has available
+    /// RAM for experts; never more than `share` of the machine's, nor than leaves `keep_free` of what is available
     pub ram_bytes: u64,
-    /// 95 GiB page-locked with 25 left ran well, 111 with 10 left stalled the machine (nothing between was tried)
+    /// page-locked memory is out of the kernel's reach, and what it then calls available is not enough to run on: 111 GiB of
+    /// 124 stalled the machine with 10 "available"
+    pub share: f64,
     pub keep_free: u64,
     /// VRAM for experts
     pub vram_bytes: u64,
@@ -63,7 +65,7 @@ pub struct Plan {
 
 impl Default for Plan {
     fn default() -> Plan {
-        Plan { ram_bytes: u64::MAX, keep_free: 26 << 30, vram_bytes: 0, profile: None, policy: Policy::default(), fill: true, pinned: true, readers: 24, piece: 2 << 20, trace: None }
+        Plan { ram_bytes: u64::MAX, share: 0.706, keep_free: 26 << 30, vram_bytes: 0, profile: None, policy: Policy::default(), fill: true, pinned: true, readers: 24, piece: 2 << 20, trace: None }
     }
 }
 
@@ -214,8 +216,12 @@ pub struct Store {
 
 /// What the machine can still give, from /proc/meminfo (MemAvailable)
 pub fn available_ram() -> Option<u64> {
+    meminfo("MemAvailable:")
+}
+
+fn meminfo(what: &str) -> Option<u64> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let l = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let l = s.lines().find(|l| l.starts_with(what))?;
     l.split_whitespace().nth(1)?.parse::<u64>().ok().map(|k| k << 10)
 }
 
@@ -227,7 +233,7 @@ fn strain(keep_free: u64) -> Option<String> {
     }
     let s = std::fs::read_to_string("/proc/pressure/memory").ok()?;
     let full = s.lines().find(|l| l.starts_with("full"))?.split_whitespace().find_map(|w| w.strip_prefix("avg10="))?.parse::<f64>().ok()?;
-    (full > 20.0).then(|| format!("the machine is short of memory (stalled {full:.0}% of the time)"))
+    (full > 5.0).then(|| format!("the machine is short of memory (stalled {full:.0}% of the time)"))
 }
 
 /// The file's MoE layers, and each expert's layer
@@ -301,7 +307,8 @@ impl Store {
         }
 
         // RAM: the budget shared by the sizes of expert in proportion to the bytes outside VRAM
-        let budget = plan.ram_bytes.min(available_ram().map_or(u64::MAX, |a| a.saturating_sub(plan.keep_free)));
+        let most = meminfo("MemTotal:").map_or(u64::MAX, |t| (t as f64 * plan.share) as u64);
+        let budget = plan.ram_bytes.min(most).min(available_ram().map_or(u64::MAX, |a| a.saturating_sub(plan.keep_free)));
         let mut rooms: Vec<(usize, usize)> = layers.iter().flatten().map(Moe::room).collect();
         rooms.sort_unstable();
         rooms.dedup();
