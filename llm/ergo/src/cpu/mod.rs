@@ -2,7 +2,8 @@
 //! host's cores, instead of crossing PCIe. An expert is down . relu(up . x)^2 (8192 -> 4096 -> 8192), its output divided by
 //! its own RMS and multiplied by its norm's row, then by its routing weight. The matrices stay in the file's layout and
 //! exactly the file's values (IQ1_M, IQ2_XXS, IQ1_S); the activation is taken as 8-bit integers a block of 256, like
-//! every CPU reader of these types does.
+//! every CPU reader of these types does, and where that loses too much - the last layers' inputs have single values 50 to 80
+//! times their RMS, beside which a block's other 255 nearly vanish - as a second 8-bit part that holds what the first missed.
 
 pub mod blocks;
 pub mod grids;
@@ -22,47 +23,110 @@ pub const MAX_ROWS: usize = 8;
 #[repr(C, align(64))]
 struct Block([u8; 256]);
 
+/// What the 8-bit activations of a row may lose, over the row's own size: a block that loses more than its share (the square of
+/// this, spread evenly over the blocks) gets its second part. The up product's input; the middle vector's loss hardly shows in
+/// the result (E100, 8 rows of 8 layers, off the exact sum of the routed experts, worst row: 12.0 % with one part, 1.8 % with
+/// these, 1.8 % with 0.01 for both; 15 to 38 % of the input's blocks have a second part, 0 to 2 % of the middle's)
+pub const LOSS: f32 = 0.01;
+pub const LOSS_MIDDLE: f32 = 0.02;
+
 /// An activation row in unsigned bytes: per 256 values a float scale; with `bias` the values are 128 above what they
-/// stand for
+/// stand for. Where a block's `fd` is not 0 its values are d q + fd f, f the block of `fine`
 pub struct Act {
     qs: Vec<Block>,
     d: Vec<f32>,
+    /// empty when no block has a second part
+    fine: Vec<Block>,
+    fd: Vec<f32>,
     bias: bool,
+}
+
+/// The largest magnitude, and the sum of the squares
+fn size(x: &[f32]) -> (f32, f32) {
+    // (in lanes, so that it vectorizes)
+    let (mut m, mut s) = ([0f32; 16], [0f32; 16]);
+    for c in x.chunks_exact(16) {
+        for ((m, s), v) in m.iter_mut().zip(&mut s).zip(c) {
+            *m = if v.abs() > *m { v.abs() } else { *m };
+            *s += v * v;
+        }
+    }
+    (m.iter().fold(0f32, |a, &b| a.max(b)), s.iter().sum())
+}
+
+/// x as bytes, the largest magnitude m at `top`; `down`: rounded towards zero, what is left over has x's sign. The scale
+fn bytes(x: &[f32], m: f32, top: f32, bias: bool, down: bool, q: &mut Block) -> f32 {
+    let zero = if bias { 128.0f32 } else { 0.0 };
+    // a subnormal largest value would make the factor infinite: the block is zero then
+    let (k, d) = if m > 1e-30 { (top / m, m / top) } else { (0.0, 0.0) };
+    for (q, v) in q.0.iter_mut().zip(x) {
+        let v = if down { (v * k).trunc() } else { v * k };
+        // adding 1.5 x 2^23 rounds to the nearest integer, ties to even
+        *q = (((v + zero) + 12_582_912.0f32).to_bits() & 0xff) as u8;
+    }
+    d
 }
 
 impl Act {
     /// x of any sign: the largest magnitude of each 256 maps to 127
     pub fn signed(x: &[f32]) -> Act {
-        Act::new(x, 127.0, true)
+        Act::new(x, true, LOSS)
     }
 
     /// x >= 0 (a relu^2): the largest of each 256 maps to 190, the most IQ2_XXS's products take without leaving 16 bits
     pub fn positive(x: &[f32]) -> Act {
-        Act::new(x, 190.0, false)
+        Act::new(x, false, LOSS_MIDDLE)
     }
 
-    fn new(x: &[f32], top: f32, bias: bool) -> Act {
+    /// `loss`: as LOSS; infinite: one part a block, whatever it loses
+    pub fn new(x: &[f32], bias: bool, loss: f32) -> Act {
         assert!(x.len().is_multiple_of(512), "activations come in pairs of 256");
-        let mut a = Act { qs: vec![Block([0; 256]); x.len() / 256], d: vec![0.0; x.len() / 256], bias };
+        let (n, top) = (x.len() / 256, if bias { 127.0 } else { 190.0 });
+        let mut a = Act { qs: vec![Block([0; 256]); n], d: vec![0.0; n], fine: Vec::new(), fd: vec![0.0; n], bias };
         let zero = if bias { 128.0f32 } else { 0.0 };
-        for ((x, q), d) in x.chunks_exact(256).zip(&mut a.qs).zip(&mut a.d) {
-            // (in lanes, so that it vectorizes)
-            let mut m = [0f32; 16];
-            for c in x.chunks_exact(16) {
-                for (m, v) in m.iter_mut().zip(c) {
-                    *m = if v.abs() > *m { v.abs() } else { *m };
+        let mut left = [0f32; 256];
+        let mut sizes = Vec::with_capacity(n);
+        let mut all = 0f32;
+        for x in x.chunks_exact(256) {
+            let s = size(x);
+            all += s.1;
+            sizes.push(s.0);
+        }
+        let share = loss * loss * all / n as f32;
+        for (b, x) in x.chunks_exact(256).enumerate() {
+            let m = sizes[b];
+            let d = bytes(x, m, top, bias, false, &mut a.qs[b]);
+            a.d[b] = d;
+            let rest = |q: &Block, left: &mut [f32; 256]| {
+                for ((l, v), q) in left.iter_mut().zip(x).zip(&q.0) {
+                    *l = v - d * (*q as f32 - zero);
                 }
-            }
-            let m = m.iter().fold(0f32, |a, &b| a.max(b));
-            // a subnormal largest value would make the factor infinite: the block is zero then
-            let k = if m > 1e-30 { top / m } else { 0.0 };
-            *d = if m > 1e-30 { m / top } else { 0.0 };
-            for (q, v) in q.0.iter_mut().zip(x) {
-                // adding 1.5 x 2^23 rounds to the nearest integer, ties to even
-                *q = (((v * k + zero) + 12_582_912.0f32).to_bits() & 0xff) as u8;
+            };
+            rest(&a.qs[b], &mut left);
+            if size(&left).1 > share {
+                if !bias {
+                    // the first part from below, so that the second is not negative either
+                    bytes(x, m, top, bias, true, &mut a.qs[b]);
+                    rest(&a.qs[b], &mut left);
+                    left.iter_mut().for_each(|v| *v = v.max(0.0));
+                }
+                a.fine.resize(n, Block([0; 256]));
+                a.fd[b] = bytes(&left, size(&left).0, top, bias, false, &mut a.fine[b]);
             }
         }
         a
+    }
+
+    /// Blocks of 256, and how many of them have a second part
+    pub fn parts(&self) -> (usize, usize) {
+        (self.d.len(), self.fd.iter().filter(|d| **d != 0.0).count())
+    }
+
+    /// The values it stands for
+    pub fn value(&self, i: usize) -> f64 {
+        let (b, i, zero) = (i / 256, i % 256, if self.bias { 128.0 } else { 0.0 });
+        let part = |q: &[Block], d: f32| if d == 0.0 { 0.0 } else { d as f64 * (q[b].0[i] as f64 - zero) };
+        part(&self.qs, self.d[b]) + part(&self.fine, self.fd[b])
     }
 }
 
@@ -106,11 +170,7 @@ pub unsafe fn rows(ty: i32, w: *const u8, n: usize, cols: usize, x: &[&Act], out
             // SAFETY: row i of the caller's matrix
             blocks::dequant(ty, std::slice::from_raw_parts(w.add(i * rb), rb), &mut v);
             for (a, o) in x.iter().zip(out) {
-                let zero = if a.bias { 128 } else { 0 };
-                let mut s = 0f32;
-                for (b, (q, d)) in a.qs.iter().zip(&a.d).enumerate() {
-                    s += d * q.0.iter().zip(&v[b * 256..]).map(|(&q, w)| (q as i32 - zero) as f32 * w).sum::<f32>();
-                }
+                let s = v.iter().enumerate().map(|(i, w)| a.value(i) * *w as f64).sum::<f64>() as f32;
                 // SAFETY: the caller's output
                 *o.add(i) = s;
             }

@@ -1,5 +1,6 @@
 //! Times the CPU's expert products over many experts in turn, so that none is in a cache (one expert used again and again
-//! reads from L3), beside the plain read speed of the same memory: `cpu_bench [GB of experts] [threads] [up type] [down type]`.
+//! reads from L3), beside the plain read speed of the same memory: `cpu_bench [GB of experts] [threads] [up type] [down type] [outliers]`, the
+//! last: how many of an input's 32 blocks hold a value far above the others and so take a second 8-bit part (Act).
 //! The weights are made up (the products' time does not depend on them).
 
 #[path = "../src/cpu/mod.rs"]
@@ -31,7 +32,10 @@ fn main() {
         }
     });
     let norm = vec![1f32; d];
-    let x: Vec<f32> = (0..8 * d).map(|i| ((i as f32 * 12.9898).sin() * 43758.547).fract()).collect();
+    let mut x: Vec<f32> = (0..8 * d).map(|i| ((i as f32 * 12.9898).sin() * 43758.547).fract()).collect();
+    let outliers = at(4, 0.0) as usize;
+    (0..8 * 32).filter(|b| b % 32 < outliers).for_each(|b| x[b * 256 + 100] = 60.0);
+    println!("{outliers} of 32 blocks with a second part: {:?}", cpu::Act::signed(&x[..d]).parts());
     println!("{} of {:.2} MB, {threads} threads, {}", ne, (ub + db) as f64 / 1e6, cpu::path());
     let sum = AtomicU64::new(0);
     for _ in 0..3 {
