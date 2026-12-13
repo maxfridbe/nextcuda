@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -185,6 +186,23 @@ static bool cb(struct ggml_tensor* t, bool ask, void* user) {
     return true;
 }
 
+// ERGO_DRAFT_DEBUG=<passes>: the drafter's tensors' largest values and NaNs, for its first passes
+static int debug_passes = 0;
+static bool debug_cb(struct ggml_tensor* t, bool ask, void*) {
+    if (debug_passes <= 0 || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return !ask;
+    if (ask) return true;
+    std::vector<float> f(ggml_nelements(t));
+    ggml_backend_tensor_get(t, f.data(), 0, ggml_nbytes(t));
+    float mx = 0;
+    size_t bad = 0;
+    for (float x : f) {
+        if (!std::isfinite(x)) ++bad;
+        else mx = std::max(mx, std::fabs(x));
+    }
+    fprintf(stderr, "%-28s %-12s [%lld %lld %lld] max %.4g bad %zu\n", t->name, ggml_op_name(t->op), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], mx, bad);
+    return true;
+}
+
 template <class T> static void save(const std::string& path, const T* p, size_t n) {
     std::ofstream f(path, std::ios::binary);
     f.write((const char*) p, n * sizeof(T));
@@ -247,6 +265,10 @@ int main(int argc, char** argv) {
         cp.n_threads_batch = params.cpuparams.n_threads;
         cp.ctx_other = ctx;
         cp.swa_full = true;
+        if (const char* v = getenv("ERGO_DRAFT_DEBUG")) {
+            debug_passes = atoi(v);
+            cp.cb_eval = debug_cb;
+        }
         cp.type_k = cp.type_v = GGML_TYPE_F32; // half overflows in the last layer's values: every draft NaN
         dc = dm ? llama_init_from_model(dm, cp) : nullptr;
         if (!dc) return 1;
@@ -414,6 +436,7 @@ int main(int argc, char** argv) {
                     llama_batch_ext_set_output_logits(b, k, true);
                 }
                 GGML_ASSERT(llama_process(dc, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
+                --debug_passes;
                 int32_t ids[8];
                 float conf[8];
                 const float* c = llama_get_embeddings_nextn(dc);

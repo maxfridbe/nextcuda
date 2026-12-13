@@ -29,7 +29,7 @@ def cmd_routes(dirs):
         f = np.sort(c.ravel())[::-1]; f = f / f.sum()
         print(f"{k:11s} {len(rs[k]) if k in rs else 0:5d}  " + " ".join(f"{f[:int(len(f) * p)].sum():.3f}" for p in (.01, .02, .05, .1, .25, .5)), f"{(f > 0).mean():.3f}")
     print("\nleave one text out: hit rate of N experts chosen by the other texts' counts (and by its own, the ceiling)")
-    for k in cs:
+    for k in cs if len(cs) > 1 else ():
         oth = sum(c / c.sum() for j, c in cs.items() if j != k).ravel(); own = cs[k].ravel() / cs[k].sum()
         o, s = np.argsort(-oth), np.argsort(-own)
         print(f"{k:11s} " + "  ".join(f"{N}: {own[o[:N]].sum():.3f}/{own[s[:N]].sum():.3f}" for N in (50, 100, 200, 400, 800)))
@@ -69,7 +69,7 @@ def cmd_draft(dirs, a):
         dis = [0] + [distinct(r[np_:], k) for k in range(1, 10)]
         cost = lambda n: a.dense + a.expert * dis[n] + a.row * n * r.shape[1] * 8
         def walk(pick, dcost):
-            p, ms, made, passes = np_ - 1, 0.0, 0, 0
+            p, ms, made, passes = min(b), 0.0, 0, 0
             while p in b and p + 9 < len(t):
                 n = pick(b[p]); g = min(n, matched(t, p, b[p][0]))
                 ms += cost(1 + n) + dcost; made += g + 1; passes += 1; p += g + 1

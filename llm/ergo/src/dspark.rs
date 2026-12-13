@@ -10,8 +10,8 @@
 //!     its confidence = sigmoid(conf_proj . [hid[i], e] + b): the chance that the model agrees, given it agreed so far
 //! ```
 //!
-//! The last layer's values pass 65504, so the half cache holds every layer's divided by VS and the attention's output is
-//! multiplied back. The drafter's rotary pairs are (i, i + 64) where the kernel's are (2i, 2i + 1): the query and key
+//! The last layer's values pass 65504, so the half cache holds every layer's divided by VS and attn_output's product
+//! is multiplied back (after it: the activations' blocks have half scales too). The drafter's rotary pairs are (i, i + 64) where the kernel's are (2i, 2i + 1): the query and key
 //! matrices' rows (and their norms) are put in the kernel's order at load, which changes no product of the two.
 
 use super::*;
@@ -312,8 +312,8 @@ impl Ergo {
                                         (p + n - 1) as i64, 0, att.fp().add(r * nq)), "the drafter's attention")?;
                 }
             }
-            self.scale(d, &att, &d.up, n, nq)?;
             let o = self.mul(&dl.o, &self.quantize(att.fp(), nq, n)?, n)?;
+            self.scale(d, &o, &d.up, n, c)?;
             // SAFETY: n * n_embd floats each.
             ffi::check(unsafe { (k.add)(raw, x.fp(), o.fp(), (n * c) as i64) }, "the drafter's residual")?;
             self.rms(x.fp(), &dl.ffn_norm, &h, n, c)?;
