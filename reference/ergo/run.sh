@@ -6,7 +6,7 @@ H=$(cd "$(dirname "$0")" && pwd); M=${ERGO_MODELS:-$HOME/models/nextcuda/ergo}; 
 mkdir -p "$O"
 E=(-e ERGO_LIST=/list -e ERGO_OUT=/out -e ERGO_STRINGS=/src/strings.json); [ -z "$DRAFT" ] || E+=(-e ERGO_DRAFT=/m/${DRAFTER:-Ergo-dspark-Q8_0.gguf} ${DRAFT_DEBUG:+-e ERGO_DRAFT_DEBUG=$DRAFT_DEBUG})
 [ -z "$AHEAD" ] || E+=(-e ERGO_AHEAD=1)
-G=(); P=(flock /tmp/ergo-ram.lock); N=(-ngl 0)
+G=(); P=(flock /tmp/ergo-ram.lock); [ -z "$SMALLRAM" ] || P=(); N=(-ngl 0) # SMALLRAM=1: drafts only (level 4), a run under 20 GB
 if [ "$K" = cuda ]; then
   D=${NVIDIA_USERSPACE:-$HOME/nvdriver-assets/NVIDIA-580.178.04} # the driver's own libraries (libcuda, the ptx jit)
   V=${D##*-}; mkdir -p "$M/ref/cudalib"; for f in libcuda libnvidia-ptxjitcompiler libnvidia-ml; do cp -u "$D/$f.so.$V" "$M/ref/cudalib/$f.so.1"; done

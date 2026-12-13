@@ -227,6 +227,66 @@ static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// Drafts at every position of a trajectory from `start` on, into draft.bin: how many, and the seconds they took
+static int draft_all(llama_context* dc, const std::vector<llama_token>& all, std::vector<float>& taps, int rows, int start, int nv, const std::string& dir, double& t_draft) {
+    const size_t ne = taps.size() / rows / 5;
+    int drafts = 0;
+    double t0 = now();
+    auto* mem = llama_get_memory(dc);
+    llama_memory_clear(mem, true);
+    FILE* df = fopen((dir + "/draft.bin").c_str(), "wb");
+    auto* b = llama_batch_ext_init(dc);
+    const auto inject = [&](int from, int to) {
+        for (int at = from; at < to; at += 512) {
+            const int n = std::min(512, to - at);
+            llama_batch_ext_clear(b);
+            for (int i = 0; i < n; ++i) {
+                const int k = llama_batch_ext_add_embd(b, 0, {&taps[(size_t) (at + i) * 5 * ne], 1, (size_t) 5 * ne});
+                GGML_ASSERT(k >= 0);
+                const llama_pos p = at + i;
+                llama_batch_ext_set_pos(b, k, &p);
+            }
+            GGML_ASSERT(llama_process(dc, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
+        }
+    };
+
+    const int first = std::max(1, start);
+    inject(0, first);
+    t0 = now();
+    for (int p = first; p + 1 < (int) all.size(); ++p) {
+        llama_batch_ext_clear(b);
+        for (int i = 0; i < 8; ++i) {
+            const int k = llama_batch_ext_add_token(b, 0, i ? 4 : all[p]); // 4: the mask token
+            const llama_pos q = p + i;
+            llama_batch_ext_set_pos(b, k, &q);
+            llama_batch_ext_set_output_logits(b, k, true);
+        }
+        GGML_ASSERT(llama_process(dc, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
+        --debug_passes;
+        int32_t ids[8];
+        float conf[8];
+        const float* c = llama_get_embeddings_nextn(dc);
+        for (int i = 0; i < 8; ++i) {
+            const float* l = llama_get_logits_ith(dc, i);
+            int a = 0;
+            for (int j = 1; j < nv; ++j) if (l[j] > l[a]) a = j;
+            ids[i] = a;
+            conf[i] = c ? c[(size_t) i * ne] : -1.0f;
+        }
+        const int32_t p32 = p;
+        fwrite(&p32, 4, 1, df);
+        fwrite(ids, 4, 8, df);
+        fwrite(conf, 4, 8, df);
+        llama_memory_seq_rm(mem, 0, p, -1);
+        if (p < rows) inject(p, p + 1);
+        ++drafts;
+    }
+    t_draft = now() - t0;
+    llama_batch_ext_free(b);
+    fclose(df);
+    return drafts;
+}
+
 int main(int argc, char** argv) {
     common_params params;
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) return 1;
@@ -269,7 +329,9 @@ int main(int argc, char** argv) {
             debug_passes = atoi(v);
             cp.cb_eval = debug_cb;
         }
-        cp.type_k = cp.type_v = GGML_TYPE_F32; // half overflows in the last layer's values: every draft NaN
+        // layers 3 and 4 have values up to 1.9e5: a half cache overflows, and ggml-cpu's flash attention makes NaN of them even from a float32 one
+        cp.type_k = cp.type_v = GGML_TYPE_F32;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
         dc = dm ? llama_init_from_model(dm, cp) : nullptr;
         if (!dc) return 1;
         llama_set_embeddings_nextn(dc, true, true);
@@ -311,6 +373,18 @@ int main(int argc, char** argv) {
         const std::string dir = std::string(out) + "/" + name;
         (void) !system(("mkdir -p '" + dir + "'").c_str());
         fprintf(stderr, "== %s: %d prompt tokens, %d to generate\n", name.c_str(), np, n_gen);
+
+        if (atoi(full.c_str()) == 4) { // drafts only: the prompt file is another run's tokens.i32, its taps.f32 beside it
+            std::ifstream tf(file.substr(0, file.rfind('/') + 1) + "taps.f32", std::ios::binary | std::ios::ate);
+            std::vector<float> taps((size_t) tf.tellg() / 4);
+            tf.seekg(0);
+            tf.read((char*) taps.data(), taps.size() * 4);
+            double t = 0;
+            const int rows = (int) (taps.size() / 5 / ne), n = draft_all(dc, toks, taps, rows, from.empty() ? 1 : atoi(from.c_str()), nv, dir, t);
+            save(dir + "/tokens.i32", toks.data(), toks.size());
+            fprintf(stderr, "   %d drafts %.1f s\n", n, t);
+            continue;
+        }
 
         g = grab{};
         g.full = atoi(full.c_str());
@@ -403,62 +477,10 @@ int main(int argc, char** argv) {
         index["taps.f32"] = {rows, 5, ne};
         std::ofstream(dir + "/index.json") << index.dump(1) << "\n";
 
+        const int start = from.empty() ? np - 1 : atoi(from.c_str());
         double t_draft = 0;
-        int drafts = 0;
-        if (dc) {
-            auto* mem = llama_get_memory(dc);
-            llama_memory_clear(mem, true);
-            FILE* df = fopen((dir + "/draft.bin").c_str(), "wb");
-            auto* b = llama_batch_ext_init(dc);
-            const auto inject = [&](int from, int to) {
-                for (int at = from; at < to; at += 512) {
-                    const int n = std::min(512, to - at);
-                    llama_batch_ext_clear(b);
-                    for (int i = 0; i < n; ++i) {
-                        const int k = llama_batch_ext_add_embd(b, 0, {&taps[(size_t) (at + i) * 5 * ne], 1, (size_t) 5 * ne});
-                        GGML_ASSERT(k >= 0);
-                        const llama_pos p = at + i;
-                        llama_batch_ext_set_pos(b, k, &p);
-                    }
-                    GGML_ASSERT(llama_process(dc, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
-                }
-            };
-            
-            const int first = std::min(std::max(1, from.empty() ? np - 1 : atoi(from.c_str())), np - 1);
-            inject(0, first);
-            t0 = now();
-            for (int p = first; p + 1 < (int) all.size(); ++p) {
-                llama_batch_ext_clear(b);
-                for (int i = 0; i < 8; ++i) {
-                    const int k = llama_batch_ext_add_token(b, 0, i ? 4 : all[p]); // 4: the mask token
-                    const llama_pos q = p + i;
-                    llama_batch_ext_set_pos(b, k, &q);
-                    llama_batch_ext_set_output_logits(b, k, true);
-                }
-                GGML_ASSERT(llama_process(dc, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
-                --debug_passes;
-                int32_t ids[8];
-                float conf[8];
-                const float* c = llama_get_embeddings_nextn(dc);
-                for (int i = 0; i < 8; ++i) {
-                    const float* l = llama_get_logits_ith(dc, i);
-                    int a = 0;
-                    for (int j = 1; j < nv; ++j) if (l[j] > l[a]) a = j;
-                    ids[i] = a;
-                    conf[i] = c ? c[(size_t) i * ne] : -1.0f;
-                }
-                const int32_t p32 = p;
-                fwrite(&p32, 4, 1, df);
-                fwrite(ids, 4, 8, df);
-                fwrite(conf, 4, 8, df);
-                llama_memory_seq_rm(mem, 0, p, -1);
-                if (p < rows) inject(p, p + 1);
-                ++drafts;
-            }
-            t_draft = now() - t0;
-            llama_batch_ext_free(b);
-            fclose(df);
-        }
+        const int drafts = dc ? draft_all(dc, all, taps, rows, start, nv, dir, t_draft) : 0;
+
         FILE* mf = fopen((dir + "/meta.txt").c_str(), "w");
         fprintf(mf, "prompt %d\ngenerated %d\nrows %d\nmoe_layers %d\nprompt_s %.3f\ngen_s %.3f\ngen_tok_s %.3f\ndrafts %d\ndraft_s %.3f\n",
                 from.empty() ? np : atoi(from.c_str()), made, rows, nm, t_prompt, t_gen, made > 1 ? (made - 1) / t_gen : 0.0, drafts, t_draft);
