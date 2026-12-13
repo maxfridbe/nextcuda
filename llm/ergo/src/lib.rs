@@ -216,6 +216,12 @@ pub struct Times {
     pub route: f64,
     pub experts: f64,
     pub head: f64,
+    /// of `experts`, in short passes: planning and queueing the card's part, the cores multiplying, waiting for the drive,
+    /// waiting for the card after the cores were done
+    pub plan: f64,
+    pub cores: f64,
+    pub reads: f64,
+    pub card: f64,
     /// experts in RAM that short passes sent over PCIe
     pub crossed: u64,
     /// the routers' guesses 1, 2, 3 layers ahead, by their order (first 2, next 2 ...): experts guessed, and those then
@@ -778,6 +784,7 @@ impl Ergo {
         let mut ids: Vec<usize> = ent.iter().map(|x| x.1).collect();
         ids.sort_unstable();
         ids.dedup();
+        let t0 = Instant::now();
         let mut guard = store.ensure(l, &ids)?;
         let (mut hot, mut left): (Vec<_>, Vec<usize>) = (Vec::new(), Vec::new());
         for x in ids {
@@ -823,12 +830,15 @@ impl Ergo {
         }
         // (before the guard lets go of what is being copied)
         let landed = |crossing: Option<i64>, mut flying: Landing| -> Result<()> {
+            let t = Instant::now();
             if let Some(tk) = crossing {
                 self.gpu.wait_ticket(tk)?;
                 flying.0 = None;
             }
+            self.times.lock().unwrap().card += t.elapsed().as_secs_f64();
             Ok(())
         };
+        self.times.lock().unwrap().plan += t0.elapsed().as_secs_f64();
         if left.is_empty() {
             landed(crossing, flying)?;
             return Ok(false);
@@ -850,6 +860,7 @@ impl Ergo {
                 take(*x, guard.place(*x)?);
             }
             left = later;
+            let tr = Instant::now();
             if now.is_empty() {
                 while let Some((x, p)) = guard.next()? {
                     if let Some(i) = left.iter().position(|y| *y == x) {
@@ -859,8 +870,12 @@ impl Ergo {
                     }
                 }
             }
+            let tp = Instant::now();
             // SAFETY: whole matrices of the layer's types, held by the guard; a norm row each.
             unsafe { cpu::experts(pool, &jobs, m.up.ty.code() as i32, m.down.ty.code() as i32, g.n_ff_exp, g.n_embd, x, g.eps, sum) };
+            let mut tm = self.times.lock().unwrap();
+            tm.reads += (tp - tr).as_secs_f64();
+            tm.cores += tp.elapsed().as_secs_f64();
         }
         if let Some((cost, s)) = plan.filter(|_| all_here) {
             cost.lock().unwrap().took(&s, Some(tc.elapsed().as_secs_f64() * 1e3), None);

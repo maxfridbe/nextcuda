@@ -25,7 +25,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "experts", env: "NS_ERGO_EXPERTS", value: "store|file", help: "file: every expert copied to the GPU from the mapped file, the slow path the others are checked against", at: At::Load },
     EngineOption { name: "profile", env: "NS_ERGO_PROFILE", value: "FILE", help: "the routing counts of earlier runs, read at the start and written at the end: which experts are held from the start", at: At::Load },
     EngineOption { name: "group", env: "NS_ERGO_GROUP", value: "ROWS", help: "rows of a prompt each layer goes over before the next: an expert is brought once for all of them (default 2048)", at: At::Load },
-    EngineOption { name: "ahead", env: "NS_ERGO_AHEAD", value: "0..3", help: "layers ahead whose routers guess which experts to read from the file early (default 0)", at: At::Load },
+    EngineOption { name: "ahead", env: "NS_ERGO_AHEAD", value: "0..3", help: "layers ahead whose routers guess which experts to read from the file early (default 1)", at: At::Load },
     EngineOption { name: "drafter", env: "NS_ERGO_DRAFTER", value: "FILE", help: "the DSpark drafter's GGUF (default: Ergo-dspark-Q8_0.gguf beside the model; none: no drafts)", at: At::Load },
     EngineOption { name: "drafter-dense", env: "NS_ERGO_DRAFTER_DENSE", value: "SPEC", help: "the drafter's matrices' types on the card, as --opt-dense (default q4k): they change how often it is right, never the text", at: At::Load },
     EngineOption { name: "draft-max", env: "NS_ERGO_DRAFT_MAX", value: "N", help: "drafts a verify pass takes at most (default 7; 0: none)", at: At::Load },
@@ -86,7 +86,7 @@ impl Options {
             threads: var("NS_ERGO_THREADS").and_then(|v| v.parse().ok()).unwrap_or(0),
             profile: var("NS_ERGO_PROFILE").map(Into::into),
             group: var("NS_ERGO_GROUP").and_then(|v| v.parse().ok()).unwrap_or(2048),
-            ahead: var("NS_ERGO_AHEAD").and_then(|v| v.parse().ok()).unwrap_or(0),
+            ahead: var("NS_ERGO_AHEAD").and_then(|v| v.parse().ok()).unwrap_or(1),
             serial: var("NS_ERGO_SERIAL").is_some_and(|v| v == "1"),
         }
     }
