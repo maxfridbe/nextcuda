@@ -242,6 +242,8 @@ pub struct Options {
     pub threads: usize,
     /// the routing counts of earlier runs, which the store fills by; written when the engine goes
     pub profile: Option<std::path::PathBuf>,
+    /// the routing written as it happens (`store::Plan::trace`)
+    pub trace: Option<std::path::PathBuf>,
     /// rows of a pass at most (a prompt's layers each go over this many before the next layer)
     pub group: usize,
     /// layers ahead whose routers guess, so that the experts only the file has are read early (0: none)
@@ -426,7 +428,7 @@ impl Ergo {
                     return Err(e(format!("{downs}: {} / {}", u.name(), d.name())));
                 }
             }
-            let plan = store::Plan { ram_bytes: o.ram_gib.map_or(u64::MAX, |v| (v * (1u64 << 30) as f64) as u64), vram_bytes: pl.room, profile: o.profile.clone(), pinned: o.pinned, ..Default::default() };
+            let plan = store::Plan { ram_bytes: o.ram_gib.map_or(u64::MAX, |v| (v * (1u64 << 30) as f64) as u64), vram_bytes: pl.room, profile: o.profile.clone(), pinned: o.pinned, trace: o.trace.clone(), ..Default::default() };
             let store = store::Store::open(&f, &gpu, plan, log)?;
             let pool = cpu::Pool::new(if o.threads == 0 { cores() } else { o.threads });
             log(format!("ergo: {} threads for experts in RAM ({})", pool.threads(), cpu::path()));
@@ -439,7 +441,7 @@ impl Ergo {
         log(format!("ergo: loaded in {load_s:.0} s"));
         let guesses = Mutex::new(vec![Default::default(); g.layers]);
         let mut m = Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
-        if o.pinned && o.store {
+        if matches!(&m.source, Source::Store { store, .. } if store.gpu_readable()) {
             let c = m.timed_split()?;
             log(format!("ergo: an expert in RAM takes the CPU {:.2} ms at 1 row, {:.2} at 8; over PCIe {:.2} and {:.2}", c.cpu[0], c.cpu[7], c.copy + c.gpu[0], c.copy + c.gpu[7]));
             if let Source::Store { cost, .. } = &mut m.source {
@@ -956,6 +958,10 @@ impl Ergo {
                     ids.dedup();
                     let mut guard = store.ensure(l, &ids)?;
                     self.routed(m, &hq, &mut ent, t, &out, &mut || guard.next())?;
+                    // (copies from page-locked RAM return before they are done: the guard holds the experts until then)
+                    if let Some(tk) = self.gpu.ticket()? {
+                        self.gpu.wait_ticket(tk)?;
+                    }
                 }
             }
         }
@@ -1110,6 +1116,14 @@ impl Ergo {
 
     pub fn tokenizer(&self) -> std::result::Result<nextcuda_tok::Tokenizer, String> {
         nextcuda_tok::Tokenizer::from_gguf(&self.file)
+    }
+
+    /// The expert store's counters (None: the experts come from the mapped file)
+    pub fn store_stats(&self) -> Option<store::Stats> {
+        match &self.source {
+            Source::Store { store, .. } => Some(store.stats()),
+            Source::Map(_) => None,
+        }
     }
 
     pub fn gpu(&self) -> &Arc<Gpu> {

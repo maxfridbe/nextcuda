@@ -160,6 +160,23 @@ fn exact(path: &str, refd: &str, others: &str, layer: usize, rows: usize) -> Res
     Ok(())
 }
 
+/// The hottest of the NVMe drives' sensors, degrees C (what a long run throttles by)
+fn drive_temp() -> f64 {
+    let dirs = |p: &std::path::Path| std::fs::read_dir(p).into_iter().flatten().flatten().map(|d| d.path()).collect::<Vec<_>>();
+    dirs(std::path::Path::new("/sys/class/nvme")).iter().flat_map(|d| dirs(d)).filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("hwmon")))
+        .flat_map(|h| dirs(&h)).filter(|f| f.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("temp") && n.ends_with("_input") }))
+        .filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<f64>().ok()).fold(0.0, f64::max) / 1000.0
+}
+
+/// What `n` tokens in `s` seconds did with the store, since the counters `a`
+fn used(m: &Ergo, a: Option<nextcuda_llm_ergo::store::Stats>, n: usize, s: f64) -> String {
+    let (Some(a), Some(b)) = (a, m.store_stats()) else { return String::new() };
+    let (v, r, miss) = (b.vram - a.vram, b.ram - a.ram, b.missed - a.missed);
+    format!("{:.2} GB read a token ({:.1} GB/s, the early reads and the fill of the RAM among them), experts: {:.1} % VRAM, {:.1} % RAM, {:.1} % from the drive; {:.0} ms a token waiting for it; drive {:.0} C",
+            (b.read_bytes - a.read_bytes) as f64 / 1e9 / n.max(1) as f64, (b.read_bytes - a.read_bytes) as f64 / 1e9 / s, 100.0 * v as f64 / (v + r + miss).max(1) as f64,
+            100.0 * r as f64 / (v + r + miss).max(1) as f64, 100.0 * miss as f64 / (v + r + miss).max(1) as f64, 1e3 * (b.wait_s - a.wait_s) / n.max(1) as f64, drive_temp())
+}
+
 fn run() -> Result<(), String> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
@@ -196,7 +213,7 @@ fn run() -> Result<(), String> {
         return score(&m, ctx, &ids[..ids.len().min(num("--max", usize::MAX))], &out, opt("--against"));
     }
     let mut s = m.session(ctx).map_err(|x| x.0)?;
-    let t0 = Instant::now();
+    let (t0, s0) = (Instant::now(), m.store_stats());
     let mut logits = match opt("--dump") {
         Some(dir) => {
             std::fs::create_dir_all(&dir).map_err(|x| x.to_string())?;
@@ -220,9 +237,11 @@ fn run() -> Result<(), String> {
         }
         None => m.feed(&mut s, &ids, 1, &|_| false).map_err(|x| x.0)?.1,
     };
-    eprintln!("prompt read in {:.2} s; {:?}", t0.elapsed().as_secs_f64(), m.times.lock().unwrap());
+    let pt = t0.elapsed().as_secs_f64();
+    eprintln!("prompt read in {pt:.2} s, {:.2} tok/s; {}\n  {:?}", ids.len() as f64 / pt, used(&m, s0, ids.len(), pt), m.times.lock().unwrap());
+    let (mut tw, mut sw, mut nw) = (Instant::now(), m.store_stats(), 0);
     *m.times.lock().unwrap() = Default::default();
-    let (n, t1) = (num("--n", 32), Instant::now());
+    let (n, t1, s1) = (num("--n", 32), Instant::now(), m.store_stats());
     let mut out = Vec::new();
     for _ in 0..n {
         let next = argmax(&logits[0]);
@@ -233,9 +252,17 @@ fn run() -> Result<(), String> {
         print!("{}", tok.decode(&[next]));
         let _ = std::io::stdout().flush();
         logits = m.pass(&mut s, &[next], 1, None).map_err(|x| x.0)?;
+        // (a long answer's speed as the drive warms up)
+        nw += 1;
+        if tw.elapsed().as_secs() >= 60 {
+            let w = tw.elapsed().as_secs_f64();
+            eprintln!("\n[{:.0} s: {:.2} tok/s over the last {nw}; {}]", t1.elapsed().as_secs_f64(), nw as f64 / w, used(&m, sw, nw, w));
+            (tw, sw, nw) = (Instant::now(), m.store_stats(), 0);
+        }
     }
     println!();
-    eprintln!("ids {out:?}\n{} tokens, {:.2} tok/s; {:?}", out.len(), out.len() as f64 / t1.elapsed().as_secs_f64(), m.times.lock().unwrap());
+    let dt = t1.elapsed().as_secs_f64();
+    eprintln!("ids {out:?}\n{} tokens, {:.2} tok/s; {}\n  {:?}", out.len(), out.len() as f64 / dt, used(&m, s1, out.len(), dt), m.times.lock().unwrap());
     Ok(())
 }
 
