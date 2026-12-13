@@ -26,8 +26,11 @@ use std::time::Instant;
 use nextcuda_core::{Arena, DevBuf, Error, Gpu, HostBuf, Result};
 use nextcuda_gguf::{GType, Gguf, Tensor};
 
-/// Rows a pass takes at most
+/// Rows attention and the dense matrices take at once; a pass may have more (`Options::group`): each layer then goes over
+/// all of them, a chunk at a time, before the next one starts, so that an expert is brought once for all the pass's rows
 pub const CHUNK: usize = 512;
+/// How many layers ahead the routers are asked for a guess, at most
+const LEADS: usize = 3;
 /// Rows a sliding layer's cache keeps beyond its window and a pass: what a rollback may step back
 const BACK: usize = 64;
 
@@ -207,6 +210,9 @@ pub struct Times {
     pub route: f64,
     pub experts: f64,
     pub head: f64,
+    /// the routers' guesses 1, 2, 3 layers ahead: experts guessed, and those then routed to
+    pub guessed: [u64; LEADS],
+    pub right: [u64; LEADS],
 }
 
 pub struct Options {
@@ -229,6 +235,12 @@ pub struct Options {
     pub threads: usize,
     /// the routing counts of earlier runs, which the store fills by; written when the engine goes
     pub profile: Option<std::path::PathBuf>,
+    /// rows of a pass at most (a prompt's layers each go over this many before the next layer)
+    pub group: usize,
+    /// layers ahead whose routers guess, so that the experts only the file has are read early (0: none)
+    pub ahead: usize,
+    /// the shared expert's work waited for before the CPU starts on the routed ones: to measure what doing both at once gives
+    pub serial: bool,
 }
 
 /// Where the experts' bytes come from
@@ -254,6 +266,12 @@ fn cores() -> usize {
 
 pub struct Ergo {
     pub g: Geometry,
+    /// rows of a pass at most
+    pub group: usize,
+    ahead: usize,
+    serial: bool,
+    /// the latest guesses for each layer, by lead (what they are scored on)
+    guesses: Mutex<Vec<[Vec<usize>; LEADS]>>,
     file: Arc<Gguf>,
     gpu: Arc<Gpu>,
     k: &'static ffi::Api,
@@ -306,7 +324,8 @@ impl Ergo {
         let kv = Self::kv_bytes(&g, ctx) * o.sessions.max(1) as u64;
         let max_stride = |s: &str| f.tensors.iter().filter(|t| t.name.ends_with(s)).map(|t| t.bytes / t.shape[0].max(1)).max().unwrap_or(0);
         let stage_need = g.used as u64 * (max_stride(".ffn_up_exps.weight") + max_stride(".ffn_down_exps.weight"));
-        let arena_need = Self::arena_bytes(&g);
+        let group = o.group.max(1);
+        let arena_need = Self::arena_bytes(&g, group);
         let rope_need = (ctx * g.head * 4) as u64;
         // what is not a matrix of blocks stays in VRAM whatever the room: the kernels read it word by word
         let small: u64 = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && t.name != "token_embd.weight" && plain(t.ty)).map(|t| t.bytes).sum();
@@ -391,7 +410,7 @@ impl Ergo {
         let stage = DevBuf::new(&gpu, stage_need as usize)?;
         let arena = Arena::new(&gpu, arena_need as usize)?;
         let ring = Mutex::new((HostBuf::new(&gpu, 8 << 20)?, 0));
-        let swap = Mutex::new(HostBuf::new(&gpu, SMALL * (2 * g.n_embd + g.experts.iter().max().unwrap_or(&0)) * 4)?);
+        let swap = Mutex::new(HostBuf::new(&gpu, SMALL * (2 * g.n_embd + (1 + LEADS) * g.experts.iter().max().unwrap_or(&0)) * 4)?);
         gpu.sync()?;
         let source = if o.store {
             let (ups, downs) = (layers.iter().filter_map(|l: &Layer| if let Ffn::Moe(m) = &l.ffn { Some((m.up.ty, m.down.ty)) } else { None }), "experts in a type the CPU does not multiply");
@@ -411,7 +430,8 @@ impl Ergo {
         };
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("ergo: loaded in {load_s:.0} s"));
-        Ok(Ergo { g, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s })
+        let guesses = Mutex::new(vec![Default::default(); g.layers]);
+        Ok(Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s })
     }
 
     /// The rows a layer's cache holds for a conversation of `ctx`
@@ -423,11 +443,13 @@ impl Ergo {
         (0..g.layers).map(|l| (2 * g.heads_kv * Self::kv_cap(g, l, ctx) * g.head * 2) as u64).sum()
     }
 
-    /// A pass's buffers: the rows, their attention and shared expert, and one batch of expert products
-    fn arena_bytes(g: &Geometry) -> u64 {
-        let row = 4 * (4 * g.n_embd + 4 * g.heads * g.head + 2 * g.n_ff_shared.max(g.n_embd) + g.n_embd);
-        let dense0 = 8 * g.n_ff / 4; // layer 0's wide rows, a quarter of a pass at a time
-        (64u64 << 20) + (CHUNK * (row + dense0)) as u64 + (BATCH * 4 * (g.n_ff_exp * 2 + g.n_embd)) as u64
+    /// A pass's buffers: the rows of the whole pass (the stream, its norm in floats and in blocks, the experts' sum, the
+    /// routing), a chunk's attention and shared expert, and one batch of expert products
+    fn arena_bytes(g: &Geometry, group: usize) -> u64 {
+        let whole = 4 * 3 * g.n_embd + g.n_embd * 5 / 4 + 4 * g.experts.iter().max().unwrap_or(&0) + 64 * g.used;
+        let part = 4 * (g.n_embd + 4 * g.heads * g.head + 2 * g.n_ff_shared.max(g.n_embd) + g.n_embd);
+        let dense0 = 8 * g.n_ff / 4; // layer 0's wide rows, a quarter of a chunk at a time
+        (64u64 << 20) + (group * whole + CHUNK.min(group) * (part + dense0)) as u64 + (BATCH * 4 * (g.n_ff_exp * 2 + g.n_embd)) as u64
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
@@ -684,13 +706,67 @@ impl Ergo {
         Ok(true)
     }
 
-    fn moe(&self, l: usize, m: &Moe, h: &DevBuf, t: usize, tap: &mut Option<Tap>) -> Result<DevBuf> {
+    /// The shared expert on the normed rows h, normed
+    fn shared(&self, m: &Moe, h: &DevBuf, t: usize) -> Result<DevBuf> {
+        let n = self.g.n_embd;
+        let y = self.arena.f32(t * n)?;
+        let mark = self.arena.mark();
+        let x = self.mlp(&m.sh_up, &m.sh_down, &self.quantize(h.fp(), n, t)?, t)?;
+        self.rms(x.fp(), &m.sh_norm, &y, t, n)?;
+        // (the GPU's queue runs in order: what takes this room next runs after the norm has read it)
+        self.arena.rewind(mark);
+        Ok(y)
+    }
+
+    /// The guesses for layer l scored against its routing, and the next layers' experts the routers ahead name read early
+    fn look(&self, l: usize, ent: &[Entry], ahead: &[(usize, &Moe, DevBuf)], scores: &[u8], t: usize, store: &store::Store) -> Result<()> {
+        if self.ahead == 0 {
+            return Ok(());
+        }
+        let mut all = self.guesses.lock().unwrap();
+        let worth: Vec<f64> = {
+            let mut tm = self.times.lock().unwrap();
+            for (k, ids) in all[l].iter_mut().enumerate() {
+                tm.guessed[k] += ids.len() as u64;
+                tm.right[k] += ids.iter().filter(|x| ent.iter().any(|v| v.1 == **x)).count() as u64;
+                ids.clear();
+            }
+            // a guess is worth as much as guesses this far ahead have been right (half, before there are any)
+            (0..LEADS).map(|k| (tm.right[k] + 8) as f64 / (tm.guessed[k] + 16) as f64).collect()
+        };
+        let mut at = 0;
+        for (n, m, s) in ahead {
+            let mut e = self.route(m, floats(&scores[at..at + s.len]), t);
+            at += s.len;
+            e.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let mut ids: Vec<usize> = Vec::new();
+            e.iter().for_each(|x| if !ids.contains(&x.1) { ids.push(x.1) });
+            store.prefetch(*n, &ids, worth[n - l - 1])?;
+            all[*n][n - l - 1] = ids;
+        }
+        Ok(())
+    }
+
+    fn moe(&self, l: usize, m: &Moe, stream: &DevBuf, h: &DevBuf, t: usize, tap: &mut Option<Tap>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let t0 = Instant::now();
         let scores = self.arena.f32(t * g.experts[l])?;
         // SAFETY: the router float32 [experts][n_embd], h [t][n_embd].
         ffi::check(unsafe { (k.gemv_f32)(self.raw(), m.router.buf.fp(), h.fp(), scores.fp(), t as i64, g.experts[l] as i64, g.n_embd as i64) }, "the router")?;
         let small = t <= SMALL && matches!(self.source, Source::Store { .. });
+        // the routers of the next layers on this layer's rows, each after its own norm
+        let ahead: Vec<(usize, &Moe, DevBuf)> = if small {
+            (l + 1..(l + 1 + self.ahead).min(g.layers)).filter_map(|n| if let Ffn::Moe(m) = &self.layers[n].ffn { Some((n, m)) } else { None }).map(|(n, next)| {
+                let x = self.arena.f32(t * g.n_embd)?;
+                let s = self.arena.f32(t * g.experts[n])?;
+                self.rms(stream.fp(), &self.layers[n].ffn_norm, &x, t, g.n_embd)?;
+                // SAFETY: the router float32 [experts][n_embd], x [t][n_embd].
+                ffi::check(unsafe { (k.gemv_f32)(self.raw(), next.router.buf.fp(), x.fp(), s.fp(), t as i64, g.experts[n] as i64, g.n_embd as i64) }, "a router ahead")?;
+                Ok((n, &**next, s))
+            }).collect::<Result<_>>()?
+        } else {
+            Vec::new()
+        };
         let mut swap = self.swap.lock().unwrap();
         let (xb, sb) = (t * g.n_embd * 4, t * g.experts[l] * 4);
         let ready = if small {
@@ -701,23 +777,30 @@ impl Ergo {
             unsafe {
                 ffi::check((api.copy_from)(self.raw(), to.cast(), h.ptr(), xb), "the rows to the host")?;
                 ffi::check((api.copy_from)(self.raw(), to.add(xb).cast(), scores.ptr(), sb), "the scores to the host")?;
+                let mut at = xb + sb;
+                for (_, _, s) in &ahead {
+                    ffi::check((api.copy_from)(self.raw(), to.add(at).cast(), s.ptr(), s.len), "the guesses to the host")?;
+                    at += s.len;
+                }
             }
             self.gpu.ticket()?
         } else {
             None
         };
         let hq = self.quantize(h.fp(), g.n_embd, t)?;
-        let sh0 = self.mlp(&m.sh_up, &m.sh_down, &hq, t)?;
-        let sh = self.arena.f32(t * g.n_embd)?;
-        self.rms(sh0.fp(), &m.sh_norm, &sh, t, g.n_embd)?;
         let out = self.arena.f32(t * g.n_embd)?;
         out.fill(0)?;
-        let (a, b) = swap.as_mut_slice().split_at_mut(if small { xb + sb } else { 0 });
+        let sh = if small || tap.is_some() { Some(self.shared(m, h, t)?) } else { None };
+        if self.serial {
+            self.gpu.sync()?;
+        }
+        let gb: usize = ahead.iter().map(|x| x.2.len).sum();
+        let (a, b) = swap.as_mut_slice().split_at_mut(if small { xb + sb + gb } else { 0 });
         let mut ent = if small {
             if let Some(tk) = ready {
                 self.gpu.wait_ticket(tk)?;
             }
-            self.route(m, floats(&a[xb..]), t)
+            self.route(m, floats(&a[xb..xb + sb]), t)
         } else {
             self.route(m, &scores.to_f32()?, t)
         };
@@ -744,6 +827,7 @@ impl Ergo {
                     store.count(l, &r.iter().map(|x| x.1).collect::<Vec<_>>())?;
                 }
                 if small {
+                    self.look(l, &ent, &ahead, &a[xb + sb..], t, store)?;
                     let sum = &mut floats_mut(b)[..t * g.n_embd];
                     if self.split(l, m, (store, pool), &hq, floats(&a[..xb]), &mut ent, t, &out, sum)? {
                         let s = self.arena.f32(t * g.n_embd)?;
@@ -769,18 +853,28 @@ impl Ergo {
         }
         if let Some(tap) = tap {
             tap(&format!("ffn_moe_out-{l}"), &out)?;
-            tap(&format!("ffn_shexp_out-{l}"), &sh)?;
+            tap(&format!("ffn_shexp_out-{l}"), sh.as_ref().unwrap())?;
         }
-        // SAFETY: t * n_embd floats each.
-        ffi::check(unsafe { (k.add)(self.raw(), out.fp(), sh.fp(), (t * g.n_embd) as i64) }, "adding the shared expert")?;
+        for r in (0..t).step_by(CHUNK) {
+            let c = (t - r).min(CHUNK);
+            let (at, n) = (r * g.n_embd * 4, c * g.n_embd * 4);
+            let mark = self.arena.mark();
+            let part = match &sh {
+                Some(s) => s.view(at, n)?,
+                None => self.shared(m, &h.view(at, n)?, c)?,
+            };
+            // SAFETY: c * n_embd floats each.
+            ffi::check(unsafe { (k.add)(self.raw(), out.view(at, n)?.fp(), part.fp(), (c * g.n_embd) as i64) }, "adding the shared expert")?;
+            self.arena.rewind(mark);
+        }
         Ok(out)
     }
 
     /// One pass of at most CHUNK rows: the last `n_out` rows' logits
     pub fn pass(&self, s: &mut Session, tokens: &[u32], n_out: usize, mut tap: Option<Tap>) -> Result<Vec<Vec<f32>>> {
         let (g, t, pos) = (&self.g, tokens.len(), s.pos);
-        if t == 0 || t > CHUNK {
-            return Err(e(format!("a pass of {t} rows; it takes 1 to {CHUNK}")));
+        if t == 0 || t > self.group {
+            return Err(e(format!("a pass of {t} rows; it takes 1 to {}", self.group)));
         }
         if pos + t > s.max_ctx {
             return Err(e(format!("the context is full ({} of {})", pos + t, s.max_ctx)));
@@ -789,9 +883,9 @@ impl Ergo {
         self.arena.reset();
         let h = self.embed(tokens)?;
         let n = self.arena.f32(t * g.n_embd)?;
-        let resid = |a: &DevBuf, w: &DevBuf, sc: &DevBuf| {
-            // SAFETY: rows [t][n_embd]; h = norm(a) * w + sc * h in place.
-            ffi::check(unsafe { (self.k.resid)(self.raw(), a.fp(), w.fp(), h.fp(), sc.fp(), h.fp(), t as i64, g.n_embd as i64, g.eps) }, "a residual")
+        let resid = |a: &DevBuf, w: &DevBuf, sc: &DevBuf, h: &DevBuf| {
+            // SAFETY: rows [h's][n_embd]; h = norm(a) * w + sc * h in place.
+            ffi::check(unsafe { (self.k.resid)(self.raw(), a.fp(), w.fp(), h.fp(), sc.fp(), h.fp(), (h.floats() / g.n_embd) as i64, g.n_embd as i64, g.eps) }, "a residual")
         };
         for (l, ly) in self.layers.iter().enumerate() {
             let mark = self.arena.mark();
@@ -799,9 +893,13 @@ impl Ergo {
             if let Some(tap) = &mut tap {
                 tap(&format!("attn_norm-{l}"), &n)?;
             }
-            let a = self.attention(l, &s.kv[l], &n, t, pos)?;
-            resid(&a, &ly.attn_post, &ly.attn_resid)?;
-            self.arena.rewind(mark);
+            for r in (0..t).step_by(CHUNK) {
+                let c = (t - r).min(CHUNK);
+                let (at, len) = (r * g.n_embd * 4, c * g.n_embd * 4);
+                let a = self.attention(l, &s.kv[l], &n.view(at, len)?, c, pos + r)?;
+                resid(&a, &ly.attn_post, &ly.attn_resid, &h.view(at, len)?)?;
+                self.arena.rewind(mark);
+            }
             if let Some(tap) = &mut tap {
                 tap(&format!("ffn_inp-{l}"), &h)?;
             }
@@ -820,12 +918,12 @@ impl Ergo {
                     }
                     o
                 }
-                Ffn::Moe(m) => self.moe(l, m, &n, t, &mut tap)?,
+                Ffn::Moe(m) => self.moe(l, m, &h, &n, t, &mut tap)?,
             };
             if let Some(tap) = &mut tap {
                 tap(&format!("ffn_out-{l}"), &m)?;
             }
-            resid(&m, &ly.ffn_post, &ly.ffn_resid)?;
+            resid(&m, &ly.ffn_post, &ly.ffn_resid, &h)?;
             self.arena.rewind(mark);
             if let Some(tap) = &mut tap {
                 tap(&format!("l_out-{l}"), &h)?;
@@ -862,7 +960,7 @@ impl Ergo {
     /// Rows of any length in passes, `stop(read)` asked between them: (tokens read, the last pass's last `n_out` logits)
     pub fn feed(&self, s: &mut Session, tokens: &[u32], n_out: usize, stop: &dyn Fn(usize) -> bool) -> Result<(usize, Vec<Vec<f32>>)> {
         let (mut out, mut done) = (Vec::new(), 0);
-        for c in tokens.chunks(CHUNK) {
+        for c in tokens.chunks(self.group) {
             if done > 0 && stop(done) {
                 break;
             }

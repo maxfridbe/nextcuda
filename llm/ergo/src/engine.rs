@@ -8,7 +8,7 @@ use nextcuda_core::{At, DevBuf, EngineOption, Gpu, Result};
 use nextcuda_gguf::Gguf;
 use nextcuda_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, EngineKind, GpuInfo, LoadOptions, Sampler, Session, SessionState, Tap};
 
-use crate::{e, Ergo, Options, BACK, CHUNK};
+use crate::{e, Ergo, Options, BACK};
 
 pub const ARCH: &str = "ergo";
 
@@ -20,6 +20,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "threads", env: "NS_ERGO_THREADS", value: "N", help: "CPU threads for the experts in RAM (default: the physical cores)", at: At::Load },
     EngineOption { name: "experts", env: "NS_ERGO_EXPERTS", value: "store|file", help: "file: every expert copied to the GPU from the mapped file, the slow path the others are checked against", at: At::Load },
     EngineOption { name: "profile", env: "NS_ERGO_PROFILE", value: "FILE", help: "the routing counts of earlier runs, read at the start and written at the end: which experts are held from the start", at: At::Load },
+    EngineOption { name: "group", env: "NS_ERGO_GROUP", value: "ROWS", help: "rows of a prompt each layer goes over before the next: an expert is brought once for all of them (default 2048)", at: At::Load },
+    EngineOption { name: "ahead", env: "NS_ERGO_AHEAD", value: "0..3", help: "layers ahead whose routers guess which experts to read from the file early (default 0)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -58,6 +60,9 @@ impl Options {
             ram_gib: var("NS_ERGO_RAM_GIB").and_then(|v| v.parse().ok()),
             threads: var("NS_ERGO_THREADS").and_then(|v| v.parse().ok()).unwrap_or(0),
             profile: var("NS_ERGO_PROFILE").map(Into::into),
+            group: var("NS_ERGO_GROUP").and_then(|v| v.parse().ok()).unwrap_or(2048),
+            ahead: var("NS_ERGO_AHEAD").and_then(|v| v.parse().ok()).unwrap_or(0),
+            serial: var("NS_ERGO_SERIAL").is_some_and(|v| v == "1"),
         }
     }
 }
@@ -265,7 +270,7 @@ impl Engine for Served {
         false
     }
     fn prefill_chunk(&self) -> usize {
-        CHUNK
+        self.m.group
     }
     fn max_verify(&self) -> usize {
         BACK

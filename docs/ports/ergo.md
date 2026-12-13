@@ -92,3 +92,19 @@ Assistant / CodeExecutor; an assistant turn is `<ctrl1>reasoning<ctrl2>answer` t
 a tool call. Without a system turn the template writes its default one. Prompt end: `\nAssistant<ctrl0><ctrl1>`, plus
 `<ctrl2>` with reasoning off. Tools: JSON list at the end of the first system turn. `<ctrl0>` = 7 ... `<ctrl98>` = 105,
 `<ctrl99>` = 247, `<ctrl100>` = 248.
+
+## The second file: E100
+`Ergo-E100-IQ1_S` (a pruned copy used to bring the engine up; 106 GB in 3 shards) has the same graph, tokenizer and template with
+100 experts a layer: routers 8192 x 100, biases 100, expert norms 8192 x 100, both expert matrices IQ1_S (6,553,600 bytes
+each, 13.1 MB an expert, 76.9 GiB in all), `token_embd` and `output` Q6_K (1.76 GB each), the rest as above. The engine takes the
+experts' count and types of each layer from the tensors, not from the metadata.
+
+## How the engine runs it (`llm/ergo`)
+- **Dense matrices** on the card, as stored or requantized on the GPU while loading (`NS_ERGO_DENSE`, weighted by the file's
+  importance matrix); what finds no room stays in pinned host memory and is read over PCIe. The routed experts are never changed.
+- **Experts** in the store (`src/store.rs`): the hottest in VRAM, the next in RAM, the rest read from the file when routed to.
+- **Short passes** (up to 8 rows: decoding, drafts): the router's scores and the rows go to the host, then the GPU computes the
+  shared expert and the experts in VRAM while the CPU multiplies those in RAM where they are (`src/cpu`).
+- **Long passes** (prompts): every layer goes over the whole group of rows (`NS_ERGO_GROUP`) before the next one starts, so an
+  expert is read and copied up once for all of them; the GPU makes all products.
+- **Caches**: half precision; a global layer has a row for every position, a sliding one a ring of window + chunk + 64.
