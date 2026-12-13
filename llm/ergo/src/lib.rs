@@ -529,8 +529,16 @@ impl Ergo {
     /// y [t][rows] = x [t][cols] . w^T, x given as its Q8_1 blocks
     fn mul(&self, w: &Mat, xq: &DevBuf, t: usize) -> Result<DevBuf> {
         let y = self.arena.f32(t * w.rows)?;
+        // a matrix in host memory is read over PCIe, again for every few rows: a longer pass copies it up once (the GPU's
+        // queue runs in order: whatever used the staging buffer before is done with it)
+        let at = if w._host.is_some() && t > SMALL && w.buf.len <= self.stage.len {
+            self.stage.copy_within(0, &w.buf, 0, w.buf.len)?;
+            self.stage.ptr()
+        } else {
+            w.buf.ptr()
+        };
         // SAFETY: w's blocks, xq's t rows of w.cols, y as made.
-        ffi::check(unsafe { (self.k.mmvq)(self.raw(), w.ty.code() as i32, w.buf.ptr(), xq.ptr(), y.fp(), w.cols as i64, w.rows as i64, t as i64) }, "a product")?;
+        ffi::check(unsafe { (self.k.mmvq)(self.raw(), w.ty.code() as i32, at, xq.ptr(), y.fp(), w.cols as i64, w.rows as i64, t as i64) }, "a product")?;
         Ok(y)
     }
 

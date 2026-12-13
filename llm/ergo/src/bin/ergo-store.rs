@@ -4,6 +4,7 @@
 //!   ergo-store sim MODEL|full PROFILE|IMATRIX.gguf|- TRACE...   cache policies on recorded routing, no reads
 //!   ergo-store imatrix MODEL IMATRIX PROFILE      a first routing profile from an importance matrix's counts
 //!   ergo-store time MODEL|full PROFILE TRACE [GUESSES]   a token on a clock: drive, CPU, GPU, early reads
+//!   ergo-store prompt MODEL|full PROFILE TRACE...  a prompt layer by layer, then decoding: what its reads do to the RAM
 //!   ergo-store ahead MODEL DUMPS [OUT]            how early a layer's experts are known (DUMPS: ffn_inp-L.f32, l_out-L.f32, route.u8)
 //! A trace: u16 little-endian, [tokens][MoE layers][experts a token] (ids inside the layer). Options by environment:
 //! GIB (sim: RAM sizes, comma-separated), USED (experts a token, 8), CPU (GB/s of weights), DISK (GB/s), GPU_MS (a token's
@@ -152,11 +153,16 @@ fn sim(a: &[String]) -> R<()> {
     let (ls, used) = (shape(&a[0])?, env("USED", 8usize));
     let rates = rates(&a[0], &a[1], &ls, used)?;
     let ts: Vec<Trace> = a[2..].iter().map(|p| trace(p, ls.len(), used)).collect::<R<_>>()?;
-    let h = |half_life, prior| Kind::Heat(Policy { half_life, prior });
+    let h = |half_life, prior| Kind::Heat(Policy { half_life, prior, mix: 0.0, ..Policy::default() });
     let mut kinds = vec![("profile pinned".to_string(), Kind::Pinned), ("LRU".into(), Kind::Lru)];
     for hl in [8.0, 16.0, 32.0, 64.0, 128.0, 256.0] {
         for pr in [0.0, 4.0, 16.0, 64.0] {
             kinds.push((format!("heat half-life {hl} prior {pr}"), h(hl, pr)));
+        }
+    }
+    for (hl, long) in [(8.0, 64.0), (8.0, 256.0), (16.0, 128.0), (16.0, 512.0), (32.0, 256.0), (32.0, 1024.0)] {
+        for mix in [0.25, 0.5, 0.75, 0.9] {
+            kinds.push((format!("heat {hl} + {long} x {mix}"), Kind::Heat(Policy { half_life: hl, long, mix, prior: 4.0 })));
         }
     }
     kinds.push(("best possible".into(), Kind::Belady));
@@ -183,14 +189,33 @@ fn run(a: &[String]) -> R<()> {
     let n: usize = a.get(3).map_or(Ok(t.rows.len()), |v| v.parse())?;
     let profile = std::env::var("PROFILE").ok().map(Into::into);
     let gpu = if std::env::var("GPU").is_ok() { Gpu::open(0)? } else { Gpu::detached("none") };
-    let plan = Plan { ram_bytes: (gib * (1u64 << 30) as f64) as u64, vram_bytes: (env("VRAM_GIB", 0.0) * (1u64 << 30) as f64) as u64, profile, fill: env("FILL", 1) != 0, readers: env("READERS", 24), piece: env("PIECE_KB", 2048usize) << 10, ..Plan::default() };
+    let plan = Plan { ram_bytes: (gib * (1u64 << 30) as f64) as u64, vram_bytes: (env("VRAM_GIB", 0.0) * (1u64 << 30) as f64) as u64, profile, fill: env("FILL", 1) != 0, pinned: env("PINNED", 1) != 0, readers: env("READERS", 24), piece: env("PIECE_KB", 2048usize) << 10, ..Plan::default() };
+    let mem = |what: &str| {
+        let gb = |v: Option<u64>| v.map_or("?".into(), |v| format!("{:.2}", v as f64 / (1u64 << 30) as f64));
+        println!("{what}: {} GiB of RAM available, {} GiB of VRAM free", gb(nextcuda_llm_ergo::store::available_ram()), gb(gpu.memory().ok().and_then(|m| m.1)));
+    };
+    mem("before");
+    let t0 = Instant::now();
     let s = Store::open(&f, &gpu, plan, &mut |l| println!("{l}"))?;
+    println!("opened in {:.1} s", t0.elapsed().as_secs_f64());
+    // more page-locked memory beside it, to try a bigger cache than the file fills
+    let t1 = Instant::now();
+    let pad = (0..env("PAD_GIB", 0usize)).map(|_| nextcuda_core::HostBuf::new(&gpu, 1 << 30)).collect::<Result<Vec<_>, _>>()?;
+    if !pad.is_empty() {
+        println!("{} GiB more pinned in {:.1} s", pad.len(), t1.elapsed().as_secs_f64());
+    }
+    mem("open");
     let t0 = Instant::now();
     while s.filling() > 0 && env("WAIT_FILL", 1) != 0 {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let filled = s.stats().read_bytes as f64;
     println!("filled {:.1} GB in {:.1} s ({:.2} GB/s)", filled / 1e9, t0.elapsed().as_secs_f64(), filled / 1e9 / t0.elapsed().as_secs_f64());
+    mem("filled");
+    println!("reads through the page cache: {}", s.stats().cached_reads);
+    if let Some(k) = std::env::var("HOLD").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_secs(k));
+    }
     let touch = env("TOUCH", 1) != 0;
     let (mut sum, mut lock, mut tally, mut hit_only) = (0u64, 0f64, 0f64, (0f64, 0u64));
     let mut lat = Vec::new();
@@ -386,8 +411,9 @@ impl Clock<'_> {
                         Some(k) => early.remove(k).expect("there").1,
                         None => {
                             let (k, _) = victim(&list, &heat, &ids, &guessed);
-                            from[list[k]] = f64::INFINITY;
-                            list[k] = x;
+                            let old = std::mem::replace(&mut list[k], x);
+                            from[old] = f64::INFINITY;
+                            early.retain(|e| e.0 != old);
                             o.gb += size / 1e9;
                             size
                         }
@@ -427,8 +453,9 @@ impl Clock<'_> {
                             if h * self.need > g.right[j] {
                                 break;
                             }
-                            from[list[k]] = f64::INFINITY;
-                            list.swap_remove(k);
+                            let old = list.swap_remove(k);
+                            from[old] = f64::INFINITY;
+                            early.retain(|e| e.0 != old);
                         }
                         list.push(x);
                         guessed[x] = true;
@@ -436,6 +463,8 @@ impl Clock<'_> {
                         o.gb += self.ls[to].2 / 1e9;
                     }
                 }
+                // what is there or coming has a slot, and no more than there are
+                assert!(list.len() <= nr && from.iter().filter(|f| f.is_finite()).count() + early.len() == list.len(), "the simulated cache leaks");
                 // the CPU takes what is there, then what comes
                 come.sort_by(f64::total_cmp);
                 let each = size / self.cpu;
@@ -494,7 +523,7 @@ fn time(a: &[String]) -> R<()> {
         None => None,
     };
     let gb = (1u64 << 30) as f64;
-    let mut c = Clock { ls: &ls, rates: &rates, policy: Policy { half_life: env("HALF", Policy::default().half_life), prior: env("PRIOR", Policy::default().prior) }, ram: env("GIB", 95.0) * gb, vram: env("VRAM_GIB", 1.0) * gb,
+    let mut c = Clock { ls: &ls, rates: &rates, policy: Policy { half_life: env("HALF", Policy::default().half_life), prior: env("PRIOR", Policy::default().prior), long: env("LONG", Policy::default().long), mix: env("MIX", Policy::default().mix) }, ram: env("GIB", 95.0) * gb, vram: env("VRAM_GIB", 1.0) * gb,
                         cpu: env("CPU", 25.0) * 1e9, disk: env("DISK", 6.5) * 1e9, lat: 0.001, gpu: env("GPU_MS", 60.0) / 1e3 / ls.len() as f64, back: env("BACK", 1), take: 0, need: env("NEED", 1.0) };
     println!("{} tokens, {:.0} GiB RAM, CPU {:.0} GB/s, drive {:.1} GB/s, GPU {:.0} ms a token", t.rows.len() - warm, c.ram / gb, c.cpu / 1e9, c.disk / 1e9, c.gpu * 1e3 * ls.len() as f64);
     let show = |n: String, o: &Timed| println!("{n:<28} {:.3} s a token: hits {:.1} %, {:.2} GB read ({:.2} for nothing), CPU waits {:.3} s", o.s, 100.0 * o.hit, o.gb, o.wasted, o.idle);
@@ -503,6 +532,68 @@ fn time(a: &[String]) -> R<()> {
         for take in [4, 6, 8, 10, 12, 16] {
             c.take = take;
             show(format!("first {take} of the guesses"), &c.run(&t, g.as_ref(), used, warm));
+        }
+    }
+    Ok(())
+}
+
+/// A prompt run layer by layer (all its rows through a layer at once), then decoding: what the prompt's reads should do
+/// to the RAM. PROMPT rows of the trace are the prompt; the next DECODE tokens are scored.
+fn prompt(a: &[String]) -> R<()> {
+    let (ls, used) = (shape(&a[0])?, env("USED", 8usize));
+    let rates = rates(&a[0], &a[1], &ls, used)?;
+    let (p, d) = (env("PROMPT", 512usize), env("DECODE", 128usize));
+    let total = rates.len();
+    let layer_of: Vec<u32> = ls.iter().enumerate().flat_map(|(i, l)| std::iter::repeat_n(i as u32, l.1)).collect();
+    let mean = ls.iter().map(|l| l.1 as f64 * l.2).sum::<f64>() / total as f64;
+    let nr = ((env("GIB", 95.0) * (1u64 << 30) as f64 / mean) as usize).min(total);
+    let mut order: Vec<usize> = (0..total).collect();
+    order.sort_by(|a, b| rates[*b].total_cmp(&rates[*a]).then(a.cmp(b)));
+    println!("a prompt of {p} rows, {d} tokens after it, RAM for {nr} of {total} experts");
+    for path in &a[2..] {
+        let t = trace(path, ls.len(), used)?;
+        if t.rows.len() < p + d {
+            println!("{}: only {} tokens", t.name, t.rows.len());
+            continue;
+        }
+        for (name, bypass, before) in [("read past the RAM", true, true), ("admitted, then counted", false, false), ("counted, then admitted", false, true)] {
+            let mut heat = Heat::new(Policy::default(), layer_of.clone(), &rates);
+            let mut here = vec![false; total];
+            let mut list: Vec<usize> = order[..nr].to_vec();
+            list.iter().for_each(|x| here[*x] = true);
+            let (mut gb, mut miss) = ([0f64; 2], Vec::new());
+            let spans = std::iter::once(0..p).chain((p..p + d).map(|r| r..r + 1));
+            for (step, rows) in spans.enumerate() {
+                let mut first = 0;
+                for (i, l) in ls.iter().enumerate() {
+                    let row = |r: usize| t.rows[r][i * used..(i + 1) * used].iter().map(|x| first + *x as usize);
+                    let mut ids: Vec<usize> = rows.clone().flat_map(row).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    let early = before && step == 0;
+                    if early {
+                        rows.clone().for_each(|r| heat.token(i, first, l.1, row(r)));
+                    }
+                    for &x in ids.iter().filter(|x| !here[**x]).collect::<Vec<_>>() {
+                        gb[(step > 0) as usize] += l.2 / 1e9;
+                        if bypass && step == 0 {
+                            continue;
+                        }
+                        let k = (0..list.len()).filter(|k| ids.binary_search(&list[*k]).is_err()).min_by(|a, b| heat.of(list[*a]).total_cmp(&heat.of(list[*b]))).ok_or("no victim")?;
+                        here[std::mem::replace(&mut list[k], x)] = false;
+                        miss.push(x);
+                    }
+                    miss.drain(..).for_each(|x| here[x] = true);
+                    if !early {
+                        rows.clone().for_each(|r| heat.token(i, first, l.1, row(r)));
+                    }
+                    first += l.1;
+                }
+                if step == 16 {
+                    print!("{:<18} {name:<24} prompt reads {:>6.1} GB; decode reads {:.2} GB a token over the first 16", t.name, gb[0], gb[1] / 16.0);
+                }
+            }
+            println!(", {:.2} over {d}", gb[1] / d as f64);
         }
     }
     Ok(())
@@ -581,8 +672,9 @@ fn main() -> R<()> {
         (Some("run"), 3..) => run(&a[1..]),
         (Some("sim"), 4..) => sim(&a[1..]),
         (Some("time"), 4..=5) => time(&a[1..]),
+        (Some("prompt"), 4..) => prompt(&a[1..]),
         (Some("ahead"), 3..=4) => ahead(&a[1..]),
         (Some("imatrix"), 4) => imatrix(&a[1..]),
-        _ => Err("ergo-store drive FILE... | run MODEL TRACE [GIB] [TOKENS] | sim MODEL|full PROFILE|IMATRIX.gguf|- TRACE... | time MODEL|full PROFILE TRACE [GUESSES] | ahead MODEL DUMPS [OUT] | imatrix MODEL IMATRIX PROFILE".into()),
+        _ => Err("ergo-store drive FILE... | run MODEL TRACE [GIB] [TOKENS] | sim MODEL|full PROFILE|IMATRIX.gguf|- TRACE... | time MODEL|full PROFILE TRACE [GUESSES] | prompt MODEL|full PROFILE TRACE... | ahead MODEL DUMPS [OUT] | imatrix MODEL IMATRIX PROFILE".into()),
     }
 }
