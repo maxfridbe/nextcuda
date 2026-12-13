@@ -78,6 +78,8 @@ use serde_json::{json, Value};
 use nextcuda_llm::sampling::{sample, Rng};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// No request runs and none will: the engine's thread ends
+static ENDED: AtomicBool = AtomicBool::new(false);
 
 pub struct Server {
     /// the model's engine (engines/<arch>, chosen by the file's architecture)
@@ -630,12 +632,19 @@ impl Server {
             None => None,
         };
         let me = self.clone();
-        std::thread::spawn(move || me.engine());
+        let mut engine = Some(std::thread::spawn(move || me.engine()));
         eprintln!("[serving {} on http://{addr}{}, {} request(s) at once]", self.name, socket.as_ref().map_or(String::new(), |p| format!(" and {}", p.display())),
                   self.parallel);
         loop {
             if STOP.load(Ordering::SeqCst) && self.inflight.load(Ordering::SeqCst) == 0 {
                 eprintln!("[stopping: no request running]");
+                // the engine's thread first (a warm prefill ends at its chunk's end): the process must not end, and the
+                // CUDA libraries unload, under a kernel it is launching
+                ENDED.store(true, Ordering::SeqCst);
+                self.wake.notify_all();
+                if let Some(t) = engine.take() {
+                    let _ = t.join();
+                }
                 // the experts decode asked for, for the next load's VRAM fill (NS_EXPERT_PROFILE)
                 if let Ok(p) = std::env::var("NS_EXPERT_PROFILE") {
                     match self.engine.save_profile(std::path::Path::new(&p)) {
@@ -942,6 +951,9 @@ impl Server {
                 self.lives(&slots);
             }
             if active.is_empty() {
+                if ENDED.load(Ordering::SeqCst) {
+                    return;
+                }
                 // idle: the warm prefill, if one waits (stopped at a chunk's end by a request)
                 let warm = if self.queue.lock().unwrap().is_empty() { self.warm.lock().unwrap().take() } else { None };
                 if let Some(ids) = warm {
@@ -1150,7 +1162,7 @@ impl Server {
             let base = rd.at;
             let arrived = |read: usize| {
                 progress(base + read);
-                limit == usize::MAX && !self.queue.lock().unwrap().is_empty()
+                limit == usize::MAX && (!self.queue.lock().unwrap().is_empty() || ENDED.load(Ordering::SeqCst))
             };
             let (fed, logits) = self.engine.feed_until(&mut sl.sess, &ids[rd.at..end], &arrived, &mut *none).map_err(|e| e.0)?;
             budget = budget.saturating_sub(fed);
@@ -1326,6 +1338,9 @@ impl Server {
         let channels = text.ends_with("<|start|>assistant");
         // Inkling 2's messages: the model opens its own turn, its thinking and answer each a message of its own kind
         let ink = text.ends_with("<|end_message|>") && text.contains("<|message_system|><|content_text|>Thinking effort level: ");
+        // Ergo's: its reasoning ends at <ctrl2>, its tool calls are <ctrl3>json<ctrl4>
+        let ergo = nextcuda_tok::is_ergo_prompt(&text);
+        let ergo_thinks = ergo && !text.ends_with("<ctrl2>");
         let ids = self.tok.encode(&text);
         // the pictures through the vision tower (before the prompt is queued: its time is not in read_seconds)
         let t_see = Instant::now();
@@ -1410,7 +1425,7 @@ impl Server {
             send(s, json!({"role": "assistant"}), None);
         }
         let (mut reasoning, mut content) = (String::new(), String::new());
-        let mut thinking = opens_thinking || channels || ink;
+        let mut thinking = opens_thinking || channels || ink || ergo_thinks;
         // the channel model's text so far, and how much of each part has gone out
         let (mut raw, mut sent_r, mut sent_c) = (String::new(), 0usize, 0usize);
         let mut pending: Vec<u8> = Vec::new();
@@ -1453,9 +1468,9 @@ impl Server {
             let piece = String::from_utf8_lossy(&pending[..valid]).into_owned();
             pending.drain(..valid);
             let mut parts: Vec<(bool, String)> = Vec::new();
-            if channels || ink {
+            if channels || ink || ergo {
                 raw.push_str(&piece);
-                let (r, c, answering) = if ink { nextcuda_tok::inkling_channels(&raw) } else { nextcuda_tok::muse_channels(&raw) };
+                let (r, c, answering) = if ergo { nextcuda_tok::ergo_channels(&raw, ergo_thinks) } else if ink { nextcuda_tok::inkling_channels(&raw) } else { nextcuda_tok::muse_channels(&raw) };
                 if r.len() > sent_r && r.is_char_boundary(sent_r) {
                     parts.push((true, r[sent_r..].to_string()));
                     sent_r = r.len();

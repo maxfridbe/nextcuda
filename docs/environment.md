@@ -370,6 +370,38 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_NH_PRED_K` | 22 | the top experts of a guess whose misses are read ahead | llm nemotronh |
 | `NS_NH_PRELOAD` | 1 | nh: 0 skips filling VRAM and the pinned cache from the expert profile at start | llm nemotronh |
 | `NS_NH_PRE_K` | 8 | copies toward VRAM for only the first this many of a guess's experts (by score): a wrong guess's copy costs the link's time | llm nemotronh |
+| `NS_ERGO_DENSE` | file | The dense matrices' types on the card, made by the GPU at every load: `file` (as stored; what does not fit VRAM is read over PCIe), `q4k`, `q5k`, or a list where the last word found in a matrix's name decides: `q4k,attn_output=q5k,output=file` (--opt-dense). The routed experts are never changed | llm ergo |
+| `NS_ERGO_AHEAD` | 1 | Layers ahead (up to 3) whose routers are run on this layer's rows, the experts they name read from the file early; the output never depends on it (--opt-ahead) | llm ergo |
+| `NS_ERGO_GROUP` | 2048 | Rows of a prompt each layer goes over before the next layer starts: an expert is read and copied once for all of them; a row takes ~110 KB of VRAM (--opt-group) | llm ergo |
+| `NS_ERGO_SERIAL` | | 1: the CPU's experts wait for the GPU's shared expert, to measure what doing both at once gives | llm ergo |
+| `NS_ERGO_IMATRIX` | ergo-imatrix.gguf beside the model | The importance matrix the errors of `NS_ERGO_DENSE` are weighted by; without one they are unweighted (--opt-imatrix) | llm ergo |
+| `NS_ERGO_EXPERTS` | store | `file`: every routed expert copied to the GPU from the mapped file: slow, what the store and the CPU's products are checked against (--opt-experts) | llm ergo |
+| `NS_ERGO_PINNED` | 1 | The experts' RAM is page-locked, at most 70.6 % of the machine's: copies to the card run at the link's speed. It cannot be swapped out: 26 GiB stay free beside it (with 10 the machine stalled). 0: ordinary memory, at most 60 % (88 of 125 GiB of it stalled the machine) (--opt-pinned) | llm ergo |
+| `NS_ERGO_PROFILE` | none | file of the routing counts of earlier runs, read at the start (the hottest experts go to VRAM, the next to RAM) and written when the engine goes (--opt-profile) | llm ergo |
+| `NS_ERGO_RAM_GIB` | what is available but 26 | GiB of RAM for experts, page-locked at most 70 % of the machine's whatever is asked for (--opt-ram-gib) | llm ergo |
+| `NS_ERGO_SPLIT` | 0 | 1: in short passes a part of the experts in RAM crosses to the card while the CPU multiplies the rest, by timings made at load (`NS_ERGO_KEEP` goes with it). The step gets 20 % shorter without the waits for the drive, about 3 % with them: within the noise, so it is off (--opt-split) | llm ergo |
+| `NS_ERGO_KEEP` | 1 | With `NS_ERGO_SPLIT=1`: an expert that crosses to the card takes the place of a colder one in VRAM, where later tokens find it; 0: VRAM holds the profile's hottest for good (--opt-keep) | llm ergo |
+| `NS_ERGO_THREADS` | the physical cores | CPU threads for the experts in RAM (--opt-threads) | llm ergo |
+| `NS_ERGO_TRACE` | none | File the routing is written to as it happens: u16 little-endian (layer, n, n expert ids), for the store's simulator | llm ergo |
+| `NS_ERGO_DRAFTER` | Ergo-dspark-Q8_0.gguf beside the model | The DSpark drafter's GGUF; `none`: no drafts (--opt-drafter) | llm ergo |
+| `NS_ERGO_DRAFTER_DENSE` | q4k | The drafter's matrices' types on the card, as `NS_ERGO_DENSE`: they change how often it is right, never the text (--opt-drafter-dense) | llm ergo |
+| `NS_ERGO_DRAFT_MAX` | 7 | Drafts a verify pass takes at most; 0: none (--opt-draft-max) | llm ergo |
+| `NS_ERGO_DRAFT_FLOOR` | 0.6 | A draft is verified while the drafter's chance of reaching it and it being right is at least this (--opt-draft-floor) | llm ergo |
+| `NS_ERGO_CPU` | | `plain`: the CPU's products without AVX-512, to check it | llm ergo |
+| `NS_ERGO_RESERVE_MIB` | 400 | MiB of VRAM kept free beside the weights and caches (--opt-reserve-mib) | llm ergo |
+| `ERGO_LIST` | none | Reference (`reference/ergo`): the texts `ergo-ref` runs: lines of name, prompt file, tokens to generate, level | llm ergo (check) |
+| `ERGO_OUT` | none | Reference (`reference/ergo`): the directory of its dumps, one a text | llm ergo (check) |
+| `ERGO_STRINGS` | none | Reference (`reference/ergo`): a JSON list of strings whose token ids it writes to tokenizer.json | llm ergo (check) |
+| `ERGO_AHEAD` | unset | Reference (`reference/ergo`): set: it writes what the next layers' routers say on each layer's rows | llm ergo (check) |
+| `ERGO_DRAFT` | none | Reference (`reference/ergo`): the drafter's GGUF: it drafts at every position of a text | llm ergo (check) |
+| `ERGO_DRAFT_DEBUG` | unset | Reference (`reference/ergo`): that many first passes: the drafter's largest values and NaNs | llm ergo (check) |
+| `ERGO_MODELS` | ~/models/nextcuda/ergo | Reference (`reference/ergo`): `run.sh`: the directory of the models | llm ergo (check) |
+| `MODEL` | Ergo-E100-IQ1_S-00001-of-00003.gguf | Reference (`reference/ergo`): `run.sh`: the first shard | llm ergo (check) |
+| `DRAFTER` | Ergo-dspark-Q8_0.gguf | Reference (`reference/ergo`): `run.sh` with DRAFT=1: the drafter's file | llm ergo (check) |
+| `DRAFT_DEBUG` | unset | Reference (`reference/ergo`): `run.sh`: passed on as `ERGO_DRAFT_DEBUG` | llm ergo (check) |
+| `NVIDIA_USERSPACE` | ~/nvdriver-assets/NVIDIA-580.178.04 | Reference (`reference/ergo`): `run.sh cuda`: the directory of the driver's libraries | llm ergo (check) |
+| `ERGO_REF` | ~/models/nextcuda/ergo/ref | Reference (`reference/ergo`): `build.sh`: where the patched llama.cpp is built | llm ergo (check) |
+| `ERGO_CONTAINER` | ergo-ref-PID | Reference (`reference/ergo`): `run.sh`: its container's name, so that a memory guard around it can end it | llm ergo (check) |
 | `NS_NH_RESERVE_MIB` | 700 | MiB of VRAM kept free beside the weights (--opt-reserve-mib) | llm nemotronh |
 | `NS_NH_RESIDENT_ROWS` | 128 | prompt rows a pass keeps resident without borrowing (at most the chunk) | llm nemotronh |
 | `NS_NH_RING` | 1 | 0: small uploads written directly, not through the pinned ring (8 MiB) without a sync each | llm nemotronh |

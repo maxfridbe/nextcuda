@@ -1,0 +1,39 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>My sourdough comes out flat and dense. I feed the starter once a week and keep it in the fridge. What is going wrong?<ctrl100>
+Assistant<ctrl0><ctrl1><ctrl2>The likeliest cause is the starter. Once a week in the fridge keeps it alive, but it isn't strong enough to raise a loaf straight from the cold.
+
+**Try this first:** take it out two days before you bake and feed it twice a day at room temperature, one part starter to two parts flour and two parts water by weight. It is ready when it doubles within four to six hours and a spoonful floats in water.
+
+If the starter is lively and the bread is still flat, look at the dough:
+
+- **Underproofed:** a tight crumb with a few large tunnels, and a loaf that tears at the side. Give the bulk rise more time. At 21 °C it can take eight hours or more; the dough should grow by about half and look bubbly at the edge.
+- **Overproofed:** the dough spreads like a puddle when you turn it out, and the crust stays pale. Shorten the rise or use cooler water.
+- **Weak gluten:** the dough never holds a shape. Use bread flour with 12 to 13 % protein and do four sets of folds during the first two hours.
+
+How warm is your kitchen, and how long do you let the dough rise?<ctrl100>
+User<ctrl0>About 18 degrees in winter, and I let it rise four hours because the recipe says so.<ctrl100>
+Assistant<ctrl0><ctrl1><ctrl2>That explains it. At 18 °C four hours is far too short: the recipe probably assumes about 25 °C, and fermentation roughly halves in speed for every 8 degrees or so of cooling. Your dough is underproofed.
+
+You have two ways out:
+
+1. **Wait longer.** Expect nine to twelve hours at 18 °C. Mixing in the evening and shaping in the morning works well. Judge by the dough and not by the clock: it should have grown by about half, with a domed top and bubbles at the sides.
+2. **Make it warmer.** An oven with only the light on is often 24 to 27 °C. Put the bowl in there, and start with water at 30 °C. Then five to six hours should do.
+
+A straight-sided jar helps. Put a small piece of the dough in it, mark the level with a rubber band, and you can read the rise exactly instead of guessing.
+
+Change only one thing at a time. I would start with the starter feedings and the longer rise, and leave the flour and the water as they are.<ctrl100>
+User<ctrl0>And if I want to calculate the dough for two loaves of 800 grams baked, 70 percent hydration, 20 percent starter?<ctrl100>
+Assistant<ctrl0><ctrl1><ctrl2>Bread loses about 12 to 15 % of its weight in the oven, so 800 g baked needs roughly 930 g of dough per loaf, or 1860 g for two.
+
+In baker's percentages everything is relative to the flour: flour 100, water 70, starter 20, salt 2, which makes 192 in total. So the flour is 1860 / 1.92 ≈ 969 g. Rounded:
+
+| Ingredient | Percent | Two loaves |
+|---|---|---|
+| Bread flour | 100 | 970 g |
+| Water | 70 | 680 g |
+| Starter | 20 | 195 g |
+| Salt | 2 | 19 g |
+
+That adds up to 1864 g. Note that the starter itself is half flour and half water, so the real hydration is a little higher: (680 + 97) / (970 + 97) ≈ 73 %. If the dough feels too sticky to handle, hold back 30 g of the water and work it in with the salt.
+
+Feed the starter so that you have about 220 g on baking day: 195 g for the dough and a spoonful left over to keep going.<ctrl100>

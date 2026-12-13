@@ -132,6 +132,7 @@ Table to fill in (one row a model; "unmeasured" until a bench is run and its blo
 
 | model | kind | status | max copies | recommended | mode | shared with | measured on |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| `ergo-iq2xxs` | llm | unmeasured | 1 | 1 | shared | | |
 | `nemotron-3.5-super-iq1m` | llm | unmeasured | 1 | 1 | shared | | |
 | `qwen3.8-27b-gsq-iq3s-long` | llm | unmeasured | 1 | 1 | shared | | |
 | `qwen3.8-27b-gsq-iq3s` | llm | unmeasured | 1 | 1 | shared | | |

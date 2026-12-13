@@ -957,6 +957,7 @@ dependencies = [
  "nextcuda-image-upscale",
  "nextcuda-image-zimage",
  "nextcuda-llm",
+ "nextcuda-llm-ergo",
  "nextcuda-llm-glm5next",
  "nextcuda-llm-inkling2",
  "nextcuda-llm-llama",
@@ -1398,6 +1399,18 @@ version = "0.0.0"
 dependencies = [
  "nextcuda-core",
  "nextcuda-gguf",
+ "nextcuda-tok",
+ "serde_json",
+]
+
+[[package]]
+name = "nextcuda-llm-ergo"
+version = "0.0.0"
+dependencies = [
+ "memmap2",
+ "nextcuda-core",
+ "nextcuda-gguf",
+ "nextcuda-llm",
  "nextcuda-tok",
  "serde_json",
 ]

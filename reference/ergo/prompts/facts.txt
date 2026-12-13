@@ -1,0 +1,3 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Answer each in two sentences: Who built the Afsluitdijk and why? What is the difference between meiosis and mitosis? Which treaty ended the Thirty Years War, and in which towns was it signed? How does a heat pump move heat from cold to warm?<ctrl100>
+Assistant<ctrl0><ctrl1><ctrl2>

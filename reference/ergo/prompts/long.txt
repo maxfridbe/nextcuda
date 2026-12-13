@@ -1,0 +1,83 @@
+# Lessons learned
+
+- **CUDA's GPU numbers are not nvidia-smi's.** CUDA puts the fastest card first; `CUDA_DEVICE_ORDER=PCI_BUS_ID` makes
+  card 0 the one nvidia-smi calls 0. The program sets it before any CUDA call.
+- **The step is not the PCIe link.** Keeping the 7.3 GB transformer resident on the 5070 gave the same 1.27 s/step as
+  streaming it: the time is in the matmuls and attention, so that is where the silo goes.
+- **A community GGUF is a converter's choice.** One stores `img_in.weight` as [1024, 256] for [4096, 64]; the loader
+  takes the model's hidden size from it and refuses the file. A shape fix in a copy is the right size of answer.
+- **The first picture pays the page-in.** The first graph after a load streams the weights from disk to host memory
+  (30-45 s for a 13 GB model); the second picture does not.
+
+- **Two cards are a pipeline, not a relay.** Splitting the layers only adds the cards' times; the speed came from the
+  first card starting the next chunk while the second finishes this one - and from nothing on the host waiting.
+- **A launch queue fills.** One host thread feeding two cards a thousand kernels each blocks in `cudaLaunchKernel`
+  (nsys showed 0.17 ms a launch); graphs, one a stage, fixed it.
+- **Measure the other runtime, kernel by kernel.** nsys on llama.cpp showed its per-card kernels were not much faster -
+  the cards overlapped - and, for decode, that its matrix-vector products were.
+
+- **A read-aloud that repeats is a queue that ran dry.** Open WebUI ends playback when its next sentence is late; the
+  speech model was being swapped out for the chat model's title and tag requests. Fit them side by side.
+- **Score a voice with ears you trust.** Whisper against the text, the port against its reference package on the
+  same lines: the same error rate - the trouble was the mode (continuing a recording) and the symbols, not the port.
+- **A cache needs a floor, not just a budget.** Checkpoints of forms the engine no longer makes filled the drive; the
+  cache now drops them at start and keeps 8 GiB of its drive free.
+
+- **The same sum, the same bits, only if nothing fuses it.** The decode products' row sum was written with plain `*` an
+
+//! One card for a model that does not fit it (`NS_INK2_PLACE=one`): the routed experts of some layers outside the loop
+//! stay in pinned host memory in the silo's packed layout, and the experts a pass chooses are copied into a pool of
+//! slots on the card - an LRU cache a matrix shape (gate | up, down; NVFP4, Q8_0), sized to the memory the plan leaves.
+//! A pass's ids are read back at each such layer application (the stream is synced to its router then), the missing
+//! experts copied over PCIe on the copy lane, the stream ordered after them, and the products run on the pool with the
+//! ids remapped to slots - the same kernels, the same arithmetic (a slot holds an expert's bytes as they are).
+
+use std::collections::HashMap;
+
+use super::*;
+
+/// An expert stack kept in host memory: silo.h's packed layout of E experts (every expert's quants, then from
+/// `scales_at` every expert's scales)
+pub struct Streamed {
+    pub host: HostBuf,
+    pub qbytes: usize,
+    pub sbytes: usize,
+    pub scales_at: usize,
+}
+
+/// The slots of one matrix shape on the card
+pub struct Pool {
+    pub ty: GType,
+    pub rows: usize,
+    pub cols: usize,
+    pub slots: usize,
+    buf: DevBuf,
+    scale: DevBuf,
+    scale_h: Vec<f32>,
+    qbytes: usize,
+    sbytes: usize,
+    scales_at: usize,
+    /// (stack, expert) in a slot; when it was last asked for
+    owner: Vec<Option<(usize, usize)>>,
+    used: Vec<u64>,
+    map: HashMap<(usize, usize), usize>,
+    clock: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub bytes_in: u64,
+}
+
+/// An expert's bytes in silo.h's packed layout: (its quants, its scales)
+pub fn expert_bytes(ty: GType, rows: usize, cols: usize) -> (usize, usize) {
+    match ty {
+        GType::NVFP4 => (rows * cols / 2, rows * cols / 16),
+        _ => (rows * cols, rows * (cols / 32) * 2),
+    }
+}
+
+impl Pool {
+    pub fn new(gpu: &Arc<Gpu>, s: &ffi::Silo, ty: GType, rows: usize, cols: usize, slots: usize) -> Result<Pool> {
+        let (qbytes, sbytes) = expert_bytes(ty, rows, cols);
+        let code = ty.code() as c_int;
+        // SAFETY: arithmetic only.
+        let (total, scales_at) = unsafe { ((s.packed_bytes)(code, (slots * rows) as i64, cols as i64), (s.scales_

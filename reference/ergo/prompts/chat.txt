@@ -1,0 +1,3 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>I have a cold and a train journey of six hours tomorrow. What should I pack, and is there anything I should not do?<ctrl100>
+Assistant<ctrl0><ctrl1><ctrl2>

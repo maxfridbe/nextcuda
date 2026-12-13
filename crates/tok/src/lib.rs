@@ -1,10 +1,14 @@
 //! Byte-level BPE (GPT-2 style) from a GGUF's `tokenizer.ggml.*`, as llama.cpp runs it for GLM's `glm4` / `glm5`
 //! and Qwen3.8's `qwen35` pre-tokenizers: special tokens matched in the text first (longest first), the rest split by the pre-tokenizer
 //! regex, each piece's bytes mapped to GPT-2's printable alphabet, then - `ignore_merges` - taken whole when the
-//! vocabulary has it, else merged by rank. No BOS token.
+//! vocabulary has it, else merged by rank. A SentencePiece vocabulary (`tokenizer.ggml.model` llama: Ergo's) is merged by
+//! its pieces' scores. No BOS token.
+
+mod ergo;
 
 use std::collections::HashMap;
 
+pub use ergo::{ergo_channels, ergo_chat, is_ergo_prompt};
 use fancy_regex::Regex;
 use nextcuda_gguf::{Gguf, Value};
 
@@ -65,6 +69,9 @@ pub struct Tokenizer {
     sentencepiece: bool,
     /// SentencePiece-style: a "▁" put ahead of the text (Llama's Prepend; ERNIE's normalizer only replaces spaces)
     prepend: bool,
+    /// SentencePiece's own pieces' scores (a GGUF of tokenizer.ggml.model "llama"): the adjacent pair that makes the
+    /// highest-scored piece is joined first, the leftmost on a tie; empty for the merge-ranked tokenizers
+    scores: Vec<f32>,
     byte_enc: [char; 256],
     byte_dec: HashMap<char, u8>,
     pub eos: Option<u32>,
@@ -163,6 +170,7 @@ impl Tokenizer {
             ignore_merges: model["ignore_merges"].as_bool().unwrap_or(false),
             sentencepiece,
             prepend,
+            scores: Vec::new(),
             byte_enc,
             byte_dec,
             stop,
@@ -245,6 +253,7 @@ impl Tokenizer {
             ignore_merges: false,
             sentencepiece: false,
             prepend: false,
+            scores: Vec::new(),
             byte_enc,
             byte_dec,
             stop,
@@ -258,8 +267,10 @@ impl Tokenizer {
     /// `from_gguf` with the pre-tokenizer named by the caller: a file whose converter left `tokenizer.ggml.pre` out
     /// (YuE2's GGUF carries Qwen's tiktoken pattern in its own key; its split is `qwen2`'s)
     pub fn from_gguf_as(g: &Gguf, pre: &str) -> Result<Tokenizer, String> {
-        if g.meta("tokenizer.ggml.model").and_then(Value::as_str) != Some("gpt2") {
-            return Err("only byte-level BPE (tokenizer.ggml.model gpt2) is read".into());
+        match g.meta("tokenizer.ggml.model").and_then(Value::as_str) {
+            Some("gpt2") => {}
+            Some("llama") => return Self::from_gguf_spm(g),
+            _ => return Err("only byte-level BPE (tokenizer.ggml.model gpt2) and SentencePiece (llama) are read".into()),
         }
         let (split, pre_splits): (&str, &[&str]) = match pre {
             "glm4" | "glm5" | "chatglm-bpe" => (GLM4_SPLIT, &[]),
@@ -315,10 +326,96 @@ impl Tokenizer {
             ignore_merges: matches!(pre, "glm4" | "glm5" | "tekken" | "pixtral"),
             sentencepiece: false,
             prepend: false,
+            scores: Vec::new(),
             byte_enc,
             byte_dec,
             stop,
         })
+    }
+
+    /// A GGUF's SentencePiece vocabulary (`tokenizer.ggml.model` "llama": pieces with scores, `<0xNN>` byte tokens), as
+    /// llama.cpp's llm_tokenizer_spm reads it
+    fn from_gguf_spm(g: &Gguf) -> Result<Tokenizer, String> {
+        let tokens = strs(g.meta("tokenizer.ggml.tokens"));
+        let scores: Vec<f32> = g.meta("tokenizer.ggml.scores").and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect()).unwrap_or_default();
+        let types: Vec<u64> = g.meta("tokenizer.ggml.token_type").and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_u64().unwrap_or(1)).collect()).unwrap_or_default();
+        if scores.len() != tokens.len() || tokens.is_empty() {
+            return Err(format!("{} pieces with {} scores", tokens.len(), scores.len()));
+        }
+        // (a piece listed twice: the first stands)
+        let mut ids: HashMap<String, u32> = HashMap::with_capacity(tokens.len());
+        for (i, t) in tokens.iter().enumerate() {
+            ids.entry(t.clone()).or_insert(i as u32);
+        }
+        // 2 = unknown, 3 = control, 4 = user-defined: matched literally
+        let mut special: Vec<(String, u32)> = tokens.iter().enumerate()
+            .filter(|(i, t)| matches!(types.get(*i), Some(2) | Some(3) | Some(4)) && !t.is_empty())
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        special.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
+        let byte_enc = byte_alphabet();
+        let byte_dec = byte_enc.iter().enumerate().map(|(b, c)| (*c, b as u8)).collect();
+        let id_of = |k: &str| g.meta(k).and_then(Value::as_u64).map(|v| v as u32);
+        let mut stop: Vec<u32> = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"].iter().filter_map(|k| id_of(k)).collect();
+        stop.extend(["<eos>", "<end_of_turn>", "</s>"].iter().filter_map(|s| ids.get(*s).copied()).filter(|i| types.get(*i as usize) == Some(&3)));
+        stop.sort();
+        stop.dedup();
+        Ok(Tokenizer {
+            eos: id_of("tokenizer.ggml.eos_token_id"),
+            tokens,
+            ids,
+            ranks: HashMap::new(),
+            special,
+            split: Regex::new(".+").map_err(|e| e.to_string())?,
+            pre: Vec::new(),
+            ignore_merges: false,
+            sentencepiece: true,
+            prepend: g.meta("tokenizer.ggml.add_space_prefix").and_then(Value::as_u64) != Some(0),
+            scores,
+            byte_enc,
+            byte_dec,
+            stop,
+        })
+    }
+
+    /// SentencePiece's merges of `t` (spaces already "▁"): the best-scored adjacent pair first, through a heap
+    fn spm_parts(&self, t: &str, out: &mut Vec<String>) {
+        // each symbol a byte range of t, in a linked list; a joined one takes the left's place, the right's length 0
+        let mut sym: Vec<(usize, usize)> = t.char_indices().map(|(i, c)| (i, c.len_utf8())).collect();
+        let n = sym.len();
+        let (mut prev, mut next): (Vec<usize>, Vec<usize>) = ((0..n).map(|i| i.wrapping_sub(1)).collect(), (1..=n).collect());
+        // (score's order, leftmost first, right symbol, the pair's length)
+        type Pair = (i64, std::cmp::Reverse<usize>, usize, usize);
+        let mut heap: std::collections::BinaryHeap<Pair> = Default::default();
+        // a float's order as an integer's (no NaN in a vocabulary)
+        let ord = |f: f32| {
+            let b = f.to_bits() as i32;
+            (if b < 0 { i32::MIN.wrapping_sub(b) } else { b }) as i64
+        };
+        let pair = |sym: &[(usize, usize)], l: usize, r: usize| -> Option<Pair> {
+            let len = sym[l].1 + sym[r].1;
+            let id = self.ids.get(&t[sym[l].0..sym[l].0 + len])?;
+            Some((ord(self.scores[*id as usize]), std::cmp::Reverse(l), r, len))
+        };
+        for r in 1..n {
+            heap.extend(pair(&sym, r - 1, r));
+        }
+        while let Some((_, std::cmp::Reverse(l), r, len)) = heap.pop() {
+            if sym[l].1 == 0 || sym[r].1 == 0 || sym[l].1 + sym[r].1 != len {
+                continue; // one of the two was joined since
+            }
+            sym[l].1 = len;
+            sym[r].1 = 0;
+            next[l] = next[r];
+            if next[l] < n {
+                prev[next[l]] = l;
+                heap.extend(pair(&sym, l, next[l]));
+            }
+            if prev[l] < n {
+                heap.extend(pair(&sym, prev[l], l));
+            }
+        }
+        out.extend(sym.iter().filter(|s| s.1 > 0).map(|s| t[s.0..s.0 + s.1].to_string()));
     }
 
     pub fn id(&self, token: &str) -> Option<u32> {
@@ -375,7 +472,11 @@ impl Tokenizer {
             let t = text.replace(' ', "\u{2581}");
             let t = if self.prepend { format!("\u{2581}{t}") } else { t };
             let mut parts = Vec::new();
-            self.bpe_parts(&t, &mut parts);
+            if self.scores.is_empty() {
+                self.bpe_parts(&t, &mut parts);
+            } else {
+                self.spm_parts(&t, &mut parts);
+            }
             for p in parts {
                 match self.ids.get(&p) {
                     Some(id) => out.push(*id),
@@ -528,9 +629,9 @@ impl Effort {
 /// Where a user turn begins in each chat template's prompt (GLM; DeepSeek R1 and V4; ChatML: Qwen, Nemotron; Muse):
 /// the server checkpoints a prompt there, since a template rewrites what follows the last user turn's start for the
 /// next turn (CONTRIBUTING.md rule 1). A template whose user turns begin otherwise adds its marker here.
-pub const USER_TURNS: &[&str] = &["<|user|>", "<\u{ff5c}User\u{ff5c}>", "<|im_start|>user", "<|start|>user", "<|message_user|>", "<|User|>"];
+pub const USER_TURNS: &[&str] = &["<|user|>", "<\u{ff5c}User\u{ff5c}>", "<|im_start|>user", "<|start|>user", "<|message_user|>", "<|User|>", "<ctrl100>\nUser<ctrl0>"];
 /// The same for the assistant's turns (where the reply a prompt asks for begins)
-pub const ASSISTANT_TURNS: &[&str] = &["<|assistant|>", "<\u{ff5c}Assistant\u{ff5c}>", "<|im_start|>assistant", "<|start|>assistant", "<|Assistant|>"];
+pub const ASSISTANT_TURNS: &[&str] = &["<|assistant|>", "<\u{ff5c}Assistant\u{ff5c}>", "<|im_start|>assistant", "<|start|>assistant", "<|Assistant|>", "<ctrl100>\nAssistant<ctrl0>"];
 
 /// One message of a conversation.
 #[derive(Default)]
