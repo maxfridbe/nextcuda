@@ -1,0 +1,30 @@
+diff --git a/examples/eval-callback/CMakeLists.txt b/examples/eval-callback/CMakeLists.txt
+index 0a9070a24..72d244fc6 100644
+--- a/examples/eval-callback/CMakeLists.txt
++++ b/examples/eval-callback/CMakeLists.txt
+@@ -4,6 +4,12 @@ install(TARGETS ${TARGET} RUNTIME)
+ target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
+ target_compile_features(${TARGET} PRIVATE cxx_std_17)
+ 
++if(ERGO_REF_SRC)
++    add_executable(ergo-ref ${ERGO_REF_SRC}/ergo-ref.cpp)
++    target_link_libraries(ergo-ref PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
++    target_compile_features(ergo-ref PRIVATE cxx_std_17)
++endif()
++
+ if(LLAMA_BUILD_TESTS)
+     if(NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "s390x")
+         set(MODEL_NAME "stories15M-q4_0.gguf")
+diff --git a/src/models/ergo.cpp b/src/models/ergo.cpp
+index 98fd501f5..77ae8a1c1 100644
+--- a/src/models/ergo.cpp
++++ b/src/models/ergo.cpp
+@@ -98,6 +98,8 @@ llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_cont
+     for (int il = 0; il < n_layer; ++il) {
+         const auto & layer = model.layers[il];
+ 
++        res->t_layer_inp[il] = inpL; // DSpark target features
++
+         ggml_tensor * inpSA = inpL;
+ 
+         cur = build_norm(inpL, layer.attn_norm, NULL, LLM_NORM_RMS, il);

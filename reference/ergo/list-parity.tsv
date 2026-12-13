@@ -1,0 +1,4 @@
+code	prompts/code.txt	48	1
+prose	prompts/prose.txt	48	0
+tool	prompts/tool.txt	48	0
+long	prompts/long.txt	16	1

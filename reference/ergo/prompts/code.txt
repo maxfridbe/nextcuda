@@ -1,0 +1,3 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write a Python class LRUCache with get, put and delete, a capacity and an optional time-to-live per entry. Use a doubly linked list and a dict, no OrderedDict. Include type hints, docstrings and a small set of pytest tests.<ctrl100>
+Assistant<ctrl0><ctrl1><ctrl2>

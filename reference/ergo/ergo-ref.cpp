@@ -1,0 +1,310 @@
+// ergo-ref: llama.cpp (pinned, see README.md) as the Ergo engine's reference. One load of the model, then for each
+// line "name<TAB>prompt file<TAB>tokens to generate<TAB>full" of the file ERGO_LIST, into ERGO_OUT/<name>/:
+//   tokens.i32   prompt ids, then the greedy continuation
+//   route.u8     [rows][MoE layers][8] expert ids in the router's order, a row for each token passed (prompt + gen - 1)
+//   taps.f32     [rows][5][8192] the drafter's features: the stream going INTO layers 2, 17, 32, 47, 62
+//   gen.tsv      generated id, top-1 logit, gap to the second
+//   argmax.i32, last_logits.f32   the prompt pass: the top token after every prompt position, the last one's logits
+//   l_out-<n>.f32, logits.f32   with full >= 1: [prompt rows][8192] each, [prompt rows][vocab], the prompt pass
+//   <tensor>-<n>.f32   with full = 2 also attn_norm, ffn_inp, ffn_moe_out, ffn_shexp_out, ffn_out [rows][8192],
+//                ffn_moe_weights_scaled [rows][8] (with route.u8's order), result_norm [rows][8192]
+//   index.json   the shapes of all of them
+//   draft.bin    with ERGO_DRAFT=<dspark gguf>: for every position p of the trajectory where a draft could start (the
+//                features of 0..p-1 known, token p the anchor): i32 p, i32 x 8 greedy draft ids, f32 x 8 confidences
+//   meta.txt     counts and times
+// ERGO_STRINGS=<json list of strings>: their ids into ERGO_OUT/tokenizer.json.
+// The prompt files are read as they are, special tokens parsed, none added.
+#include "arg.h"
+#include "common.h"
+#include "ggml-backend.h"
+#include "llama.h"
+
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+static const int TAPS[5] = {2, 17, 32, 47, 62};
+
+struct grab {
+    std::map<int, std::vector<float>> l_out; // by layer, rows appended
+    std::map<int, std::vector<uint8_t>> route;
+    std::map<std::string, std::vector<float>> more; // full = 2
+    int full = 0;
+};
+
+static const char* MORE[] = {"attn_norm", "ffn_inp", "ffn_moe_out", "ffn_shexp_out", "ffn_out", "ffn_moe_weights_scaled"};
+
+static int layer_of(const char* name, const char* stem) {
+    const size_t n = strlen(stem);
+    return strncmp(name, stem, n) == 0 && name[n] == '-' ? atoi(name + n + 1) : -1;
+}
+
+static bool tap_of(int il) {
+    for (int t : TAPS) if (il == t - 1) return true;
+    return false;
+}
+
+static bool cb(struct ggml_tensor* t, bool ask, void* user) {
+    auto* g = (grab*) user;
+    const int lo = layer_of(t->name, "l_out"), rt = layer_of(t->name, "ffn_moe_topk");
+    bool extra = false;
+    if (g->full == 2) {
+        extra = strcmp(t->name, "result_norm") == 0;
+        for (const char* m : MORE) extra |= layer_of(t->name, m) >= 0;
+    }
+    const bool want = extra || rt >= 0 || (lo >= 0 && (g->full || tap_of(lo)));
+    if (ask || !want) return want || !ask;
+    if (lo >= 0 || extra) {
+        GGML_ASSERT(t->type == GGML_TYPE_F32 && ggml_is_contiguous(t));
+        auto& v = extra ? g->more[t->name] : g->l_out[lo];
+        const size_t at = v.size();
+        v.resize(at + ggml_nelements(t));
+        ggml_backend_tensor_get(t, v.data() + at, 0, ggml_nbytes(t));
+    } else {
+        GGML_ASSERT(t->type == GGML_TYPE_I32);
+        std::vector<int32_t> row(t->ne[0]);
+        for (int64_t i = 0; i < t->ne[1]; ++i) { // a view of the argsort: row by row
+            ggml_backend_tensor_get(t, row.data(), i * t->nb[1], row.size() * 4);
+            for (int32_t e : row) g->route[rt].push_back((uint8_t) e);
+        }
+    }
+    return true;
+}
+
+template <class T> static void save(const std::string& path, const T* p, size_t n) {
+    std::ofstream f(path, std::ios::binary);
+    f.write((const char*) p, n * sizeof(T));
+    if (!f) { fprintf(stderr, "cannot write %s\n", path.c_str()); exit(1); }
+}
+
+static bool feed(llama_context* ctx, const std::vector<llama_token>& t, int pos, bool all) {
+    auto* b = llama_batch_ext_init(ctx);
+    for (size_t i = 0; i < t.size(); ++i) {
+        const int k = llama_batch_ext_add_token(b, 0, t[i]);
+        const llama_pos p = pos + (int) i;
+        llama_batch_ext_set_pos(b, k, &p);
+        llama_batch_ext_set_output_logits(b, k, all || i + 1 == t.size());
+    }
+    const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b);
+    llama_batch_ext_free(b);
+    if (rc) fprintf(stderr, "decode: %d\n", rc);
+    return rc == 0;
+}
+
+static double now() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+int main(int argc, char** argv) {
+    common_params params;
+    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) return 1;
+    common_init();
+    const char *list = getenv("ERGO_LIST"), *out = getenv("ERGO_OUT"), *dft = getenv("ERGO_DRAFT");
+    if (!list || !out) { fprintf(stderr, "ERGO_LIST and ERGO_OUT\n"); return 1; }
+
+    llama_backend_init();
+    grab g;
+    params.cb_eval = cb;
+    params.cb_eval_user_data = &g;
+    params.warmup = false;
+    params.n_outputs_max = params.n_batch;
+    params.n_outputs_max_per_seq = params.n_batch;
+    params.swa_full = true;
+    auto init = common_init_from_params(params);
+    llama_model* model = init->model();
+    llama_context* ctx = init->context();
+    if (!model || !ctx) return 1;
+    const llama_vocab* vocab = llama_model_get_vocab(model);
+    const int nv = llama_vocab_n_tokens(vocab), ne = llama_model_n_embd(model), nl = llama_model_n_layer(model);
+
+    llama_model* dm = nullptr;
+    llama_context* dc = nullptr;
+    if (dft) {
+        auto mp = llama_model_default_params();
+        mp.n_gpu_layers = 0;
+        dm = llama_model_load_from_file(dft, mp);
+        auto cp = llama_context_default_params();
+        cp.n_ctx = params.n_ctx;
+        cp.n_batch = cp.n_ubatch = 512;
+        cp.n_outputs_max = cp.n_outputs_max_per_seq = 8;
+        cp.n_threads = params.cpuparams.n_threads;
+        cp.n_threads_batch = params.cpuparams.n_threads;
+        cp.ctx_other = ctx;
+        cp.swa_full = true;
+        dc = dm ? llama_init_from_model(dm, cp) : nullptr;
+        if (!dc) return 1;
+        llama_set_embeddings_nextn(dc, true, true);
+        llama_set_causal_attn(dc, false);
+    }
+
+    if (const char* sf = getenv("ERGO_STRINGS")) {
+        std::ifstream f(sf);
+        nlohmann::json o = nlohmann::json::array();
+        for (auto& t : nlohmann::json::parse(f)) {
+            const std::string text = t;
+            o.push_back({{"text", text}, {"ids", common_tokenize(vocab, text, false, true)}});
+        }
+        std::ofstream(std::string(out) + "/tokenizer.json") << o.dump(1) << "\n";
+    }
+
+    std::ifstream lf(list);
+    std::string line;
+    while (std::getline(lf, line)) {
+        std::istringstream ls(line);
+        std::string name, file, gens, full;
+        if (!std::getline(ls, name, '\t') || !std::getline(ls, file, '\t') || !std::getline(ls, gens, '\t')) continue;
+        std::getline(ls, full, '\t');
+        const int n_gen = atoi(gens.c_str());
+        std::ifstream pf(file, std::ios::binary);
+        std::stringstream ss;
+        ss << pf.rdbuf();
+        std::vector<llama_token> toks = common_tokenize(vocab, ss.str(), false, true);
+        const int np = (int) toks.size();
+        const std::string dir = std::string(out) + "/" + name;
+        (void) !system(("mkdir -p '" + dir + "'").c_str());
+        fprintf(stderr, "== %s: %d prompt tokens, %d to generate\n", name.c_str(), np, n_gen);
+
+        g = grab{};
+        g.full = atoi(full.c_str());
+        llama_memory_clear(llama_get_memory(ctx), true);
+        double t0 = now();
+        if (!np || !feed(ctx, toks, 0, true)) return 1;
+        const double t_prompt = now() - t0;
+        nlohmann::json index;
+        std::vector<int32_t> top(np);
+        for (int i = 0; i < np; ++i) {
+            const float* l = llama_get_logits_ith(ctx, i);
+            for (int j = 1; j < nv; ++j) if (l[j] > l[top[i]]) top[i] = j;
+        }
+        save(dir + "/argmax.i32", top.data(), top.size());
+        save(dir + "/last_logits.f32", llama_get_logits_ith(ctx, np - 1), nv);
+        index["argmax.i32"] = {np};
+        index["last_logits.f32"] = {nv};
+        for (auto& [k, v] : g.more) {
+            save(dir + "/" + k + ".f32", v.data(), v.size());
+            index[k + ".f32"] = {np, v.size() / np};
+        }
+        g.more.clear();
+        if (g.full) {
+            index["logits.f32"] = {np, nv};
+            for (auto& [il, v] : g.l_out) index["l_out-" + std::to_string(il) + ".f32"] = {np, ne};
+            for (auto& [il, v] : g.l_out) save(dir + "/l_out-" + std::to_string(il) + ".f32", v.data(), v.size());
+            std::ofstream f(dir + "/logits.f32", std::ios::binary);
+            for (int i = 0; i < np; ++i) f.write((const char*) llama_get_logits_ith(ctx, i), nv * 4);
+            for (int il = 0; il < nl; ++il) if (!tap_of(il)) g.l_out.erase(il);
+            g.full = 0;
+        }
+        FILE* gf = fopen((dir + "/gen.tsv").c_str(), "w");
+        std::vector<llama_token> all = toks;
+        t0 = now();
+        int made = 0;
+        for (; made < n_gen; ++made) {
+            const float* l = llama_get_logits_ith(ctx, -1);
+            int a = 0, b = -1;
+            for (int i = 1; i < nv; ++i) {
+                if (l[i] > l[a]) { b = a; a = i; } else if (b < 0 || l[i] > l[b]) { b = i; }
+            }
+            fprintf(gf, "%d\t%.5f\t%.5f\n", a, l[a], l[a] - l[b]);
+            fflush(gf);
+            all.push_back(a);
+            if (llama_vocab_is_eog(vocab, a) || made + 1 == n_gen) { ++made; break; }
+            if (!feed(ctx, {a}, (int) all.size() - 1, false)) return 1;
+        }
+        fclose(gf);
+        const double t_gen = now() - t0;
+
+        const int rows = (int) g.route.begin()->second.size() / 8, nm = (int) g.route.size();
+        std::vector<uint8_t> r((size_t) rows * nm * 8);
+        int m = 0;
+        for (auto& [il, v] : g.route) {
+            GGML_ASSERT((int) v.size() == rows * 8);
+            for (int i = 0; i < rows; ++i) memcpy(&r[((size_t) i * nm + m) * 8], &v[i * 8], 8);
+            ++m;
+        }
+        std::vector<float> taps((size_t) rows * 5 * ne);
+        for (int k = 0; k < 5; ++k) {
+            auto& v = g.l_out[TAPS[k] - 1];
+            GGML_ASSERT(v.size() == (size_t) rows * ne);
+            for (int i = 0; i < rows; ++i) memcpy(&taps[((size_t) i * 5 + k) * ne], &v[(size_t) i * ne], ne * 4);
+        }
+        save(dir + "/tokens.i32", all.data(), all.size());
+        save(dir + "/route.u8", r.data(), r.size());
+        save(dir + "/taps.f32", taps.data(), taps.size());
+
+        index["tokens.i32"] = {all.size()};
+        index["route.u8"] = {rows, nm, 8};
+        index["taps.f32"] = {rows, 5, ne};
+        std::ofstream(dir + "/index.json") << index.dump(1) << "\n";
+
+        double t_draft = 0;
+        int drafts = 0;
+        if (dc) {
+            auto* mem = llama_get_memory(dc);
+            llama_memory_clear(mem, true);
+            FILE* df = fopen((dir + "/draft.bin").c_str(), "wb");
+            auto* b = llama_batch_ext_init(dc);
+            const auto inject = [&](int from, int to) {
+                for (int at = from; at < to; at += 512) {
+                    const int n = std::min(512, to - at);
+                    llama_batch_ext_clear(b);
+                    for (int i = 0; i < n; ++i) {
+                        const int k = llama_batch_ext_add_embd(b, 0, {&taps[(size_t) (at + i) * 5 * ne], 1, (size_t) 5 * ne});
+                        GGML_ASSERT(k >= 0);
+                        const llama_pos p = at + i;
+                        llama_batch_ext_set_pos(b, k, &p);
+                    }
+                    GGML_ASSERT(llama_process(dc, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
+                }
+            };
+            const int first = std::max(1, np - 1); // the prompt's own text: from its last token on
+            inject(0, first);
+            t0 = now();
+            for (int p = first; p + 1 < (int) all.size(); ++p) {
+                llama_batch_ext_clear(b);
+                for (int i = 0; i < 8; ++i) {
+                    const int k = llama_batch_ext_add_token(b, 0, i ? 4 : all[p]); // 4: the mask token
+                    const llama_pos q = p + i;
+                    llama_batch_ext_set_pos(b, k, &q);
+                    llama_batch_ext_set_output_logits(b, k, true);
+                }
+                GGML_ASSERT(llama_process(dc, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
+                int32_t ids[8];
+                float conf[8];
+                const float* c = llama_get_embeddings_nextn(dc);
+                for (int i = 0; i < 8; ++i) {
+                    const float* l = llama_get_logits_ith(dc, i);
+                    int a = 0;
+                    for (int j = 1; j < nv; ++j) if (l[j] > l[a]) a = j;
+                    ids[i] = a;
+                    conf[i] = c ? c[(size_t) i * ne] : -1.0f;
+                }
+                const int32_t p32 = p;
+                fwrite(&p32, 4, 1, df);
+                fwrite(ids, 4, 8, df);
+                fwrite(conf, 4, 8, df);
+                llama_memory_seq_rm(mem, 0, p, -1);
+                if (p < rows) inject(p, p + 1);
+                ++drafts;
+            }
+            t_draft = now() - t0;
+            llama_batch_ext_free(b);
+            fclose(df);
+        }
+        FILE* mf = fopen((dir + "/meta.txt").c_str(), "w");
+        fprintf(mf, "prompt %d\ngenerated %d\nrows %d\nmoe_layers %d\nprompt_s %.3f\ngen_s %.3f\ngen_tok_s %.3f\ndrafts %d\ndraft_s %.3f\n",
+                np, made, rows, nm, t_prompt, t_gen, made > 1 ? (made - 1) / t_gen : 0.0, drafts, t_draft);
+        fclose(mf);
+        fprintf(stderr, "   %d made, %.2f s prompt, %.3f tok/s, %d drafts %.1f s\n", made, t_prompt, made > 1 ? (made - 1) / t_gen : 0.0, drafts, t_draft);
+    }
+    if (dc) llama_free(dc);
+    if (dm) llama_model_free(dm);
+    return 0;
+}
