@@ -386,6 +386,11 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_NH_PRE_K` | 8 | copies toward VRAM for only the first this many of a guess's experts (by score): a wrong guess's copy costs the link's time | llm nemotronh |
 | `NS_ERGO_DENSE` | file | `q4k`: the Q8_0 dense matrices as Q4_K, made once in a file beside the model; `file`: as the model has them, what does not fit VRAM read over PCIe (--opt-dense) | llm ergo |
 | `NS_ERGO_DENSE_FILE` | MODEL.dense-q4k | where that file is | llm ergo |
+| `NS_ERGO_EXPERTS` | store | `file`: every routed expert copied to the GPU from the mapped file: slow, what the store and the CPU's products are checked against (--opt-experts) | llm ergo |
+| `NS_ERGO_PROFILE` | none | file of the routing counts of earlier runs, read at the start (the hottest experts go to VRAM, the next to RAM) and written when the engine goes (--opt-profile) | llm ergo |
+| `NS_ERGO_RAM_GIB` | what is available but 10 | GiB of RAM for experts (--opt-ram-gib) | llm ergo |
+| `NS_ERGO_THREADS` | the physical cores | CPU threads for the experts in RAM (--opt-threads) | llm ergo |
+| `NS_ERGO_CPU` | | `plain`: the CPU's products without AVX-512, to check it | llm ergo |
 | `NS_ERGO_RESERVE_MIB` | 400 | MiB of VRAM kept free beside the weights and caches (--opt-reserve-mib) | llm ergo |
 | `NS_NH_RESERVE_MIB` | 700 | MiB of VRAM kept free beside the weights (--opt-reserve-mib) | llm nemotronh |
 | `NS_NH_RESIDENT_ROWS` | 128 | prompt rows a pass keeps resident without borrowing (at most the chunk) | llm nemotronh |

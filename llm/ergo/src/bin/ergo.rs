@@ -1,6 +1,7 @@
 //! ergo MODEL.gguf [--prompt TEXT | --ids 1,2,3] [--raw] [--think] [--n 32] [--ctx 2048] [--dump DIR]: a prompt, greedy, the answer
 //! streamed. --score OUT reads the file --text names teacher-forced and writes each position's top log-probabilities, compared
-//! with another run's by --against. --dump writes every tapped tensor of the prompt's pass as DIR/NAME.f32 (compared by reference/ergo)
+//! with another run's by --against. --make-dense only makes the file of
+//! Q4_K dense matrices (no GPU). --dump writes every tapped tensor of the prompt's pass as DIR/NAME.f32 (compared by reference/ergo)
 use std::io::Write;
 use std::time::Instant;
 
@@ -78,6 +79,9 @@ fn run() -> Result<(), String> {
         let t = nextcuda_tok::Tokenizer::from_gguf(&nextcuda_gguf::Gguf::open(std::path::Path::new(path)).map_err(|x| x.0)?)?;
         println!("{:?}", t.encode(&prompt));
         return Ok(());
+    }
+    if has("--make-dense") {
+        return nextcuda_llm_ergo::make_dense(std::path::Path::new(path), &mut |s| eprintln!("{s}")).map_err(|x| x.0);
     }
     let ctx = num("--ctx", 2048);
     let m = Ergo::load(std::path::Path::new(path), &Options::of_env(0, ctx, 1), &mut |s| eprintln!("{s}")).map_err(|x| x.0)?;
