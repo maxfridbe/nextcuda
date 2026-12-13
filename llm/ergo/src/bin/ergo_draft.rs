@@ -1,6 +1,8 @@
 //! The DSpark drafter against its reference, and what it buys.
 //!   ergo_draft MODEL DRAFTER check DIR [--max 64] [--drafter q4k]   the blocks of reference/ergo's draft.bin from its taps.f32
 //!   ergo_draft MODEL DRAFTER gen PROMPT_FILE [--n 64] [--ctx 2048] [--max 8] [--floor 0.5]
+//!   ergo_draft MODEL DRAFTER turns PROMPT_FILE[,..] [--n 300] [--turn 8] [--pols 0,7:0.7,7:0.5]
+//!     those policies in turns along one answer, so that heat and cache weigh on all alike: the one to compare speeds with
 //!   ergo_draft MODEL DRAFTER record LIST OUT [--max 8] [--floor 0.5] [--ctx 2048]
 //!     LIST: name<TAB>prompt file (text, or *.i32 ids)<TAB>tokens to make[<TAB>inp: the prompt's ffn_inp-<layer>.f32 too]. Greedy with drafts, and in OUT/name what
 //!     reference/ergo's tools read: tokens.i32, taps.f32, route.u8, draft.bin (a block at every position of the answer),
@@ -162,6 +164,53 @@ fn record(m: &Ergo, d: &Drafter, list: &str, out: &str, pol: Policy, ctx: usize)
     Ok(())
 }
 
+/// MAX:FLOOR (0: no drafts)
+fn policy(p: &str) -> Result<Policy, String> {
+    let (max, floor) = p.split_once(':').unwrap_or((p, "0.5"));
+    Ok(Policy { max: max.parse().map_err(|_| format!("--pols {p}"))?, floor: floor.parse().map_err(|_| format!("--pols {p}"))? })
+}
+
+/// Policies taking turns of a few tokens along one greedy answer: the drive's heat, the cores' clocks and what the RAM holds
+/// drift over minutes, and weigh on all of them alike this way
+fn turns(m: &Ergo, d: &Drafter, file: &str, n: usize, turn: usize, pols: &[Policy], ctx: usize) -> Result<(), String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let tok = m.tokenizer()?;
+    let ids = tok.encode(&std::fs::read_to_string(file).map_err(|x| format!("{file}: {x}"))?);
+    let (mut s, mut st) = (m.session(ctx).map_err(er)?, m.draft_state(d, ctx).map_err(er)?);
+    let mut out = vec![argmax(&m.draft_prompt(d, &mut s, &mut st, &ids).map_err(er)?)];
+    // a first round that is not counted: the prompt's experts make room for the answer's
+    let mut sums = vec![[0f64; 7]; pols.len()];
+    let mut round = 0;
+    while out.len() < n && !out.iter().any(|t| tok.stop.contains(t)) && s.pos + 16 < ctx {
+        // (every other round backwards, so that none always follows the same one)
+        for i in 0..pols.len() {
+            let i = if round % 2 == 0 { i } else { pols.len() - 1 - i };
+            let (a, t0, from, mut passes, mut sent) = (m.store_stats().unwrap_or_default(), Instant::now(), out.len(), 0, 0);
+            while out.len() < from + turn && !tok.stop.contains(&out[out.len() - 1]) && s.pos + 16 < ctx {
+                let (y, k) = m.draft_step(d, &mut s, &mut st, out[out.len() - 1], pols[i], &mut |l| argmax(l)).map_err(er)?;
+                out.extend(y);
+                (passes, sent) = (passes + 1, sent + k);
+            }
+            let b = m.store_stats().unwrap_or_default();
+            if round > 0 {
+                let one = [t0.elapsed().as_secs_f64(), (out.len() - from) as f64, passes as f64, sent as f64, (b.missed - a.missed) as f64, (b.ram + b.vram - a.ram - a.vram) as f64, b.wait_s - a.wait_s];
+                sums[i].iter_mut().zip(one).for_each(|(x, y)| *x += y);
+            }
+        }
+        round += 1;
+        if round % 4 == 0 {
+            println!("after {} tokens, tok/s: {}", out.len(), sums.iter().map(|x| format!("{:.3}", x[1] / x[0])).collect::<Vec<_>>().join(" "));
+        }
+    }
+    println!("{file}: {} tokens, {round} rounds of {turn} tokens a policy", out.len());
+    for (p, [t, made, passes, sent, missed, held, wait]) in pols.iter().zip(sums) {
+        println!("max {} floor {}: {:.3} tok/s over {made} tokens; {:.2} tokens a pass, {:.0} % of {sent} drafts right, {:.0} ms a pass; a token: {:.0} experts, {:.1} of them read, {:.0} ms waiting",
+                 p.max, p.floor, made / t, made / passes, 100.0 * (made - passes) / f64::max(sent, 1.0), 1e3 * t / passes, (missed + held) / made, missed / made, 1e3 * wait / made);
+    }
+    println!("{}", tok.decode(&out));
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let [path, dpath, mode, what, ..] = &a[..] else { return Err("usage: ergo_draft MODEL DRAFTER check DIR | gen PROMPT_FILE".into()) };
@@ -180,14 +229,27 @@ fn run() -> Result<(), String> {
         let pol = Policy { max: num("--max", 8), floor: opt("--floor").and_then(|v| v.parse().ok()).unwrap_or(0.5) };
         return record(&m, &d, what, a.get(4).ok_or("record LIST OUT")?, pol, ctx);
     }
+    if mode == "turns" {
+        let pols = opt("--pols").unwrap_or_else(|| "0,7:0.7,7:0.5".into());
+        let pols = pols.split(',').map(policy).collect::<Result<Vec<_>, _>>()?;
+        for f in what.split(',') {
+            turns(&m, &d, f, num("--n", 300), num("--turn", 8), &pols, ctx)?;
+        }
+        return Ok(());
+    }
     let tok = m.tokenizer()?;
     let ids = tok.encode(&std::fs::read_to_string(what).map_err(|x| format!("{what}: {x}"))?);
     let n = num("--n", 64);
     let mut plain: Vec<u32> = Vec::new();
-    for pol in [Policy { max: 0, floor: 1.0 }, Policy { max: num("--max", 8), floor: opt("--floor").and_then(|v| v.parse().ok()).unwrap_or(0.5) }] {
+    // the policies in turn, MAX:FLOOR (0: no drafts). The same text each time, so the experts in RAM favour whoever comes later:
+    // the first is there to fill the RAM, and the plain one belongs at both ends
+    let pols = opt("--pols").unwrap_or_else(|| format!("0,{}:{}", num("--max", 7), opt("--floor").unwrap_or_else(|| "0.5".into())));
+    for p in pols.split(',') {
+        let pol = policy(p)?;
         let (mut s, mut st) = (m.session(ctx).map_err(|x| x.0)?, m.draft_state(&d, ctx).map_err(|x| x.0)?);
         let first = argmax(&m.draft_prompt(&d, &mut s, &mut st, &ids).map_err(|x| x.0)?);
         *m.times.lock().unwrap() = Default::default();
+        let before = m.store_stats();
         let (t0, mut out, mut passes, mut sent) = (Instant::now(), vec![first], 0, 0);
         while out.len() < n && !out.iter().any(|t| tok.stop.contains(t)) {
             let (y, k) = m.draft_step(&d, &mut s, &mut st, out[out.len() - 1], pol, &mut |l| argmax(l)).map_err(|x| x.0)?;
@@ -198,7 +260,10 @@ fn run() -> Result<(), String> {
         let made = out.len() - 1;
         println!("{pol:?}: {made} tokens in {s:.1} s, {:.3} tok/s, {passes} passes, {:.2} tokens a pass, {} of {sent} drafts taken; {:?}", made as f64 / s,
                  made as f64 / passes.max(1) as f64, made - passes, m.times.lock().unwrap());
-        if pol.max == 0 {
+        if let (Some(a), Some(b)) = (before, m.store_stats()) {
+            println!("   {} experts from VRAM, {} from RAM, {} read ({:.2} GB a token), {:.1} s waiting for them", b.vram - a.vram, b.ram - a.ram, b.missed - a.missed, (b.read_bytes - a.read_bytes) as f64 / 1e9 / made as f64, b.wait_s - a.wait_s);
+        }
+        if plain.is_empty() {
             println!("{}", tok.decode(&out));
             plain = out;
         } else {
