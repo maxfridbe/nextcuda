@@ -26,6 +26,8 @@ pub struct Api {
     pub quantize: unsafe extern "C" fn(G, F, i64, i64, M) -> c_int,
     pub mmvq: unsafe extern "C" fn(G, c_int, P, P, FM, i64, i64, i64) -> c_int,
     pub requant: unsafe extern "C" fn(G, c_int, P, F, i64, i64, c_int, M) -> c_int,
+    pub rest: unsafe extern "C" fn(G, F, P, i64, i64, FM) -> c_int,
+    pub relu2_sum: unsafe extern "C" fn(G, FM, F, i64) -> c_int,
     pub experts_many: unsafe extern "C" fn(G, c_int, *const u64, *const i32, *const i32, P, FM, i64, i64, i64) -> c_int,
 }
 
@@ -66,6 +68,8 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             quantize: sym!("ns_nh_quantize"),
             mmvq: sym!("ns_nh_mmvq"),
             requant: sym!("ns_llm_ergo_requant"),
+            rest: sym!("ns_llm_ergo_rest"),
+            relu2_sum: sym!("ns_llm_ergo_relu2_sum"),
             experts_many: sym!("ns_llm_ergo_experts_many"),
         })
     })

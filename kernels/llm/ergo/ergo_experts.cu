@@ -7,6 +7,7 @@
 #include "nh_blocks.cuh"
 
 #include <cuda_fp16.h>
+#include <algorithm>
 #include <string>
 
 namespace {
@@ -64,7 +65,42 @@ void go(const unsigned long long* wp, const int32_t* first, const int32_t* xrow,
     experts_k<T, NC, WR><<<grid, block, 0, q>>>(wp, first, xrow, x, y, n_in, n_out);
 }
 
+__global__ void __launch_bounds__(256) rest_k(const float* __restrict__ x, const Q8_1* __restrict__ q, int64_t n, float* __restrict__ out) {
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (int64_t) gridDim.x * 256) {
+        const Q8_1& b = q[i / 32];
+        out[i] = __fmaf_rn(-__half2float(__low2half(b.ds)), (float) b.qs[i & 31], x[i]);
+    }
+}
+
+__global__ void __launch_bounds__(256) relu2_sum_k(float* __restrict__ x, const float* __restrict__ y, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (int64_t) gridDim.x * 256) {
+        const float v = __fadd_rn(x[i], y[i]);
+        x[i] = v > 0.f ? v * v : 0.f;
+    }
+}
+
+unsigned grid_of(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) / 256, 1 << 16); }
+
 }  // namespace
+
+extern "C" int ns_llm_ergo_rest(ns_gpu* g, const float* x, const void* q, int64_t T, int64_t C, float* out) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (C % 32 != 0) return ns_fail("ns_llm_ergo_rest: the columns a multiple of 32");
+    if (T * C > 0) rest_k<<<grid_of(T * C), 256, 0, g->q>>>(x, (const Q8_1*) q, T * C, out);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+extern "C" int ns_llm_ergo_relu2_sum(ns_gpu* g, float* x, const float* y, int64_t n) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (n > 0) relu2_sum_k<<<grid_of(n), 256, 0, g->q>>>(x, y, n);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
 
 extern "C" int ns_llm_ergo_experts(ns_gpu* g, int type, const void* wptrs, const int32_t* first, const int32_t* xrow, const void* xq, float* y, int64_t n_in,
                                    int64_t n_out, int64_t groups, int most) {

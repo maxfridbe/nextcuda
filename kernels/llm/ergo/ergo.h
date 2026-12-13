@@ -45,6 +45,11 @@ int ns_llm_ergo_experts(ns_gpu* g, int type, const void* wptrs, const int32_t* f
  * wptrs [groups] (device addresses) and first [groups + 1] are HOST arrays, read before the call returns; xrow is on the device */
 int ns_llm_ergo_experts_many(ns_gpu* g, int type, const uint64_t* wptrs, const int32_t* first, const int32_t* xrow, const void* xq, float* y,
                              int64_t n_in, int64_t n_out, int64_t groups);
+/* What the Q8_1 rows q [T][C] (ns_nh_quantize) leave of x [T][C]: out = x - q, float32. Quantized in its turn it is a second
+ * 8-bit part: a block of 32 with one large value keeps its small ones */
+int ns_llm_ergo_rest(ns_gpu* g, const float* x, const void* q, int64_t T, int64_t C, float* out);
+/* x[i] = max(x[i] + y[i], 0)^2, n values: the middle activation from the products of both parts */
+int ns_llm_ergo_relu2_sum(ns_gpu* g, float* x, const float* y, int64_t n);
 /* A matrix [rows][cols] of Q8_0 or Q6_K blocks (from: 8, 14) to Q4_K or Q5_K (to: 12, 13) for the card: each value's
  * squared error weighted by its column's entry of imatrix [cols] (mean squares of the activations; null: all alike).
  * src and dst on the device, cols a multiple of 256 */

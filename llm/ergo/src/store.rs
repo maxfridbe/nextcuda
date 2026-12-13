@@ -16,14 +16,15 @@
 //! The RAM is page-locked by default (`Plan::pinned`): the GPU then copies a layer's few experts out of it at the link's
 //! full speed beside the CPU's work, which is what makes sharing a layer between the two pay. It cannot be swapped out, so
 //! `keep_free` is a promise to the rest of the machine: with 10 GiB left of 124 the kernel did nothing but look for pages
-//! to free. The cache stops growing at the first slab the driver refuses or the machine shows strain over.
+//! to free. The cache stops growing at the first slab the driver refuses, and pauses while the machine shows strain: a load
+//! waits a little, then starts with what it has, and `Grower` gets the rest when the machine is calm.
 
 use nextcuda_core::{DevBuf, Error, Gpu, HostBuf, Result};
 use nextcuda_gguf::{GType, Gguf};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub mod heat;
 mod io;
@@ -61,13 +62,19 @@ pub struct Plan {
     /// reads in flight, and the bytes of each
     pub readers: usize,
     pub piece: usize,
+    /// why the cache should not grow now, if it should not (`strain`)
+    pub strain: fn(u64) -> Option<String>,
+    /// how long a load waits for that to pass before it starts with a smaller cache
+    pub patience: Duration,
+    /// bytes of RAM got at a time
+    pub slab: usize,
     /// the routing written as it is counted: records of u16 (layer, n, n ids), little-endian
     pub trace: Option<PathBuf>,
 }
 
 impl Default for Plan {
     fn default() -> Plan {
-        Plan { ram_bytes: u64::MAX, share: 0.706, keep_free: 26 << 30, vram_bytes: 0, profile: None, policy: Policy::default(), fill: true, pinned: true, readers: 24, piece: 2 << 20, trace: None }
+        Plan { ram_bytes: u64::MAX, share: 0.706, keep_free: 26 << 30, vram_bytes: 0, profile: None, policy: Policy::default(), fill: true, pinned: true, readers: 24, piece: 2 << 20, strain, patience: Duration::from_secs(30), slab: 1 << 30, trace: None }
     }
 }
 
@@ -181,6 +188,11 @@ const NONE: u32 = u32::MAX;
 /// The most of the machine's RAM a cache in ordinary memory takes: 77 of 124 GiB ran well, 88 stalled it 27% of the time
 /// (the kernel may move these pages, and tries)
 const PAGEABLE: f64 = 0.6;
+/// How long a load waits at least for the RAM a prompt needs, and the time between two looks at the machine's memory
+const MUST: Duration = Duration::from_secs(90);
+const PAUSE: Duration = Duration::from_millis(500);
+/// What the cache grows by after the load, bytes: little, as the driver's other work waits while pages are locked
+const PIECE: usize = 256 << 20;
 
 /// VRAM holds about a third of a token's experts, so its memory is shorter than the RAM's. On the 285 GB file's routing of
 /// six texts 141 slots served 16.2% of the lookups with a half-life of 8 tokens, 15.7% with 2, 15.2% with 32; a fixed
@@ -238,10 +250,71 @@ pub struct Store {
     c: Counters,
     trace: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
     pinned: bool,
+    fill: bool,
+    grower: Grower,
     // in this order: the readers stop before the memory they write goes
     io: io::Io,
     _hot: Option<DevBuf>,
-    _slabs: Vec<HostBuf>,
+    slabs: Mutex<Vec<HostBuf>>,
+}
+
+/// Slots `slot`.. whose memory is still to come
+struct Piece {
+    slot: usize,
+    slots: usize,
+    size: usize,
+    down: usize,
+}
+
+/// Gets the memory a load had to do without, piece by piece, whenever the machine has it to give: after a program that left
+/// the RAM full of its files' pages, a load stalls for seconds, and the cache would stay small for good. The store takes
+/// the pieces in at its next pass (`Store::grown`)
+struct Grower {
+    come: Arc<(Mutex<Vec<(Piece, HostBuf)>>, AtomicUsize, AtomicBool)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Grower {
+    fn start(gpu: &Arc<Gpu>, plan: &Plan, pieces: Vec<Piece>) -> Grower {
+        let come = Arc::new((Mutex::new(Vec::new()), AtomicUsize::new(0), AtomicBool::new(false)));
+        if pieces.is_empty() {
+            return Grower { come, thread: None };
+        }
+        let (to, gpu, keep_free, pinned, strain) = (come.clone(), gpu.clone(), plan.keep_free, plan.pinned, plan.strain);
+        let thread = std::thread::spawn(move || {
+            for p in pieces {
+                let len = p.slots * p.size + (2 << 20);
+                // calm for a while, not for a moment, and all that is to stay free still free after it
+                let mut calm = 0;
+                while calm < 4 {
+                    if to.2.load(Relaxed) {
+                        return;
+                    }
+                    let room = keep_free == 0 || available_ram().is_some_and(|a| a >= keep_free + len as u64);
+                    calm = if room && strain(keep_free).is_none() { calm + 1 } else { 0 };
+                    std::thread::sleep(PAUSE / 5);
+                }
+                // (refused by the driver: the cache stays as it is)
+                let Ok(b) = slab(&gpu, pinned, len) else { return };
+                to.0.lock().unwrap_or_else(|x| x.into_inner()).push((p, b));
+                to.1.fetch_add(1, Relaxed);
+            }
+        });
+        Grower { come, thread: Some(thread) }
+    }
+}
+
+impl Drop for Grower {
+    fn drop(&mut self) {
+        self.come.2.store(true, Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn slab(gpu: &Arc<Gpu>, pinned: bool, len: usize) -> std::result::Result<HostBuf, String> {
+    if pinned { HostBuf::new(gpu, len).map_err(|x| x.0) } else { Ok(HostBuf::pageable(gpu, len)) }
 }
 
 /// What the machine can still give, from /proc/meminfo (MemAvailable)
@@ -360,10 +433,17 @@ impl Store {
         let more: u64 = (0..rooms.len()).map(|c| (out[c] - least[c]) as u64 * size(c)).sum();
         let share = if more > 0 { ((budget - floor) as f64 / more as f64).min(1.0) } else { 0.0 };
         // strain that a run before this one left behind passes within seconds (the figure is an average over 10)
-        let t1 = Instant::now();
-        while strain(plan.keep_free).is_some() && t1.elapsed().as_secs() < 30 {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
+        // - as does what locking the pages itself makes, while the kernel clears the file cache out of the way: the cache
+        // waits for both, then starts with what it has and grows later
+        let mut waited = Duration::ZERO;
+        let mut calm = |most: Duration| loop {
+            let why = (plan.strain)(plan.keep_free)?;
+            if waited >= most {
+                return Some(why);
+            }
+            std::thread::sleep(PAUSE);
+            waited += PAUSE;
+        };
         let mut slots = Vec::new();
         let mut slabs = Vec::new();
         let mut classes: Vec<Option<Class>> = rooms.iter().map(|_| None).collect();
@@ -372,16 +452,17 @@ impl Store {
         let mut turn: Vec<usize> = (0..rooms.len()).collect();
         turn.sort_by_key(|c| want[*c]);
         let mut full = None;
+        let mut refused = false;
+        let mut pieces = Vec::new();
         for c in turn {
             let (room, n, first) = (rooms[c], want[c], slots.len());
-            let per = ((1usize << 30) / size(c) as usize).max(1);
-            while slots.len() - first < n && full.is_none() {
+            let per = (plan.slab / size(c) as usize).max(1);
+            while slots.len() - first < n && (full.is_none() || slots.len() - first < least[c] && !refused) {
                 let k = (n - (slots.len() - first)).min(per);
                 let len = k * size(c) as usize + (2 << 20);
-                let slab = match strain(plan.keep_free) {
+                let slab = match calm(if slots.len() - first < least[c] { MUST.max(plan.patience) } else { plan.patience }) {
                     Some(why) => Err(why),
-                    None if plan.pinned => HostBuf::new(gpu, len).map_err(|x| x.0),
-                    None => Ok(HostBuf::pageable(gpu, len)),
+                    None => slab(gpu, plan.pinned, len).inspect_err(|_| refused = true),
                 };
                 let mut b = match slab {
                     Ok(b) => b,
@@ -401,23 +482,34 @@ impl Store {
             if slots.len() - first < least[c] {
                 return Err(e(format!("no RAM for one layer's experts ({} slots of {} needed): {}", slots.len() - first, least[c], full.unwrap_or_default())));
             }
+            // the slots still without memory are pinned, so that no expert is read into them, until the grower's pieces come
+            let per = (PIECE.min(plan.slab) / size(c) as usize).max(1);
+            while !refused && slots.len() - first < n {
+                let k = (n - (slots.len() - first)).min(per);
+                pieces.push(Piece { slot: slots.len(), slots: k, size: size(c) as usize, down: room.0 });
+                slots.extend((0..k).map(|_| Slot { up: 0, down: 0, owner: NONE, pins: 1, early: false, read: Default::default() }));
+            }
             classes[c] = Some(Class { room, slots: first..slots.len() });
         }
         let classes: Vec<Class> = classes.into_iter().flatten().collect();
-        let cap: u64 = classes.iter().map(|c| c.slots.len() as u64 * (c.room.0 + c.room.1) as u64).sum();
+        let later: u64 = pieces.iter().map(|p| (p.slots * p.size) as u64).sum();
+        let cap = classes.iter().map(|c| c.slots.len() as u64 * (c.room.0 + c.room.1) as u64).sum::<u64>() - later;
         log(format!("ergo: {total} experts of {:.1} GiB: {} in VRAM ({:.1} GiB), RAM for {} ({:.1} GiB), the rest read as needed{}",
-                    gib((0..total).map(|x| moe(x).bytes()).sum()), hot.len(), gib(used as u64), slots.len(), gib(cap),
+                    gib((0..total).map(|x| moe(x).bytes()).sum()), hot.len(), gib(used as u64), slots.len() - pieces.iter().map(|p| p.slots).sum::<usize>(), gib(cap),
                     if profile.tokens > 0.0 { format!("; a profile of {:.0} tokens", profile.tokens) } else { "; no routing profile yet".into() }));
+        if later > 0 {
+            log(format!("ergo: {:.1} GiB more for experts as soon as the machine's memory is calm", gib(later)));
+        }
         let trace = match &plan.trace {
             Some(p) => Some(Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).map_err(|x| e(format!("{}: {x}", p.display())))?))),
             None => None,
         };
         let heat = heat::Heat::new(plan.policy, layer_of.clone(), &rates);
         let hot_heat = heat::Heat::new(Policy { half_life: VRAM_HALF_LIFE, ..plan.policy }, layer_of.clone(), &rates);
-        let s = Store { layers, layer_of, class_of, classes, hot_room, cache: Mutex::new(Cache { slots, at: vec![NONE; total], heat, hot, hot_at, hot_heat, profile }), c: Counters::default(), trace, pinned: plan.pinned, io, _hot: hot_buf, _slabs: slabs };
+        let s = Store { layers, layer_of, class_of, classes, hot_room, cache: Mutex::new(Cache { slots, at: vec![NONE; total], heat, hot, hot_at, hot_heat, profile }), c: Counters::default(), trace, pinned: plan.pinned, fill: plan.fill, grower: Grower::start(gpu, &plan, pieces), io, _hot: hot_buf, slabs: Mutex::new(slabs) };
         if plan.fill {
             let mut c = s.lock();
-            let mut free: Vec<std::ops::Range<usize>> = s.classes.iter().map(|k| k.slots.clone()).collect();
+            let mut free: Vec<_> = s.classes.iter().map(|k| k.slots.clone().filter(|k| c.slots[*k].pins == 0).collect::<Vec<_>>().into_iter()).collect();
             for x in order {
                 if let Some(k) = free[s.class_of[s.layer_of[x] as usize]].next() {
                     s.start(&mut c, k, x, io::Rank::Fill);
@@ -430,6 +522,39 @@ impl Store {
 
     fn lock(&self) -> MutexGuard<'_, Cache> {
         self.cache.lock().unwrap_or_else(|x| x.into_inner())
+    }
+
+    /// The memory the grower has got since: its slots are open from here on, and filled with the most wanted experts
+    /// that are nowhere yet
+    fn grown(&self, c: &mut Cache) {
+        if self.grower.come.1.swap(0, Relaxed) == 0 {
+            return;
+        }
+        let come = std::mem::take(&mut *self.grower.come.0.lock().unwrap_or_else(|x| x.into_inner()));
+        for (p, mut b) in come {
+            let at = huge(b.as_mut_slice());
+            self.slabs.lock().unwrap_or_else(|x| x.into_inner()).push(b);
+            for i in 0..p.slots {
+                let s = &mut c.slots[p.slot + i];
+                (s.up, s.down, s.pins) = (at + i * p.size, at + i * p.size + p.down, 0);
+            }
+            if !self.fill {
+                continue;
+            }
+            let class = self.classes.iter().position(|k| k.slots.contains(&p.slot));
+            let mut out: Vec<(usize, f64)> = (0..c.at.len()).filter(|x| Some(self.class_of[self.layer_of[*x] as usize]) == class && c.at[*x] == NONE && c.hot_at[*x] == NONE).map(|x| (x, c.heat.of(x))).collect();
+            out.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (i, (x, _)) in out.into_iter().take(p.slots).enumerate() {
+                self.start(c, p.slot + i, x, io::Rank::Fill);
+            }
+        }
+    }
+
+    /// The slots that have memory, and all the cache is to have
+    pub fn slots(&self) -> (usize, usize) {
+        let mut c = self.lock();
+        self.grown(&mut c);
+        (c.slots.iter().filter(|s| s.up != 0).count(), c.slots.len())
     }
 
     /// The layer's experts (None: a dense layer)
@@ -520,6 +645,7 @@ impl Store {
         let mut g = Guard { store: self, layer, held: Vec::with_capacity(ids.len()), coming: Vec::new() };
         let mut missing = Vec::new();
         let mut c = self.lock();
+        self.grown(&mut c);
         // what is here is held first, so that a miss cannot push it out
         for &x in ids {
             let i = self.index(layer, x)?;
@@ -655,7 +781,10 @@ impl Store {
 
     /// The background fill still running: experts to come
     pub fn filling(&self) -> usize {
-        self.lock().slots.iter().filter(|s| !s.read.ready()).count()
+        let mut c = self.lock();
+        self.grown(&mut c);
+        let growing = self.grower.thread.as_ref().is_some_and(|t| !t.is_finished());
+        c.slots.iter().filter(|s| !s.read.ready() || growing && s.up == 0).count()
     }
 
     /// Start no more of the background fill, or go on with it

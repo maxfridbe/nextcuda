@@ -503,7 +503,7 @@ impl Ergo {
         let whole = 4 * 3 * g.n_embd + g.n_embd * 5 / 4 + 4 * g.experts.iter().max().unwrap_or(&0) + 64 * g.used;
         let part = 4 * (g.n_embd + 4 * g.heads * g.head + 2 * g.n_ff_shared.max(g.n_embd) + g.n_embd);
         let dense0 = 8 * g.n_ff / 4; // layer 0's wide rows, a quarter of a chunk at a time
-        (64u64 << 20) + (group * whole + CHUNK.min(group) * (part + dense0)) as u64 + (BATCH.max(group) * 4 * (g.n_ff_exp * 2 + g.n_embd) + 4 * g.used * g.n_embd) as u64
+        (64u64 << 20) + (group * whole + CHUNK.min(group) * (part + dense0)) as u64 + (BATCH.max(group) * 4 * (g.n_ff_exp * 3 + g.n_embd * 3) + 4 * g.used * g.n_embd) as u64
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
@@ -562,6 +562,17 @@ impl Ergo {
         // SAFETY: t rows of cols floats, q sized for their blocks.
         ffi::check(unsafe { (self.k.quantize)(self.raw(), x, t as i64, cols as i64, q.ptr()) }, "quantizing rows")?;
         Ok(q)
+    }
+
+    /// rows x [t][cols] in two 8-bit parts, the second what the first leaves: the last layers' rows have single values 57 to 79
+    /// times their RMS, beside which one scale a block loses the others
+    fn parts(&self, x: *const f32, cols: usize, t: usize) -> Result<[DevBuf; 2]> {
+        let a = self.quantize(x, cols, t)?;
+        let r = self.arena.f32(t * cols)?;
+        // SAFETY: t rows of cols floats and their blocks, r as long.
+        ffi::check(unsafe { (self.k.rest)(self.raw(), x, a.ptr(), t as i64, cols as i64, r.fp()) }, "what the 8-bit rows leave")?;
+        let b = self.quantize(r.fp(), cols, t)?;
+        Ok([a, b])
     }
 
     /// y [t][rows] = x [t][cols] . w^T, x given as its Q8_1 blocks
@@ -659,9 +670,9 @@ impl Ergo {
         }).collect()
     }
 
-    /// The routed experts' products on the GPU for rows hq (Q8_1 blocks): weight * norm(expert(h)) added to out [t][n_embd].
+    /// The routed experts' products on the GPU for rows hq (Q8_1 blocks, both parts): weight * norm(expert(h)) added to out [t][n_embd].
     /// `next` hands over the experts of `ent` one by one, (id, its matrices, whether they are in VRAM already)
-    fn routed(&self, m: &Moe, hq: &DevBuf, ent: &mut [Entry], t: usize, out: &DevBuf, next: &mut dyn FnMut() -> Result<Option<(usize, store::Place)>>) -> Result<()> {
+    fn routed(&self, m: &Moe, hq: &[DevBuf; 2], ent: &mut [Entry], t: usize, out: &DevBuf, next: &mut dyn FnMut() -> Result<Option<(usize, store::Place)>>) -> Result<()> {
         let (g, k) = (&self.g, self.k);
         // by expert, so that a matrix is copied up once for all its rows; batches of as many experts as the staging buffer
         // holds and as many entries as the arena has rows for
@@ -719,11 +730,13 @@ impl Ergo {
             let pr = self.up(&rows)?;
             let en = self.up(&norms)?;
             let (px, pw, pt, pi) = (self.up(&exps)?, self.up(&ws)?, self.up(&tp)?, self.up(&ids)?);
-            let (u, dn) = (self.arena.f32(n * g.n_ff_exp)?, self.arena.f32(n * g.n_embd)?);
+            let (u, rest, dn) = (self.arena.f32(n * g.n_ff_exp)?, self.arena.f32(n * g.n_ff_exp)?, self.arena.f32(n * g.n_embd)?);
             // SAFETY: n entries: the matrices staged above, the rows of hq, u [n][n_ff_exp], dn [n][n_embd], out [t][n_embd].
             unsafe {
-                ffi::check((k.experts_many)(self.raw(), m.up.ty.code() as i32, ups.as_ptr(), first.as_ptr(), pr.ptr().cast(), hq.ptr(), u.fp(), g.n_embd as i64, g.n_ff_exp as i64, xs.len() as i64), "experts up")?;
-                self.relu2(u.fp(), n * g.n_ff_exp)?;
+                for (hq, u) in hq.iter().zip([&u, &rest]) {
+                    ffi::check((k.experts_many)(self.raw(), m.up.ty.code() as i32, ups.as_ptr(), first.as_ptr(), pr.ptr().cast(), hq.ptr(), u.fp(), g.n_embd as i64, g.n_ff_exp as i64, xs.len() as i64), "experts up")?;
+                }
+                ffi::check((k.relu2_sum)(self.raw(), u.fp(), rest.fp(), (n * g.n_ff_exp) as i64), "the experts' middle")?;
                 let uq = self.quantize(u.fp(), g.n_ff_exp, n)?;
                 ffi::check((k.experts_many)(self.raw(), m.down.ty.code() as i32, downs.as_ptr(), first.as_ptr(), std::ptr::null(), uq.ptr(), dn.fp(), g.n_ff_exp as i64, g.n_embd as i64, xs.len() as i64), "experts down")?;
                 ffi::check((k.moe_combine)(self.raw(), out.fp(), dn.fp(), pt.ptr().cast(), pi.ptr().cast(), px.ptr().cast(), pw.fp(), en.fp(), t as i64, g.n_embd as i64, g.eps, 1),
@@ -743,7 +756,7 @@ impl Ergo {
         let guard = store.ensure(l, &ids)?;
         let at = ids.iter().map(|x| guard.place(*x)).collect::<Result<Vec<_>>>()?;
         let x: Vec<f32> = (0..SMALL * g.n_embd).map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0).collect();
-        let hq_of = |t: usize| self.quantize(self.up(&x[..t * g.n_embd])?.fp(), g.n_embd, t);
+        let hq_of = |t: usize| self.parts(self.up(&x[..t * g.n_embd])?.fp(), g.n_embd, t);
         let bad = std::cell::RefCell::new(None);
         let mut sum = vec![0f32; x.len()];
         let c = cpu::split::Cost::timed(
@@ -779,7 +792,7 @@ impl Ergo {
 
     /// A short pass's experts: those in RAM by the CPU on the rows x [t][n_embd], into sum; those in VRAM by the GPU meanwhile
     #[allow(clippy::too_many_arguments)]
-    fn split(&self, l: usize, m: &Moe, (store, pool, cost): (&store::Store, &cpu::Pool, Option<&Mutex<cpu::split::Cost>>), hq: &DevBuf, x: &[f32], ent: &mut [Entry], t: usize, out: &DevBuf, sum: &mut [f32]) -> Result<bool> {
+    fn split(&self, l: usize, m: &Moe, (store, pool, cost): (&store::Store, &cpu::Pool, Option<&Mutex<cpu::split::Cost>>), hq: &[DevBuf; 2], x: &[f32], ent: &mut [Entry], t: usize, out: &DevBuf, sum: &mut [f32]) -> Result<bool> {
         let g = &self.g;
         let mut ids: Vec<usize> = ent.iter().map(|x| x.1).collect();
         ids.sort_unstable();
@@ -970,7 +983,7 @@ impl Ergo {
         } else {
             None
         };
-        let hq = self.quantize(h.fp(), g.n_embd, t)?;
+        let hq = self.parts(h.fp(), g.n_embd, t)?;
         let out = self.arena.f32(t * g.n_embd)?;
         out.fill(0)?;
         let sh = if small || tap.is_some() { Some(self.shared(m, h, t)?) } else { None };
@@ -1193,6 +1206,14 @@ impl Ergo {
         match &self.source {
             Source::Store { store, .. } => store.filling(),
             Source::Map(_) => 0,
+        }
+    }
+
+    /// Experts the RAM has room for by now, and is to have when the machine's memory allows
+    pub fn room(&self) -> (usize, usize) {
+        match &self.source {
+            Source::Store { store, .. } => store.slots(),
+            Source::Map(_) => (0, 0),
         }
     }
 

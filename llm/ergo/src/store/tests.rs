@@ -302,3 +302,53 @@ fn heat_halves() {
     }
     assert!(h.of(2) > 0.7 && h.of(2) < 1.0);
 }
+
+#[test]
+fn a_cache_cut_short_by_a_stall_grows_back() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static LOOKS: AtomicUsize = AtomicUsize::new(0);
+    static UNTIL: AtomicUsize = AtomicUsize::new(usize::MAX);
+    fn stalled(_: u64) -> Option<String> {
+        (LOOKS.fetch_add(1, SeqCst) >= UNTIL.load(SeqCst)).then(|| "a stall".into())
+    }
+    let p = model("grow");
+    let f = Gguf::open(&p).unwrap();
+    let want = truth(&f);
+    let gpu = Gpu::detached("test");
+    let plan = || Plan { strain: stalled, patience: std::time::Duration::ZERO, slab: 400_000, ..small(120) };
+    let (_, all) = Store::open(&f, &gpu, plan(), &mut |_| {}).unwrap().slots();
+    let looks = LOOKS.swap(0, SeqCst);
+    // the stall starts before the last two slabs
+    UNTIL.store(looks - 2, SeqCst);
+    let s = Store::open(&f, &gpu, plan(), &mut |_| {}).unwrap();
+    let (have, of) = s.slots();
+    assert!(have < all && of == all, "{have} of {of}, {all} when calm");
+    let check = || {
+        for l in 1..LAYERS {
+            let ids: Vec<usize> = (0..24).collect();
+            let mut g = s.ensure(l, &ids).unwrap();
+            while let Some((x, p)) = g.next().unwrap() {
+                assert!(same(p, &want[l][x]), "layer {l}, expert {x}");
+            }
+        }
+    };
+    check();
+    assert_eq!(s.slots().0, have);
+    // it passes: the rest comes while passes go on, and holds the file's bytes
+    UNTIL.store(usize::MAX, SeqCst);
+    let t = std::time::Instant::now();
+    while s.filling() > 0 {
+        assert!(t.elapsed().as_secs() < 30, "{:?}", s.slots());
+        check();
+    }
+    assert_eq!(s.slots(), (all, all));
+    check();
+    // and a store goes away while its grower still waits
+    drop(s);
+    LOOKS.store(0, SeqCst);
+    UNTIL.store(looks - 2, SeqCst);
+    let s = Store::open(&f, &gpu, plan(), &mut |_| {}).unwrap();
+    assert!(s.filling() > 0);
+    drop(s);
+    std::fs::remove_file(p).unwrap();
+}

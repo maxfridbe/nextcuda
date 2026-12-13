@@ -259,7 +259,7 @@ fn run() -> Result<(), String> {
         while m.filling() > 0 && t.elapsed().as_secs() < num("--settle", 0) as u64 {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        eprintln!("settled after {:.0} s, {} experts of the fill to come; drive {:.0} C", t.elapsed().as_secs_f64(), m.filling(), drive_temp());
+        eprintln!("settled after {:.0} s, {} experts of the fill to come, RAM for {} of {}; drive {:.0} C", t.elapsed().as_secs_f64(), m.filling(), m.room().0, m.room().1, drive_temp());
     }
     // (runs to compare start from the same drive temperature: it throttles by heat)
     if num("--cool", 0) > 0 {
@@ -326,7 +326,8 @@ fn run() -> Result<(), String> {
     }
     println!();
     let dt = t1.elapsed().as_secs_f64();
-    eprintln!("ids {out:?}\n{} tokens, {:.2} tok/s; {}\n  {:?}", out.len(), out.len() as f64 / dt, used(&m, s1, out.len(), dt), m.times.lock().unwrap());
+    let (have, all) = m.room();
+    eprintln!("ids {out:?}\n{} tokens, {:.2} tok/s; {}; RAM for {have} of {all} experts\n  {:?}", out.len(), out.len() as f64 / dt, used(&m, s1, out.len(), dt), m.times.lock().unwrap());
     Ok(())
 }
 
