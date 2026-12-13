@@ -6,7 +6,9 @@
 //!   nothing in the page cache. The CPU kernels take the file's bytes as they are, at any alignment.
 //! - `ensure` starts the reads a layer needs and returns at once; the caller computes what is there and takes the
 //!   others as they come (`Guard::next`). The experts stay put while the guard lives.
-//! - `prefetch` reads early, behind every read a pass waits for.
+//! - `prefetch` reads early what the routers of the next layers name on this layer's state: behind every read a pass
+//!   waits for, few at a time, and dropped when the real router decides otherwise. A guess never changes a result.
+//!   (The shape of it - demand first, guesses cancelled - is llamAmpere's router look-ahead.)
 //! - After `open` the rest of the RAM fills in the background with the profile's hottest experts.
 //!
 //! The RAM is ordinary memory, not page-locked: the CPU computes these experts where they are, and memory that the
@@ -270,7 +272,7 @@ impl Store {
             for &(x, u, d) in &hot {
                 let m = moe(x);
                 let views = vec![(&m.up, x - m.first, io::To::Device(b.view(u, m.up.stride)?)), (&m.down, x - m.first, io::To::Device(b.view(d, m.down.stride)?))];
-                waits.push(io.read(views, io::Rank::Now));
+                waits.push(io.read(x, views, io::Rank::Fill));
                 vram[x] = Some((b.ptr() as usize + u, b.ptr() as usize + d));
             }
         }
@@ -388,7 +390,7 @@ impl Store {
         let x = i - m.first;
         s.owner = i as u32;
         s.early = rank == io::Rank::Early;
-        s.read = self.io.read(vec![(&m.up, x, io::To::Pages(s.up)), (&m.down, x, io::To::Pages(s.down))], rank);
+        s.read = self.io.read(i, vec![(&m.up, x, io::To::Pages(s.up)), (&m.down, x, io::To::Pages(s.down))], rank);
         c.at[i] = k as u32;
         self.c.read_bytes.fetch_add(m.bytes(), Relaxed);
     }
@@ -457,6 +459,10 @@ impl Store {
             }
             self.hold(&mut g, s, layer, x, k);
         }
+        // the guesses for this layer that its router has not confirmed
+        let held = g.held.iter().map(|h| h.x).chain(missing.iter().map(|m| m.0)).collect::<Vec<_>>();
+        let first = self.index(layer, 0)?;
+        self.forget(&mut c, |i| self.layer_of[i] as usize == layer && !held.contains(&(i - first)));
         for (x, i) in missing {
             self.c.missed.fetch_add(1, Relaxed);
             let k = loop {
@@ -516,12 +522,17 @@ impl Store {
         Ok(())
     }
 
-    /// Drop the early reads not started yet: the passes they were for are over
+    /// Drop every early read not started yet (a conversation ends, rows are rolled back)
     pub fn forget_early(&self) {
-        // under the lock: a pass never takes hold of a read that is being dropped
-        let mut c = self.lock();
-        self.io.forget_early();
-        let Cache { slots, at, .. } = &mut *c;
+        self.forget(&mut self.lock(), |_| true);
+    }
+
+    /// Under the lock: a pass never takes hold of a read that is being dropped
+    fn forget(&self, c: &mut Cache, which: impl Fn(usize) -> bool) {
+        if self.io.forget_early(which) == 0 {
+            return;
+        }
+        let Cache { slots, at, .. } = c;
         for s in slots.iter_mut().filter(|s| s.early && s.pins == 0 && s.read.failed()) {
             at[s.owner as usize] = NONE;
             s.owner = NONE;

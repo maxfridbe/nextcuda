@@ -183,7 +183,8 @@ fn a_file_cut_short_is_an_error_not_a_hang() {
 fn heat_halves() {
     let mut h = heat::Heat::new(Policy { half_life: 10.0, prior: 4.0 }, vec![0, 0, 1], &[0.0, 0.5, 0.0]);
     h.token(0, 0, 2, [0].into_iter());
-    assert!((h.of(0) - 1.0).abs() < 1e-9 && (h.of(1) - 2.0).abs() < 1e-9);
+    let one = h.of(0);
+    assert!((h.of(1) / one - 2.0).abs() < 1e-9);
     for _ in 0..10_000 {
         h.token(0, 0, 2, std::iter::empty());
     }
@@ -191,5 +192,10 @@ fn heat_halves() {
     for _ in 0..10 {
         h.token(0, 0, 2, std::iter::empty());
     }
-    assert!(h.of(0) < 1e-9 && (h.of(1) - 2.5).abs() < 1e-6);
+    assert!(h.of(0) < 1e-9 && (h.of(1) / one - 2.5).abs() < 1e-6);
+    // used by every token: once a token, as far as the prior allows
+    for _ in 0..1000 {
+        h.token(1, 2, 1, [2].into_iter());
+    }
+    assert!(h.of(2) > 0.7 && h.of(2) < 1.0);
 }
