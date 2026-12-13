@@ -1,6 +1,7 @@
 //! ergo MODEL.gguf [--prompt TEXT | --ids 1,2,3] [--raw] [--think] [--n 32] [--ctx 2048] [--dump DIR [--force DIR]]: a prompt, greedy, the answer
 //! streamed. --score OUT reads the file --text names teacher-forced and writes each position's top log-probabilities, compared
-//! with another run's by --against. --parity DIR [--names a,b] holds the top tokens against reference/ergo's dumps. --dump writes every tapped tensor of the prompt's pass as DIR/NAME.f32 (compared by reference/ergo);
+//! with another run's by --against. --exact settles who is right where two
+//! dumps' routed experts differ. --parity DIR [--names a,b] holds the top tokens against reference/ergo's dumps. --dump writes every tapped tensor of the prompt's pass as DIR/NAME.f32 (compared by reference/ergo);
 //! with --force every layer starts from that other dump's rows
 use std::io::Write;
 use std::time::Instant;
@@ -101,6 +102,64 @@ fn parity(m: &Ergo, ctx: usize, dir: &str, names: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// One layer's routed experts computed without any quantized activation (float64 sums of the stored weights' values), from
+/// llama.cpp's own input of the layer in `refd` (ffn_inp) and its routing, against its sum and the ones in `others`: who is
+/// right where they differ. The CPU alone, seconds a row
+fn exact(path: &str, refd: &str, others: &str, layer: usize, rows: usize) -> Result<(), String> {
+    use nextcuda_llm_ergo::cpu::blocks::dequant;
+    let f = nextcuda_gguf::Gguf::open(std::path::Path::new(path)).map_err(|x| x.0)?;
+    let g = nextcuda_llm_ergo::Geometry::read(&f)?;
+    let floats = |p: String| -> Result<Vec<f32>, String> { Ok(std::fs::read(&p).map_err(|x| format!("{p}: {x}"))?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()) };
+    let tensor = |s: &str| f.tensor(&format!("blk.{layer}.{s}.weight")).ok_or_else(|| format!("no {s}"));
+    let plain = |s: &str| -> Result<Vec<f32>, String> { Ok(f.read(tensor(s)?).map_err(|x| x.0)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()) };
+    let (d, nf) = (g.n_embd, g.n_ff_exp);
+    let (norm, en) = (plain("ffn_norm")?, plain("ffn_post_exp_norm")?);
+    let (router, bias) = (plain("ffn_gate_inp")?, f.read(f.tensor(&format!("blk.{layer}.exp_probs_b.bias")).ok_or("no bias")?).map_err(|x| x.0)?);
+    let bias: Vec<f32> = bias.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let inp = floats(format!("{refd}/ffn_inp-{layer}.f32"))?;
+    let weights = |s: &str, x: usize| -> Result<Vec<f32>, String> {
+        let t = tensor(s)?;
+        let n = t.bytes / t.shape[0];
+        let mut raw = vec![0u8; n as usize];
+        f.read_into(t, x as u64 * n, &mut raw).map_err(|x| x.0)?;
+        let mut v = vec![0f32; (t.shape[1] * t.shape[2]) as usize];
+        dequant(t.ty.code() as i32, &raw, &mut v);
+        Ok(v)
+    };
+    let mul = |w: &[f32], x: &[f64]| -> Vec<f64> { w.chunks_exact(x.len()).map(|r| r.iter().zip(x).map(|(a, b)| *a as f64 * b).sum()).collect() };
+    let rms = |x: &[f64]| (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + g.eps as f64).sqrt();
+    for r in 0..rows {
+        let h: Vec<f64> = inp[r * d..(r + 1) * d].iter().map(|v| *v as f64).collect();
+        let k = rms(&h);
+        let x: Vec<f64> = h.iter().zip(&norm).map(|(v, n)| v / k * *n as f64).collect();
+        let p: Vec<f64> = mul(&router, &x).into_iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
+        let mut idx: Vec<usize> = (0..p.len()).collect();
+        idx.sort_by(|a, b| (p[*b] + bias[*b] as f64).total_cmp(&(p[*a] + bias[*a] as f64)));
+        idx.truncate(g.used);
+        let s: f64 = idx.iter().map(|i| p[*i]).sum();
+        let mut out = vec![0f64; d];
+        for e in &idx {
+            let u: Vec<f64> = mul(&weights("ffn_up_exps", *e)?, &x).into_iter().map(|v| v.max(0.0).powi(2)).collect();
+            let y = mul(&weights("ffn_down_exps", *e)?, &u);
+            let k = p[*e] / s * g.w_scale as f64 / rms(&y);
+            out.iter_mut().zip(&y).zip(&en[e * d..]).for_each(|((o, y), n)| *o += k * y * *n as f64);
+        }
+        let size = out.iter().map(|v| v * v).sum::<f64>();
+        // how uneven the input is: the largest value beside the typical one, in the blocks of 256 and of 32
+        let peak = x.iter().fold(0f64, |a, b| a.max(b.abs())) / rms(&x);
+        let mut line = format!("layer {layer} row {r}: nf {nf}, the input's peak {peak:.0} x its RMS; off the exact sum:");
+        for dir in std::iter::once(refd).chain(others.split(',')) {
+            let v = floats(format!("{dir}/ffn_moe_out-{layer}.f32"))?;
+            if let Some(v) = v.get(r * d..(r + 1) * d) {
+                let off = v.iter().zip(&out).map(|(a, b)| (*a as f64 - b).powi(2)).sum::<f64>();
+                line += &format!(" {} {:.2e}", dir.trim_end_matches('/').rsplit('/').next().unwrap_or(dir), (off / size).sqrt());
+            }
+        }
+        println!("{line}");
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
@@ -112,6 +171,10 @@ fn run() -> Result<(), String> {
         let t = nextcuda_tok::Tokenizer::from_gguf(&nextcuda_gguf::Gguf::open(std::path::Path::new(path)).map_err(|x| x.0)?)?;
         println!("{:?}", t.encode(&prompt));
         return Ok(());
+    }
+    if let Some(l) = opt("--exact") {
+        let refd = opt("--ref").ok_or("--exact LAYERS --ref DIR --others DIR,DIR [--rows N]")?;
+        return l.split(',').filter_map(|l| l.parse().ok()).try_for_each(|l| exact(path, &refd, &opt("--others").unwrap_or_default(), l, num("--rows", 1)));
     }
     let ctx = num("--ctx", 2048);
     let m = Ergo::load(std::path::Path::new(path), &Options::of_env(0, ctx, 1), &mut |s| eprintln!("{s}")).map_err(|x| x.0)?;
