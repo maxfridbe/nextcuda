@@ -32,6 +32,10 @@ int ns_llm_ergo_resid(ns_gpu* g, const float* a, const float* w, const float* h,
  * expert's output normalized on its own, times its norm's row (en [experts][C]), then its routing weight */
 int ns_llm_ergo_moe_combine(ns_gpu* g, float* out, const float* dn, const int32_t* tp, const int32_t* ids, const int32_t* xs, const float* w, const float* en,
                             int64_t T, int64_t C, float eps, int add);
+/* A matrix [rows][cols] of Q8_0 or Q6_K blocks (from: 8, 14) to Q4_K or Q5_K (to: 12, 13) for the card: each value's
+ * squared error weighted by its column's entry of imatrix [cols] (mean squares of the activations; null: all alike).
+ * src and dst on the device, cols a multiple of 256 */
+int ns_llm_ergo_requant(ns_gpu* g, int from, const void* src, const float* imatrix, int64_t rows, int64_t cols, int to, void* dst);
 
 #ifdef __cplusplus
 }
