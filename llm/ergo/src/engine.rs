@@ -27,7 +27,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "drafter", env: "NS_ERGO_DRAFTER", value: "FILE", help: "the DSpark drafter's GGUF (default: Ergo-dspark-Q8_0.gguf beside the model; none: no drafts)", at: At::Load },
     EngineOption { name: "drafter-dense", env: "NS_ERGO_DRAFTER_DENSE", value: "SPEC", help: "the drafter's matrices' types on the card, as --opt-dense (default q4k): they change how often it is right, never the text", at: At::Load },
     EngineOption { name: "draft-max", env: "NS_ERGO_DRAFT_MAX", value: "N", help: "drafts a verify pass takes at most (default 7; 0: none)", at: At::Load },
-    EngineOption { name: "draft-floor", env: "NS_ERGO_DRAFT_FLOOR", value: "P", help: "a draft is verified while the chance of reaching it and it being right is at least this (default 0.5)", at: At::Load },
+    EngineOption { name: "draft-floor", env: "NS_ERGO_DRAFT_FLOOR", value: "P", help: "a draft is verified while the chance of reaching it and it being right is at least this (default 0.7)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -101,7 +101,7 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
         None => Some(path.with_file_name("Ergo-dspark-Q8_0.gguf")).filter(|p| p.exists()),
     };
     // (seven drafts and the committed token are the CPU experts' eight rows)
-    let pol = Policy { max: var("NS_ERGO_DRAFT_MAX").and_then(|v| v.parse().ok()).unwrap_or(7).min(BACK - 1), floor: var("NS_ERGO_DRAFT_FLOOR").and_then(|v| v.parse().ok()).unwrap_or(0.5) };
+    let pol = Policy { max: var("NS_ERGO_DRAFT_MAX").and_then(|v| v.parse().ok()).unwrap_or(7).min(BACK - 1), floor: var("NS_ERGO_DRAFT_FLOOR").and_then(|v| v.parse().ok()).unwrap_or(0.7) };
     let d = match (file, gpus.first()) {
         (Some(p), Some(gpu)) if o.draft && pol.max > 0 => {
             let g = crate::Geometry::read(f).map_err(e)?;
