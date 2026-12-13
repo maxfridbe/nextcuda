@@ -31,6 +31,9 @@ use nextcuda_gguf::{GType, Gguf, Tensor};
 pub const CHUNK: usize = 512;
 /// How many layers ahead the routers are asked for a guess, at most
 const LEADS: usize = 3;
+/// Experts a row's guess names, best first, and how many neighbours in that order are trusted alike
+const WIDE: usize = 16;
+const RANKS: usize = 4;
 /// Rows a sliding layer's cache keeps beyond its window and a pass: what a rollback may step back
 const BACK: usize = 64;
 
@@ -210,9 +213,10 @@ pub struct Times {
     pub route: f64,
     pub experts: f64,
     pub head: f64,
-    /// the routers' guesses 1, 2, 3 layers ahead: experts guessed, and those then routed to
-    pub guessed: [u64; LEADS],
-    pub right: [u64; LEADS],
+    /// the routers' guesses 1, 2, 3 layers ahead, by their order (first 4, next 4 ...): experts guessed, and those then
+    /// routed to
+    pub guessed: [[u64; WIDE / RANKS]; LEADS],
+    pub right: [[u64; WIDE / RANKS]; LEADS],
 }
 
 pub struct Options {
@@ -271,7 +275,7 @@ pub struct Ergo {
     ahead: usize,
     serial: bool,
     /// the latest guesses for each layer, by lead (what they are scored on)
-    guesses: Mutex<Vec<[Vec<usize>; LEADS]>>,
+    guesses: Mutex<Vec<[[Vec<usize>; WIDE / RANKS]; LEADS]>>,
     file: Arc<Gguf>,
     gpu: Arc<Gpu>,
     k: &'static ffi::Api,
@@ -571,20 +575,30 @@ impl Ergo {
         self.mul(down, &self.quantize(u.fp(), up.rows, t)?, t)
     }
 
-    /// Each row's chosen experts and their weights, by the router's scores [t][experts]
-    fn route(&self, m: &Moe, scores: &[f32], t: usize) -> Vec<Entry> {
-        let (g, n) = (&self.g, m.bias.len());
-        let mut ent = Vec::with_capacity(t * g.used);
-        for (r, row) in scores.chunks_exact(n).enumerate() {
+    /// Each row's experts by the router's scores [t][experts]: the `n` highest by probability plus bias, highest first (the
+    /// lower index on a tie), with their probabilities
+    fn ranked(&self, m: &Moe, scores: &[f32], n: usize) -> Vec<Vec<(usize, f32)>> {
+        let experts = m.bias.len();
+        scores.chunks_exact(experts).map(|row| {
             let p: Vec<f32> = row.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
-            // by probability plus bias, highest first (the lower index on a tie); the weights from the probabilities alone
-            let mut idx: Vec<usize> = (0..n).collect();
-            idx.sort_unstable_by(|a, b| (p[*b] + m.bias[*b]).total_cmp(&(p[*a] + m.bias[*a])).then(a.cmp(b)));
-            idx.truncate(g.used);
-            let s: f32 = if g.w_norm { idx.iter().map(|i| p[*i]).sum::<f32>().max(6.103_515_6e-5) } else { 1.0 };
-            ent.extend(idx.into_iter().map(|i| (r, i, p[i] / s * g.w_scale)));
-        }
-        ent
+            let by = |a: &usize, b: &usize| (p[*b] + m.bias[*b]).total_cmp(&(p[*a] + m.bias[*a])).then(a.cmp(b));
+            let mut idx: Vec<usize> = (0..experts).collect();
+            if n < experts {
+                idx.select_nth_unstable_by(n, by);
+                idx.truncate(n);
+            }
+            idx.sort_unstable_by(by);
+            idx.into_iter().map(|i| (i, p[i])).collect()
+        }).collect()
+    }
+
+    /// Each row's chosen experts and their weights: from the probabilities alone, the bias only chooses
+    fn route(&self, m: &Moe, scores: &[f32]) -> Vec<Entry> {
+        let g = &self.g;
+        self.ranked(m, scores, g.used).into_iter().enumerate().flat_map(|(r, top)| {
+            let s: f32 = if g.w_norm { top.iter().map(|x| x.1).sum::<f32>().max(6.103_515_6e-5) } else { 1.0 };
+            top.into_iter().map(move |(i, p)| (r, i, p / s * g.w_scale))
+        }).collect()
     }
 
     /// The routed experts' products on the GPU for rows hq (Q8_1 blocks): weight * norm(expert(h)) added to out [t][n_embd].
@@ -722,30 +736,35 @@ impl Ergo {
     }
 
     /// The guesses for layer l scored against its routing, and the next layers' experts the routers ahead name read early
-    fn look(&self, l: usize, ent: &[Entry], ahead: &[(usize, &Moe, DevBuf)], scores: &[u8], t: usize, store: &store::Store) -> Result<()> {
+    fn look(&self, l: usize, ent: &[Entry], ahead: &[(usize, &Moe, DevBuf)], scores: &[u8], store: &store::Store) -> Result<()> {
         if self.ahead == 0 {
             return Ok(());
         }
         let mut all = self.guesses.lock().unwrap();
-        let worth: Vec<f64> = {
+        // a guess is worth as much as guesses this far ahead and this far down the order have been right (before there are
+        // any: half, then less)
+        let worth: Vec<[f64; WIDE / RANKS]> = {
             let mut tm = self.times.lock().unwrap();
-            for (k, ids) in all[l].iter_mut().enumerate() {
-                tm.guessed[k] += ids.len() as u64;
-                tm.right[k] += ids.iter().filter(|x| ent.iter().any(|v| v.1 == **x)).count() as u64;
-                ids.clear();
+            for (k, lead) in all[l].iter_mut().enumerate() {
+                for (r, ids) in lead.iter_mut().enumerate() {
+                    tm.guessed[k][r] += ids.len() as u64;
+                    tm.right[k][r] += ids.iter().filter(|x| ent.iter().any(|v| v.1 == **x)).count() as u64;
+                    ids.clear();
+                }
             }
-            // a guess is worth as much as guesses this far ahead have been right (half, before there are any)
-            (0..LEADS).map(|k| (tm.right[k] + 8) as f64 / (tm.guessed[k] + 16) as f64).collect()
+            (0..LEADS).map(|k| std::array::from_fn(|r| (tm.right[k][r] as f64 + 8.0 / (1 + r) as f64) / (tm.guessed[k][r] + 16) as f64)).collect()
         };
         let mut at = 0;
         for (n, m, s) in ahead {
-            let mut e = self.route(m, floats(&scores[at..at + s.len]), t);
+            let rows = self.ranked(m, floats(&scores[at..at + s.len]), WIDE.min(m.bias.len()));
             at += s.len;
-            e.sort_by(|a, b| b.2.total_cmp(&a.2));
-            let mut ids: Vec<usize> = Vec::new();
-            e.iter().for_each(|x| if !ids.contains(&x.1) { ids.push(x.1) });
-            store.prefetch(*n, &ids, worth[n - l - 1])?;
-            all[*n][n - l - 1] = ids;
+            let mut seen = std::collections::HashSet::new();
+            for r in 0..WIDE / RANKS {
+                // (every row's first ones before any row's later ones)
+                let ids: Vec<usize> = (r * RANKS..(r + 1) * RANKS).flat_map(|i| rows.iter().filter_map(move |x| x.get(i).map(|v| v.0))).filter(|x| seen.insert(*x)).collect();
+                store.prefetch(*n, &ids, worth[n - l - 1][r])?;
+                all[*n][n - l - 1][r] = ids;
+            }
         }
         Ok(())
     }
@@ -803,9 +822,9 @@ impl Ergo {
             if let Some(tk) = ready {
                 self.gpu.wait_ticket(tk)?;
             }
-            self.route(m, floats(&a[xb..xb + sb]), t)
+            self.route(m, floats(&a[xb..xb + sb]))
         } else {
-            self.route(m, &scores.to_f32()?, t)
+            self.route(m, &scores.to_f32()?)
         };
         if let Some(tap) = tap {
             // (ids as floats: the tap's one type)
@@ -830,7 +849,7 @@ impl Ergo {
                     store.count(l, &r.iter().map(|x| x.1).collect::<Vec<_>>())?;
                 }
                 if small {
-                    self.look(l, &ent, &ahead, &a[xb + sb..], t, store)?;
+                    self.look(l, &ent, &ahead, &a[xb + sb..], store)?;
                     let sum = &mut floats_mut(b)[..t * g.n_embd];
                     if self.split(l, m, (store, pool), &hq, floats(&a[..xb]), &mut ent, t, &out, sum)? {
                         let s = self.arena.f32(t * g.n_embd)?;

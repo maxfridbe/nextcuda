@@ -1,6 +1,6 @@
 //! ergo MODEL.gguf [--prompt TEXT | --ids 1,2,3] [--raw] [--think] [--n 32] [--ctx 2048] [--dump DIR [--force DIR]]: a prompt, greedy, the answer
 //! streamed. --score OUT reads the file --text names teacher-forced and writes each position's top log-probabilities, compared
-//! with another run's by --against. --dump writes every tapped tensor of the prompt's pass as DIR/NAME.f32 (compared by reference/ergo);
+//! with another run's by --against. --parity DIR [--names a,b] holds the top tokens against reference/ergo's dumps. --dump writes every tapped tensor of the prompt's pass as DIR/NAME.f32 (compared by reference/ergo);
 //! with --force every layer starts from that other dump's rows
 use std::io::Write;
 use std::time::Instant;
@@ -68,6 +68,39 @@ fn score(m: &Ergo, ctx: usize, ids: &[u32], out: &str, other: Option<String>) ->
     std::fs::write(out, text).map_err(|x| format!("{out}: {x}"))
 }
 
+/// The prompts of reference/ergo's dumps under `dir`: our top token after every prompt position against llama.cpp's (one long
+/// pass), then after every token it generated, fed one at a time. A miss prints the reference's own margin there.
+fn parity(m: &Ergo, ctx: usize, dir: &str, names: &str) -> Result<(), String> {
+    let ints = |p: String| -> Result<Vec<u32>, String> {
+        Ok(std::fs::read(&p).map_err(|x| format!("{p}: {x}"))?.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    };
+    for name in names.split(',') {
+        let (toks, tops) = (ints(format!("{dir}/{name}/tokens.i32"))?, ints(format!("{dir}/{name}/argmax.i32"))?);
+        let margins: Vec<f32> = std::fs::read_to_string(format!("{dir}/{name}/gen.tsv")).map_err(|x| x.to_string())?.lines().filter_map(|l| l.split('\t').nth(2)?.trim().parse().ok()).collect();
+        let n = tops.len();
+        let mut s = m.session(ctx).map_err(|x| x.0)?;
+        let t0 = Instant::now();
+        let (mut same, mut last) = (0, 0);
+        for (c, want) in toks[..n].chunks(m.group).zip(tops.chunks(m.group)) {
+            let rows = m.pass(&mut s, c, c.len(), None).map_err(|x| x.0)?;
+            same += rows.iter().zip(want).filter(|(l, w)| argmax(l) == **w).count();
+            last = rows.last().map_or(0, |l| argmax(l));
+        }
+        let (pt, t1) = (t0.elapsed().as_secs_f64(), Instant::now());
+        let (mut ok, mut miss) = (0, Vec::new());
+        for (i, w) in toks[n..].iter().enumerate() {
+            if last == *w { ok += 1 } else { miss.push(format!("{i} ({last} for {w}, its margin {:.2})", margins.get(i).unwrap_or(&f32::NAN))) }
+            if n + i + 1 < toks.len() {
+                last = argmax(&m.pass(&mut s, &[*w], 1, None).map_err(|x| x.0)?[0]);
+            }
+        }
+        println!("{name}: prompt {same} of {n} top tokens ({:.1} tok/s with every row's logits), generated {ok} of {} ({:.2} tok/s){}", n as f64 / pt, toks.len() - n,
+                 (toks.len() - n - 1) as f64 / t1.elapsed().as_secs_f64(), if miss.is_empty() { String::new() } else { format!("; differs at {}", miss.join(", ")) });
+    }
+    eprintln!("{:?}", m.times.lock().unwrap());
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
@@ -89,6 +122,9 @@ fn run() -> Result<(), String> {
         None => tok.encode(&ergo_chat(&[Message { role: "user", content: &prompt, ..Default::default() }], if has("--think") { Effort::High } else { Effort::Off }, &[])),
     };
     eprintln!("prompt: {} tokens {:?}", ids.len(), &ids[..ids.len().min(40)]);
+    if let Some(dir) = opt("--parity") {
+        return parity(&m, ctx, &dir, &opt("--names").unwrap_or_else(|| "short,code,prose,tool,long".into()));
+    }
     if let Some(out) = opt("--score") {
         let ids = match opt("--text") {
             Some(p) => tok.encode(&std::fs::read_to_string(&p).map_err(|x| format!("{p}: {x}"))?),
