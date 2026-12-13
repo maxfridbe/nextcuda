@@ -181,7 +181,7 @@ fn a_file_cut_short_is_an_error_not_a_hang() {
 
 #[test]
 fn heat_halves() {
-    let mut h = heat::Heat::new(Policy { half_life: 10.0, prior: 4.0 }, vec![0, 0, 1], &[0.0, 0.5, 0.0]);
+    let mut h = heat::Heat::new(Policy { half_life: 10.0, prior: 4.0, ..Policy::default() }, vec![0, 0, 1], &[0.0, 0.5, 0.0]);
     h.token(0, 0, 2, [0].into_iter());
     let one = h.of(0);
     assert!((h.of(1) / one - 2.0).abs() < 1e-9);

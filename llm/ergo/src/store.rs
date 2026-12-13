@@ -11,9 +11,9 @@
 //!   (The shape of it - demand first, guesses cancelled - is llamAmpere's router look-ahead.)
 //! - After `open` the rest of the RAM fills in the background with the profile's hottest experts.
 //!
-//! The RAM is ordinary memory, not page-locked: the CPU computes these experts where they are, and memory that the
-//! kernel may still swap out is the machine's safety valve when something else needs room. `Plan::pinned` page-locks it,
-//! for an engine whose GPU reads slots in place.
+//! The RAM is page-locked by default (`Plan::pinned`): the GPU then copies a layer's few experts out of it at the link's
+//! full speed beside the CPU's work, which is what makes sharing a layer between the two pay. It cannot be swapped out, so
+//! `keep_free` is a promise to the rest of the machine. Where the driver refuses, the rest is ordinary memory.
 
 use nextcuda_core::{DevBuf, Error, Gpu, HostBuf, Result};
 use nextcuda_gguf::{GType, Gguf};
@@ -50,7 +50,7 @@ pub struct Plan {
     pub policy: Policy,
     /// fill the RAM in the background after `open`
     pub fill: bool,
-    /// page-locked RAM: the GPU can read the slots in place
+    /// page-locked RAM: the GPU reads and copies the slots at full speed
     pub pinned: bool,
     /// reads in flight, and the bytes of each
     pub readers: usize,
@@ -61,7 +61,7 @@ pub struct Plan {
 
 impl Default for Plan {
     fn default() -> Plan {
-        Plan { ram_bytes: u64::MAX, keep_free: 10 << 30, vram_bytes: 0, profile: None, policy: Policy::default(), fill: true, pinned: false, readers: 24, piece: 2 << 20, trace: None }
+        Plan { ram_bytes: u64::MAX, keep_free: 10 << 30, vram_bytes: 0, profile: None, policy: Policy::default(), fill: true, pinned: true, readers: 24, piece: 2 << 20, trace: None }
     }
 }
 
@@ -146,6 +146,8 @@ pub struct Stats {
     /// read early, evicted or dropped unused
     pub early_wasted: u64,
     pub read_bytes: u64,
+    /// pieces read through the page cache because a direct read was refused (should stay 0)
+    pub cached_reads: u64,
     /// time the callers spent waiting for reads
     pub wait_s: f64,
 }
@@ -298,6 +300,7 @@ impl Store {
         }
         let more: u64 = (0..rooms.len()).map(|c| (out[c] - least[c]) as u64 * size(c)).sum();
         let share = if more > 0 { ((budget - floor) as f64 / more as f64).min(1.0) } else { 0.0 };
+        let mut pinned = plan.pinned;
         let mut slots = Vec::new();
         let mut slabs = Vec::new();
         let mut classes = Vec::new();
@@ -309,7 +312,9 @@ impl Store {
             while left > 0 {
                 let k = left.min(per);
                 let len = k * size(c) as usize + (2 << 20);
-                let mut b = if plan.pinned { HostBuf::new(gpu, len)? } else { HostBuf::pageable(gpu, len) };
+                let locked = if pinned { HostBuf::new(gpu, len).map_err(|x| log(format!("ergo: {} of {n} slots are page-locked, no more: {}", slots.len() - first, x.0))).ok() } else { None };
+                pinned &= locked.is_some();
+                let mut b = locked.unwrap_or_else(|| HostBuf::pageable(gpu, len));
                 let at = huge(b.as_mut_slice());
                 slabs.push(b);
                 for i in 0..k {
@@ -329,7 +334,7 @@ impl Store {
             None => None,
         };
         let heat = heat::Heat::new(plan.policy, layer_of.clone(), &rates);
-        let s = Store { layers, layer_of, class_of, classes, vram, cache: Mutex::new(Cache { slots, at: vec![NONE; total], heat, profile }), c: Counters::default(), trace, pinned: plan.pinned, io, _hot: hot_buf, _slabs: slabs };
+        let s = Store { layers, layer_of, class_of, classes, vram, cache: Mutex::new(Cache { slots, at: vec![NONE; total], heat, profile }), c: Counters::default(), trace, pinned, io, _hot: hot_buf, _slabs: slabs };
         if plan.fill {
             let mut c = s.lock();
             let mut free: Vec<std::ops::Range<usize>> = s.classes.iter().map(|k| k.slots.clone()).collect();
@@ -355,7 +360,7 @@ impl Store {
         self.layers.get(l)?.as_ref()
     }
 
-    /// Whether a kernel may read `Place::Ram` addresses over PCIe
+    /// Whether every `Place::Ram` address is page-locked: a kernel may read it over PCIe, a copy from it runs beside the CPU
     pub fn gpu_readable(&self) -> bool {
         self.pinned
     }
@@ -568,7 +573,7 @@ impl Store {
     pub fn stats(&self) -> Stats {
         let c = &self.c;
         let g = |a: &AtomicU64| a.load(Relaxed);
-        Stats { vram: g(&c.vram), ram: g(&c.ram), early_used: g(&c.early_used), early_late: g(&c.early_late), missed: g(&c.missed), early_wasted: g(&c.early_wasted), read_bytes: g(&c.read_bytes), wait_s: g(&c.wait_ns) as f64 / 1e9 }
+        Stats { vram: g(&c.vram), ram: g(&c.ram), early_used: g(&c.early_used), early_late: g(&c.early_late), missed: g(&c.missed), early_wasted: g(&c.early_wasted), read_bytes: g(&c.read_bytes), cached_reads: self.io.cached(), wait_s: g(&c.wait_ns) as f64 / 1e9 }
     }
 
     /// The routing counts, this run's on top of the earlier ones', to `path`
