@@ -29,9 +29,12 @@ fn pid(cfg: &Config, name: &str) -> Option<u32> {
     std::fs::read_to_string(file(cfg, name, "pid")).ok()?.trim().parse().ok()
 }
 
-/// A process with `pid` is there (and is not a zombie)
+/// A process with `pid` is there: any of its threads is not a zombie. (The first thread is one as soon as it has ended,
+/// while another still gives the card and the pinned memory back: seconds for tens of GiB. A server started then finds
+/// the card full.)
 fn alive(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
+    let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return false };
+    threads.flatten().any(|t| std::fs::read_to_string(t.path().join("stat")).is_ok_and(|s| !s.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z')))
 }
 
 pub fn running(cfg: &Config, name: &str) -> bool {
