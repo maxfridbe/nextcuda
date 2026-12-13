@@ -108,10 +108,9 @@ fn run() -> Result<(), String> {
                 // a layer's error on its own: what goes into the next layer is the other dump's
                 if let Some(from) = force.as_ref().filter(|_| name.starts_with("l_out-")) {
                     let raw = std::fs::read(format!("{from}/{name}.f32")).map_err(|x| nextcuda_core::Error(format!("{from}/{name}.f32: {x}")))?;
-                    if raw.len() != v.len() * 4 {
-                        return Err(nextcuda_core::Error(format!("{from}/{name}.f32: {} bytes, not {}", raw.len(), v.len() * 4)));
-                    }
-                    b.write(0, &raw)?;
+                    // (a shorter prompt's rows are the first of a longer one's: every layer looks back only)
+                    let raw = raw.get(..v.len() * 4).ok_or_else(|| nextcuda_core::Error(format!("{from}/{name}.f32: {} bytes, not {}", raw.len(), v.len() * 4)))?;
+                    b.write(0, raw)?;
                 }
                 Ok(())
             };

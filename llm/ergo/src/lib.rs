@@ -449,7 +449,7 @@ impl Ergo {
         let whole = 4 * 3 * g.n_embd + g.n_embd * 5 / 4 + 4 * g.experts.iter().max().unwrap_or(&0) + 64 * g.used;
         let part = 4 * (g.n_embd + 4 * g.heads * g.head + 2 * g.n_ff_shared.max(g.n_embd) + g.n_embd);
         let dense0 = 8 * g.n_ff / 4; // layer 0's wide rows, a quarter of a chunk at a time
-        (64u64 << 20) + (group * whole + CHUNK.min(group) * (part + dense0)) as u64 + (BATCH * 4 * (g.n_ff_exp * 2 + g.n_embd)) as u64
+        (64u64 << 20) + (group * whole + CHUNK.min(group) * (part + dense0)) as u64 + (BATCH.max(group) * 4 * (g.n_ff_exp * 2 + g.n_embd)) as u64
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
@@ -626,28 +626,31 @@ impl Ergo {
                 held = next()?;
             }
             let n = bt.len();
-            let at = |x: usize| xs.iter().find(|y| y.0 == x).map_or((0, 0), |y| (y.1, y.2));
-            let ups: Vec<u64> = bt.iter().map(|x| at(x.1).0).collect();
-            let downs: Vec<u64> = bt.iter().map(|x| at(x.1).1).collect();
+            // (bt has each expert's entries together, in the order of xs)
+            let ups: Vec<u64> = xs.iter().map(|x| x.1).collect();
+            let downs: Vec<u64> = xs.iter().map(|x| x.2).collect();
+            let mut first = vec![0i32];
+            for r in bt.chunk_by(|a, b| a.1 == b.1) {
+                first.push(first[first.len() - 1] + r.len() as i32);
+            }
             let rows: Vec<i32> = bt.iter().map(|x| x.0 as i32).collect();
-            let seq: Vec<i32> = (0..n as i32).collect();
             let exps: Vec<i32> = bt.iter().map(|x| x.1 as i32).collect();
             let ws: Vec<f32> = bt.iter().map(|x| x.2).collect();
             // each row's entries of this batch
             let mut tp = vec![0i32; t + 1];
             bt.iter().for_each(|x| tp[x.0 + 1] += 1);
             (0..t).for_each(|r| tp[r + 1] += tp[r]);
-            let mut ids: Vec<i32> = seq.clone();
+            let mut ids: Vec<i32> = (0..n as i32).collect();
             ids.sort_by_key(|j| bt[*j as usize].0);
-            let (pu, pd, pr, ps) = (self.up(&ups)?, self.up(&downs)?, self.up(&rows)?, self.up(&seq)?);
+            let pr = self.up(&rows)?;
             let (px, pw, pt, pi) = (self.up(&exps)?, self.up(&ws)?, self.up(&tp)?, self.up(&ids)?);
             let (u, dn) = (self.arena.f32(n * g.n_ff_exp)?, self.arena.f32(n * g.n_embd)?);
             // SAFETY: n entries: the matrices staged above, the rows of hq, u [n][n_ff_exp], dn [n][n_embd], out [t][n_embd].
             unsafe {
-                ffi::check((k.mmvq_ptrs)(self.raw(), m.up.ty.code() as i32, pu.ptr(), pr.ptr().cast(), hq.ptr(), u.fp(), g.n_embd as i64, g.n_ff_exp as i64, n as i64), "experts up")?;
+                ffi::check((k.experts_many)(self.raw(), m.up.ty.code() as i32, ups.as_ptr(), first.as_ptr(), pr.ptr().cast(), hq.ptr(), u.fp(), g.n_embd as i64, g.n_ff_exp as i64, xs.len() as i64), "experts up")?;
                 self.relu2(u.fp(), n * g.n_ff_exp)?;
                 let uq = self.quantize(u.fp(), g.n_ff_exp, n)?;
-                ffi::check((k.mmvq_ptrs)(self.raw(), m.down.ty.code() as i32, pd.ptr(), ps.ptr().cast(), uq.ptr(), dn.fp(), g.n_ff_exp as i64, g.n_embd as i64, n as i64), "experts down")?;
+                ffi::check((k.experts_many)(self.raw(), m.down.ty.code() as i32, downs.as_ptr(), first.as_ptr(), std::ptr::null(), uq.ptr(), dn.fp(), g.n_ff_exp as i64, g.n_embd as i64, xs.len() as i64), "experts down")?;
                 ffi::check((k.moe_combine)(self.raw(), out.fp(), dn.fp(), pt.ptr().cast(), pi.ptr().cast(), px.ptr().cast(), pw.fp(), m.exp_norm.fp(), t as i64, g.n_embd as i64, g.eps, 1),
                            "combining the experts")?;
             }
@@ -1014,8 +1017,8 @@ fn floats_mut(b: &mut [u8]) -> &mut [f32] {
     unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().cast(), b.len() / 4) }
 }
 
-/// Expert products a batch makes at once (entries: a row and an expert)
-const BATCH: usize = 512;
+/// Expert products a batch makes at once (entries: a row and an expert; more when one expert has more)
+const BATCH: usize = 2048;
 
 fn plain(ty: GType) -> bool {
     matches!(ty, GType::F32 | GType::F16 | GType::BF16)
