@@ -633,7 +633,7 @@ fn prompt(a: &[String]) -> R<()> {
             println!("{}: only {} tokens", t.name, t.rows.len());
             continue;
         }
-        for (name, bypass, before) in [("read past the RAM", true, true), ("admitted, then counted", false, false), ("counted, then admitted", false, true)] {
+        for (name, bypass, before, passed) in [("read past the RAM", true, true, false), ("admitted, then counted", false, false, false), ("counted, then admitted", false, true, false), ("admitted, passed layers out", false, false, true), ("counted, passed layers out", false, true, true)] {
             let mut heat = Heat::new(Policy::default(), layer_of.clone(), &rates);
             let mut here = vec![false; total];
             let mut list: Vec<usize> = order[..nr].to_vec();
@@ -656,7 +656,9 @@ fn prompt(a: &[String]) -> R<()> {
                         if bypass && step == 0 {
                             continue;
                         }
-                        let k = (0..list.len()).filter(|k| ids.binary_search(&list[*k]).is_err()).min_by(|a, b| heat.of(list[*a]).total_cmp(&heat.of(list[*b]))).ok_or("no victim")?;
+                        // (a layer still to come is the last to lose an expert: this very pass will want it)
+                        let rank = |y: usize| (passed && step == 0 && layer_of[y] as usize > i, heat.of(y));
+                        let k = (0..list.len()).filter(|k| ids.binary_search(&list[*k]).is_err()).min_by(|a, b| { let (a, b) = (rank(list[*a]), rank(list[*b])); a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)) }).ok_or("no victim")?;
                         here[std::mem::replace(&mut list[k], x)] = false;
                         miss.push(x);
                     }
@@ -667,7 +669,7 @@ fn prompt(a: &[String]) -> R<()> {
                     first += l.1;
                 }
                 if step == 16 {
-                    print!("{:<18} {name:<24} prompt reads {:>6.1} GB; decode reads {:.2} GB a token over the first 16", t.name, gb[0], gb[1] / 16.0);
+                    print!("{:<18} {name:<28} prompt reads {:>6.1} GB; decode reads {:.2} GB a token over the first 16", t.name, gb[0], gb[1] / 16.0);
                 }
             }
             println!(", {:.2} over {d}", gb[1] / d as f64);
