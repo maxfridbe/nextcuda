@@ -1,9 +1,11 @@
 //! The expert store's bench and simulator.
 //!   ergo-store drive FILE...                      O_DIRECT random reads: GB/s by read size and reads in flight
+//!   ergo-store heat FILE...                       which read pattern heats the drive least a GB (reads for 8 minutes)
 //!   ergo-store run MODEL TRACE [GIB] [TOKENS]     the real store driven by recorded routing: hit rate, reads, time a token
 //!   ergo-store sim MODEL|full PROFILE|IMATRIX.gguf|- TRACE...   cache policies on recorded routing, no reads
 //!   ergo-store imatrix MODEL IMATRIX PROFILE      a first routing profile from an importance matrix's counts
 //!   ergo-store time MODEL|full PROFILE TRACE [GUESSES]   a token on a clock: drive, CPU, GPU, early reads
+//!   ergo-store verify MODEL|full PROFILE TRACE...  reads a token when passes hold several rows (speculation)
 //!   ergo-store prompt MODEL|full PROFILE TRACE...  a prompt layer by layer, then decoding: what its reads do to the RAM
 //!   ergo-store ahead MODEL DUMPS [OUT]            how early a layer's experts are known (DUMPS: ffn_inp-L.f32, l_out-L.f32, route.u8)
 //! A trace: u16 little-endian, [tokens][MoE layers][experts a token] (ids inside the layer). Options by environment:
@@ -132,6 +134,81 @@ fn simulate(tr: &Trace, ls: &[(usize, usize, f64)], rates: &[f64], cap: f64, kin
     Out { hit: hits as f64 / all as f64, miss_gb: bytes / toks / 1e9, s: secs / toks }
 }
 
+/// The drive's hottest sensor, in C
+fn drive_temp() -> f64 {
+    let all = std::fs::read_dir("/sys/class/nvme/nvme0").into_iter().flatten().flatten().filter(|d| d.file_name().to_string_lossy().starts_with("hwmon"));
+    all.flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+        .filter(|f| f.file_name().to_string_lossy().ends_with("_input"))
+        .filter_map(|f| std::fs::read_to_string(f.path()).ok()?.trim().parse::<f64>().ok())
+        .fold(0.0, f64::max) / 1000.0
+}
+
+/// Heat a GB by read pattern: the drive is read until it throttles, then the patterns take turns. At the throttle's
+/// temperature the drive gives what its cooling allows, so the pattern with more GB/s makes less heat a GB.
+fn heat(a: &[String]) -> R<()> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    let files = a.iter().map(|p| Ok((std::fs::OpenOptions::new().read(true).custom_flags(0o40000).open(p)?, std::fs::metadata(p)?.len()))).collect::<R<Vec<_>>>()?;
+    // one spell of reads: (KiB a read, in flight, contiguous bytes before a jump); GB/s over its second half
+    let spell = |kib: usize, qd: usize, run: u64, secs: f64| -> f64 {
+        let (bytes, half, stop, n) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(false), kib << 10);
+        std::thread::scope(|s| {
+            for t in 0..qd as u64 {
+                let (files, bytes, stop) = (&files, &bytes, &stop);
+                s.spawn(move || {
+                    let mut v = vec![1u8; n + 4096];
+                    let k = v.as_ptr().align_offset(4096);
+                    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+                    let mut r = (t + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seed;
+                    let (mut f, mut at, mut left) = (0usize, 0u64, 0u64);
+                    while !stop.load(Relaxed) {
+                        if left < n as u64 {
+                            r ^= r << 13;
+                            r ^= r >> 7;
+                            r ^= r << 17;
+                            f = (r % files.len() as u64) as usize;
+                            left = run.max(n as u64);
+                            at = (r >> 8) % ((files[f].1 - left) >> 12) << 12;
+                        }
+                        bytes.fetch_add(files[f].0.read_at(&mut v[k..k + n], at).expect("a direct read") as u64, Relaxed);
+                        at += n as u64;
+                        left -= n as u64;
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_secs_f64(secs / 2.0));
+            half.store(bytes.load(Relaxed), Relaxed);
+            std::thread::sleep(std::time::Duration::from_secs_f64(secs / 2.0));
+            let end = bytes.load(Relaxed) - half.load(Relaxed);
+            stop.store(true, Relaxed);
+            end as f64 / (secs / 2.0) / 1e9
+        })
+    };
+    println!("heating from {:.0} C", drive_temp());
+    let (mut spent, mut low) = (0.0, 0);
+    while low < 3 && spent < 240.0 {
+        let g = spell(2048, 8, 0, 10.0);
+        spent += 10.0;
+        low = if g < 4.5 { low + 1 } else { 0 };
+        println!("  {spent:>4.0} s: {g:.2} GB/s, {:.0} C", drive_temp());
+    }
+    let ways: [(&str, usize, usize, u64); 6] = [("512 KiB random", 512, 32, 0), ("2 MiB random", 2048, 8, 0), ("2 MiB random, 4 at once", 2048, 4, 0), ("8 MiB random", 8192, 4, 0), ("2 MiB in runs of 16 MiB", 2048, 8, 16 << 20), ("2 MiB in runs of 1 GiB", 2048, 8, 1 << 30)];
+    let mut sum = [0.0; 6];
+    let rounds = env("ROUNDS", 3usize);
+    for r in 0..rounds {
+        for k in 0..ways.len() {
+            let k = (k + r) % ways.len();
+            let g = spell(ways[k].1, ways[k].2, ways[k].3, env("SECS", 16.0));
+            sum[k] += g;
+            println!("  {:<26} {g:.2} GB/s, {:.0} C", ways[k].0, drive_temp());
+        }
+    }
+    for (w, s) in ways.iter().zip(sum) {
+        println!("{:<26} {:.2} GB/s at the throttle", w.0, s / rounds as f64);
+    }
+    Ok(())
+}
+
 /// Each expert's uses in an importance matrix, and its tokens
 fn counts(m: &Gguf, ls: &[(usize, usize, f64)], used: f64) -> R<(f64, Vec<f64>)> {
     let mut counts = Vec::new();
@@ -153,16 +230,11 @@ fn sim(a: &[String]) -> R<()> {
     let (ls, used) = (shape(&a[0])?, env("USED", 8usize));
     let rates = rates(&a[0], &a[1], &ls, used)?;
     let ts: Vec<Trace> = a[2..].iter().map(|p| trace(p, ls.len(), used)).collect::<R<_>>()?;
-    let h = |half_life, prior| Kind::Heat(Policy { half_life, prior, mix: 0.0, ..Policy::default() });
+    let h = |half_life, prior| Kind::Heat(Policy { half_life, prior });
     let mut kinds = vec![("profile pinned".to_string(), Kind::Pinned), ("LRU".into(), Kind::Lru)];
     for hl in [8.0, 16.0, 32.0, 64.0, 128.0, 256.0] {
         for pr in [0.0, 4.0, 16.0, 64.0] {
             kinds.push((format!("heat half-life {hl} prior {pr}"), h(hl, pr)));
-        }
-    }
-    for (hl, long) in [(8.0, 64.0), (8.0, 256.0), (16.0, 128.0), (16.0, 512.0), (32.0, 256.0), (32.0, 1024.0)] {
-        for mix in [0.25, 0.5, 0.75, 0.9] {
-            kinds.push((format!("heat {hl} + {long} x {mix}"), Kind::Heat(Policy { half_life: hl, long, mix, prior: 4.0 })));
         }
     }
     kinds.push(("best possible".into(), Kind::Belady));
@@ -189,7 +261,9 @@ fn run(a: &[String]) -> R<()> {
     let n: usize = a.get(3).map_or(Ok(t.rows.len()), |v| v.parse())?;
     let profile = std::env::var("PROFILE").ok().map(Into::into);
     let gpu = if std::env::var("GPU").is_ok() { Gpu::open(0)? } else { Gpu::detached("none") };
-    let plan = Plan { ram_bytes: (gib * (1u64 << 30) as f64) as u64, vram_bytes: (env("VRAM_GIB", 0.0) * (1u64 << 30) as f64) as u64, profile, fill: env("FILL", 1) != 0, pinned: env("PINNED", 1) != 0, readers: env("READERS", 24), piece: env("PIECE_KB", 2048usize) << 10, ..Plan::default() };
+    let d = Plan::default();
+    // (a size asked for here is tried as asked: the caller runs it under a guard)
+    let plan = Plan { share: env("SHARE", d.share), keep_free: (env("KEEP_GIB", 26.0) * (1u64 << 30) as f64) as u64, ram_bytes: (gib * (1u64 << 30) as f64) as u64, vram_bytes: (env("VRAM_GIB", 0.0) * (1u64 << 30) as f64) as u64, profile, fill: env("FILL", 1) != 0, pinned: env("PINNED", 1) != 0, readers: env("READERS", 24), piece: env("PIECE_KB", 2048usize) << 10, ..d };
     let mem = |what: &str| {
         let gb = |v: Option<u64>| v.map_or("?".into(), |v| format!("{:.2}", v as f64 / (1u64 << 30) as f64));
         println!("{what}: {} GiB of RAM available, {} GiB of VRAM free", gb(nextcuda_llm_ergo::store::available_ram()), gb(gpu.memory().ok().and_then(|m| m.1)));
@@ -523,7 +597,7 @@ fn time(a: &[String]) -> R<()> {
         None => None,
     };
     let gb = (1u64 << 30) as f64;
-    let mut c = Clock { ls: &ls, rates: &rates, policy: Policy { half_life: env("HALF", Policy::default().half_life), prior: env("PRIOR", Policy::default().prior), long: env("LONG", Policy::default().long), mix: env("MIX", Policy::default().mix) }, ram: env("GIB", 95.0) * gb, vram: env("VRAM_GIB", 1.0) * gb,
+    let mut c = Clock { ls: &ls, rates: &rates, policy: Policy { half_life: env("HALF", Policy::default().half_life), prior: env("PRIOR", Policy::default().prior) }, ram: env("GIB", 95.0) * gb, vram: env("VRAM_GIB", 1.0) * gb,
                         cpu: env("CPU", 25.0) * 1e9, disk: env("DISK", 6.5) * 1e9, lat: 0.001, gpu: env("GPU_MS", 60.0) / 1e3 / ls.len() as f64, back: env("BACK", 1), take: 0, need: env("NEED", 1.0) };
     println!("{} tokens, {:.0} GiB RAM, CPU {:.0} GB/s, drive {:.1} GB/s, GPU {:.0} ms a token", t.rows.len() - warm, c.ram / gb, c.cpu / 1e9, c.disk / 1e9, c.gpu * 1e3 * ls.len() as f64);
     let show = |n: String, o: &Timed| println!("{n:<28} {:.3} s a token: hits {:.1} %, {:.2} GB read ({:.2} for nothing), CPU waits {:.3} s", o.s, 100.0 * o.hit, o.gb, o.wasted, o.idle);
@@ -556,7 +630,7 @@ fn prompt(a: &[String]) -> R<()> {
             println!("{}: only {} tokens", t.name, t.rows.len());
             continue;
         }
-        for (name, bypass, before) in [("read past the RAM", true, true), ("admitted, then counted", false, false), ("counted, then admitted", false, true)] {
+        for (name, bypass, before, passed) in [("read past the RAM", true, true, false), ("admitted, then counted", false, false, false), ("counted, then admitted", false, true, false), ("admitted, passed layers out", false, false, true), ("counted, passed layers out", false, true, true)] {
             let mut heat = Heat::new(Policy::default(), layer_of.clone(), &rates);
             let mut here = vec![false; total];
             let mut list: Vec<usize> = order[..nr].to_vec();
@@ -579,7 +653,9 @@ fn prompt(a: &[String]) -> R<()> {
                         if bypass && step == 0 {
                             continue;
                         }
-                        let k = (0..list.len()).filter(|k| ids.binary_search(&list[*k]).is_err()).min_by(|a, b| heat.of(list[*a]).total_cmp(&heat.of(list[*b]))).ok_or("no victim")?;
+                        // (a layer still to come is the last to lose an expert: this very pass will want it)
+                        let rank = |y: usize| (passed && step == 0 && layer_of[y] as usize > i, heat.of(y));
+                        let k = (0..list.len()).filter(|k| ids.binary_search(&list[*k]).is_err()).min_by(|a, b| { let (a, b) = (rank(list[*a]), rank(list[*b])); a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)) }).ok_or("no victim")?;
                         here[std::mem::replace(&mut list[k], x)] = false;
                         miss.push(x);
                     }
@@ -590,10 +666,61 @@ fn prompt(a: &[String]) -> R<()> {
                     first += l.1;
                 }
                 if step == 16 {
-                    print!("{:<18} {name:<24} prompt reads {:>6.1} GB; decode reads {:.2} GB a token over the first 16", t.name, gb[0], gb[1] / 16.0);
+                    print!("{:<18} {name:<28} prompt reads {:>6.1} GB; decode reads {:.2} GB a token over the first 16", t.name, gb[0], gb[1] / 16.0);
                 }
             }
             println!(", {:.2} over {d}", gb[1] / d as f64);
+        }
+    }
+    Ok(())
+}
+
+/// Passes of several rows, as speculative decoding makes them. OK of the ROWS are accepted, so the next pass starts after
+/// them; the other rows are the text's own next tokens, which flatters wrong drafts (theirs would share less).
+fn verify(a: &[String]) -> R<()> {
+    let (ls, used) = (shape(&a[0])?, env("USED", 8usize));
+    let rates = rates(&a[0], &a[1], &ls, used)?;
+    let total = rates.len();
+    let layer_of: Vec<u32> = ls.iter().enumerate().flat_map(|(i, l)| std::iter::repeat_n(i as u32, l.1)).collect();
+    let mean = ls.iter().map(|l| l.1 as f64 * l.2).sum::<f64>() / total as f64;
+    let nr = ((env("GIB", 95.0) * (1u64 << 30) as f64 / mean) as usize).min(total);
+    let mut order: Vec<usize> = (0..total).collect();
+    order.sort_by(|a, b| rates[*b].total_cmp(&rates[*a]).then(a.cmp(b)));
+    for path in &a[2..] {
+        let t = trace(path, ls.len(), used)?;
+        let warm = t.rows.len() / 4;
+        for (rows, ok) in [(1usize, 1usize), (2, 2), (4, 4), (8, 8), (2, 1), (4, 2), (4, 3), (8, 4)] {
+            let mut heat = Heat::new(Policy::default(), layer_of.clone(), &rates);
+            let mut here = vec![false; total];
+            let mut list: Vec<usize> = order[..nr].to_vec();
+            list.iter().for_each(|x| here[*x] = true);
+            let (mut at, mut toks, mut gb, mut uses) = (0usize, 0usize, 0f64, 0usize);
+            while at + rows <= t.rows.len() {
+                let mut first = 0;
+                for (i, l) in ls.iter().enumerate() {
+                    let row = |r: usize| t.rows[r][i * used..(i + 1) * used].iter().map(|x| first + *x as usize);
+                    let mut ids: Vec<usize> = (at..at + rows).flat_map(row).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    (at..at + ok).for_each(|r| heat.token(i, first, l.1, row(r)));
+                    let miss: Vec<usize> = ids.iter().copied().filter(|x| !here[*x]).collect();
+                    if at >= warm {
+                        gb += miss.len() as f64 * l.2 / 1e9;
+                        uses += ids.len();
+                    }
+                    for x in miss {
+                        let k = (0..list.len()).filter(|k| ids.binary_search(&list[*k]).is_err()).min_by(|a, b| heat.of(list[*a]).total_cmp(&heat.of(list[*b]))).ok_or("no victim")?;
+                        here[std::mem::replace(&mut list[k], x)] = false;
+                        here[x] = true;
+                    }
+                    first += l.1;
+                }
+                if at >= warm {
+                    toks += ok;
+                }
+                at += ok;
+            }
+            println!("{:<18} passes of {rows} rows, {ok} accepted: {:.2} GB read and {:.0} experts computed a token", t.name, gb / toks as f64, uses as f64 / toks as f64);
         }
     }
     Ok(())
@@ -607,7 +734,7 @@ fn ahead(a: &[String]) -> R<()> {
     let tensor = |n: String| -> R<Vec<f32>> { Ok(floats(f.read(f.tensor(&n).ok_or(format!("no {n}"))?)?)) };
     let state = |n: &str, l: usize| -> R<Vec<f32>> { Ok(floats(std::fs::read(Path::new(&a[1]).join(format!("{n}-{l}.f32")))?)) };
     // (the state, how many layers before)
-    let from = [("ffn_inp", 0usize), ("l_out", 1), ("ffn_inp", 1), ("l_out", 2), ("ffn_inp", 2)];
+    let from = [("ffn_inp", 0usize), ("l_out", 1), ("ffn_inp", 1), ("l_out", 2), ("ffn_inp", 2), ("ffn_inp", 3)];
     let tops = [8usize, 10, 12, 16, 24];
     let mut found = vec![vec![0u64; tops.len()]; from.len()];
     let mut all = vec![0u64; from.len()];
@@ -631,9 +758,8 @@ fn ahead(a: &[String]) -> R<()> {
         };
         seen.push(truth.iter().flatten().map(|x| *x as u16).collect());
         guess.push(vec![0; truth.len() * 16]);
-        let have_inp = Path::new(&a[1]).join(format!("ffn_inp-{l}.f32")).exists();
         for (i, (name, back)) in from.iter().enumerate() {
-            if l < *back || (*name == "ffn_inp" && !have_inp) {
+            if l < *back || !Path::new(&a[1]).join(format!("{name}-{}.f32", l - back)).exists() {
                 continue;
             }
             let s = state(name, l - back)?;
@@ -659,7 +785,7 @@ fn ahead(a: &[String]) -> R<()> {
         }
     }
     println!("share of the {used} experts among the router's first k on an earlier state, k = {tops:?}");
-    for (i, (name, back)) in from.iter().enumerate() {
+    for (i, (name, back)) in from.iter().enumerate().filter(|x| all[x.0] > 0) {
         println!("{name:>8} {back} layers before: {}", found[i].iter().map(|x| format!("{:.3}", *x as f64 / all[i] as f64)).collect::<Vec<_>>().join("  "));
     }
     Ok(())
@@ -669,12 +795,14 @@ fn main() -> R<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match (a.first().map(String::as_str), a.len()) {
         (Some("drive"), 2..) => drive(&a[1..]),
+        (Some("heat"), 2..) => heat(&a[1..]),
         (Some("run"), 3..) => run(&a[1..]),
         (Some("sim"), 4..) => sim(&a[1..]),
         (Some("time"), 4..=5) => time(&a[1..]),
+        (Some("verify"), 4..) => verify(&a[1..]),
         (Some("prompt"), 4..) => prompt(&a[1..]),
         (Some("ahead"), 3..=4) => ahead(&a[1..]),
         (Some("imatrix"), 4) => imatrix(&a[1..]),
-        _ => Err("ergo-store drive FILE... | run MODEL TRACE [GIB] [TOKENS] | sim MODEL|full PROFILE|IMATRIX.gguf|- TRACE... | time MODEL|full PROFILE TRACE [GUESSES] | prompt MODEL|full PROFILE TRACE... | ahead MODEL DUMPS [OUT] | imatrix MODEL IMATRIX PROFILE".into()),
+        _ => Err("ergo-store drive FILE... | heat FILE... | run MODEL TRACE [GIB] [TOKENS] | sim MODEL|full PROFILE|IMATRIX.gguf|- TRACE... | time MODEL|full PROFILE TRACE [GUESSES] | prompt MODEL|full PROFILE TRACE... | verify MODEL|full PROFILE TRACE... | ahead MODEL DUMPS [OUT] | imatrix MODEL IMATRIX PROFILE".into()),
     }
 }

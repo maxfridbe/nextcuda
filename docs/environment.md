@@ -390,10 +390,15 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_ERGO_SERIAL` | | 1: the CPU's experts wait for the GPU's shared expert, to measure what doing both at once gives | llm ergo |
 | `NS_ERGO_IMATRIX` | ergo-imatrix.gguf beside the model | The importance matrix the errors of `NS_ERGO_DENSE` are weighted by; without one they are unweighted (--opt-imatrix) | llm ergo |
 | `NS_ERGO_EXPERTS` | store | `file`: every routed expert copied to the GPU from the mapped file: slow, what the store and the CPU's products are checked against (--opt-experts) | llm ergo |
-| `NS_ERGO_PINNED` | 0 | 1: the experts' RAM page-locked; in short passes the card then takes a part of them over PCIe while the CPU multiplies the rest, by timings made at load. That RAM cannot be swapped out: leave enough beside it (--opt-pinned) | llm ergo |
+| `NS_ERGO_PINNED` | 1 | The experts' RAM is page-locked: in short passes the card takes a part of them over PCIe while the CPU multiplies the rest, by timings made at load. It cannot be swapped out: 26 GiB stay free beside it (with 10 the machine stalled). 0: ordinary memory, the CPU multiplies all of it (--opt-pinned) | llm ergo |
 | `NS_ERGO_PROFILE` | none | file of the routing counts of earlier runs, read at the start (the hottest experts go to VRAM, the next to RAM) and written when the engine goes (--opt-profile) | llm ergo |
-| `NS_ERGO_RAM_GIB` | what is available but 10 | GiB of RAM for experts (--opt-ram-gib) | llm ergo |
+| `NS_ERGO_RAM_GIB` | what is available but 26 | GiB of RAM for experts, page-locked at most 70 % of the machine's whatever is asked for (--opt-ram-gib) | llm ergo |
 | `NS_ERGO_THREADS` | the physical cores | CPU threads for the experts in RAM (--opt-threads) | llm ergo |
+| `NS_ERGO_TRACE` | none | File the routing is written to as it happens: u16 little-endian (layer, n, n expert ids), for the store's simulator | llm ergo |
+| `NS_ERGO_DRAFTER` | Ergo-dspark-Q8_0.gguf beside the model | The DSpark drafter's GGUF; `none`: no drafts (--opt-drafter) | llm ergo |
+| `NS_ERGO_DRAFTER_DENSE` | q4k | The drafter's matrices' types on the card, as `NS_ERGO_DENSE`: they change how often it is right, never the text (--opt-drafter-dense) | llm ergo |
+| `NS_ERGO_DRAFT_MAX` | 7 | Drafts a verify pass takes at most; 0: none (--opt-draft-max) | llm ergo |
+| `NS_ERGO_DRAFT_FLOOR` | 0.5 | A draft is verified while the drafter's chance of reaching it and it being right is at least this (--opt-draft-floor) | llm ergo |
 | `NS_ERGO_CPU` | | `plain`: the CPU's products without AVX-512, to check it | llm ergo |
 | `NS_ERGO_RESERVE_MIB` | 400 | MiB of VRAM kept free beside the weights and caches (--opt-reserve-mib) | llm ergo |
 | `NS_NH_RESERVE_MIB` | 700 | MiB of VRAM kept free beside the weights (--opt-reserve-mib) | llm nemotronh |

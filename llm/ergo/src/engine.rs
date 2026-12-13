@@ -8,6 +8,7 @@ use nextcuda_core::{At, DevBuf, EngineOption, Gpu, Result};
 use nextcuda_gguf::Gguf;
 use nextcuda_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, EngineKind, GpuInfo, LoadOptions, Sampler, Session, SessionState, Tap};
 
+use crate::dspark::{Drafter, Policy};
 use crate::{e, Ergo, Options, BACK};
 
 pub const ARCH: &str = "ergo";
@@ -16,13 +17,17 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "reserve-mib", env: "NS_ERGO_RESERVE_MIB", value: "MIB", help: "VRAM kept free beside the weights and caches (default 400)", at: At::Load },
     EngineOption { name: "dense", env: "NS_ERGO_DENSE", value: "SPEC", help: "the dense matrices' types on the card: file (as stored), q4k, q5k, or a list such as q4k,attn_output=q5k,output=file; the routed experts stay as they are", at: At::Load },
     EngineOption { name: "imatrix", env: "NS_ERGO_IMATRIX", value: "FILE", help: "the importance matrix the smaller dense matrices' errors are weighted by (default: ergo-imatrix.gguf beside the model)", at: At::Load },
-    EngineOption { name: "ram-gib", env: "NS_ERGO_RAM_GIB", value: "GIB", help: "RAM for experts (default: what is available but 10)", at: At::Load },
-    EngineOption { name: "pinned", env: "NS_ERGO_PINNED", value: "0|1", help: "page-lock the experts' RAM: the card takes a part of them over PCIe while the CPU multiplies the rest (that RAM cannot be swapped out then)", at: At::Load },
+    EngineOption { name: "ram-gib", env: "NS_ERGO_RAM_GIB", value: "GIB", help: "RAM for experts (default: what is available but 26)", at: At::Load },
+    EngineOption { name: "pinned", env: "NS_ERGO_PINNED", value: "0|1", help: "0: the experts' RAM is ordinary memory, not page-locked (the default): the CPU multiplies all of it then, where the card otherwise takes a part over PCIe", at: At::Load },
     EngineOption { name: "threads", env: "NS_ERGO_THREADS", value: "N", help: "CPU threads for the experts in RAM (default: the physical cores)", at: At::Load },
     EngineOption { name: "experts", env: "NS_ERGO_EXPERTS", value: "store|file", help: "file: every expert copied to the GPU from the mapped file, the slow path the others are checked against", at: At::Load },
     EngineOption { name: "profile", env: "NS_ERGO_PROFILE", value: "FILE", help: "the routing counts of earlier runs, read at the start and written at the end: which experts are held from the start", at: At::Load },
     EngineOption { name: "group", env: "NS_ERGO_GROUP", value: "ROWS", help: "rows of a prompt each layer goes over before the next: an expert is brought once for all of them (default 2048)", at: At::Load },
     EngineOption { name: "ahead", env: "NS_ERGO_AHEAD", value: "0..3", help: "layers ahead whose routers guess which experts to read from the file early (default 0)", at: At::Load },
+    EngineOption { name: "drafter", env: "NS_ERGO_DRAFTER", value: "FILE", help: "the DSpark drafter's GGUF (default: Ergo-dspark-Q8_0.gguf beside the model; none: no drafts)", at: At::Load },
+    EngineOption { name: "drafter-dense", env: "NS_ERGO_DRAFTER_DENSE", value: "SPEC", help: "the drafter's matrices' types on the card, as --opt-dense (default q4k): they change how often it is right, never the text", at: At::Load },
+    EngineOption { name: "draft-max", env: "NS_ERGO_DRAFT_MAX", value: "N", help: "drafts a verify pass takes at most (default 7; 0: none)", at: At::Load },
+    EngineOption { name: "draft-floor", env: "NS_ERGO_DRAFT_FLOOR", value: "P", help: "a draft is verified while the chance of reaching it and it being right is at least this (default 0.5)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -42,7 +47,20 @@ fn info(f: &Gguf) -> std::result::Result<String, String> {
 /// The loaded model as the server drives it: one pass at a time
 pub struct Served {
     m: Ergo,
+    d: Option<(Drafter, Policy)>,
     work: Mutex<()>,
+}
+
+impl Served {
+    /// A pass, its rows into the drafter's caches too: they stay at the session's position
+    fn pass(&self, s: &mut crate::Session, tokens: &[u32], n_out: usize, tap: Option<Tap>) -> Result<Vec<Vec<f32>>> {
+        let (Some((d, _)), true) = (&self.d, s.draft.as_ref().is_some_and(|st| st.pos == s.pos)) else { return self.m.pass(s, tokens, n_out, tap) };
+        let out = self.m.pass_tapped(d, s, tokens, n_out, tap)?;
+        if let Some(st) = &mut s.draft {
+            self.m.draft_feed(d, st, tokens.len())?;
+        }
+        Ok(out)
+    }
 }
 
 impl Options {
@@ -59,7 +77,8 @@ impl Options {
             imatrix: var("NS_ERGO_IMATRIX").map(Into::into),
             store: var("NS_ERGO_EXPERTS").is_none_or(|v| v != "file"),
             ram_gib: var("NS_ERGO_RAM_GIB").and_then(|v| v.parse().ok()),
-            pinned: var("NS_ERGO_PINNED").is_some_and(|v| v == "1"),
+            pinned: var("NS_ERGO_PINNED").is_none_or(|v| v != "0"),
+            trace: var("NS_ERGO_TRACE").map(Into::into),
             threads: var("NS_ERGO_THREADS").and_then(|v| v.parse().ok()).unwrap_or(0),
             profile: var("NS_ERGO_PROFILE").map(Into::into),
             group: var("NS_ERGO_GROUP").and_then(|v| v.parse().ok()).unwrap_or(2048),
@@ -73,8 +92,28 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     let path = f.paths.first().ok_or_else(|| e("a model without files"))?;
     // (no plan for "as much as fits": a context of 8K then)
     let ctx = if o.kv.0 == usize::MAX { 8192 } else { o.kv.0.max(256) };
-    let m = Ergo::load(path, &Options::of_env(gpus.first().map_or(0, |g| g.index), ctx, o.kv.1), log)?;
-    Ok(Box::new(Served { m, work: Mutex::new(()) }))
+    let mut opt = Options::of_env(gpus.first().map_or(0, |g| g.index), ctx, o.kv.1);
+    // the drafter first: the model plans with what it leaves
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let file = match var("NS_ERGO_DRAFTER") {
+        Some(v) if v == "none" => None,
+        Some(v) => Some(v.into()),
+        None => Some(path.with_file_name("Ergo-dspark-Q8_0.gguf")).filter(|p| p.exists()),
+    };
+    // (seven drafts and the committed token are the CPU experts' eight rows)
+    let pol = Policy { max: var("NS_ERGO_DRAFT_MAX").and_then(|v| v.parse().ok()).unwrap_or(7).min(BACK - 1), floor: var("NS_ERGO_DRAFT_FLOOR").and_then(|v| v.parse().ok()).unwrap_or(0.5) };
+    let d = match (file, gpus.first()) {
+        (Some(p), Some(gpu)) if o.draft && pol.max > 0 => {
+            let g = crate::Geometry::read(f).map_err(e)?;
+            let d = Drafter::load(&p, &g, gpu, &var("NS_ERGO_DRAFTER_DENSE").unwrap_or_else(|| "q4k".into()))?;
+            opt.reserve_mib += (d.state_bytes(&g, ctx) * o.kv.1.max(1) as u64).div_ceil(1 << 20);
+            log(format!("ergo: the drafter {}: {:.2} GiB in VRAM", p.display(), d.bytes as f64 / (1u64 << 30) as f64));
+            Some((d, pol))
+        }
+        _ => None,
+    };
+    let m = Ergo::load(path, &opt, log)?;
+    Ok(Box::new(Served { m, d, work: Mutex::new(()) }))
 }
 
 impl SessionState for crate::Session {
@@ -96,11 +135,14 @@ impl SessionState for crate::Session {
 pub struct ErgoDecoder {
     logits: Option<Vec<f32>>,
     next: Option<u32>,
+    draft: bool,
+    /// drafts verified, accepted
+    counts: (u64, u64),
 }
 
 impl DecoderState for ErgoDecoder {
     fn drafts(&self) -> (u64, u64) {
-        (0, 0)
+        self.counts
     }
     fn pending(&mut self) -> Option<u32> {
         self.next.take()
@@ -209,13 +251,23 @@ impl Ergo {
                 bufs.push(b);
             }
         }
+        // the drafter's caches, when they hold every position
+        if let Some(st) = s.draft.as_ref().filter(|st| st.pos == s.pos) {
+            for c in st.kv.iter().flat_map(|(k, v)| [k, v]) {
+                let mut b = vec![0u8; hk * s.pos * row];
+                for (h, part) in b.chunks_exact_mut((s.pos * row).max(1)).enumerate() {
+                    c.read(h * st.cap * row, part)?;
+                }
+                bufs.push(b);
+            }
+        }
         let bytes = bufs.iter().map(|b| b.len()).sum();
         Ok(ErgoCheckpoint { pos: s.pos, bufs, bytes })
     }
 
     pub fn restore(&self, s: &mut crate::Session, ck: &ErgoCheckpoint) -> Result<()> {
         let (hk, row) = (self.g.heads_kv, self.g.head * 2);
-        if ck.pos > s.max_ctx || ck.bufs.len() != s.kv.len() * 2 {
+        if ck.pos > s.max_ctx || ck.bufs.len() < s.kv.len() * 2 {
             return Err(e(format!("a checkpoint of {} tokens and {} buffers into a session of {}", ck.pos, ck.bufs.len(), s.max_ctx)));
         }
         for (l, (kv, bs)) in s.kv.iter().zip(ck.bufs.chunks_exact(2)).enumerate() {
@@ -235,6 +287,17 @@ impl Ergo {
         }
         s.pos = ck.pos;
         s.high = ck.pos;
+        if let Some(st) = &mut s.draft {
+            let bs = &ck.bufs[s.kv.len() * 2..];
+            // (a checkpoint without them: this conversation goes on without drafts)
+            let whole = bs.len() == st.kv.len() * 2 && bs.iter().all(|b| b.len() == hk * ck.pos * row);
+            st.pos = if whole { ck.pos } else { 0 };
+            for (c, b) in st.kv.iter().flat_map(|(k, v)| [k, v]).zip(bs).filter(|_| whole) {
+                for (h, part) in b.chunks_exact((ck.pos * row).max(1)).enumerate() {
+                    c.write(h * st.cap * row, part)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -257,6 +320,16 @@ impl Ergo {
         }
         dst.pos = src.pos;
         dst.high = src.high;
+        if let Some(d) = &mut dst.draft {
+            d.pos = 0;
+            if let Some(s) = src.draft.as_ref().filter(|s| s.pos == src.pos) {
+                for ((dk, dv), (sk, sv)) in d.kv.iter().zip(&s.kv).filter(|_| s.pos > 0) {
+                    copy(dk, sk, d.cap, s.cap, s.pos)?;
+                    copy(dv, sv, d.cap, s.cap, s.pos)?;
+                }
+                d.pos = s.pos;
+            }
+        }
         Ok(())
     }
 }
@@ -269,7 +342,7 @@ impl Engine for Served {
         self.m.load_s
     }
     fn has_draft(&self) -> bool {
-        false
+        self.d.is_some()
     }
     fn prefill_chunk(&self) -> usize {
         self.m.group
@@ -278,15 +351,22 @@ impl Engine for Served {
         BACK
     }
     fn cache_fingerprint(&self) -> String {
-        "ergo f16-kv nserg-1".into()
+        format!("ergo f16-kv nserg-1{}", if self.d.is_some() { " dspark" } else { "" })
     }
     fn session(&self, max_ctx: usize) -> Result<Session> {
-        Ok(Session::new(self.m.session(max_ctx)?))
+        let mut s = self.m.session(max_ctx)?;
+        if let Some((d, _)) = &self.d {
+            s.draft = Some(self.m.draft_state(d, max_ctx)?);
+        }
+        Ok(Session::new(s))
     }
     fn reset_session(&self, s: &mut Session) -> Result<()> {
         let s = sess_mut(s)?;
         s.pos = 0;
         s.high = 0;
+        if let Some(st) = &mut s.draft {
+            st.pos = 0;
+        }
         Ok(())
     }
     fn copy_session(&self, dst: &mut Session, src: &Session) -> Result<()> {
@@ -298,38 +378,49 @@ impl Engine for Served {
     }
     fn feed_until(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync), _tap: Tap) -> Result<(usize, Vec<f32>)> {
         let _w = self.work.lock().unwrap();
-        let (done, mut out) = self.m.feed(sess_mut(s)?, tokens, 1, &|n| stop(n))?;
-        Ok((done, out.pop().unwrap_or_default()))
+        let (s, mut done, mut out) = (sess_mut(s)?, 0, Vec::new());
+        for c in tokens.chunks(self.m.group) {
+            if done > 0 && stop(done) {
+                break;
+            }
+            out = self.pass(s, c, 1, None)?.pop().unwrap_or_default();
+            done += c.len();
+        }
+        Ok((done, out))
     }
     fn forward(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> Result<Vec<f32>> {
         Ok(self.forward_rows(s, tokens, 1, tap)?.pop().unwrap_or_default())
     }
     fn forward_rows(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         let _w = self.work.lock().unwrap();
-        self.m.pass(sess_mut(s)?, tokens, n_out, Some(tap))
+        self.pass(sess_mut(s)?, tokens, n_out, Some(tap))
     }
     fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
         let s = sess_mut(s)?;
         let back = s.last.checked_sub(keep).ok_or_else(|| e(format!("keeping {keep} rows of a pass of {}", s.last)))?;
         s.last = keep;
-        self.m.rollback_to(s, s.pos - back)
+        self.m.rollback_to(s, s.pos - back)?;
+        if let Some(st) = &mut s.draft {
+            st.pos = st.pos.min(s.pos);
+        }
+        Ok(())
     }
     fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], _tap: Tap) -> Result<Vec<Vec<f32>>> {
         let _w = self.work.lock().unwrap();
         let mut out = Vec::with_capacity(tokens.len());
         for (s, t) in sessions.iter_mut().zip(tokens) {
-            out.push(self.m.pass(sess_mut(s)?, &[*t], 1, None)?.pop().unwrap_or_default());
+            out.push(self.pass(sess_mut(s)?, &[*t], 1, None)?.pop().unwrap_or_default());
         }
         Ok(out)
     }
     fn batches(&self) -> bool {
         false
     }
-    fn decoder(&self, logits: Vec<f32>, _draft: bool) -> Decoder {
-        Decoder::new(ErgoDecoder { logits: Some(logits), next: None })
+    fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
+        Decoder::new(ErgoDecoder { logits: Some(logits), next: None, draft, counts: (0, 0) })
     }
-    fn decoder_after(&self, next: u32, _draft: bool) -> Decoder {
-        Decoder::new(ErgoDecoder { logits: None, next: Some(next) })
+    fn decoder_after(&self, next: u32, draft: bool) -> Decoder {
+        Decoder::new(ErgoDecoder { logits: None, next: Some(next), draft, counts: (0, 0) })
     }
     fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, _tap: Tap) -> Result<Vec<u32>> {
         let d = d.get_mut::<ErgoDecoder>().ok_or_else(|| e("a decoder of another engine"))?;
@@ -337,7 +428,19 @@ impl Engine for Served {
             (Some(l), _) => smp.sample(&l),
             (None, Some(x)) => {
                 let _w = self.work.lock().unwrap();
-                smp.sample(&self.m.pass(sess_mut(s)?, &[x], 1, None)?.pop().unwrap_or_default())
+                let s = sess_mut(s)?;
+                if let (true, Some((dr, pol))) = (d.draft, &self.d) {
+                    if let Some(mut st) = s.draft.take() {
+                        let r = if st.pos == s.pos { self.m.draft_step(dr, s, &mut st, x, *pol, &mut |l| smp.sample(l)).map(Some) } else { Ok(None) };
+                        s.draft = Some(st);
+                        if let Some((y, n)) = r? {
+                            d.counts = (d.counts.0 + n as u64, d.counts.1 + y.len() as u64 - 1);
+                            d.next = y.last().copied();
+                            return Ok(y);
+                        }
+                    }
+                }
+                smp.sample(&self.pass(s, &[x], 1, None)?.pop().unwrap_or_default())
             }
             (None, None) => return Err(e("a decoder with nothing to draw from")),
         };
