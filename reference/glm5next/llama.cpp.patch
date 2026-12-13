@@ -1,0 +1,29 @@
+diff --git a/examples/eval-callback/CMakeLists.txt b/examples/eval-callback/CMakeLists.txt
+--- a/examples/eval-callback/CMakeLists.txt
++++ b/examples/eval-callback/CMakeLists.txt
+@@ -4,6 +4,12 @@ install(TARGETS ${TARGET} RUNTIME)
+ target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
+ target_compile_features(${TARGET} PRIVATE cxx_std_17)
+ 
++if(GLM_REF_SRC)
++    add_executable(glm-ref ${GLM_REF_SRC}/glm-ref.cpp)
++    target_link_libraries(glm-ref PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
++    target_compile_features(glm-ref PRIVATE cxx_std_17)
++endif()
++
+ if(LLAMA_BUILD_TESTS)
+     if(NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "s390x")
+         set(MODEL_NAME "stories15M-q4_0.gguf")
+diff --git a/src/models/glm5-next.cpp b/src/models/glm5-next.cpp
+--- a/src/models/glm5-next.cpp
++++ b/src/models/glm5-next.cpp
+@@ -913,7 +913,8 @@
+     ggml_tensor * pk = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, n_new, rows->nb[1], rows->nb[2], 0);
+     ggml_tensor * pg = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, n_new, rows->nb[1], rows->nb[2], ggml_row_size(rows->type, n_embd_indexer));
+ 
+-    ggml_tensor * logits = ggml_add(ctx0, pg, layer.indexer_kpool_ape);
++    // ds4's file has this table in BF16, which ggml's float32 sums do not take
++    ggml_tensor * logits = ggml_add(ctx0, pg, ggml_cast(ctx0, layer.indexer_kpool_ape, GGML_TYPE_F32));
+     logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3)); // [kpool, head_dim, n_new]
+     // fold the pool axis into rows, soft_max maps ne[2] to CUDA gridDim.y which caps at 65535
+     ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, kpool, n_embd_indexer*n_new));
