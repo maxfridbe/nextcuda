@@ -762,6 +762,50 @@ struct Pic {
     rows: Vec<f32>,
     nx: usize,
     ny: usize,
+    /// when a prompt last named it (`pic_tick`): the longest unnamed goes first
+    used: std::sync::atomic::AtomicU64,
+}
+
+/// Pictures kept (each n x 8 KiB of host memory, ~8 MiB at 1,024 cells). A prompt's pictures are given one by one before
+/// it runs, so one with more than this many cannot be read
+const PICS_KEPT: usize = 48;
+
+/// A new number per call, for `Pic::used`
+fn pic_tick() -> u64 {
+    static T: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    T.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A picture kept under `key`, the longest unnamed ones dropped for it: never an arbitrary one, which may be another
+/// picture of the prompt being prepared
+fn keep_pic(m: &mut std::collections::HashMap<u32, Arc<Pic>>, key: u32, p: Pic) {
+    while m.len() >= PICS_KEPT && !m.contains_key(&key) {
+        let Some(old) = m.iter().min_by_key(|(_, p)| p.used.load(std::sync::atomic::Ordering::Relaxed)).map(|(k, _)| *k) else { break };
+        m.remove(&old);
+    }
+    m.insert(key, Arc::new(p));
+}
+
+#[cfg(test)]
+mod pic_tests {
+    use super::*;
+
+    #[test]
+    fn a_prompts_pictures_stay_while_older_ones_go() {
+        let pic = || Pic { rows: vec![], nx: 1, ny: 1, used: pic_tick().into() };
+        let mut m = std::collections::HashMap::new();
+        for k in 0..PICS_KEPT as u32 {
+            keep_pic(&mut m, k, pic());
+        }
+        // a prompt names picture 0 (kept before) and six new ones
+        m[&0].used.store(pic_tick(), std::sync::atomic::Ordering::Relaxed);
+        for k in 1000..1006 {
+            keep_pic(&mut m, k, pic());
+        }
+        assert_eq!(m.len(), PICS_KEPT);
+        assert!(m.contains_key(&0) && (1000..1006).all(|k| m.contains_key(&k)));
+        assert!((1..7).all(|k| !m.contains_key(&k)), "the longest unnamed went");
+    }
 }
 
 /// The vision tower's file and its weights in host memory while pictures come (dropped after `idle` without one by a
@@ -4483,6 +4527,7 @@ impl<'g> Qwen4<'g> {
         }
         let kk = key & !PICTURE_TOKEN & !((1 << PICTURE_INDEX_BITS) - 1);
         if let Some(p) = self.pictures.lock().unwrap().get(&kk) {
+            p.used.store(pic_tick(), std::sync::atomic::Ordering::Relaxed);
             return Ok((p.nx, p.ny));
         }
         let t0 = Instant::now();
@@ -4512,13 +4557,7 @@ impl<'g> Qwen4<'g> {
             return Err(e(format!("a picture of {nx} x {ny} cells (at most {})", 1 << PICTURE_INDEX_BITS)));
         }
         eprintln!("qwen4 vision: a {w}x{h} picture as {tw}x{th}, {nx} x {ny} cells, in {:.2} s", t0.elapsed().as_secs_f64());
-        let mut m = self.pictures.lock().unwrap();
-        // the most recent ones kept (a picture is n x 8 KiB of host memory)
-        while m.len() >= 8 {
-            let Some(k0) = m.keys().next().copied() else { break };
-            m.remove(&k0);
-        }
-        m.insert(kk, Arc::new(Pic { rows, nx, ny }));
+        keep_pic(&mut self.pictures.lock().unwrap(), kk, Pic { rows, nx, ny, used: pic_tick().into() });
         Ok((nx, ny))
     }
 
