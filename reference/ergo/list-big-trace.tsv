@@ -1,9 +1,0 @@
-chat	/m/ref/e100gen/chat/tokens.i32	0	3	@
-code	/m/ref/e100gen/code/tokens.i32	0	3	@
-encyclopedia	prompts/encyclopedia.txt	0	3
-prose	/m/ref/e100gen/prose/tokens.i32	0	0	@
-facts	/m/ref/e100gen/facts/tokens.i32	0	0	@
-code_think	/m/ref/e100gen/code_think/tokens.i32	0	0	@
-code_rust	prompts/code_rust.txt	0	0
-code_py	prompts/code_py.txt	0	0
-docs_tech	prompts/docs_tech.txt	0	0
