@@ -300,6 +300,9 @@ unsafe fn rows<const TY: i32, const R: usize, const BIAS: bool>(w: *const u8, rb
     let bytes = rb / np;
     let qs: [*const u8; R] = std::array::from_fn(|r| x[r].qs.as_ptr().cast());
     let ds: [*const f32; R] = std::array::from_fn(|r| x[r].d.as_ptr());
+    // the second parts (read only where a block's scale of them is not 0)
+    let fs: [*const u8; R] = std::array::from_fn(|r| x[r].fine.as_ptr().cast());
+    let fd: [*const f32; R] = std::array::from_fn(|r| x[r].fd.as_ptr());
     let zero = _mm512_setzero_si512();
     for i in 0..n {
         let row = w.add(i * rb);
@@ -346,13 +349,17 @@ unsafe fn rows<const TY: i32, const R: usize, const BIAS: bool>(w: *const u8, rb
             }
             for r in 0..R {
                 for h in 0..2 {
-                    let at = |c: usize| dot(z(qs[r].add(512 * p + 64 * (4 * h + c))), 4 * h + c);
-                    let mut v = _mm512_add_epi32(_mm512_add_epi32(at(0), at(1)), _mm512_add_epi32(at(2), at(3)));
-                    if BIAS {
-                        v = _mm512_sub_epi32(v, sb[h]);
+                    let sum = |q: *const u8| {
+                        let at = |c: usize| dot(z(q.wrapping_add(512 * p + 64 * (4 * h + c))), 4 * h + c);
+                        let v = _mm512_add_epi32(_mm512_add_epi32(at(0), at(1)), _mm512_add_epi32(at(2), at(3)));
+                        _mm512_cvtepi32_ps(if BIAS { _mm512_sub_epi32(v, sb[h]) } else { v })
+                    };
+                    acc[r] = _mm512_fmadd_ps(sum(qs[r]), _mm512_set1_ps(o.d[h] * *ds[r].add(2 * p + h)), acc[r]);
+                    // (the same blocks for every row of the matrix: a branch the CPU learns)
+                    let f = *fd[r].add(2 * p + h);
+                    if f != 0.0 {
+                        acc[r] = _mm512_fmadd_ps(sum(fs[r]), _mm512_set1_ps(o.d[h] * f), acc[r]);
                     }
-                    let d = _mm512_set1_ps(o.d[h] * *ds[r].add(2 * p + h));
-                    acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(v), d, acc[r]);
                 }
             }
         }
