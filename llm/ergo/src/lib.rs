@@ -266,6 +266,15 @@ enum Source {
 /// Rows of a pass whose experts in RAM the CPU multiplies; longer ones are the GPU's, every expert copied up once
 const SMALL: usize = 8;
 
+/// The most RAM the experts may page-lock, whatever is free or asked for: 70 % of the machine's. The kernel cannot take such
+/// pages back, and what it calls available does not say so: with 89 % locked the whole machine stalled, 74 % ran well
+fn locked_ceiling() -> u64 {
+    let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let kib = s.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok());
+    // (unknown: nothing beyond what a prompt needs is worth the risk; the store says if it is too little)
+    kib.map_or(16 << 30, |k| (k << 10) / 10 * 7)
+}
+
 /// The physical cores that are online (a second thread of a core adds nothing to products bound by memory)
 fn cores() -> usize {
     let mut seen = std::collections::HashSet::new();
@@ -431,7 +440,15 @@ impl Ergo {
                     return Err(e(format!("{downs}: {} / {}", u.name(), d.name())));
                 }
             }
-            let plan = store::Plan { ram_bytes: o.ram_gib.map_or(u64::MAX, |v| (v * (1u64 << 30) as f64) as u64), vram_bytes: pl.room, profile: o.profile.clone(), pinned: o.pinned, trace: o.trace.clone(), ..Default::default() };
+            let mut ram = o.ram_gib.map_or(u64::MAX, |v| (v * (1u64 << 30) as f64) as u64);
+            if o.pinned {
+                let most = locked_ceiling();
+                if o.ram_gib.is_some() && ram > most {
+                    log(format!("ergo: {:.1} GiB of page-locked RAM asked for, {:.1} at most on this machine", ram as f64 / (1u64 << 30) as f64, most as f64 / (1u64 << 30) as f64));
+                }
+                ram = ram.min(most);
+            }
+            let plan = store::Plan { ram_bytes: ram, vram_bytes: pl.room, profile: o.profile.clone(), pinned: o.pinned, trace: o.trace.clone(), ..Default::default() };
             let store = store::Store::open(&f, &gpu, plan, log)?;
             let pool = cpu::Pool::new(if o.threads == 0 { cores() } else { o.threads });
             log(format!("ergo: {} threads for experts in RAM ({})", pool.threads(), cpu::path()));
