@@ -36,14 +36,7 @@ fn score(m: &Ergo, ctx: usize, ids: &[u32], out: &str, other: Option<String>) ->
     };
     let (mut text, mut nll, mut n, mut same, mut kl) = (String::new(), 0f64, 0usize, 0usize, 0f64);
     for win in ids.chunks(ctx) {
-        if let Some(out) = opt("--score") {
-        let ids = match opt("--text") {
-            Some(p) => tok.encode(&std::fs::read_to_string(&p).map_err(|x| format!("{p}: {x}"))?),
-            None => ids,
-        };
-        return score(&m, ctx, &ids[..ids.len().min(num("--max", usize::MAX))], &out, opt("--against"));
-    }
-    let mut s = m.session(ctx).map_err(|x| x.0)?;
+            let mut s = m.session(ctx).map_err(|x| x.0)?;
         for (ci, c) in win.chunks(CHUNK).enumerate() {
             let rows = m.pass(&mut s, c, c.len(), None).map_err(|x| x.0)?;
             for (j, l) in rows.iter().enumerate() {
@@ -95,6 +88,13 @@ fn run() -> Result<(), String> {
         None => tok.encode(&ergo_chat(&[Message { role: "user", content: &prompt, ..Default::default() }], if has("--think") { Effort::High } else { Effort::Off }, &[])),
     };
     eprintln!("prompt: {} tokens {:?}", ids.len(), &ids[..ids.len().min(40)]);
+    if let Some(out) = opt("--score") {
+        let ids = match opt("--text") {
+            Some(p) => tok.encode(&std::fs::read_to_string(&p).map_err(|x| format!("{p}: {x}"))?),
+            None => ids,
+        };
+        return score(&m, ctx, &ids[..ids.len().min(num("--max", usize::MAX))], &out, opt("--against"));
+    }
     let mut s = m.session(ctx).map_err(|x| x.0)?;
     let t0 = Instant::now();
     let mut logits = match opt("--dump") {
