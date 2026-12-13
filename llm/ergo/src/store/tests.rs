@@ -84,6 +84,27 @@ fn bytes_are_the_files_under_concurrent_passes() {
                             assert!(same(at, &want[l][x]), "layer {l} expert {x} round {round}");
                             seen.push(x);
                         }
+                        seen.sort_unstable();
+                        let mut d = ids.clone();
+                        d.sort_unstable();
+                        d.dedup();
+                        assert_eq!(seen, d);
+                        // one crosses to the card, sometimes not all of it: then nobody may ever see it there
+                        seen.retain(|x| matches!(g.place(*x).unwrap(), Place::Ram { .. }));
+                        if let Some(&x) = g.hottest(&seen).unwrap().first() {
+                            if let Some((up, down)) = g.keep(x).unwrap() {
+                                let (u, d) = &want[l][x];
+                                let whole = round % 4 != 0;
+                                // SAFETY: the place is this guard's alone, and has room for the layer's matrices.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(u.as_ptr(), up, if whole { u.len() } else { 9 });
+                                    std::ptr::copy_nonoverlapping(d.as_ptr(), down, if whole { d.len() } else { 9 });
+                                }
+                                if whole {
+                                    g.kept(x).unwrap();
+                                }
+                            }
+                        }
                         if round % 7 == 0 {
                             s.forget_early();
                         }
@@ -91,19 +112,16 @@ fn bytes_are_the_files_under_concurrent_passes() {
                         for &x in &ids {
                             assert!(same(g.place(x).unwrap(), &want[l][x]), "held: layer {l} expert {x}");
                         }
-                        seen.sort_unstable();
-                        let mut d = ids.clone();
-                        d.sort_unstable();
-                        d.dedup();
-                        assert_eq!(seen, d);
                         s.count(l, &d).unwrap();
                     }
                 });
             }
         });
         let st = s.stats();
-        assert!(st.missed > 100 && st.ram > 100 && st.vram > 0 && st.early_used > 0, "{st:?}");
-        assert!(s.lock().slots.iter().all(|s| s.pins == 0));
+        assert!(st.missed > 100 && st.ram > 100 && st.vram > 100 && st.kept > 100 && st.early_used > 0, "{st:?}");
+        let c = s.lock();
+        assert!(c.slots.iter().all(|s| s.pins == 0) && c.hot.iter().all(|h| h.pins == 0));
+        assert!((0..c.hot_at.len()).all(|i| c.hot_at[i] == NONE || c.hot[c.hot_at[i] as usize].owner == i as u32));
     }
     std::fs::remove_file(p).unwrap();
 }
@@ -145,6 +163,44 @@ fn a_held_fill_delays_no_pass() {
     while s.filling() > 0 {
         std::thread::yield_now();
     }
+    drop(s);
+    std::fs::remove_file(p).unwrap();
+}
+
+#[test]
+fn vram_keeps_the_hotter_expert() {
+    let p = model("hot");
+    let f = Gguf::open(&p).unwrap();
+    let want = truth(&f);
+    let gpu = Gpu::detached("test");
+    // two places, with the first experts of layers 1 and 2 in them
+    let s = Store::open(&f, &gpu, Plan { vram_bytes: 200_000, ..small(75) }, &mut |_| {}).unwrap();
+    assert_eq!(s.lock().hot.len(), 2);
+    let cross = |l: usize, x: usize| {
+        let mut g = s.ensure(l, &[x]).unwrap();
+        g.place(x).unwrap();
+        let Some((up, down)) = g.keep(x).unwrap() else { return false };
+        // SAFETY: as above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(want[l][x].0.as_ptr(), up, want[l][x].0.len());
+            std::ptr::copy_nonoverlapping(want[l][x].1.as_ptr(), down, want[l][x].1.len());
+        }
+        g.kept(x).unwrap();
+        // not to be found there before the guard is gone
+        assert!(s.tier(l, x) == Tier::Ram);
+        true
+    };
+    (0..9).for_each(|_| [1, 2].into_iter().for_each(|l| s.count(l, &[0]).unwrap()));
+    s.count(3, &[5]).unwrap();
+    assert!(!cross(3, 5));
+    (0..30).for_each(|_| s.count(3, &[5]).unwrap());
+    (0..30).for_each(|_| s.count(1, &[7]).unwrap());
+    assert!(cross(3, 5));
+    assert!(s.tier(3, 5) == Tier::Vram && s.tier(1, 0) != Tier::Vram);
+    assert!(same(s.ensure(3, &[5]).unwrap().place(5).unwrap(), &want[3][5]));
+    // the last layer's matrices are too big for a place
+    (0..90).for_each(|_| s.count(LAYERS - 1, &[5]).unwrap());
+    assert!(!cross(LAYERS - 1, 5));
     drop(s);
     std::fs::remove_file(p).unwrap();
 }

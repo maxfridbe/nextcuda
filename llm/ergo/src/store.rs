@@ -1,6 +1,8 @@
 //! Where the routed experts are. The file holds far more than the machine's memory, so the RAM is a cache of them:
 //! an expert a pass routes to is read into a slot (O_DIRECT, in pieces, many at once) in place of the least wanted
-//! one (`heat`). The hottest of earlier runs (the saved `Profile`) live in VRAM for good and take no RAM.
+//! one (`heat`). VRAM is a smaller cache over it: it starts with the hottest of earlier runs (the saved `Profile`), and an
+//! expert that crosses to the card for a pass anyway may stay there (`Guard::keep`) in place of a colder one. Its RAM
+//! copy stays too: leaving VRAM costs no read.
 //!
 //! - A slot keeps its matrices at the file's offset modulo a page, so the drive writes straight into it: no copy, and
 //!   nothing in the page cache. The CPU kernels take the file's bytes as they are, at any alignment.
@@ -111,6 +113,9 @@ pub struct Moe {
 }
 
 impl Moe {
+    fn fits(&self, room: (usize, usize)) -> bool {
+        self.up.stride <= room.0 && self.down.stride <= room.1
+    }
     pub fn bytes(&self) -> u64 {
         (self.up.stride + self.down.stride) as u64
     }
@@ -141,6 +146,8 @@ pub enum Tier {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
     pub vram: u64,
+    /// experts that crossed to the card and stayed
+    pub kept: u64,
     pub ram: u64,
     /// of `ram`: read early, first used now; and of those, still on their way
     pub early_used: u64,
@@ -159,6 +166,7 @@ pub struct Stats {
 #[derive(Default)]
 struct Counters {
     vram: AtomicU64,
+    kept: AtomicU64,
     ram: AtomicU64,
     early_used: AtomicU64,
     early_late: AtomicU64,
@@ -169,6 +177,15 @@ struct Counters {
 }
 
 const NONE: u32 = u32::MAX;
+
+/// The most of the machine's RAM a cache in ordinary memory takes: 77 of 124 GiB ran well, 88 stalled it 27% of the time
+/// (the kernel may move these pages, and tries)
+const PAGEABLE: f64 = 0.6;
+
+/// VRAM holds about a third of a token's experts, so its memory is shorter than the RAM's. On the 285 GB file's routing of
+/// six texts 141 slots served 16.2% of the lookups with a half-life of 8 tokens, 15.7% with 2, 15.2% with 32; a fixed
+/// choice by profile 2.2%, perfect foresight 25% (`ergo-store vram`)
+const VRAM_HALF_LIFE: f64 = 8.0;
 
 /// A pass that wants more of a layer's experts than this is a prompt's: the layers after it want most of theirs too
 const PROMPT: usize = 64;
@@ -184,6 +201,14 @@ struct Slot {
     read: Arc<io::Pending>,
 }
 
+/// A place in VRAM for one expert
+struct Hot {
+    up: usize,
+    down: usize,
+    owner: u32,
+    pins: u32,
+}
+
 /// Slots of one size: for the layers whose matrices have these rooms
 struct Class {
     room: (usize, usize),
@@ -195,6 +220,10 @@ struct Cache {
     /// an expert's slot, or NONE
     at: Vec<u32>,
     heat: heat::Heat,
+    /// the same for VRAM; an expert is in `hot_at` once its bytes are there
+    hot: Vec<Hot>,
+    hot_at: Vec<u32>,
+    hot_heat: heat::Heat,
     profile: Profile,
 }
 
@@ -203,7 +232,8 @@ pub struct Store {
     layer_of: Vec<u32>,
     class_of: Vec<usize>,
     classes: Vec<Class>,
-    vram: Vec<Option<(usize, usize)>>,
+    /// the two matrices' bytes a place in VRAM has
+    hot_room: (usize, usize),
     cache: Mutex<Cache>,
     c: Counters,
     trace: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
@@ -226,8 +256,11 @@ fn meminfo(what: &str) -> Option<u64> {
 }
 
 /// Why the cache should not grow now: under half of what is to stay free is left, or tasks stand still for memory
-/// (/proc/pressure/memory: the share of the last 10 seconds)
+/// (/proc/pressure/memory: the share of the last 10 seconds). Nothing is watched for a plan that keeps nothing free.
 fn strain(keep_free: u64) -> Option<String> {
+    if keep_free == 0 {
+        return None;
+    }
     if let Some(a) = available_ram().filter(|a| *a < keep_free / 2) {
         return Some(format!("only {:.1} GiB of the machine's memory is left", gib(a)));
     }
@@ -278,26 +311,29 @@ impl Store {
 
         // VRAM: without a profile there is nothing to choose by, but a place is a place
         let align = |n: usize| n.next_multiple_of(256);
-        let mut hot = Vec::new();
-        let mut used = 0usize;
-        for &x in &order {
-            let m = moe(x);
-            let (u, d) = (align(m.up.stride), align(m.down.stride));
-            if (used + u + d) as u64 > plan.vram_bytes {
-                break;
+        // places of the commonest size; the few layers with bigger experts stay out
+        let mut hot_room = (0, 0);
+        let mut most_of = 0;
+        for m in layers.iter().flatten() {
+            let n = layers.iter().flatten().filter(|o| (o.up.stride, o.down.stride) == (m.up.stride, m.down.stride)).count();
+            if n > most_of {
+                (hot_room, most_of) = ((m.up.stride, m.down.stride), n);
             }
-            hot.push((x, used, used + u));
-            used += u + d;
         }
-        let hot_buf = if hot.is_empty() { None } else { Some(DevBuf::new(gpu, used)?) };
-        let mut vram = vec![None; total];
+        let place = align(hot_room.0) + align(hot_room.1);
+        let first_in: Vec<usize> = order.iter().copied().filter(|x| moe(*x).fits(hot_room)).take((plan.vram_bytes / place.max(1) as u64) as usize).collect();
+        let used = first_in.len() * place;
+        let hot_buf = if first_in.is_empty() { None } else { Some(DevBuf::new(gpu, used)?) };
+        let (mut hot, mut hot_at) = (Vec::new(), vec![NONE; total]);
         let mut waits = Vec::new();
         if let Some(b) = &hot_buf {
-            for &(x, u, d) in &hot {
+            for (k, &x) in first_in.iter().enumerate() {
                 let m = moe(x);
+                let (u, d) = (k * place, k * place + align(hot_room.0));
                 let views = vec![(&m.up, x - m.first, io::To::Device(b.view(u, m.up.stride)?)), (&m.down, x - m.first, io::To::Device(b.view(d, m.down.stride)?))];
                 waits.push(io.read(x, views, io::Rank::Fill));
-                vram[x] = Some((b.ptr() as usize + u, b.ptr() as usize + d));
+                hot.push(Hot { up: b.ptr() as usize + u, down: b.ptr() as usize + d, owner: x as u32, pins: 0 });
+                hot_at[x] = k as u32;
             }
         }
         // all of them waited for, whatever fails: the readers hold the views
@@ -306,14 +342,14 @@ impl Store {
             return Err(e(format!("loading the VRAM's experts: {x}")));
         }
 
-        // RAM: the budget shared by the sizes of expert in proportion to the bytes outside VRAM
-        let most = meminfo("MemTotal:").map_or(u64::MAX, |t| (t as f64 * plan.share) as u64);
+        // RAM: the budget shared by the sizes of expert in proportion to their bytes
+        let most = meminfo("MemTotal:").map_or(u64::MAX, |t| (t as f64 * if plan.pinned { plan.share } else { plan.share.min(PAGEABLE) }) as u64);
         let budget = plan.ram_bytes.min(most).min(available_ram().map_or(u64::MAX, |a| a.saturating_sub(plan.keep_free)));
         let mut rooms: Vec<(usize, usize)> = layers.iter().flatten().map(Moe::room).collect();
         rooms.sort_unstable();
         rooms.dedup();
         let class_of: Vec<usize> = layers.iter().map(|m| m.as_ref().map_or(0, |m| rooms.binary_search(&m.room()).unwrap_or(0))).collect();
-        let out: Vec<usize> = (0..rooms.len()).map(|c| (0..total).filter(|x| vram[*x].is_none() && class_of[layer_of[*x] as usize] == c).count()).collect();
+        let out: Vec<usize> = (0..rooms.len()).map(|c| (0..total).filter(|x| class_of[layer_of[*x] as usize] == c).count()).collect();
         let size = |c: usize| (rooms[c].0 + rooms[c].1) as u64;
         // a pass may want a whole layer's experts at once (a prompt)
         let least: Vec<usize> = (0..rooms.len()).map(|c| layers.iter().zip(&class_of).filter(|(_, k)| **k == c).filter_map(|(m, _)| m.as_ref().map(|m| m.experts)).max().unwrap_or(0).min(out[c])).collect();
@@ -323,6 +359,11 @@ impl Store {
         }
         let more: u64 = (0..rooms.len()).map(|c| (out[c] - least[c]) as u64 * size(c)).sum();
         let share = if more > 0 { ((budget - floor) as f64 / more as f64).min(1.0) } else { 0.0 };
+        // strain that a run before this one left behind passes within seconds (the figure is an average over 10)
+        let t1 = Instant::now();
+        while strain(plan.keep_free).is_some() && t1.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
         let mut slots = Vec::new();
         let mut slabs = Vec::new();
         let mut classes: Vec<Option<Class>> = rooms.iter().map(|_| None).collect();
@@ -330,11 +371,11 @@ impl Store {
         let want: Vec<usize> = (0..rooms.len()).map(|c| least[c] + ((out[c] - least[c]) as f64 * share) as usize).collect();
         let mut turn: Vec<usize> = (0..rooms.len()).collect();
         turn.sort_by_key(|c| want[*c]);
-        let mut full = false;
+        let mut full = None;
         for c in turn {
             let (room, n, first) = (rooms[c], want[c], slots.len());
             let per = ((1usize << 30) / size(c) as usize).max(1);
-            while slots.len() - first < n && !full {
+            while slots.len() - first < n && full.is_none() {
                 let k = (n - (slots.len() - first)).min(per);
                 let len = k * size(c) as usize + (2 << 20);
                 let slab = match strain(plan.keep_free) {
@@ -346,7 +387,7 @@ impl Store {
                     Ok(b) => b,
                     Err(x) => {
                         log(format!("ergo: the expert cache stops at {} slots: {x}", slots.len()));
-                        full = true;
+                        full = Some(x);
                         break;
                     }
                 };
@@ -358,7 +399,7 @@ impl Store {
                 }
             }
             if slots.len() - first < least[c] {
-                return Err(e(format!("no RAM for one layer's experts ({} slots of {} needed)", slots.len() - first, least[c])));
+                return Err(e(format!("no RAM for one layer's experts ({} slots of {} needed): {}", slots.len() - first, least[c], full.unwrap_or_default())));
             }
             classes[c] = Some(Class { room, slots: first..slots.len() });
         }
@@ -372,14 +413,12 @@ impl Store {
             None => None,
         };
         let heat = heat::Heat::new(plan.policy, layer_of.clone(), &rates);
-        let s = Store { layers, layer_of, class_of, classes, vram, cache: Mutex::new(Cache { slots, at: vec![NONE; total], heat, profile }), c: Counters::default(), trace, pinned: plan.pinned, io, _hot: hot_buf, _slabs: slabs };
+        let hot_heat = heat::Heat::new(Policy { half_life: VRAM_HALF_LIFE, ..plan.policy }, layer_of.clone(), &rates);
+        let s = Store { layers, layer_of, class_of, classes, hot_room, cache: Mutex::new(Cache { slots, at: vec![NONE; total], heat, hot, hot_at, hot_heat, profile }), c: Counters::default(), trace, pinned: plan.pinned, io, _hot: hot_buf, _slabs: slabs };
         if plan.fill {
             let mut c = s.lock();
             let mut free: Vec<std::ops::Range<usize>> = s.classes.iter().map(|k| k.slots.clone()).collect();
             for x in order {
-                if s.vram[x].is_some() {
-                    continue;
-                }
                 if let Some(k) = free[s.class_of[s.layer_of[x] as usize]].next() {
                     s.start(&mut c, k, x, io::Rank::Fill);
                 }
@@ -413,10 +452,14 @@ impl Store {
 
     /// Where an expert is at this moment (a read on its way counts as RAM)
     pub fn tier(&self, layer: usize, x: usize) -> Tier {
-        match self.index(layer, x) {
-            Ok(i) if self.vram[i].is_some() => Tier::Vram,
-            Ok(i) if self.lock().at[i] != NONE => Tier::Ram,
-            _ => Tier::File,
+        let Ok(i) = self.index(layer, x) else { return Tier::File };
+        let c = self.lock();
+        if c.hot_at[i] != NONE {
+            Tier::Vram
+        } else if c.at[i] != NONE {
+            Tier::Ram
+        } else {
+            Tier::File
         }
     }
 
@@ -474,7 +517,7 @@ impl Store {
     /// The layer's experts `ids`, to be used while the guard lives. Returns at once: the reads of those not in memory
     /// have started, and `Guard::next` / `Guard::place` wait for them.
     pub fn ensure(&self, layer: usize, ids: &[usize]) -> Result<Guard<'_>> {
-        let mut g = Guard { store: self, held: Vec::with_capacity(ids.len()) };
+        let mut g = Guard { store: self, layer, held: Vec::with_capacity(ids.len()), coming: Vec::new() };
         let mut missing = Vec::new();
         let mut c = self.lock();
         // what is here is held first, so that a miss cannot push it out
@@ -483,9 +526,12 @@ impl Store {
             if g.held.iter().any(|h| h.x == x) || missing.contains(&(x, i)) {
                 continue;
             }
-            if let Some((up, down)) = self.vram[i] {
+            let k = c.hot_at[i];
+            if k != NONE {
                 self.c.vram.fetch_add(1, Relaxed);
-                g.held.push(Held { x, slot: NONE, place: Place::Vram { up: up as *const u8, down: down as *const u8 }, read: None, taken: false });
+                let h = &mut c.hot[k as usize];
+                h.pins += 1;
+                g.held.push(Held { x, slot: k, place: Place::Vram { up: h.up as *const u8, down: h.down as *const u8 }, read: None, taken: false });
                 continue;
             }
             let k = c.at[i];
@@ -559,7 +605,7 @@ impl Store {
         let mut c = self.lock();
         for &x in ids {
             let i = self.index(layer, x)?;
-            if self.vram[i].is_some() || c.at[i] != NONE {
+            if c.hot_at[i] != NONE || c.at[i] != NONE {
                 continue;
             }
             let Some(k) = self.victim(&c, layer, worth, false) else { break };
@@ -596,6 +642,7 @@ impl Store {
         {
             let mut c = self.lock();
             c.heat.token(layer, m.first, m.experts, ids.iter().map(|x| m.first + x));
+            c.hot_heat.token(layer, m.first, m.experts, ids.iter().map(|x| m.first + x));
             c.profile.token(m.first, ids);
         }
         if let Some(t) = &self.trace {
@@ -619,7 +666,7 @@ impl Store {
     pub fn stats(&self) -> Stats {
         let c = &self.c;
         let g = |a: &AtomicU64| a.load(Relaxed);
-        Stats { vram: g(&c.vram), ram: g(&c.ram), early_used: g(&c.early_used), early_late: g(&c.early_late), missed: g(&c.missed), early_wasted: g(&c.early_wasted), read_bytes: g(&c.read_bytes), cached_reads: self.io.cached(), wait_s: g(&c.wait_ns) as f64 / 1e9 }
+        Stats { vram: g(&c.vram), kept: g(&c.kept), ram: g(&c.ram), early_used: g(&c.early_used), early_late: g(&c.early_late), missed: g(&c.missed), early_wasted: g(&c.early_wasted), read_bytes: g(&c.read_bytes), cached_reads: self.io.cached(), wait_s: g(&c.wait_ns) as f64 / 1e9 }
     }
 
     /// The routing counts, this run's on top of the earlier ones', to `path`
@@ -647,7 +694,7 @@ fn huge(b: &mut [u8]) -> usize {
 
 struct Held {
     x: usize,
-    /// NONE: in VRAM
+    /// of the RAM's or the VRAM's, as `place` says
     slot: u32,
     place: Place,
     read: Option<Arc<io::Pending>>,
@@ -657,7 +704,10 @@ struct Held {
 /// Experts of one layer, kept where they are while this lives
 pub struct Guard<'a> {
     store: &'a Store,
+    layer: usize,
     held: Vec<Held>,
+    /// places in VRAM given out by `keep`: the place, the expert's index, whether its bytes are there
+    coming: Vec<(u32, usize, bool)>,
 }
 
 impl Guard<'_> {
@@ -701,12 +751,72 @@ impl Guard<'_> {
     }
 }
 
+impl Guard<'_> {
+    /// `ids` (of those asked for), the one most worth a place in VRAM first
+    pub fn hottest(&self, ids: &[usize]) -> Result<Vec<usize>> {
+        let c = self.store.lock();
+        let mut v = ids.iter().map(|x| Ok((c.hot_heat.of(self.store.index(self.layer, *x)?), *x))).collect::<Result<Vec<_>>>()?;
+        v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        Ok(v.into_iter().map(|x| x.1).collect())
+    }
+
+    /// A place in VRAM (up, down) for expert `x`, which this pass holds in RAM and copies to the card anyway: copy it there,
+    /// use it there, and say so with `kept`. None: it is not worth more than what VRAM holds, or does not fit.
+    /// The guard must live until the card is done with the copy and its use: passes after it find the expert in VRAM.
+    pub fn keep(&mut self, x: usize) -> Result<Option<(*mut u8, *mut u8)>> {
+        let s = self.store;
+        let i = s.index(self.layer, x)?;
+        if !self.held.iter().any(|h| h.x == x && matches!(h.place, Place::Ram { .. })) {
+            return Err(e(format!("expert {x} is not held in RAM")));
+        }
+        if !s.layers[self.layer].as_ref().is_some_and(|m| m.fits(s.hot_room)) {
+            return Ok(None);
+        }
+        let mut c = s.lock();
+        // (another pass may be bringing it)
+        if c.hot.iter().any(|h| h.owner == i as u32) {
+            return Ok(None);
+        }
+        let worth = |h: &Hot| if h.owner == NONE { -1.0 } else { c.hot_heat.of(h.owner as usize) };
+        let Some((k, old)) = c.hot.iter().enumerate().filter(|h| h.1.pins == 0).map(|(k, h)| (k, worth(h))).min_by(|a, b| a.1.total_cmp(&b.1)) else { return Ok(None) };
+        if old >= c.hot_heat.of(i) {
+            return Ok(None);
+        }
+        let Cache { hot, hot_at, .. } = &mut *c;
+        let h = &mut hot[k];
+        if h.owner != NONE {
+            hot_at[h.owner as usize] = NONE;
+        }
+        (h.owner, h.pins) = (i as u32, 1);
+        self.coming.push((k as u32, i, false));
+        Ok(Some((h.up as *mut u8, h.down as *mut u8)))
+    }
+
+    /// The whole of expert `x` has been copied to its place from `keep` (or the copy is queued and the guard outlives it)
+    pub fn kept(&mut self, x: usize) -> Result<()> {
+        let i = self.store.index(self.layer, x)?;
+        let k = self.coming.iter_mut().find(|k| k.1 == i).ok_or_else(|| e(format!("expert {x} has no place coming")))?;
+        k.2 = true;
+        Ok(())
+    }
+}
+
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
         let mut c = self.store.lock();
         for h in &self.held {
-            if h.slot != NONE {
-                c.slots[h.slot as usize].pins -= 1;
+            match h.place {
+                Place::Vram { .. } => c.hot[h.slot as usize].pins -= 1,
+                Place::Ram { .. } => c.slots[h.slot as usize].pins -= 1,
+            }
+        }
+        for &(k, i, there) in &self.coming {
+            c.hot[k as usize].pins -= 1;
+            if there {
+                c.hot_at[i] = k;
+                self.store.c.kept.fetch_add(1, Relaxed);
+            } else {
+                c.hot[k as usize].owner = NONE;
             }
         }
     }
