@@ -7,8 +7,6 @@
 #include "nh_blocks.cuh"
 
 #include <cuda_fp16.h>
-#include <cstdio>
-#include <cstdlib>
 #include <string>
 
 namespace {
@@ -57,19 +55,13 @@ __global__ void __launch_bounds__(128) experts_k(const unsigned long long* __res
         }
 }
 
-// rows a warp: NS_ERGO_EXPERT_R forces 1, 2 or 4
-int rows_a_warp(int nc) {
-    static const int over = [] { const char* v = std::getenv("NS_ERGO_EXPERT_R"); return v ? std::atoi(v) : 0; }();
-    return over ? over : nc <= 2 ? 2 : 4;
-}
+// matrix rows a warp: 4 was as fast or faster than 1 and 2 at every count of input rows (A5000 laptop, test/bench_dense.cpp)
+constexpr int WR = 4;
 
 template<int T, int NC>
 void go(const unsigned long long* wp, const int32_t* first, const int32_t* xrow, const Q8_1* x, float* y, int n_in, int n_out, int groups, cudaStream_t q) {
-    const int R = rows_a_warp(NC);
-    const dim3 grid((unsigned) ((n_out + 4 * R - 1) / (4 * R)), (unsigned) groups), block(32, 4);
-    if (R == 1) experts_k<T, NC, 1><<<grid, block, 0, q>>>(wp, first, xrow, x, y, n_in, n_out);
-    else if (R == 2) experts_k<T, NC, 2><<<grid, block, 0, q>>>(wp, first, xrow, x, y, n_in, n_out);
-    else experts_k<T, NC, 4><<<grid, block, 0, q>>>(wp, first, xrow, x, y, n_in, n_out);
+    const dim3 grid((unsigned) ((n_out + 4 * WR - 1) / (4 * WR)), (unsigned) groups), block(32, 4);
+    experts_k<T, NC, WR><<<grid, block, 0, q>>>(wp, first, xrow, x, y, n_in, n_out);
 }
 
 }  // namespace
