@@ -6,6 +6,7 @@
 //!   ergo-store imatrix MODEL IMATRIX PROFILE      a first routing profile from an importance matrix's counts
 //!   ergo-store time MODEL|full PROFILE TRACE [GUESSES]   a token on a clock: drive, CPU, GPU, early reads
 //!   ergo-store verify MODEL|full PROFILE TRACE...  reads a token when passes hold several rows (speculation)
+//!   ergo-store vram MODEL|full PROFILE TRACE...   VRAM as a cache of the experts that cross to the card anyway
 //!   ergo-store drafts MODEL|full PROFILE DIR...   the same with recorded drafts and their confidences
 //!   ergo-store prompt MODEL|full PROFILE TRACE...  a prompt layer by layer, then decoding: what its reads do to the RAM
 //!   ergo-store ahead MODEL DUMPS [OUT]            how early a layer's experts are known (DUMPS: ffn_inp-L.f32, l_out-L.f32, route.u8)
@@ -732,6 +733,111 @@ fn verify(a: &[String]) -> R<()> {
     Ok(())
 }
 
+/// VRAM as a cache of experts that cross to the card anyway (CROSS a layer and token at most), by how many slots it has.
+/// Every text is scored after its first quarter; the fixed set, and what the slots start with, is the profile's hottest.
+fn vram(a: &[String]) -> R<()> {
+    let (ls, used) = (shape(&a[0])?, opt("USED", 8usize));
+    let rates = rates(&a[0], &a[1], &ls, used)?;
+    let layer_of: Vec<u32> = ls.iter().enumerate().flat_map(|(i, l)| std::iter::repeat_n(i as u32, l.1)).collect();
+    let mut order: Vec<usize> = (0..rates.len()).collect();
+    order.sort_by(|a, b| rates[*b].total_cmp(&rates[*a]).then(a.cmp(b)));
+    #[derive(Clone, Copy, PartialEq)]
+    enum Keep {
+        Fixed,
+        Recent,
+        /// half-life; whether a layer has its own slots; whether a newcomer must be hotter than the one it replaces
+        Heat(f64, bool, bool),
+        Best,
+    }
+    let texts = a[2..].iter().map(|p| trace(p, ls.len(), used)).collect::<R<Vec<_>>>()?;
+    println!("share of lookups in VRAM (and new experts kept a token); texts: {}", texts.iter().map(|t| t.name.trim_start_matches("trace-")).collect::<Vec<_>>().join(" "));
+    for slots in [60usize, 141, 250] {
+        for cross in [1usize, 2, 3] {
+            let mut ways = vec![("the next use is known".to_string(), Keep::Best), ("least recently used".into(), Keep::Recent)];
+            if cross == 1 {
+                ways.insert(0, ("fixed".into(), Keep::Fixed));
+            }
+            for h in [2.0, 8.0, 32.0] {
+                ways.push((format!("heat {h}, shared, always in"), Keep::Heat(h, false, false)));
+                ways.push((format!("heat {h}, shared, if hotter"), Keep::Heat(h, false, true)));
+                ways.push((format!("heat {h}, by layer, if hotter"), Keep::Heat(h, true, true)));
+            }
+            for (name, keep) in ways {
+                let (mut line, mut sum) = (String::new(), (0f64, 0f64));
+                for t in &texts {
+                    let half = if let Keep::Heat(h, ..) = keep { h } else { 32.0 };
+                    let mut heat = Heat::new(Policy { half_life: half, ..Policy::default() }, layer_of.clone(), &rates);
+                    // the place in time of each expert's uses, from the last back
+                    let mut uses: Vec<Vec<usize>> = vec![Vec::new(); rates.len()];
+                    if keep == Keep::Best {
+                        for (n, row) in t.rows.iter().enumerate().rev() {
+                            let mut first = 0;
+                            for (i, l) in ls.iter().enumerate() {
+                                row[i * used..(i + 1) * used].iter().for_each(|x| uses[first + *x as usize].push(n * ls.len() + i));
+                                first += l.1;
+                            }
+                        }
+                    }
+                    let mut last = vec![0usize; rates.len()];
+                    let mut held: Vec<usize> = order[..slots].to_vec();
+                    if let Keep::Heat(_, true, _) = keep {
+                        held.clear();
+                        let mut first = 0;
+                        for (i, l) in ls.iter().enumerate() {
+                            let n = slots / ls.len() + (i < slots % ls.len()) as usize;
+                            held.extend(order.iter().copied().filter(|x| (first..first + l.1).contains(x)).take(n));
+                            first += l.1;
+                        }
+                    }
+                    let (mut hit, mut all, mut came) = (0u64, 0u64, 0u64);
+                    for (n, row) in t.rows.iter().enumerate() {
+                        let score = n >= t.rows.len() / 4;
+                        let mut first = 0;
+                        for (i, l) in ls.iter().enumerate() {
+                            let ids: Vec<usize> = row[i * used..(i + 1) * used].iter().map(|x| first + *x as usize).collect();
+                            heat.token(i, first, l.1, ids.iter().copied());
+                            for x in &ids {
+                                last[*x] = n * ls.len() + i + 1;
+                                uses[*x].pop();
+                            }
+                            let mut miss: Vec<usize> = ids.iter().copied().filter(|x| !held.contains(x)).collect();
+                            if score {
+                                all += used as u64;
+                                hit += (used - miss.len()) as u64;
+                            }
+                            // how much an expert is worth keeping
+                            let worth = |x: usize| match keep {
+                                Keep::Best => -(uses[x].last().copied().unwrap_or(usize::MAX) as f64),
+                                Keep::Recent => last[x] as f64,
+                                _ => heat.of(x),
+                            };
+                            miss.sort_by(|a, b| if keep == Keep::Recent { heat.of(*b).total_cmp(&heat.of(*a)) } else { worth(*b).total_cmp(&worth(*a)) });
+                            let (own, must) = match keep {
+                                Keep::Heat(_, own, must) => (own, must),
+                                k => (false, k == Keep::Best),
+                            };
+                            for x in miss.into_iter().take(if keep == Keep::Fixed { 0 } else { cross }) {
+                                // (an expert this layer uses now is on the card: its slot is not free yet)
+                                let out = (0..held.len()).filter(|k| (!own || layer_of[held[*k]] as usize == i) && !ids.contains(&held[*k])).min_by(|a, b| worth(held[*a]).total_cmp(&worth(held[*b])));
+                                if let Some(k) = out.filter(|k| !must || worth(x) > worth(held[*k])) {
+                                    held[k] = x;
+                                    came += score as u64;
+                                }
+                            }
+                            first += l.1;
+                        }
+                    }
+                    let toks = (t.rows.len() - t.rows.len() / 4) as f64;
+                    line += &format!(" {:>5.1}", 100.0 * hit as f64 / all as f64);
+                    sum = (sum.0 + 100.0 * hit as f64 / all as f64, sum.1 + came as f64 / toks);
+                }
+                println!("{slots:>4} slots, {cross} a layer, {name:<30} {:>5.1} % ({:>5.1} in) |{line}", sum.0 / texts.len() as f64, sum.1 / texts.len() as f64);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Recorded drafts replayed (DIR: route.u8, tokens.i32, draft.bin, reject.u8 of the reference's recorder): what reading
 /// and computing an accepted token costs when drafting stops at the first confidence under a gate. The prompt runs as
 /// one pass before. A refused row's experts are the recorded ones; where none were, the true token's stand in (counted).
@@ -890,10 +996,11 @@ fn main() -> R<()> {
         (Some("sim"), 4..) => sim(&a[1..]),
         (Some("time"), 4..=5) => time(&a[1..]),
         (Some("verify"), 4..) => verify(&a[1..]),
+        (Some("vram"), 4..) => vram(&a[1..]),
         (Some("drafts"), 4..) => drafts(&a[1..]),
         (Some("prompt"), 4..) => prompt(&a[1..]),
         (Some("ahead"), 3..=4) => ahead(&a[1..]),
         (Some("imatrix"), 4) => imatrix(&a[1..]),
-        _ => Err("ergo-store drive FILE... | heat FILE... | run MODEL TRACE [GIB] [TOKENS] | sim MODEL|full PROFILE|IMATRIX.gguf|- TRACE... | time MODEL|full PROFILE TRACE [GUESSES] | prompt MODEL|full PROFILE TRACE... | verify MODEL|full PROFILE TRACE... | drafts MODEL|full PROFILE DIR... | ahead MODEL DUMPS [OUT] | imatrix MODEL IMATRIX PROFILE".into()),
+        _ => Err("ergo-store drive FILE... | heat FILE... | run MODEL TRACE [GIB] [TOKENS] | sim MODEL|full PROFILE|IMATRIX.gguf|- TRACE... | time MODEL|full PROFILE TRACE [GUESSES] | prompt MODEL|full PROFILE TRACE... | verify MODEL|full PROFILE TRACE... | drafts MODEL|full PROFILE DIR... | vram MODEL|full PROFILE TRACE... | ahead MODEL DUMPS [OUT] | imatrix MODEL IMATRIX PROFILE".into()),
     }
 }
