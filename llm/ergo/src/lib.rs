@@ -157,10 +157,9 @@ struct Moe {
     bias: Vec<f32>,
     up: Experts,
     down: Experts,
-    /// each expert's output norm [experts][n_embd]
-    exp_norm: DevBuf,
-    /// the same, for the experts the CPU multiplies
-    exp_norm_host: Vec<f32>,
+    /// each expert's output norm [experts][n_embd], in host memory (half a GiB over the layers): the card gets the rows of
+    /// the experts it computes
+    exp_norm: Vec<f32>,
     sh_up: Mat,
     sh_down: Mat,
     sh_norm: DevBuf,
@@ -340,7 +339,7 @@ impl Ergo {
         let arena_need = Self::arena_bytes(&g, group);
         let rope_need = (ctx * g.head * 4) as u64;
         // what is not a matrix of blocks stays in VRAM whatever the room: the kernels read it word by word
-        let small: u64 = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && t.name != "token_embd.weight" && plain(t.ty)).map(|t| t.bytes).sum();
+        let small: u64 = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && t.name != "token_embd.weight" && !t.name.ends_with("ffn_post_exp_norm.weight") && plain(t.ty)).map(|t| t.bytes).sum();
         let taken = kv + stage_need + arena_need + rope_need + (o.reserve_mib << 20);
         if free < taken + small {
             return Err(e(format!("ergo: {:.1} GiB free on {}; a context of {ctx} needs {:.1} beside the weights", gib(free), gpu.name, gib(taken + small))));
@@ -361,24 +360,20 @@ impl Ergo {
             } else {
                 let bias = f.tensor(&format!("blk.{l}.exp_probs_b.bias")).ok_or_else(|| e(format!("layer {l}: no exp_probs_b.bias")))?;
                 let bias: Vec<f32> = f.read(bias).map_err(|x| e(x.0))?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-                let mut m = Moe {
+                let m = Moe {
                     router: mat(&f, &gpu, k, &w("ffn_gate_inp"), &mut pl)?,
                     bias,
                     up: experts(&f, &w("ffn_up_exps"))?,
                     down: experts(&f, &w("ffn_down_exps"))?,
-                    exp_norm: vec(&w("ffn_post_exp_norm"))?,
-                    exp_norm_host: Vec::new(),
+                    exp_norm: plain_floats(&f, &w("ffn_post_exp_norm"))?,
                     sh_up: mat(&f, &gpu, k, &w("ffn_up_shexp"), &mut pl)?,
                     sh_down: mat(&f, &gpu, k, &w("ffn_down_shexp"), &mut pl)?,
                     sh_norm: vec(&w("ffn_post_shexp_norm"))?,
                 };
                 let n = g.experts[l];
-                if m.router.ty != GType::F32 || m.router.rows != n || m.bias.len() != n || m.exp_norm.len != n * g.n_embd * 4 || (m.up.rows, m.up.cols) != (g.n_ff_exp, g.n_embd)
+                if m.router.ty != GType::F32 || m.router.rows != n || m.bias.len() != n || m.exp_norm.len() != n * g.n_embd || (m.up.rows, m.up.cols) != (g.n_ff_exp, g.n_embd)
                     || (m.down.rows, m.down.cols) != (g.n_embd, g.n_ff_exp) {
                     return Err(e(format!("layer {l}: the experts' shapes are not the metadata's ({n} experts, a router of {}, {} biases)", m.router.rows, m.bias.len())));
-                }
-                if o.store {
-                    m.exp_norm_host = m.exp_norm.to_f32()?;
                 }
                 for x in [&m.up, &m.down] {
                     // SAFETY: arithmetic only.
@@ -469,7 +464,7 @@ impl Ergo {
         let whole = 4 * 3 * g.n_embd + g.n_embd * 5 / 4 + 4 * g.experts.iter().max().unwrap_or(&0) + 64 * g.used;
         let part = 4 * (g.n_embd + 4 * g.heads * g.head + 2 * g.n_ff_shared.max(g.n_embd) + g.n_embd);
         let dense0 = 8 * g.n_ff / 4; // layer 0's wide rows, a quarter of a chunk at a time
-        (64u64 << 20) + (group * whole + CHUNK.min(group) * (part + dense0)) as u64 + (BATCH.max(group) * 4 * (g.n_ff_exp * 2 + g.n_embd)) as u64
+        (64u64 << 20) + (group * whole + CHUNK.min(group) * (part + dense0)) as u64 + (BATCH.max(group) * 4 * (g.n_ff_exp * 2 + g.n_embd) + 4 * g.used * g.n_embd) as u64
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
@@ -664,7 +659,9 @@ impl Ergo {
                 first.push(first[first.len() - 1] + r.len() as i32);
             }
             let rows: Vec<i32> = bt.iter().map(|x| x.0 as i32).collect();
-            let exps: Vec<i32> = bt.iter().map(|x| x.1 as i32).collect();
+            // (the entries' experts by their place in xs, whose norm rows go up with them)
+            let exps: Vec<i32> = bt.chunk_by(|a, b| a.1 == b.1).enumerate().flat_map(|(i, r)| std::iter::repeat_n(i as i32, r.len())).collect();
+            let norms: Vec<f32> = xs.iter().flat_map(|x| &m.exp_norm[x.0 * g.n_embd..][..g.n_embd]).copied().collect();
             let ws: Vec<f32> = bt.iter().map(|x| x.2).collect();
             // each row's entries of this batch
             let mut tp = vec![0i32; t + 1];
@@ -673,6 +670,7 @@ impl Ergo {
             let mut ids: Vec<i32> = (0..n as i32).collect();
             ids.sort_by_key(|j| bt[*j as usize].0);
             let pr = self.up(&rows)?;
+            let en = self.up(&norms)?;
             let (px, pw, pt, pi) = (self.up(&exps)?, self.up(&ws)?, self.up(&tp)?, self.up(&ids)?);
             let (u, dn) = (self.arena.f32(n * g.n_ff_exp)?, self.arena.f32(n * g.n_embd)?);
             // SAFETY: n entries: the matrices staged above, the rows of hq, u [n][n_ff_exp], dn [n][n_embd], out [t][n_embd].
@@ -681,7 +679,7 @@ impl Ergo {
                 self.relu2(u.fp(), n * g.n_ff_exp)?;
                 let uq = self.quantize(u.fp(), g.n_ff_exp, n)?;
                 ffi::check((k.experts_many)(self.raw(), m.down.ty.code() as i32, downs.as_ptr(), first.as_ptr(), std::ptr::null(), uq.ptr(), dn.fp(), g.n_ff_exp as i64, g.n_embd as i64, xs.len() as i64), "experts down")?;
-                ffi::check((k.moe_combine)(self.raw(), out.fp(), dn.fp(), pt.ptr().cast(), pi.ptr().cast(), px.ptr().cast(), pw.fp(), m.exp_norm.fp(), t as i64, g.n_embd as i64, g.eps, 1),
+                ffi::check((k.moe_combine)(self.raw(), out.fp(), dn.fp(), pt.ptr().cast(), pi.ptr().cast(), px.ptr().cast(), pw.fp(), en.fp(), t as i64, g.n_embd as i64, g.eps, 1),
                            "combining the experts")?;
             }
             self.arena.rewind(mark);
@@ -706,7 +704,7 @@ impl Ergo {
             |t| {
                 let jobs: Vec<cpu::Job> = ids.iter().zip(&at).flat_map(|(id, p)| {
                     let (up, down) = match *p { store::Place::Ram { up, down } | store::Place::Vram { up, down } => (up, down) };
-                    (0..t).map(move |row| cpu::Job { up, down, norm: m.exp_norm_host[id * g.n_embd..].as_ptr(), w: 1.0, row })
+                    (0..t).map(move |row| cpu::Job { up, down, norm: m.exp_norm[id * g.n_embd..].as_ptr(), w: 1.0, row })
                 }).collect();
                 // SAFETY: whole matrices in RAM (none of `ids` is in VRAM), held by the guard; a norm row each.
                 unsafe { cpu::experts(pool, &jobs, m.up.ty.code() as i32, m.down.ty.code() as i32, g.n_ff_exp, g.n_embd, &x[..t * g.n_embd], g.eps, &mut sum[..t * g.n_embd]) };
@@ -780,7 +778,7 @@ impl Ergo {
             let mut jobs = Vec::new();
             let mut take = |x: usize, p: store::Place| {
                 if let store::Place::Ram { up, down } = p {
-                    let norm = m.exp_norm_host[x * g.n_embd..][..g.n_embd].as_ptr();
+                    let norm = m.exp_norm[x * g.n_embd..][..g.n_embd].as_ptr();
                     jobs.extend(ent.iter().filter(|v| v.1 == x).map(|v| cpu::Job { up, down, norm, w: v.2, row: v.0 }));
                 }
             };
@@ -1140,6 +1138,18 @@ const BATCH: usize = 2048;
 
 fn plain(ty: GType) -> bool {
     matches!(ty, GType::F32 | GType::F16 | GType::BF16)
+}
+
+/// A tensor of plain numbers as float32 in host memory
+fn plain_floats(f: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = f.tensor(name).ok_or_else(|| e(format!("no {name}")))?;
+    let raw = f.read(t).map_err(|x| e(x.0))?;
+    match t.ty {
+        GType::F32 => Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
+        GType::BF16 => Ok(raw.chunks_exact(2).map(|c| nextcuda_gguf::quant::bf16_val(u16::from_le_bytes([c[0], c[1]]))).collect()),
+        GType::F16 => Ok(raw.chunks_exact(2).map(|c| nextcuda_gguf::quant::f16_val(u16::from_le_bytes([c[0], c[1]]))).collect()),
+        _ => Err(e(format!("{name}: {}, not plain numbers", t.ty.name()))),
+    }
 }
 
 /// A tensor of plain numbers as float32 in VRAM: the buffer, its rows and columns
