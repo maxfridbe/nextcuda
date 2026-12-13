@@ -25,6 +25,7 @@ pub struct Api {
     pub q8_1_bytes: unsafe extern "C" fn(i64, i64) -> usize,
     pub quantize: unsafe extern "C" fn(G, F, i64, i64, M) -> c_int,
     pub mmvq: unsafe extern "C" fn(G, c_int, P, P, FM, i64, i64, i64) -> c_int,
+    pub requant: unsafe extern "C" fn(G, c_int, P, F, i64, i64, c_int, M) -> c_int,
     pub mmvq_ptrs: unsafe extern "C" fn(G, c_int, P, *const i32, P, FM, i64, i64, i64) -> c_int,
 }
 
@@ -64,6 +65,7 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             q8_1_bytes: sym!("ns_nh_q8_1_bytes"),
             quantize: sym!("ns_nh_quantize"),
             mmvq: sym!("ns_nh_mmvq"),
+            requant: sym!("ns_llm_ergo_requant"),
             mmvq_ptrs: sym!("ns_nh_mmvq_ptrs"),
         })
     })

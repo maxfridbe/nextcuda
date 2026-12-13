@@ -216,8 +216,10 @@ pub struct Options {
     pub sessions: usize,
     /// MiB of VRAM kept free beside everything else
     pub reserve_mib: u64,
-    /// the Q8_0 dense matrices as Q4_K (made once, beside the model) instead of as the file has them
-    pub dense_q4k: bool,
+    /// the dense matrices' types on the card, "file" as the file has them (`dense::Spec`)
+    pub dense: String,
+    /// the importance matrix their errors are weighted by (None: the one beside the model)
+    pub imatrix: Option<std::path::PathBuf>,
     /// the experts in the store's RAM and VRAM, the CPU multiplying the RAM's in short passes; false: each copied to the GPU
     /// from the mapped file (slow; what the store and the CPU are checked against)
     pub store: bool,
@@ -278,7 +280,7 @@ pub type Tap<'a> = &'a mut dyn FnMut(&str, &DevBuf) -> Result<()>;
 
 /// What goes where, from the free memory the device reports: each dense matrix in VRAM until `room` is used up
 struct Placer {
-    dense: Option<dense::Dense>,
+    dense: dense::Maker,
     room: u64,
     vram: u64,
     host: u64,
@@ -287,12 +289,6 @@ struct Placer {
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
     // SAFETY: plain numbers (i32, f32, u64) read as bytes.
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
-}
-
-/// The model's file of Q4_K dense matrices, made if it is not there (the CPU's work alone)
-pub fn make_dense(model: &std::path::Path, log: &mut dyn FnMut(String)) -> Result<()> {
-    let f = Gguf::open(model).map_err(|x| e(x.0))?;
-    dense::Dense::open(&f, &dense::path(model), log).map(|_| ())
 }
 
 impl Ergo {
@@ -318,8 +314,8 @@ impl Ergo {
         if free < taken + small {
             return Err(e(format!("ergo: {:.1} GiB free on {}; a context of {ctx} needs {:.1} beside the weights", gib(free), gpu.name, gib(taken + small))));
         }
-        let small_dense = if o.dense_q4k { Some(dense::Dense::open(&f, &dense::path(path), log)?) } else { None };
-        let mut pl = Placer { dense: small_dense, room: free - taken - small, vram: 0, host: 0 };
+        let maker = dense::Maker::open(dense::Spec::parse(&o.dense).map_err(e)?, path, o.imatrix.clone(), log)?;
+        let mut pl = Placer { dense: maker, room: free - taken - small, vram: 0, host: 0 };
         log(format!("ergo: {} layers, {} experts ({} a token) of {:.1} GiB, {:.1} GiB dense; {:.1} GiB free on {}: {:.1} for caches and buffers, {:.1} for matrices",
                     g.layers, g.expert_count(), g.used, gib(exps), gib(dense), gib(free), gpu.name, gib(taken), gib(pl.room)));
         // the head first (read once a token, all of it), then the layers in order
@@ -960,15 +956,14 @@ fn mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, name: &str, pl: &mut Placer) -> R
     if unsafe { (k.mmvq_supported)(t.ty.code() as i32) } == 0 {
         return Err(e(format!("{name}: {} is not a type the products take", t.ty.name())));
     }
-    let small = match &mut pl.dense {
-        Some(d) => d.read(t)?,
-        None => None,
-    };
-    let ty = if small.is_some() { GType::Q4K } else { t.ty };
-    let raw = match small {
-        Some(v) => v,
-        None => f.read(t).map_err(|x| e(x.0))?,
-    };
+    let raw = f.read(t).map_err(|x| e(x.0))?;
+    if let (Some(ty), n) = (pl.dense.spec.of(t), pl.dense.spec.bytes(t)) {
+        if n <= pl.room {
+            pl.room -= n;
+            pl.vram += n;
+            return Ok(Mat { buf: pl.dense.make(gpu, k, f, t, &raw, ty)?, _host: None, ty, rows: rows as usize, cols: cols as usize });
+        }
+    }
     let n = raw.len() as u64;
     let (buf, host) = if n <= pl.room {
         pl.room -= n;
@@ -982,7 +977,7 @@ fn mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, name: &str, pl: &mut Placer) -> R
         h.as_mut_slice().copy_from_slice(&raw);
         (h.device_view(0, raw.len())?, Some(h))
     };
-    Ok(Mat { buf, _host: host, ty, rows: rows as usize, cols: cols as usize })
+    Ok(Mat { buf, _host: host, ty: t.ty, rows: rows as usize, cols: cols as usize })
 }
 
 /// A layer's stacked experts [experts, rows, cols], as the file holds them

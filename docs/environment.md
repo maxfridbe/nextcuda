@@ -384,8 +384,8 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_NH_PRED_K` | 22 | the top experts of a guess whose misses are read ahead | llm nemotronh |
 | `NS_NH_PRELOAD` | 1 | nh: 0 skips filling VRAM and the pinned cache from the expert profile at start | llm nemotronh |
 | `NS_NH_PRE_K` | 8 | copies toward VRAM for only the first this many of a guess's experts (by score): a wrong guess's copy costs the link's time | llm nemotronh |
-| `NS_ERGO_DENSE` | file | `q4k`: the Q8_0 dense matrices as Q4_K, made once in a file beside the model; `file`: as the model has them, what does not fit VRAM read over PCIe (--opt-dense) | llm ergo |
-| `NS_ERGO_DENSE_FILE` | MODEL.dense-q4k | where that file is | llm ergo |
+| `NS_ERGO_DENSE` | file | The dense matrices' types on the card, made by the GPU at every load: `file` (as stored; what does not fit VRAM is read over PCIe), `q4k`, `q5k`, or a list where the last word found in a matrix's name decides: `q4k,attn_output=q5k,output=file` (--opt-dense). The routed experts are never changed | llm ergo |
+| `NS_ERGO_IMATRIX` | ergo-imatrix.gguf beside the model | The importance matrix the errors of `NS_ERGO_DENSE` are weighted by; without one they are unweighted (--opt-imatrix) | llm ergo |
 | `NS_ERGO_EXPERTS` | store | `file`: every routed expert copied to the GPU from the mapped file: slow, what the store and the CPU's products are checked against (--opt-experts) | llm ergo |
 | `NS_ERGO_PROFILE` | none | file of the routing counts of earlier runs, read at the start (the hottest experts go to VRAM, the next to RAM) and written when the engine goes (--opt-profile) | llm ergo |
 | `NS_ERGO_RAM_GIB` | what is available but 10 | GiB of RAM for experts (--opt-ram-gib) | llm ergo |

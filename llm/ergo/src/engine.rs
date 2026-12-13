@@ -14,7 +14,8 @@ pub const ARCH: &str = "ergo";
 
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "reserve-mib", env: "NS_ERGO_RESERVE_MIB", value: "MIB", help: "VRAM kept free beside the weights and caches (default 400)", at: At::Load },
-    EngineOption { name: "dense", env: "NS_ERGO_DENSE", value: "file|q4k", help: "the dense matrices as the file has them, or Q4_K (made once, beside the model; the routed experts stay as they are)", at: At::Load },
+    EngineOption { name: "dense", env: "NS_ERGO_DENSE", value: "SPEC", help: "the dense matrices' types on the card: file (as stored), q4k, q5k, or a list such as q4k,attn_output=q5k,output=file; the routed experts stay as they are", at: At::Load },
+    EngineOption { name: "imatrix", env: "NS_ERGO_IMATRIX", value: "FILE", help: "the importance matrix the smaller dense matrices' errors are weighted by (default: ergo-imatrix.gguf beside the model)", at: At::Load },
     EngineOption { name: "ram-gib", env: "NS_ERGO_RAM_GIB", value: "GIB", help: "RAM for experts (default: what is available but 10)", at: At::Load },
     EngineOption { name: "threads", env: "NS_ERGO_THREADS", value: "N", help: "CPU threads for the experts in RAM (default: the physical cores)", at: At::Load },
     EngineOption { name: "experts", env: "NS_ERGO_EXPERTS", value: "store|file", help: "file: every expert copied to the GPU from the mapped file, the slow path the others are checked against", at: At::Load },
@@ -51,7 +52,8 @@ impl Options {
             ctx,
             sessions,
             reserve_mib,
-            dense_q4k: var("NS_ERGO_DENSE").is_some_and(|v| v == "q4k"),
+            dense: var("NS_ERGO_DENSE").unwrap_or_else(|| "file".into()),
+            imatrix: var("NS_ERGO_IMATRIX").map(Into::into),
             store: var("NS_ERGO_EXPERTS").is_none_or(|v| v != "file"),
             ram_gib: var("NS_ERGO_RAM_GIB").and_then(|v| v.parse().ok()),
             threads: var("NS_ERGO_THREADS").and_then(|v| v.parse().ok()).unwrap_or(0),
