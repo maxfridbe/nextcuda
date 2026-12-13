@@ -12,6 +12,7 @@ backplane-scheduler.workspace = true
 nextcuda-sys.workspace = true
 nextcuda-llm.workspace = true
 nextcuda-llm-nemotronh.workspace = true
+nextcuda-llm-ergo.workspace = true
 nextcuda-llm-qwen35.workspace = true
 nextcuda-llm-qwen35loop.workspace = true
 nextcuda-llm-inkling2.workspace = true
