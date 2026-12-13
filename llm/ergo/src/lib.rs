@@ -1121,6 +1121,14 @@ impl Ergo {
         nextcuda_tok::Tokenizer::from_gguf(&self.file)
     }
 
+    /// Reads of the background fill still to come
+    pub fn filling(&self) -> usize {
+        match &self.source {
+            Source::Store { store, .. } => store.filling(),
+            Source::Map(_) => 0,
+        }
+    }
+
     /// The expert store's counters (None: the experts come from the mapped file)
     pub fn store_stats(&self) -> Option<store::Stats> {
         match &self.source {
