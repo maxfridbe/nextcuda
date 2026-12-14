@@ -14,8 +14,15 @@
 extern "C" {
 #endif
 
-/* n values of Q4_K blocks (qtype 12; n a multiple of 256) as `dt` (half or bfloat16): nsd_dequant's numbers */
+/* n values of Q4_K (qtype 12) or Q6_K (14) blocks, n a multiple of 256, as `dt` (half or bfloat16): nsd_dequant's numbers */
 int ns_video_h3_silo_expand(int dev, void* stream, const void* src, int qtype, int64_t n, void* out, int dt);
+
+/* The two sides of an int8 ConvRot product (nsd_int8_linear's contract, the product between them nsd_int8_mma's):
+ * rotate_quant: x [rows, K] in dt, every `group` (256) values times the normalized regular Hadamard matrix in float32, the
+ * row divided by its largest / 127 (scale [rows]) and rounded to int8, q [rows, K]; K a multiple of 256 up to 14,336.
+ * scale_out: out [rows, N] in dt = acc * xs[row] * ws[column]; N a multiple of 8 */
+int ns_video_h3_silo_rotate_quant(int dev, void* stream, const void* x, int dt, int64_t rows, int64_t K, int group, int8_t* q, float* scale);
+int ns_video_h3_silo_scale_out(int dev, void* stream, const int32_t* acc, int64_t rows, int64_t N, const float* xs, const float* ws, void* out, int dt);
 
 /* Attention in one fused kernel, softmax(q k^T / sqrt(D)) v: B sequences of S rows each, H heads of D = 64 or 128,
  * row strides `stride` (multiples of 8), all in dt; out [B * S, H * D] in dt (nsd_attention_batch's contract) */

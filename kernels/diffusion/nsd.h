@@ -69,6 +69,11 @@ int nsd_int8_linear(void* ctx, const void* x, int x_dt, int64_t M, int64_t K, co
  * x quantized to int8, rotated by H when `group` > 0), xs float32 [M] their scales; out = acc * xs[r] * wscale[n].
  * M a multiple of 4; acc and xs the caller's. */
 int nsd_int8_product(void* ctx, const void* x, int x_dt, int64_t M, int64_t K, const int8_t* w, int64_t N, int group, int32_t* acc, float* xs);
+/* The bare product, for a silo that prepares the rows and scales the sums itself: acc int32 [M, N] = xq [M, K] . w [N, K]^T,
+ * every dimension a multiple of 4. nsd_scratch: the context's working buffer `slot` (5: nsd_int8_linear's rows, 6: its
+ * scales and sums), at least `bytes` long, kept until a larger one is asked for; NULL when the card has no room */
+int nsd_int8_mma(void* ctx, const int8_t* xq, int64_t M, int64_t K, const int8_t* w, int64_t N, int32_t* acc);
+void* nsd_scratch(void* ctx, int slot, uint64_t bytes);
 /* The weights for it from a matrix of any GGUF type (or half / float32 with qtype 1 / 0): rows [row0, row0 + n) of
  * src [N_total, K] are dequantized, rotated by H (along K, groups of `group`), and quantized per row into
  * q int8 [n, K] and scale float32 [n] (scale[r] = max|row| / 127, q = round(row / scale)). */

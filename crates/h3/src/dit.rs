@@ -249,15 +249,22 @@ impl Step {
         let row_bytes: Vec<u8> = rows.iter().flat_map(|x| x.to_le_bytes()).collect();
         // a model on one card is on `dev`; split, each block's tables go to its own card
         let devs: Vec<Arc<Device>> = if model.devs.len() > 1 { model.devs.clone() } else { vec![dev.clone()] };
-        let mut tables = Vec::with_capacity(model.blocks.len());
-        for (i, b) in model.blocks.iter().enumerate() {
+        // a block's six tables in one piece, the blocks over a few threads: one after the other on one thread they were a
+        // quarter of a second of every step
+        let one = r * cfg.hidden * 4;
+        let n = model.blocks.len();
+        let each = n.div_ceil(8).max(1);
+        let bytes: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let parts: Vec<_> = model.blocks.chunks(each).map(|bs| s.spawn(|| bs.iter().map(|b| b.tables(cfg, t_emb).iter().flat_map(|v| f32_bytes(v)).collect()).collect::<Vec<Vec<u8>>>())).collect();
+            parts.into_iter().flat_map(|p| p.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        });
+        let mut tables = Vec::with_capacity(n);
+        for (i, t) in bytes.iter().enumerate() {
             let on = &devs[model.dev_of.get(i).copied().unwrap_or(0).min(devs.len() - 1)];
-            let t = b.tables(cfg, t_emb);
-            let mut dev_t = Vec::with_capacity(6);
-            for v in &t {
-                dev_t.push(Tensor::from_bytes(on, DType::F32, &[r, cfg.hidden], &f32_bytes(v))?);
-            }
-            tables.push(dev_t.try_into().map_err(|_| Error("six tables per block".into()))?);
+            let all = Arc::new(on.alloc(t.len())?);
+            all.write(0, t)?;
+            let six = (0..6).map(|k| Ok(Tensor { buf: all.part(k * one, one)?, dtype: DType::F32, shape: vec![r, cfg.hidden] })).collect::<Result<Vec<_>>>()?;
+            tables.push(six.try_into().map_err(|_| Error("six tables per block".into()))?);
         }
         let cs_bytes = f32_bytes(&cs);
         Ok(Step {
@@ -438,12 +445,10 @@ impl Blocks {
         Ok(n + self.stream.as_ref().map_or(0, |s| s.slot_bytes()))
     }
 
-    /// The same blocks with `room` bytes for their matrices, what is on the card already counted in: blocks move to host
-    /// memory or back when the plan for that room is another than now. Whether any did.
+    /// The same blocks within `room` bytes for their matrices, what is on the card already counted in: when they take
+    /// more, some move to host memory. Whether any did.
     pub fn refit(&mut self, ck: &Checkpoint, room: u64, threads: usize, cache: &mut HostCache) -> Result<bool> {
-        let bytes = (0..self.cfg.blocks).map(|i| Self::parts(ck, i).map(|p| p.1 as u64)).collect::<Result<Vec<_>>>()?;
-        let now: &[usize] = self.stream.as_ref().map_or(&[], |s| &s.blocks);
-        if stream::plan(&bytes, room).is_ok_and(|p| p == now) {
+        if self.on_card(ck)? <= room {
             return Ok(false);
         }
         let blocks = std::mem::take(&mut self.blocks).into_iter().map(Some).collect();

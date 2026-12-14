@@ -870,6 +870,22 @@ int nsd_int8_product(void* ctx, const void* x, int x_dt, int64_t M, int64_t K, c
     return 0;
 }
 
+int nsd_int8_mma(void* ctx, const int8_t* xq, int64_t M, int64_t K, const int8_t* w, int64_t N, int32_t* acc) {
+    auto* c = (Ctx*) ctx;
+    CU(cudaSetDevice(c->dev));
+    if (M % 4 || K % 4 || N % 4) return fail("nsd_int8_mma: every dimension a multiple of 4");
+    return imma(c, xq, M, K, w, N, acc);
+}
+
+void* nsd_scratch(void* ctx, int slot, uint64_t bytes) {
+    auto* c = (Ctx*) ctx;
+    cudaSetDevice(c->dev);
+    if (slot != 5 && slot != 6) { fail("nsd_scratch: slots 5 and 6"); return nullptr; }
+    void* p = scratch(c, slot, bytes);
+    if (!p) fail("nsd_scratch: " + std::to_string(bytes >> 20) + " MiB did not fit in memory");
+    return p;
+}
+
 int nsd_int8_prepare(void* ctx, const void* src, int qtype, int64_t row0, int64_t n, int64_t K, int group, int8_t* q, float* scale) {
     auto* c = (Ctx*) ctx;
     CU(cudaSetDevice(c->dev));

@@ -161,9 +161,21 @@ pub struct Api {
     /// uploads ordered against the kernels on the card (`nsd_feed`, `nsd_fed`, `nsd_fed_done`): what streams a denoiser's
     /// blocks; `None` in a kernel library built before them - every block on the card then
     pub feed: Option<Feed>,
+    /// the bare int8 product and its buffers (`nsd_int8_mma`, `nsd_scratch`), between the silo's kernels; `None` in a
+    /// kernel library built before them - the shared int8 product whole then
+    pub int8: Option<Int8>,
     /// ctx, out card, out stream (`nsd_gpu_stream`): what the silo's kernels queue on; `None` in a kernel library built
     /// before it - the shared kernels then
     pub gpu_stream: Option<unsafe extern "C" fn(*mut c_void, *mut c_int, *mut *mut c_void) -> c_int>,
+}
+
+/// `nsd_int8_mma`, `nsd_scratch` (nsd.h)
+#[derive(Clone, Copy)]
+pub struct Int8 {
+    /// ctx, xq, M, K, w, N, acc
+    pub mma: unsafe extern "C" fn(*mut c_void, *const i8, i64, i64, *const i8, i64, *mut i32) -> c_int,
+    /// ctx, slot, bytes
+    pub scratch: unsafe extern "C" fn(*mut c_void, c_int, u64) -> *mut c_void,
 }
 
 /// `nsd_feed`, `nsd_fed`, `nsd_fed_done` (nsd.h)
@@ -266,6 +278,11 @@ impl Api {
                 // SAFETY: the symbols' types are the ones declared in nsd.h.
                 (!f.is_null() && !w.is_null() && !d.is_null())
                     .then(|| unsafe { Feed { feed: std::mem::transmute(f), fed: std::mem::transmute(w), done: std::mem::transmute(d) } })
+            },
+            int8: {
+                let (m, s) = (find("nsd_int8_mma"), find("nsd_scratch"));
+                // SAFETY: the symbols' types are the ones declared in nsd.h.
+                (!m.is_null() && !s.is_null()).then(|| unsafe { Int8 { mma: std::mem::transmute(m), scratch: std::mem::transmute(s) } })
             },
             gpu_stream: {
                 let p = find("nsd_gpu_stream");

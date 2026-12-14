@@ -179,30 +179,35 @@ impl Engine {
         self.devs.len() == 1 && self.moe.is_none() && self.count.is_none() && self.dev.can_feed()
     }
 
-    /// The blocks with `beside` bytes left free on the one card: some move to host memory when they are in the way, or
-    /// back when there is room again. (Several cards, the MoE experts: `blocks`, as they were placed.)
-    pub fn blocks_beside(&self, beside: &dyn Fn(&dit::Blocks) -> u64, log: &mut dyn FnMut(String)) -> Result<Arc<dit::Blocks>> {
-        let b = self.blocks()?;
+    /// The blocks with at least `beside` bytes left free on the one card: more of them move to host memory when they are
+    /// in the way. They do not come back for a shorter run (a copy costs a step nothing while the blocks between
+    /// compute longer); `release` starts over. (Several cards, the MoE experts: `blocks`, as they were placed.)
+    pub fn blocks_beside(&self, beside: &dyn Fn(Option<&dit::Blocks>) -> u64, log: &mut dyn FnMut(String)) -> Result<Arc<dit::Blocks>> {
         if !self.may_stream() {
-            return Ok(b);
+            return self.blocks();
         }
-        drop(b);
         let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
-        // (held elsewhere: left as it is)
-        let Some(b) = m.take() else { return Err(Error("the blocks went away".into())) };
-        let mut b = match Arc::try_unwrap(b) {
-            Ok(b) => b,
-            Err(b) => {
+        let mut host = self.stream_host.lock().unwrap_or_else(|e| e.into_inner());
+        let b = match m.take().map(Arc::try_unwrap) {
+            None => {
+                let room = self.dev.free_or_guess().saturating_sub(beside(None));
+                let b = dit::Blocks::load_room(&self.dev, &self.ck, self.cfg, room, self.threads, &mut host)?;
+                log(format!("blocks : {}, {:.2} GiB in {:.1} s", b.placed(), gib(b.load_bytes), b.load_seconds));
+                b
+            }
+            Some(Ok(mut b)) => {
+                let room = (self.dev.free_or_guess() + b.on_card(&self.ck)?).saturating_sub(beside(Some(&b)));
+                if b.refit(&self.ck, room, self.threads, &mut host)? {
+                    log(format!("blocks : {} (placed again in {:.1} s)", b.placed(), b.load_seconds));
+                }
+                b
+            }
+            // held elsewhere: left as it is
+            Some(Err(b)) => {
                 *m = Some(b.clone());
                 return Ok(b);
             }
         };
-        let room = (self.dev.free_or_guess() + b.on_card(&self.ck)?).saturating_sub(beside(&b));
-        let t0 = Instant::now();
-        let moved = b.refit(&self.ck, room, self.threads, &mut self.stream_host.lock().unwrap_or_else(|e| e.into_inner()))?;
-        if moved {
-            log(format!("blocks : {} (placed again in {:.1} s)", b.placed(), t0.elapsed().as_secs_f64()));
-        }
         let b = Arc::new(b);
         *m = Some(b.clone());
         Ok(b)

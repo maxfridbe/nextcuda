@@ -56,6 +56,41 @@ impl Int8Linear {
         self.weight.shape[0]
     }
 
+    /// The silo's way through the product (sizes checked by `forward`): its rotation and scaling around the shared
+    /// product, as many rows at a time as keep the int32 sums under 256 MiB. Whether it took the call.
+    fn forward_silo(&self, x: &Tensor, out: &Tensor, m: usize) -> Result<bool> {
+        let dev = x.buf.device();
+        let (Some(s), Some(api), Some(group), None) = (dev.silo(), dev.api.int8, self.group, &self.bias) else { return Ok(false) };
+        let (n, k) = (self.outputs(), self.inputs());
+        if x.dtype.size() != 2 || out.dtype.size() != 2 || n % 8 != 0 || k % 4 != 0 || m == 0 {
+            return Ok(false);
+        }
+        let rows = ((64 << 20) / n / 4 * 4).clamp(64, m.next_multiple_of(4));
+        let head = (rows * 4).next_multiple_of(256);
+        // SAFETY: the context's own buffers, sized here for `rows` rows; x, out, the weight and its scales were checked
+        // against [m, k], [m, n], [n, k] and [n] by the caller. Everything queues on the context's one stream.
+        unsafe {
+            let q = (api.scratch)(dev.ctx, 5, (rows * k) as u64).cast::<i8>();
+            let xs = (api.scratch)(dev.ctx, 6, (head + rows * n * 4) as u64).cast::<f32>();
+            if q.is_null() || xs.is_null() {
+                return Err(Error(dev.api.error()));
+            }
+            let acc = xs.cast::<u8>().add(head).cast::<i32>();
+            for r0 in (0..m).step_by(rows) {
+                let r = rows.min(m - r0);
+                let (xr, or) = (x.buf.ptr().cast::<u8>().add(r0 * k * 2), out.buf.ptr().cast::<u8>().add(r0 * n * 2));
+                if !dev.silo_took((s.k.rotate_quant)(s.dev, s.stream, xr.cast(), x.dtype.kernel_code()?, r as i64, k as i64, group as i32, q, xs))? {
+                    return if r0 == 0 { Ok(false) } else { Err(Error("the silo's rotation stopped half way".into())) };
+                }
+                dev.check((api.mma)(dev.ctx, q, r.next_multiple_of(4) as i64, k as i64, self.weight.buf.ptr().cast(), n as i64, acc))?;
+                if !dev.silo_took((s.k.scale_out)(s.dev, s.stream, acc, r as i64, n as i64, xs, self.scale.buf.ptr().cast(), or.cast(), out.dtype.kernel_code()?))? {
+                    return Err(Error(format!("the silo does not scale {n} outputs")));
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// `out = linear(x)`: x [M, K] in a float type, out [M, N] in `out`'s type.
     pub fn forward(&self, x: &Tensor, out: &Tensor) -> Result<()> {
         let (n, k) = (self.outputs(), self.inputs());
@@ -75,6 +110,9 @@ impl Int8Linear {
             None => std::ptr::null(),
         };
         let dev = x.buf.device();
+        if self.forward_silo(x, out, m)? {
+            return Ok(());
+        }
         // SAFETY: every pointer is device memory of this device, with the sizes checked above.
         let rc = unsafe {
             (dev.api.int8_linear)(

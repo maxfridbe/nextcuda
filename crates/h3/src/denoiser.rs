@@ -503,9 +503,10 @@ pub fn refiner_room(ck: &Checkpoint, cfg: &Config, text: usize) -> u64 {
     big as u64 + (text * 2 * (3 * cfg.hidden + 4 * cfg.heads * cfg.head_dim + 3 * cfg.ffn)) as u64 + (512 << 20)
 }
 
-/// `clip_bytes` with the margin a clip keeps free: what must be left beside `blocks` on their card
-pub fn clip_room(cfg: &Config, tokens: usize, blocks: &Blocks) -> u64 {
-    let warm = blocks.warm.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|w| w.first().copied());
+/// `clip_bytes` with the margin a clip keeps free: what must be left beside `blocks` (none yet: the
+/// whole margin) on their card
+pub fn clip_room(cfg: &Config, tokens: usize, blocks: Option<&Blocks>) -> u64 {
+    let warm = blocks.and_then(|b| b.warm.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|w| w.first().copied()));
     clip_bytes(cfg, tokens) + margin_left(MARGIN, warm)
 }
 

@@ -57,7 +57,7 @@ paths:
           description: 'an error: the body''s `error` says what'
     post:
       operationId: submit
-      summary: 'Queues a job: a kind (bench-blocks, bench-silo, check-block, denoise, decode, encode, generate) and its keys, on an engine and a GPU the daemon has'
+      summary: 'Queues a job: a kind (bench-blocks, check-block, denoise, decode, encode, generate) and its keys, on an engine and a GPU the daemon has'
       tags:
       - engine
       requestBody:
@@ -255,7 +255,7 @@ components:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'the spec''s kind: bench-blocks, bench-silo, check-block, denoise, decode, encode, generate'
+          description: 'the spec''s kind: bench-blocks, check-block, denoise, decode, encode, generate'
         state:
           $ref: '#/components/schemas/JobState'
         created:
@@ -334,7 +334,7 @@ components:
           anyOf:
           - {}
           - type: 'null'
-          description: bench-blocks, bench-silo, check-block, denoise, decode, encode, generate
+          description: bench-blocks, check-block, denoise, decode, encode, generate
         engine:
           anyOf:
           - {}
@@ -365,7 +365,7 @@ components:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'the spec''s kind: bench-blocks, bench-silo, check-block, denoise, decode, encode, generate'
+          description: 'the spec''s kind: bench-blocks, check-block, denoise, decode, encode, generate'
         state:
           $ref: '#/components/schemas/JobState'
         created:

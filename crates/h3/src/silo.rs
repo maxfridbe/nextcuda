@@ -1,6 +1,6 @@
 //! H3's silo (`kernels/video/h3/silo/silo.h`, `dist/silo/libnextcuda-h3.so`): the denoiser block's costly kernels tuned
-//! for this model alone - the k-quant matrices' expansion, the attention - behind the calls of
-//! `ops.rs`, which fall back to the shared diffusion kernels a call at a time (no silo built, NS_SILO=0, or a shape the
+//! for this model alone - the k-quant matrices' expansion, the two sides of the int8 products, the attention
+//! - behind the calls of `ops.rs`, which fall back to the shared diffusion kernels a call at a time (no silo built, NS_SILO=0, or a shape the
 //! silo does not take).
 //!
 //! One silo for both engines that run this denoiser: each opens it for its cards (`nextcuda_core::silo_for("h3", gpu)`)
@@ -22,6 +22,10 @@ type M = *mut c_void;
 #[allow(clippy::type_complexity)]
 pub struct Kernels {
     pub expand: unsafe extern "C" fn(c_int, M, P, c_int, i64, M, c_int) -> c_int,
+    /// dev, stream, x, dt, rows, K, group, q, scale
+    pub rotate_quant: unsafe extern "C" fn(c_int, M, P, c_int, i64, i64, c_int, *mut i8, *mut f32) -> c_int,
+    /// dev, stream, acc, rows, N, xs, ws, out, dt
+    pub scale_out: unsafe extern "C" fn(c_int, M, *const i32, i64, i64, *const f32, *const f32, M, c_int) -> c_int,
     pub attention: unsafe extern "C" fn(c_int, M, P, P, P, c_int, i64, i64, i64, i64, i64, M) -> c_int,
 }
 
@@ -40,6 +44,8 @@ pub fn bind(gpu: usize, lib: Option<&'static nextcuda_core::Silo>) -> Result<()>
             Some(unsafe {
                 Kernels {
                     expand: std::mem::transmute::<*mut c_void, _>(sym("ns_video_h3_silo_expand")?),
+                    rotate_quant: std::mem::transmute::<*mut c_void, _>(sym("ns_video_h3_silo_rotate_quant")?),
+                    scale_out: std::mem::transmute::<*mut c_void, _>(sym("ns_video_h3_silo_scale_out")?),
                     attention: std::mem::transmute::<*mut c_void, _>(sym("ns_video_h3_silo_attention")?),
                 }
             })
