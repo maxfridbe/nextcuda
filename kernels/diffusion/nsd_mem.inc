@@ -247,3 +247,40 @@ int nsd_upload_wait(void* ctx) {
     if (c->cq) CU(cudaStreamSynchronize(c->cq));
     return 0;
 }
+
+// a slot's two events, made on first use
+static int feed_slot(Ctx* c, int slot) {
+    if (slot < 0 || slot >= 16) return fail("nsd_feed: slots 0 to 15");
+    if (!c->fed[slot]) CU(cudaEventCreateWithFlags(&c->fed[slot], cudaEventDisableTiming));
+    if (!c->read[slot]) CU(cudaEventCreateWithFlags(&c->read[slot], cudaEventDisableTiming));
+    return 0;
+}
+
+int nsd_feed(void* ctx, int slot, void* dst, const void* src_pinned, uint64_t bytes) {
+    auto* c = (Ctx*) ctx;
+    CU(cudaSetDevice(c->dev));
+    if (feed_slot(c, slot)) return -1;
+    cudaStream_t cq = nsd_copy_stream(c);
+    if (!cq) return fail("nsd_feed: cudaStreamCreate (copies) failed");
+    // (an event never recorded counts as done: the slot's first copy does not wait)
+    CU(cudaStreamWaitEvent(cq, c->read[slot], 0));
+    if (nsd_upload(ctx, dst, src_pinned, bytes)) return -1;
+    CU(cudaEventRecord(c->fed[slot], cq));
+    return 0;
+}
+
+int nsd_fed(void* ctx, int slot) {
+    auto* c = (Ctx*) ctx;
+    CU(cudaSetDevice(c->dev));
+    if (feed_slot(c, slot)) return -1;
+    CU(cudaStreamWaitEvent(c->s, c->fed[slot], 0));
+    return 0;
+}
+
+int nsd_fed_done(void* ctx, int slot) {
+    auto* c = (Ctx*) ctx;
+    CU(cudaSetDevice(c->dev));
+    if (feed_slot(c, slot)) return -1;
+    CU(cudaEventRecord(c->read[slot], c->s));
+    return 0;
+}

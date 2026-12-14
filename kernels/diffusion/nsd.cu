@@ -43,6 +43,8 @@ struct Ctx {
     std::unordered_map<void*, size_t> allocs;   // device, by pointer
     std::unordered_map<void*, size_t> host;     // pinned host
     size_t used = 0, mem_cap = 0;
+    // nsd_feed's slots: the copy into it landed, its last reader ran (made on first use)
+    cudaEvent_t fed[16] = {}, read[16] = {};
     char name[256] = {0};
 };
 
@@ -677,6 +679,14 @@ int nsd_trim(void* ctx) {
     return 0;
 }
 
+int nsd_gpu_stream(void* ctx, int* dev, void** stream) {
+    auto* c = (Ctx*) ctx;
+    if (!c || !dev || !stream) return fail("nsd_gpu_stream: a null pointer");
+    *dev = c->dev;
+    *stream = (void*) c->s;
+    return 0;
+}
+
 void nsd_destroy(void* ctx) {
     auto* c = (Ctx*) ctx;
     if (!c) return;
@@ -691,6 +701,10 @@ void nsd_destroy(void* ctx) {
     if (c->cq) cudaStreamSynchronize(c->cq);
     for (auto& a : c->allocs) cudaFree(a.first);
     for (auto& a : c->host) cudaFreeHost(a.first);
+    for (int i = 0; i < 16; i++) {
+        if (c->fed[i]) cudaEventDestroy(c->fed[i]);
+        if (c->read[i]) cudaEventDestroy(c->read[i]);
+    }
     if (c->cq) cudaStreamDestroy(c->cq);
     if (c->owned) cudaStreamDestroy(c->s);
     delete c;

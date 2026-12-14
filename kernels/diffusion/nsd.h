@@ -30,6 +30,9 @@ int nsd_wait(void* ctx);
 /* Waits for the stream and frees the scratch buffers (they grow to the largest work and are kept): their memory back
  * to the card between stages of a pipeline. The next kernel that needs one makes it again. */
 int nsd_trim(void* ctx);
+/* The card (a CUDA ordinal) and the work stream (a cudaStream_t) of a context: a silo's kernels queue on them, in order
+ * with the kernels here. */
+int nsd_gpu_stream(void* ctx, int* dev, void** stream);
 
 /* A plain linear layer: out = x . w^T + bias. x [M, K] and w [N, K] in the same type dt (float32, half or
  * bfloat16); bias float32 [N] or NULL; out [M, N] in out_dt (float32 or dt). Accumulated in float32. */
@@ -189,6 +192,13 @@ void nsd_free_host(void* ctx, void* p);
  * memory of this GPU; anything else is refused. */
 int nsd_upload(void* ctx, void* dst, const void* src_pinned, uint64_t bytes);
 int nsd_upload_wait(void* ctx);
+/* Buffers fed while the kernels run: nsd_upload ordered against the kernels on the card, without the host waiting. Slots
+ * 0 .. 15 each hold one buffer's turn: nsd_feed copies into it once the kernels queued before the slot's last
+ * nsd_fed_done have run; nsd_fed makes the kernels queued after it wait for that copy; nsd_fed_done says the kernels
+ * queued so far are the last to read it. */
+int nsd_feed(void* ctx, int slot, void* dst, const void* src_pinned, uint64_t bytes);
+int nsd_fed(void* ctx, int slot);
+int nsd_fed_done(void* ctx, int slot);
 
 /* ==== END nsd_mem.inc ==== */
 
