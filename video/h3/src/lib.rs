@@ -3,7 +3,7 @@
 //! image engine runs the same denoiser); this crate is H3 behind the video contract.
 //!
 //! The contract (`nextcuda_video::VideoEngine`): `generate` for a clip from a request, and H3's jobs by kind
-//! (`run_job`: generate, encode, decode, denoise, check-block, bench-blocks) for the daemon and `nextcuda video job`.
+//! (`run_job`: generate, encode, decode, denoise, check-block, bench-blocks, bench-silo) for the daemon and `nextcuda video job`.
 
 // the core's modules and error type under this crate's name, as they were before the core moved down
 pub use nextcuda_h3::*;
@@ -76,6 +76,9 @@ fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn Fn
     // its own context on each GPU (H3's device), as each worker process had; given two, the denoiser's blocks and
     // the text encoder are split over them (nextcuda's 12 GB pair: models that fit, nothing streamed)
     let idx: Vec<usize> = if gpus.is_empty() { vec![0] } else { gpus.iter().map(|g| g.index).collect() };
+    for i in &idx {
+        nextcuda_h3::silo::bind(*i, nextcuda_core::silo_for(nextcuda_h3::silo::NAME, *i).map_err(|e| nextcuda_video::Error(e.0))?).map_err(ve)?;
+    }
     let devs = idx.iter().map(|i| device::Device::open_index(*i)).collect::<Result<Vec<_>>>().map_err(ve)?;
     // the MoE experts: the option's file, else the model card's `moe-experts`
     let moe = o.setting("H3_MOE_EXPERTS").filter(|f| !f.is_empty()).map(PathBuf::from).or_else(|| files.get("moe-experts").cloned()).map(|file| jobs::MoeOptions {
@@ -138,7 +141,7 @@ impl VideoEngine for H3 {
         OPTIONS
     }
     fn jobs(&self) -> &'static [&'static str] {
-        &["generate", "encode", "decode", "denoise", "check-block", "bench-blocks"]
+        &["generate", "encode", "decode", "denoise", "check-block", "bench-blocks", "bench-silo"]
     }
     fn run_job(&self, spec: &Value, ctl: &mut JobCtl) -> nextcuda_video::Result<Value> {
         let spec = self.with_files(spec);

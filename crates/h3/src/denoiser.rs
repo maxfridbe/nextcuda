@@ -212,7 +212,7 @@ impl TextRefiner {
         let x = Tensor::new(dev, dt, &[l, cfg.hidden])?;
         self.proj.forward(context, &x)?;
         let w = cfg.heads * cfg.head_dim;
-        let s = Scratch::new(dev, cfg, l, dt)?;
+        let s = Scratch::whole(dev, cfg, l, dt)?;
         let no_rotation = Tensor::new(dev, DType::F32, &[1])?;
         for (bi, b) in self.blocks.iter().enumerate() {
             let lo = lora.and_then(|l| l.get(bi));
@@ -480,6 +480,35 @@ struct ControlRun<'a> {
 /// alive while the next is made (and, on a load's first clip, the kernels and workspaces that then stay: `WarmProbe`)
 const MARGIN: u64 = 768 << 20;
 
+/// The bytes a clip of `tokens` takes on a card: the stream, the scratch, the step's rotation table and rows
+pub fn clip_bytes(cfg: &Config, tokens: usize) -> u64 {
+    tokens as u64 * 2 * (cfg.hidden + cfg.rot_dim * 4 + 4) as u64 + Scratch::bytes(cfg, tokens)
+}
+
+/// A clip's token layout: the prompt's tokens, the canvas, the keyframes and the references
+pub fn layout_of(text: usize, shape: Shape, cond: &Conditions) -> Result<Layout> {
+    let kfs: Vec<crate::layout::Keyframe> = cond
+        .keyframes
+        .iter()
+        .map(|k| crate::layout::Keyframe { frame_index: k.frame_index as f64, video_latent_t: k.video.as_ref().map(|v| v.1), audio_latent_t: k.audio.as_ref().map(|a| a.1) })
+        .collect();
+    let refs: Vec<crate::layout::RefBlock> = cond.refs.iter().map(RefIn::block).collect();
+    Layout::new(text, shape.t, shape.h, shape.w, shape.audio_t, &kfs, &refs)
+}
+
+/// The bytes the text refiner takes while it runs over `text` tokens (its matrices in bfloat16)
+pub fn refiner_room(ck: &Checkpoint, cfg: &Config, text: usize) -> u64 {
+    let big: usize = ck.entries.values().filter(|e| e.name.starts_with("token_refiner.") || e.name.starts_with("condition_proj.")).map(|e| e.shape.iter().product::<usize>() * 2).sum();
+    // (loaded matrix by matrix: the widest one's k-quant bytes beside its expansion; the rest of it is the buffers)
+    big as u64 + (text * 2 * (3 * cfg.hidden + 4 * cfg.heads * cfg.head_dim + 3 * cfg.ffn)) as u64 + (512 << 20)
+}
+
+/// `clip_bytes` with the margin a clip keeps free: what must be left beside `blocks` on their card
+pub fn clip_room(cfg: &Config, tokens: usize, blocks: &Blocks) -> u64 {
+    let warm = blocks.warm.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|w| w.first().copied());
+    clip_bytes(cfg, tokens) + margin_left(MARGIN, warm)
+}
+
 /// What a first clip left behind on a card: its free bytes before the clip took its buffers less what is free once
 /// they are freed, at most the margin it came out of (never below nothing: a card that has more free after is warm)
 fn warm_left(before: u64, after: u64, margin: u64) -> u64 {
@@ -529,13 +558,7 @@ impl<'a> Denoiser<'a> {
     pub fn new(blocks: &'a Blocks, outer: &'a Outer, text: Tensor, text_tags: Option<Vec<i32>>, shape: Shape, schedule: Schedule, cond: &Conditions) -> Result<Denoiser<'a>> {
         let cfg = &blocks.cfg;
         let dev = text.buf.device().clone();
-        let kfs: Vec<crate::layout::Keyframe> = cond
-            .keyframes
-            .iter()
-            .map(|k| crate::layout::Keyframe { frame_index: k.frame_index as f64, video_latent_t: k.video.as_ref().map(|v| v.1), audio_latent_t: k.audio.as_ref().map(|a| a.1) })
-            .collect();
-        let refs: Vec<crate::layout::RefBlock> = cond.refs.iter().map(RefIn::block).collect();
-        let layout = Layout::new(text.shape[0], shape.t, shape.h, shape.w, shape.audio_t, &kfs, &refs)?;
+        let layout = layout_of(text.shape[0], shape, cond)?;
         // the keyframes' rows: patches (or stereo rows) through the projections once, the augmentation noise drawn
         // from the seed afresh for every keyframe (the reference restarts the same stream each time; audio rows
         // from seed + 1)
@@ -613,9 +636,7 @@ impl<'a> Denoiser<'a> {
         // ran 20 steps' worth of setup and then died on a small allocation ("the device refused 42 MiB") with the
         // card full of its own buffers
         {
-            let w = cfg.heads * cfg.head_dim;
-            // bytes a token costs on a card: the stream and the scratch (bfloat16), the step's rotation table and rows
-            let per_token = 2 * (cfg.hidden * 3 + 3 * w + w + 2 * cfg.ffn + cfg.ffn + crate::dit::MAX_LORA_RANK) as u64 + 2 * (cfg.rot_dim as u64 * 4 + 4);
+            let buffers = clip_bytes(cfg, s);
             let cards: Vec<&Arc<Device>> = if blocks.devs.len() > 1 { blocks.devs.iter().collect() } else { vec![&dev] };
             let margin = MARGIN;
             // what an earlier clip of this load left resident came out of this margin, and is still there to use
@@ -624,12 +645,12 @@ impl<'a> Denoiser<'a> {
                 // (what the device reports: its cap's rest, never past what the card has free with every process counted)
                 let free = d.free_or_guess();
                 let left = margin_left(margin, warm.as_ref().and_then(|w| w.get(i).copied()));
-                let need = s as u64 * per_token + left;
+                let need = buffers + left;
                 if need > free {
-                    let fit = free.saturating_sub(left) / per_token;
+                    let fit = free.saturating_sub(left) / (buffers / s as u64);
                     return Err(Error(format!(
                         "this clip has {s} tokens and its buffers need {:.1} GiB on each card; {} has {:.1} GiB free beside the denoiser: at most about {fit} tokens fit (a shorter clip or a smaller canvas)",
-                        s as f64 * per_token as f64 / 1073741824.0, d.name(), free as f64 / 1073741824.0)));
+                        buffers as f64 / 1073741824.0, d.name(), free as f64 / 1073741824.0)));
                 }
             }
         }
@@ -789,19 +810,21 @@ impl<'a> Denoiser<'a> {
         // embed: the patch projections write bfloat16 rows, copied into place after the text
         let seg = |k: Kind| self.layout.segment(k).ok_or_else(|| Error(format!("no {k:?} rows in the layout")));
         let (ts_text, ts_audio, ts_video) = (seg(Kind::Text)?, seg(Kind::Audio)?, seg(Kind::Video)?);
-        let embed = |rows: Vec<f32>, n: usize, lin: &Linear| -> Result<Tensor> {
-            let input = Tensor::from_bytes(&dev, DType::F32, &[n, lin.inputs()], &f32_bytes(&rows))?;
-            let out = Tensor::new(&dev, DType::BF16, &[n, cfg.hidden])?;
-            lin.forward(&input, &out)?;
-            Ok(out)
+        // (a few thousand rows at a time, straight into the stream: a long clip's in one piece were another 0.8 GB)
+        let embed = |rows: Vec<f32>, start: usize, n: usize, lin: &Linear| -> Result<()> {
+            let k = lin.inputs();
+            for at in (0..n).step_by(FINAL_CHUNK) {
+                let m = FINAL_CHUNK.min(n - at);
+                let input = Tensor::from_bytes(&dev, DType::F32, &[m, k], &f32_bytes(&rows[at * k..(at + m) * k]))?;
+                lin.forward(&input, &*self.x.rows(start + at, m)?)?;
+            }
+            Ok(())
         };
         let nv = ts_video.stop - ts_video.start;
         let na = ts_audio.stop - ts_audio.start;
-        let ve = embed(patchify(video, o.video_c, sh.t, sh.h, sh.w), nv, &o.video_patch)?;
-        let ae = embed(pack_audio(audio, o.audio_c, sh.audio_t), na, &o.audio_patch)?;
         self.x.copy_rows(ts_text.start, &self.text, 0, ts_text.stop - ts_text.start)?;
-        self.x.copy_rows(ts_audio.start, &ae, 0, na)?;
-        self.x.copy_rows(ts_video.start, &ve, 0, nv)?;
+        embed(pack_audio(audio, o.audio_c, sh.audio_t), ts_audio.start, na, &o.audio_patch)?;
+        embed(patchify(video, o.video_c, sh.t, sh.h, sh.w), ts_video.start, nv, &o.video_patch)?;
         for (start, rows) in &self.cond_rows {
             self.x.copy_rows(*start, rows, 0, rows.shape[0])?;
         }
@@ -856,17 +879,18 @@ impl<'a> Denoiser<'a> {
                     let ksc = if kc == 0 { &self.scratch } else { &self.tail[kc - 1].1 };
                     if k == 0 {
                         let rows: Vec<(usize, &Tensor)> = c.rows.iter().map(|(a, t)| (*a, t)).collect();
-                        c.net.start(stream, &ksc.proj, &rows)?;
+                        c.net.start(stream, &*ksc.between(cfg.hidden)?, &rows)?;
                     }
-                    let skip = &ksc.proj;
+                    let skip = &*ksc.between(cfg.hidden)?;
                     c.net.addition(k, stream, skip, cs, ksc, (&c.audio, pick(&c.zeros, kc)?))?;
                     // added where the denoiser's stream is: this card, or the other through host memory (its scratch's
                     // projection, free between blocks)
                     if kc == card {
                         ops::add(x, skip)?;
                     } else {
-                        across(skip, &sc.proj)?;
-                        ops::add(x, &sc.proj)?;
+                        let here = sc.between(cfg.hidden)?;
+                        across(skip, &here)?;
+                        ops::add(x, &here)?;
                     }
                 }
             }

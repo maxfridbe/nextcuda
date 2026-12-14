@@ -50,6 +50,8 @@ pub struct Engine {
     moe: Option<(Arc<crate::moe::ExpertsFile>, MoeOptions)>,
     /// the experts' pinned host copies, kept when the blocks are released and loaded again
     moe_host: std::sync::Mutex<crate::moe::HostCache>,
+    /// the pinned copies of the blocks one card has no room for, kept the same way
+    stream_host: std::sync::Mutex<crate::stream::HostCache>,
 }
 
 /// How the experts are run (`Engine::load_cards_moe`).
@@ -107,10 +109,10 @@ impl Engine {
             }
         };
         let e = Engine { dev, devs, ck, cfg, model: std::sync::Mutex::new(None), count, outer, threads, reserve: 2u64 << 30, side: Vec::new(), moe,
-                         moe_host: Default::default() };
+                         moe_host: Default::default(), stream_host: Default::default() };
         if e.devs.len() == 1 {
             let m = e.blocks()?;
-            log(format!("blocks : {} loaded, {:.2} GiB in {:.1} s", m.blocks.len(), gib(m.load_bytes), m.load_seconds));
+            log(format!("blocks : {}, {:.2} GiB in {:.1} s", m.placed(), gib(m.load_bytes), m.load_seconds));
         }
         Ok(e)
     }
@@ -124,6 +126,13 @@ impl Engine {
         let reserve: Vec<u64> = self.devs.iter().map(|_| self.reserve).collect();
         let mut b = match (&self.moe, self.devs.len() > 1) {
             (_, true) if self.moe.is_none() => dit::Blocks::load_split(&self.devs, &self.ck, &reserve, &self.side, self.threads)?,
+            // one card: the blocks that fit beside a run's buffers on it, the rest (an int8 H3 on 16 GB) streamed
+            (None, _) if self.may_stream() => {
+                let side: u64 = self.side.iter().sum();
+                let room = self.dev.free_or_guess().saturating_sub(self.reserve + side);
+                let mut host = self.stream_host.lock().unwrap_or_else(|e| e.into_inner());
+                dit::Blocks::load_room(&self.dev, &self.ck, self.cfg, room, self.threads, &mut host)?
+            }
             (None, _) => dit::Blocks::load(&self.dev, &self.ck, self.count, self.threads)?,
             (Some((file, _)), true) => {
                 // cards whose links to host memory differ: the blocks that stream experts go to the fast one
@@ -159,6 +168,40 @@ impl Engine {
             let mut host = self.moe_host.lock().unwrap_or_else(|e| e.into_inner());
             b = b.with_moe(file, &room, o.resident, self.threads, &mut host, &mut |l| eprintln!("{l}"))?;
             report("experts placed", &b);
+        }
+        let b = Arc::new(b);
+        *m = Some(b.clone());
+        Ok(b)
+    }
+
+    /// Whether blocks may leave the card: one card, the whole dense denoiser, a kernel library that can feed them
+    fn may_stream(&self) -> bool {
+        self.devs.len() == 1 && self.moe.is_none() && self.count.is_none() && self.dev.can_feed()
+    }
+
+    /// The blocks with `beside` bytes left free on the one card: some move to host memory when they are in the way, or
+    /// back when there is room again. (Several cards, the MoE experts: `blocks`, as they were placed.)
+    pub fn blocks_beside(&self, beside: &dyn Fn(&dit::Blocks) -> u64, log: &mut dyn FnMut(String)) -> Result<Arc<dit::Blocks>> {
+        let b = self.blocks()?;
+        if !self.may_stream() {
+            return Ok(b);
+        }
+        drop(b);
+        let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        // (held elsewhere: left as it is)
+        let Some(b) = m.take() else { return Err(Error("the blocks went away".into())) };
+        let mut b = match Arc::try_unwrap(b) {
+            Ok(b) => b,
+            Err(b) => {
+                *m = Some(b.clone());
+                return Ok(b);
+            }
+        };
+        let room = (self.dev.free_or_guess() + b.on_card(&self.ck)?).saturating_sub(beside(&b));
+        let t0 = Instant::now();
+        let moved = b.refit(&self.ck, room, self.threads, &mut self.stream_host.lock().unwrap_or_else(|e| e.into_inner()))?;
+        if moved {
+            log(format!("blocks : {} (placed again in {:.1} s)", b.placed(), t0.elapsed().as_secs_f64()));
         }
         let b = Arc::new(b);
         *m = Some(b.clone());
@@ -269,7 +312,7 @@ pub fn check_block(e: &Engine, dump_path: &Path, ctl: &mut Ctl) -> Result<Value>
 
     let dev = &e.dev;
     let step = dit::Step::new(dev, &model, &rows, &positions, &inv_freq, &t_emb)?;
-    let scratch = dit::Scratch::new(dev, &cfg, tokens, DType::BF16)?;
+    let scratch = dit::Scratch::whole(dev, &cfg, tokens, DType::BF16)?;
     let x_in = dump.read("x_in")?;
     let x = Tensor::from_bytes(dev, DType::BF16, &[tokens, cfg.hidden], &x_in)?;
 
@@ -424,6 +467,83 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, ctl: &mut 
     }
     Ok(json!({"tokens": tokens, "blocks": n, "seconds": total, "ms_per_block": total * 1e3 / n as f64,
               "gib_in_use": gib(dev.mem_used()), "stages_ms_per_block": out}))
+}
+
+/// The silo against the shared kernels in one process: every kernel of block 0 on the same inputs (how far apart the
+/// results are), then the blocks' times, the two taking turns `runs` times; the medians of each.
+pub fn bench_silo(e: &Engine, tokens: usize, blocks: Option<usize>, runs: usize, ctl: &mut Ctl) -> Result<Value> {
+    let model = e.blocks()?;
+    let cfg = e.cfg;
+    let dev = &e.dev;
+    if !dev.has_silo() {
+        return Err(Error("bench-silo: no silo on this card (dist/silo/libnextcuda-h3.so, NS_SILO=0?)".into()));
+    }
+    let n = blocks.unwrap_or(cfg.blocks).min(model.dev_of.iter().take_while(|d| **d == 0).count()).max(1);
+    let mut rng = Rng::new(0);
+    let rows: Vec<i32> = (0..tokens).map(|i| if i < tokens / 20 { 1 } else { 0 }).collect();
+    let positions: Vec<f64> = (0..tokens * 3).map(|_| (rng.uniform() * 64.0) as f64).collect();
+    let t_emb: Vec<f32> = (0..cfg.t_dim).map(|_| rng.normal()).collect();
+    let step = dit::Step::new(dev, &model, &rows, &positions, &e.inv_freq()?, &t_emb)?;
+    let scratch = dit::Scratch::whole(dev, &cfg, tokens, DType::BF16)?;
+    let (pattern, _) = activations(&mut rng, 1 << 20);
+    let xb: Vec<u8> = pattern.iter().copied().cycle().take(tokens * cfg.hidden * 2).collect();
+    let x = Tensor::from_bytes(dev, DType::BF16, &[tokens, cfg.hidden], &xb)?;
+    let mut apart = serde_json::Map::new();
+    ctl.say(format!("apart  : block 0 on {tokens} tokens, each kernel on the same inputs (over the result's RMS)"));
+    for (name, rms, most, same) in model.silo_apart(0, &x, &step, &scratch)? {
+        ctl.say(format!("  {name:14} rms {rms:.2e}  max {most:.2e}{}", if same { "  (every bit equal)" } else { "" }));
+        apart.insert(name, json!({"rms": rms, "max": most, "equal": same}));
+    }
+    // [shared, silo]: a name's times, one a run
+    let mut times: [BTreeMap<String, Vec<f64>>; 2] = Default::default();
+    let r = (|| -> Result<()> {
+        for run in 0..=runs.max(1) {
+            for (side, t) in times.iter_mut().enumerate() {
+                ctl.check()?;
+                dev.use_silo(side == 1);
+                let mut note = |k: &str, ms: f64| {
+                    // the first round launches each kernel for the first time
+                    if run > 0 {
+                        t.entry(k.to_string()).or_default().push(ms);
+                    }
+                };
+                note("expand the four matrices", model.expand_seconds(0, 10)? * 100.0);
+                x.buf.write(0, &xb)?;
+                let t0 = Instant::now();
+                for i in 0..n {
+                    model.block(i, &x, &step, &scratch, None, None)?;
+                }
+                dev.wait()?;
+                note("block", t0.elapsed().as_secs_f64() * 1e3 / n as f64);
+                x.buf.write(0, &xb)?;
+                let mut mark = Instant::now();
+                let mut parts: BTreeMap<String, f64> = BTreeMap::new();
+                let mut tap = |name: &str, t: &Tensor| -> Result<()> {
+                    t.buf.device().wait()?;
+                    *parts.entry(name.to_string()).or_default() += mark.elapsed().as_secs_f64() * 1e3 / n as f64;
+                    mark = Instant::now();
+                    Ok(())
+                };
+                for i in 0..n {
+                    model.block(i, &x, &step, &scratch, None, Some(&mut tap))?;
+                }
+                parts.iter().for_each(|(k, v)| note(&format!("  {k}"), *v));
+            }
+        }
+        Ok(())
+    })();
+    dev.use_silo(true);
+    r?;
+    let median = |v: &[f64]| { let mut v = v.to_vec(); v.sort_by(f64::total_cmp); v.get(v.len() / 2).copied().unwrap_or(0.0) };
+    ctl.say(format!("ms a block ({n} blocks, {tokens} tokens, the median of {} alternating runs): shared, silo", runs.max(1)));
+    let mut out = serde_json::Map::new();
+    let names: std::collections::BTreeSet<&String> = times[0].keys().chain(times[1].keys()).collect();
+    for k in names {
+        let (a, b) = (times[0].get(k).map_or(0.0, |v| median(v)), times[1].get(k).map_or(0.0, |v| median(v)));
+        ctl.say(format!("  {k:28} {a:8.3} {b:8.3}  x{:.2}", a / b.max(1e-9)));
+        out.insert(k.trim().to_string(), json!([a, b]));
+    }
+    Ok(json!({"tokens": tokens, "blocks": n, "apart": apart, "ms_per_block": out}))
 }
 
 /// A whole sampling run against a run dump of the reference pipeline (reference/h3x.py, H3X_DUMP_RUN): the same
@@ -1597,7 +1717,11 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     let (ctx, presented, hidden, te_secs) = encode_pieces_on(e, &pieces, &c.te, ctl)?;
     let ids = &presented.ids;
     ctl.check()?;
-    let model = e.blocks()?;
+    // on one card: as many of the blocks on it as leave the clip its buffers (and the LoRAs, the ControlNet theirs)
+    let tokens = denoiser::layout_of(ids.len(), shape, &cond)?.tokens();
+    let files: u64 = c.lora.iter().map(|l| l.0).chain(c.inputs.controlnet).filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+    let refiner = denoiser::refiner_room(&e.ck, &e.cfg, ids.len());
+    let model = e.blocks_beside(&|b| files + refiner.max(denoiser::clip_room(&e.cfg, tokens, b)), ctl.log)?;
     let mut lora: Option<crate::lora::LoraSet> = None;
     for (p, strength) in &c.lora {
         let l = crate::lora::LoraSet::load_placed(&model.devs, &|i| model.card_of(i), &Checkpoint::open(p)?, *strength, e.cfg.blocks, 2)?;
@@ -1846,6 +1970,7 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
     let num = |k: &str| spec.get(k).and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64))).map(|v| v as usize);
     match kind {
         "bench-blocks" => bench_blocks(e, num("tokens").unwrap_or(16500), num("blocks"), ctl),
+        "bench-silo" => bench_silo(e, num("tokens").unwrap_or(2048), num("blocks"), num("runs").unwrap_or(3), ctl),
         "check-block" => {
             let dump = spec.get("dump").and_then(|d| d.as_str()).ok_or("check-block needs \"dump\": a path the engine can read")?;
             check_block(e, Path::new(dump), ctl)

@@ -158,6 +158,23 @@ pub struct Api {
     /// The MoE experts' kernels (`nsd_moe_*`); `None` in a kernel library built before them - everything else still
     /// loads, and only an engine given an experts file fails (at load, with the rebuild named)
     pub moe: Option<Moe>,
+    /// uploads ordered against the kernels on the card (`nsd_feed`, `nsd_fed`, `nsd_fed_done`): what streams a denoiser's
+    /// blocks; `None` in a kernel library built before them - every block on the card then
+    pub feed: Option<Feed>,
+    /// ctx, out card, out stream (`nsd_gpu_stream`): what the silo's kernels queue on; `None` in a kernel library built
+    /// before it - the shared kernels then
+    pub gpu_stream: Option<unsafe extern "C" fn(*mut c_void, *mut c_int, *mut *mut c_void) -> c_int>,
+}
+
+/// `nsd_feed`, `nsd_fed`, `nsd_fed_done` (nsd.h)
+#[derive(Clone, Copy)]
+pub struct Feed {
+    /// ctx, slot, dst, pinned src, bytes
+    pub feed: unsafe extern "C" fn(*mut c_void, c_int, *mut c_void, *const c_void, u64) -> c_int,
+    /// ctx, slot
+    pub fed: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    /// ctx, slot
+    pub done: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
 }
 
 /// `nsd_moe_route`, `nsd_moe_gather_rows`, `nsd_moe_scatter_add_rows` (nsd.h)
@@ -244,6 +261,17 @@ impl Api {
             gate_add: sym!("nsd_gate_add"),
             attention: sym!("nsd_attention"),
             attention_batch: sym!("nsd_attention_batch"),
+            feed: {
+                let (f, w, d) = (find("nsd_feed"), find("nsd_fed"), find("nsd_fed_done"));
+                // SAFETY: the symbols' types are the ones declared in nsd.h.
+                (!f.is_null() && !w.is_null() && !d.is_null())
+                    .then(|| unsafe { Feed { feed: std::mem::transmute(f), fed: std::mem::transmute(w), done: std::mem::transmute(d) } })
+            },
+            gpu_stream: {
+                let p = find("nsd_gpu_stream");
+                // SAFETY: the symbol's type is the one declared in nsd.h.
+                (!p.is_null()).then(|| unsafe { std::mem::transmute(p) })
+            },
             moe: {
                 let (r, g, a) = (find("nsd_moe_route"), find("nsd_moe_gather_rows"), find("nsd_moe_scatter_add_rows"));
                 if r.is_null() || g.is_null() || a.is_null() {

@@ -363,6 +363,15 @@ fn float_table(path: &Path, prefix: &str) -> nextcuda_h3::Result<nextcuda_gguf::
     nextcuda_gguf::safetensors::SafeTensors::from_tensors(path, tensors).map_err(|e| nextcuda_h3::Error(e.0))
 }
 
+/// H3's silo on the cards about to be opened: this engine runs H3's denoiser, so H3's silo is its own
+/// (`kernels/video/h3/silo`; none with NS_SILO=0)
+pub(crate) fn bind_silo(gpus: &[usize]) -> nextcuda_h3::Result<()> {
+    for i in gpus {
+        nextcuda_h3::silo::bind(*i, nextcuda_core::silo_for(nextcuda_h3::silo::NAME, *i).map_err(|e| nextcuda_h3::Error(e.0))?)?;
+    }
+    Ok(())
+}
+
 impl PH3Image {
     /// The text encoder, its connector and the decoder on the last card, then the denoiser's blocks over all of them
     /// (`reserve` bytes kept on each beside its blocks for a picture's buffers)
@@ -370,6 +379,7 @@ impl PH3Image {
         let t0 = Instant::now();
         nextcuda_core::use_kind("image");
         let idx: Vec<usize> = if gpus.is_empty() { vec![0] } else { gpus.iter().map(|g| g.index).collect() };
+        bind_silo(&idx)?;
         let devs = idx.iter().map(|i| Device::open_index(*i)).collect::<nextcuda_h3::Result<Vec<_>>>()?;
         let te_dev = devs.last().cloned().ok_or("no card")?;
         let te_path = role(files, "text-encoder")?.to_path_buf();

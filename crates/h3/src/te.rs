@@ -333,10 +333,7 @@ impl TextEncoder {
         let expand = |blob: &Buf, off: usize, e: &GEntry, at: usize| -> Result<()> {
             let code = e.ty.quant_code().ok_or_else(|| Error(format!("{}: type {:?} is not a k-quant", e.name, e.ty)))?;
             // SAFETY: blob holds e.bytes of k-quant blocks at off; w has room for `at + elements` half values.
-            let rc = unsafe {
-                (d.api.dequant)(d.ctx, blob.ptr().cast::<u8>().add(off).cast(), code, e.elements() as i64, w.buf.ptr().cast::<u8>().add(at * 2).cast(), dt.kernel_code()?)
-            };
-            d.check(rc)
+            unsafe { ops::expand_raw(&d, blob.ptr().cast::<u8>().add(off).cast(), code, e.elements(), w.buf.ptr().cast::<u8>().add(at * 2).cast(), dt) }
         };
 
         // each layer's seven matrices, back to back: where each starts in the layer, the layer's bytes, where the
@@ -663,11 +660,9 @@ impl TextEncoder {
                 let e = &layer.mats[j];
                 let code = e.ty.quant_code().ok_or_else(|| Error(format!("{}: type {:?} is not a k-quant", e.name, e.ty)))?;
                 // SAFETY: the layer's blob holds e.bytes of k-quant blocks at its offset; w has room for at + elements.
-                let rc = unsafe {
-                    (d.api.dequant)(d.ctx, layer.blob.ptr().cast::<u8>().add(layer.offs[j]).cast(), code, e.elements() as i64,
-                                    w.w.buf.ptr().cast::<u8>().add(at * 2).cast(), dt.kernel_code()?)
-                };
-                d.check(rc)
+                unsafe {
+                    ops::expand_raw(&d, layer.blob.ptr().cast::<u8>().add(layer.offs[j]).cast(), code, e.elements(), w.w.buf.ptr().cast::<u8>().add(at * 2).cast(), dt)
+                }
             };
             let [ln1, ln2, qn, kn] = &layer.norms;
             ops::rms_norm_mod(&x, ln1, EPS, None, &w.h)?;

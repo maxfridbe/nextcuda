@@ -262,6 +262,7 @@ pub fn dit_stages(e: &nextcuda_h3::jobs::Engine, out: usize, dir: &Path, stages:
 /// of how much of the error is the quantization), `reserve` bytes kept on each card
 pub fn run_denoiser(denoiser: &Path, gpus: &[usize], reserve: u64, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String)) -> Result<f64> {
     nextcuda_core::use_kind("image");
+    crate::bind_silo(gpus).map_err(he)?;
     let devs = gpus.iter().map(|i| nextcuda_h3::device::Device::open_index(*i)).collect::<nextcuda_h3::Result<Vec<_>>>().map_err(he)?;
     let mut e = nextcuda_h3::jobs::Engine::load_cards(devs, denoiser, None, 8, log).map_err(he)?;
     e.reserve = reserve;

@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 
-use crate::device::Tensor;
+use crate::device::{Device, Tensor};
 use crate::dtype::DType;
 use crate::gguf::GType;
 use crate::{Error, Result};
@@ -110,14 +110,18 @@ pub struct KLinear {
 }
 
 impl KLinear {
-    /// `out = linear(x)`: x [M, K] and out [M, N] in one 16-bit type; `w` holds at least N x K values of it.
-    pub fn forward(&self, x: &Tensor, out: &Tensor, w: &Tensor) -> Result<()> {
+    /// The matrix made 16 bits wide into the front of `w` (at least N x K values): what `multiply` reads.
+    pub fn expand(&self, w: &Tensor) -> Result<()> {
+        expand_into(&self.blocks, self.kind, self.n * self.k, w)
+    }
+
+    /// `out = linear(x)` with the matrix `expand` left in `w`: x [M, K] and out [M, N] in w's type.
+    pub fn multiply(&self, x: &Tensor, out: &Tensor, w: &Tensor) -> Result<()> {
         let (n, k) = (self.n, self.k);
         let m = x.elements() / k;
         if x.elements() != m * k || out.elements() != m * n || w.dtype != x.dtype || w.elements() < n * k {
             return Err(Error(format!("klinear: x {:?} {:?}, out {:?}, buffer {:?} {:?} for a [{n}, {k}] weight", x.dtype, x.shape, out.shape, w.dtype, w.shape)));
         }
-        expand_into(&self.blocks, self.kind, n * k, w)?;
         let dev = x.buf.device();
         let code = x.dtype.kernel_code()?;
         // SAFETY: device pointers of this device; w holds the [n, k] matrix just expanded, sizes checked above.
@@ -132,10 +136,23 @@ pub fn expand_into(blocks: &Tensor, kind: GType, n: usize, out: &Tensor) -> Resu
     if blocks.buf.len() < kind.bytes(n) || out.elements() < n {
         return Err(Error(format!("expand: {} bytes of {kind:?} blocks for {n} values into {:?}", blocks.buf.len(), out.shape)));
     }
-    let dev = blocks.buf.device();
-    // SAFETY: device buffers of this device, sizes checked above.
-    let rc = unsafe { (dev.api.dequant)(dev.ctx, blocks.buf.ptr().cast_const(), code, n as i64, out.buf.ptr(), out.dtype.kernel_code()?) };
-    dev.check(rc)
+    // SAFETY: device buffers of one device, sizes checked above.
+    unsafe { expand_raw(blocks.buf.device(), blocks.buf.ptr().cast_const(), code, n, out.buf.ptr(), out.dtype) }
+}
+
+/// `n` values of k-quant blocks at `src` (`code`: `GType::quant_code`) -> `out` in `dt`, on the silo when it takes them.
+///
+/// # Safety
+/// `src` holds the blocks of `n` values and `out` room for them, both device memory of `dev`.
+pub(crate) unsafe fn expand_raw(dev: &Device, src: *const c_void, code: i32, n: usize, out: *mut c_void, dt: DType) -> Result<()> {
+    if let Some(s) = dev.silo() {
+        // SAFETY: the caller's promise; the stream is this context's.
+        if dev.silo_took(unsafe { (s.k.expand)(s.dev, s.stream, src, code, n as i64, out, dt.kernel_code()?) })? {
+            return Ok(());
+        }
+    }
+    // SAFETY: the caller's promise.
+    dev.check(unsafe { (dev.api.dequant)(dev.ctx, src, code, n as i64, out, dt.kernel_code()?) })
 }
 
 /// A k-quant tensor's raw blocks (on the device) -> a new tensor of `shape` in `dt`.
@@ -444,6 +461,9 @@ pub fn attention_batch(q: Rows, k: Rows, v: Rows, seqs: usize, out: &Tensor) -> 
         return Err(Error(format!("attention_batch: out {:?} for {} tokens of {} x {}", out.shape, q.tokens, q.heads, q.dim)));
     }
     let dev = out.buf.device();
+    if silo_attention(q, k, v, seqs, out)? {
+        return Ok(());
+    }
     // SAFETY: device pointers of this device; `Rows::ptr` checks the sizes (all sequences' rows).
     let rc = unsafe {
         (dev.api.attention_batch)(
@@ -464,6 +484,20 @@ pub fn attention_batch(q: Rows, k: Rows, v: Rows, seqs: usize, out: &Tensor) -> 
     dev.check(rc)
 }
 
+/// The silo's attention over `seqs` sequences, if there is one and it takes the shape (False: nothing was queued)
+fn silo_attention(q: Rows, k: Rows, v: Rows, seqs: usize, out: &Tensor) -> Result<bool> {
+    let dev = out.buf.device();
+    let Some(s) = dev.silo() else { return Ok(false) };
+    if out.dtype != q.t.dtype || k.t.dtype != q.t.dtype || v.t.dtype != q.t.dtype {
+        return Ok(false);
+    }
+    // SAFETY: device pointers of this device; `Rows::ptr` checks the sizes; the stream is this context's.
+    dev.silo_took(unsafe {
+        (s.k.attention)(s.dev, s.stream, q.ptr()?, k.ptr()?, v.ptr()?, q.t.dtype.kernel_code()?, seqs as i64, (q.tokens / seqs) as i64, q.heads as i64,
+                        q.dim as i64, q.stride as i64, out.buf.ptr())
+    })
+}
+
 pub fn attention(q: Rows, k: Rows, v: Rows, out: &Tensor) -> Result<()> {
     if q.layout() != k.layout() || q.layout() != v.layout() {
         return Err(Error("attention: q, k and v must have the same layout".into()));
@@ -472,6 +506,9 @@ pub fn attention(q: Rows, k: Rows, v: Rows, out: &Tensor) -> Result<()> {
         return Err(Error(format!("attention: out {:?} for {} tokens of {} x {}", out.shape, q.tokens, q.heads, q.dim)));
     }
     let dev = out.buf.device();
+    if silo_attention(q, k, v, 1, out)? {
+        return Ok(());
+    }
     // SAFETY: device pointers of this device; `Rows::ptr` checks the sizes.
     let rc = unsafe {
         (dev.api.attention)(
