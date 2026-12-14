@@ -1,0 +1,48 @@
+# MiniMax H3 with the MoE experts in blocks 15-34 (Agnes shared expert + 1 of 8) over its own int8 FL2VA denoiser
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets
+id: minimax-h3-moe
+kind: video
+arch: minimax-h3
+license: minimax-h3-community
+commercial: true
+license_note: 'The experts are cut from MiniMax H3''s own layers (Agnes-AI''s partition, router and LoRA; built by Winnougan): MiniMax H3''s licence applies to the whole. Not licensed in the European Union, the United Kingdom, South Korea or the United States; written authorization from MiniMax is needed above US$20 million yearly revenue; show MiniMax H3 on the interface of a commercial product; its Acceptable Use Policy applies; its outputs may not train another model.'
+title: 'Agnes H3 (MiniMax H3, int8 ConvRot FL2VA: a shared + 1 of 8 experts in blocks 15-34)'
+about: 'the minimax-h3 card''s int8 denoiser with the feed-forward layers of blocks 15-34 replaced by a shared expert (3,072 neurons) and one of eight others (6,144) chosen a token: 9,216 of 14,336 neurons run. A different model, not a faster copy: the same prompt and seed give another clip. The 15.7 GiB of experts wait in pinned host memory and cross to the card every step; a load is refused when the host lacks the room. LoRAs on the feed-forward layers of those blocks do not apply (docs/h3-moe-experts.md)'
+summary: 'MiniMax H3 int8 with a community mixture-of-experts form of blocks 15 to 34. Needs about 31 GiB of host memory.'
+gpus: '0'
+defaults:
+  steps: 8
+  seconds: 2.0
+  size: 384x288
+env: {}
+files:
+  denoiser: h3-denoiser-int8
+  text-encoder: h3-te-32b-q4km
+  tokenizer: h3-tokenizer-vocab
+  tokenizer-merges: h3-tokenizer-merges
+  tokenizer-config: h3-tokenizer-config
+  vae: h3-vae
+  audio-vae: h3-audio-vae
+  upscaler: h3-upscaler
+  vision: h3-te-visual
+  embedding-art-is-explosion: h3-embedding-art-is-explosion
+  embedding-blooming-flowers: h3-embedding-blooming-flowers
+  embedding-bullet-time: h3-embedding-bullet-time
+  embedding-dark-magic: h3-embedding-dark-magic
+  embedding-fire-breath: h3-embedding-fire-breath
+  embedding-four-seasons: h3-embedding-four-seasons
+  embedding-kiss-camera: h3-embedding-kiss-camera
+  embedding-spiral-ascent: h3-embedding-spiral-ascent
+  embedding-storm-magic: h3-embedding-storm-magic
+  embedding-truman-show: h3-embedding-truman-show
+  te-standin: qwen35-9b-q80
+  te-key-ridge: h3-te-key-ridge-qwen35-9b
+  te-key-lora: h3-te-key-lora-qwen35-9b
+  te-sink: h3-te-token0-sink
+  moe-experts:
+    key: h3-moe-experts-fl2va-int8
+    url: https://huggingface.co/Winnougan/MiniMax-H3-MoE-Experts/resolve/100a79f23acaa03c8a91a79fe90fae018bd249a6/h3_moe_minimax_h3_fl2va_pruned_int8.safetensors
+    size: 16861190232
+    sha256: 0e0744d0e5471287d5848dff8aa0d532961098fb00bf41742cf0df27c63caf9b
+    path: minimax-h3-moe/h3_moe_minimax_h3_fl2va_pruned_int8.safetensors
+guide: guides/minimax-h3.md

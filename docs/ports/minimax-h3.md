@@ -116,8 +116,8 @@ A clip that leaves under 8 GiB of RAM counts as not fitting. A cell: fits or not
 | 832x480, 15 s | fits, 1 step: 362 f, 14.1 GiB, 23 streamed, RAM 94, 72.4 s | fits, 1 step: 362 f, 13.9 GiB, 0 streamed, RAM 104, 84.9 s | fits, 1 step: 362 f, 14.1 GiB, 17 streamed, RAM 99, 85.2 s | fits, 1 step: 362 f, 13.1 GiB, 27 streamed, RAM 94, 75.6 s |
 | 1344x768, 5 s | fits, 15 steps: 124 f, 14.3 GiB, 22 streamed, RAM -, 59.0 s | fits, 15 steps: 124 f, 13.7 GiB, 0 streamed, RAM -, 69.4 s | fits, 15 steps: 124 f, 14.1 GiB, 16 streamed, RAM -, 69.5 s | fits, 15 steps: 124 f, 12.9 GiB, 27 streamed, RAM -, 61.5 s |
 | 1344x768, 10 s | fits, 15 steps: 243 f, 14.4 GiB, 28 streamed, RAM -, 197.7 s | fits, 15 steps: 243 f, 14.1 GiB, 11 streamed, RAM -, 217.1 s | fits, 15 steps: 243 f, 14.0 GiB, 24 streamed, RAM -, 217.5 s | fits, 15 steps: 243 f, 14.5 GiB, 29 streamed, RAM -, 197.6 s |
-| 1344x768, 12 s | fits, 1 step: 294 f, 14.3 GiB, 31 streamed, RAM 88, 282.8 s | fits, 1 step: 294 f, 13.9 GiB, 16 streamed, RAM 96, 305.3 s | fits, 1 step: 294 f, 14.0 GiB, 27 streamed, RAM 92, 308.9 s | - |
-| 1344x768, 15 s | fits, 1 step: 362 f, 14.0 GiB, 35 streamed, RAM 86, 417.7 s | fits, 1 step: 362 f, 14.0 GiB, 22 streamed, RAM 94, 448.6 s | - | - |
+| 1344x768, 12 s | fits, 1 step: 294 f, 14.3 GiB, 31 streamed, RAM 88, 282.8 s | fits, 1 step: 294 f, 13.9 GiB, 16 streamed, RAM 96, 305.3 s | fits, 1 step: 294 f, 14.0 GiB, 27 streamed, RAM 92, 308.9 s | not run |
+| 1344x768, 15 s | fits, 1 step: 362 f, 14.0 GiB, 35 streamed, RAM 86, 417.7 s | fits, 1 step: 362 f, 14.0 GiB, 22 streamed, RAM 94, 448.6 s | not run | not run |
 
 ## Before and after, 15 steps
 

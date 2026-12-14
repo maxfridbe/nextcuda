@@ -362,6 +362,41 @@ pub struct KeyframeIn {
     pub audio: Option<(Vec<f32>, usize)>,
 }
 
+/// The final layer on rows [start, start + n) of the stream `x`, in chunks: the norm with each row's scale and shift
+/// (`t_rows`: its timestep's row of the tables), then `lin`
+#[allow(clippy::too_many_arguments)]
+fn final_head(dev: &Arc<Device>, o: &Outer, hidden: usize, x: &Tensor, start: usize, n: usize, t_rows: &[i32], lin: &Linear, shift: &Tensor, scale: &Tensor) -> Result<Vec<f32>> {
+    let mut out = Vec::with_capacity(n * lin.outputs());
+    let mut done = 0;
+    while done < n {
+        let m = FINAL_CHUNK.min(n - done);
+        let rows = Tensor::new(dev, DType::BF16, &[m, hidden])?;
+        rows.copy_rows(0, x, start + done, m)?;
+        let table = Tensor::from_bytes(dev, DType::I32, &[m], &t_rows[done..done + m].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        let h = Tensor::new(dev, DType::F32, &[m, hidden])?;
+        ops::rms_norm_mod(&rows, &o.final_norm, o.final_eps, Some(&Mod { rows: &table, scale, shift }), &h)?;
+        let y = Tensor::new(dev, DType::F32, &[m, lin.outputs()])?;
+        lin.forward(&h, &y)?;
+        out.extend(y.to_f32()?);
+        done += m;
+    }
+    Ok(out)
+}
+
+/// A conditioning latent's rows mixed with their noise, drawn afresh from `seed` for every keyframe: a row + (1 - a) noise
+fn augment(mut rows: Vec<f32>, a: f32, seed: u64) -> Vec<f32> {
+    if a < 1.0 {
+        let noise = crate::noise::Mt19937::new(seed).randn(rows.len());
+        rows.iter_mut().zip(noise).for_each(|(r, n)| *r = a * *r + (1.0 - a) * n);
+    }
+    rows
+}
+
+/// A video keyframe's rows as the denoiser is given them: its latent [c, vt, h, w] in 2x2 patches, augmented
+pub fn keyframe_rows(v: &[f32], c: usize, (vt, h, w): (usize, usize, usize), aug: f32, seed: u64) -> Vec<f32> {
+    augment(patchify(v, c, vt, h, w), aug, seed)
+}
+
 /// What a clip is conditioned on besides its text: keyframes, and how much the denoiser is told to trust them.
 pub struct Conditions {
     pub keyframes: Vec<KeyframeIn>,
@@ -421,7 +456,7 @@ pub struct Denoiser<'a> {
     pub shape: Shape,
     pub layout: Layout,
     pub schedule: Schedule,
-    text: Tensor,
+    pub(crate) text: Tensor,
     text_tags: Option<Vec<i32>>,
     x: Tensor,
     scratch: Scratch,
@@ -435,6 +470,16 @@ pub struct Denoiser<'a> {
     cond_t: (f64, f64),
     /// a masked run's token masks
     pub masks: Option<RowMasks>,
+    /// the sampler starts from the noise itself rather than the noise at the first level's scale (pi-H3)
+    pub pure_noise: bool,
+    /// keep the half-res video rows' states after this block, float32 (MPEG-Diffusion's region head)
+    pub capture: Option<(usize, Vec<f32>)>,
+    /// a two-track call keeps this block's raw qkv and attention output (the checks of mpeg.rs)
+    pub taps: Option<(usize, Vec<(String, Vec<f32>)>)>,
+    /// the first call keeps the stages of these blocks (`Trace`)
+    pub trace: Option<Trace>,
+    /// the call at this noise level keeps what a DWD head decodes (pi-H3)
+    pub dwd: Option<DwdCapture>,
     /// a ControlNet and what it runs on (`set_control`)
     control: Option<ControlRun<'a>>,
     /// this load's first clip: measures what it leaves on the cards (`Blocks::warm`). Last, so it drops after every
@@ -474,6 +519,25 @@ struct ControlRun<'a> {
     audio: Vec<(usize, usize)>,
     zeros: Vec<Option<Tensor>>,
     stream: Vec<Option<Tensor>>,
+}
+
+/// What a DWD head decodes (`dwd.rs`): the video rows' hidden states after the last block at the last step, bfloat16
+/// [video rows, hidden] in the rows' (t, y, x) order, and the curve point [t_dim] of their timestep
+#[derive(Default)]
+pub struct DwdCapture {
+    /// the noise level of the call to keep (the schedule's last before 0)
+    pub at: f32,
+    pub hidden: Vec<u8>,
+    pub temb: Vec<f32>,
+}
+
+/// The stages of some blocks in a run's first call, for a check against arithmetic done elsewhere: `blocks.N.STAGE` as
+/// `Blocks::block` names them (`x0` the stream before it, `expert` a MoE block's choices), and the call's `t_emb`
+#[derive(Default)]
+pub struct Trace {
+    pub blocks: Vec<usize>,
+    pub done: bool,
+    pub kept: std::collections::BTreeMap<String, (Vec<usize>, Vec<f32>)>,
 }
 
 /// Room a clip keeps free on each card beyond its buffers: the attention workspace, the previous step's tables still
@@ -572,13 +636,7 @@ impl<'a> Denoiser<'a> {
                 lin.forward(&input, &out)?;
                 Ok(out)
             };
-            let aug = |mut rows: Vec<f32>, a: f32, seed: u64| -> Vec<f32> {
-                if a < 1.0 && !cond.mixed {
-                    let noise = crate::noise::Mt19937::new(seed).randn(rows.len());
-                    rows.iter_mut().zip(noise).for_each(|(r, n)| *r = a * *r + (1.0 - a) * n);
-                }
-                rows
-            };
+            let aug = |rows: Vec<f32>, a: f32, seed: u64| if cond.mixed { rows } else { augment(rows, a, seed) };
             let mut segs = layout.segments.iter().filter(|s| matches!(s.kind, Kind::Cond | Kind::CondAudio | Kind::RefAudio | Kind::RefImg));
             for k in &cond.keyframes {
                 if let Some((v, vt)) = &k.video {
@@ -679,6 +737,11 @@ impl<'a> Denoiser<'a> {
             cond_rows,
             cond_t: (cond.visual_aug as f64, cond.audio_aug as f64),
             masks: None,
+            pure_noise: false,
+            trace: None,
+            capture: None,
+            taps: None,
+            dwd: None,
             control: None,
             // last: built only once every buffer above was allocated (a refused allocation measures nothing)
             warm_probe: measure_warm.then(|| WarmProbe { blocks, cards: warm_cards, before: warm_before, margin: MARGIN }),
@@ -863,7 +926,25 @@ impl<'a> Denoiser<'a> {
                 card = c;
             }
             let (x, sc) = if card == 0 { (&self.x, &self.scratch) } else { (&self.tail[card - 1].0, &self.tail[card - 1].1) };
-            self.blocks.block(i, x, &step, sc, lora, None)?;
+            match self.trace.as_mut().filter(|t| !t.done && t.blocks.contains(&i)) {
+                None => self.blocks.block(i, x, &step, sc, lora, None)?,
+                Some(t) => {
+                    let mut keep = |name: &str, v: &Tensor| -> Result<()> {
+                        t.kept.insert(format!("blocks.{i}.{name}"), (v.shape.clone(), v.to_f32()?));
+                        Ok(())
+                    };
+                    keep("x0", x)?;
+                    self.blocks.block(i, x, &step, sc, lora, Some(&mut keep))?;
+                    if let Some(c) = self.blocks.moe.as_ref().and_then(|m| m.chosen(i)) {
+                        t.kept.insert(format!("blocks.{i}.expert"), (vec![c.len()], c.iter().map(|e| *e as f32).collect()));
+                    }
+                    t.kept.insert("t_emb".into(), (vec![t_emb.len() / cfg.t_dim, cfg.t_dim], t_emb.clone()));
+                    t.kept.insert("rows".into(), (vec![ts.rows.len()], ts.rows.iter().map(|r| *r as f32).collect()));
+                }
+            }
+            if let Some((_, states)) = self.capture.as_mut().filter(|(b, _)| *b == i) {
+                *states = x.rows(ts_video.start, nv)?.to_f32()?;
+            }
             if let (Some(c), Some(cs)) = (control, cstep.as_ref()) {
                 if let Some(k) = c.net.at.iter().position(|l| *l == i) {
                     let kc = c.net.card_of(k);
@@ -900,34 +981,140 @@ impl<'a> Denoiser<'a> {
         if card != 0 {
             move_to(card, 0, &self.x, &self.tail)?;
         }
+        if let Some(c) = self.dwd.as_mut().filter(|c| c.at == sigma) {
+            c.hidden = self.x.rows(ts_video.start, nv)?.to_bytes()?;
+            c.temb = t_emb[ts.video_index * cfg.t_dim..][..cfg.t_dim].to_vec();
+        }
         // final layer, per stream, in chunks of rows
         let (shift, scale) = o.final_tables(&cfg, &t_emb);
         let r = ts.values.len();
         let shift = Tensor::from_bytes(&dev, DType::F32, &[r, cfg.hidden], &f32_bytes(&shift))?;
         let scale = Tensor::from_bytes(&dev, DType::F32, &[r, cfg.hidden], &f32_bytes(&scale))?;
-        let head = |start: usize, n: usize, t_rows: &[i32], lin: &Linear| -> Result<Vec<f32>> {
-            let mut out = Vec::with_capacity(n * lin.outputs());
-            let mut done = 0;
-            while done < n {
-                let m = FINAL_CHUNK.min(n - done);
-                let rows = Tensor::new(&dev, DType::BF16, &[m, cfg.hidden])?;
-                rows.copy_rows(0, &self.x, start + done, m)?;
-                let table = Tensor::from_bytes(&dev, DType::I32, &[m], &t_rows[done..done + m].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
-                let h = Tensor::new(&dev, DType::F32, &[m, cfg.hidden])?;
-                ops::rms_norm_mod(&rows, &o.final_norm, o.final_eps, Some(&Mod { rows: &table, scale: &scale, shift: &shift }), &h)?;
-                let y = Tensor::new(&dev, DType::F32, &[m, lin.outputs()])?;
-                lin.forward(&h, &y)?;
-                out.extend(y.to_f32()?);
-                done += m;
-            }
-            Ok(out)
-        };
+        let head = |start: usize, n: usize, t_rows: &[i32], lin: &Linear| final_head(&dev, o, cfg.hidden, &self.x, start, n, t_rows, lin, &shift, &scale);
         let v = head(ts_video.start, nv, &final_v, &o.video_out)?;
         let a = head(ts_audio.start, na, &final_a, &o.audio_out)?;
+        if let Some(t) = self.trace.as_mut().filter(|t| !t.done) {
+            t.done = true;
+            for (name, start, n, rows, out) in [("video", ts_video.start, nv, &final_v, &v), ("audio", ts_audio.start, na, &final_a, &a)] {
+                t.kept.insert(format!("final.{name}.in"), (vec![n, cfg.hidden], self.x.rows(start, n)?.to_f32()?));
+                t.kept.insert(format!("final.{name}.rows"), (vec![n], rows.iter().map(|r| *r as f32).collect()));
+                t.kept.insert(format!("final.{name}.out"), (vec![n, out.len() / n], out.clone()));
+            }
+        }
         let mut v = unpatchify(&v, o.video_c, sh.t, sh.h, sh.w);
         let mut a = unpack_audio(&a, o.audio_c, sh.audio_t);
         v.iter_mut().chain(a.iter_mut()).for_each(|x| *x = -*x);
         Ok((v, a))
+    }
+
+    /// MPEG-Diffusion's network call (mpeg.rs): the half-res clip `lr` [C, T, H, W] (this denoiser's shape), the
+    /// full-res latent `hr` [C, T, 2H, 2W] of which only `tt`'s region is in the sequence, the sound, at `sigma` ->
+    /// velocities (half-res video, full-res video - zero outside the region -, audio), with the reference's sign
+    pub fn net_two_track(&mut self, tt: &crate::mpeg::TwoTrack, lr: &[f32], hr: &[f32], audio: &[f32], sigma: f32, between: Between)
+                         -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let cfg = self.blocks.cfg;
+        let (o, sh) = (self.outer, self.shape);
+        let dev = self.x.buf.device().clone();
+        if self.masks.is_some() || self.control.is_some()
+            || self.layout.segments.iter().any(|s| matches!(s.kind, Kind::RefImg | Kind::RefAudio)) {
+            return Err(Error("two-track steps take text, keyframes and sound: no references, masks or ControlNet".into()));
+        }
+        let (ts, final_v, final_a) = self.timesteps(sigma);
+        let p = &tt.plan;
+        let nh = p.hr_count();
+        let mut rows = ts.rows.clone();
+        rows.extend(std::iter::repeat_n(ts.video_index as i32 * 3 + Kind::Video.modality(), nh));
+        // the keyframes' full-res rows: their half-res rows' table row (the conditioning timestep, video-like)
+        rows.extend(tt.cond.table_from.iter().map(|r| ts.rows[*r]));
+        let t_emb = ts.embeddings(&o.t_table, cfg.t_dim);
+        let step = Step::new(&dev, self.blocks, &rows, &tt.positions, &o.inv_freq, &t_emb)?;
+        let seg = |k: Kind| self.layout.segment(k).ok_or_else(|| Error(format!("no {k:?} rows in the layout")));
+        let (ts_text, ts_audio, ts_video) = (seg(Kind::Text)?, seg(Kind::Audio)?, seg(Kind::Video)?);
+        let x = &tt.x;
+        // (in chunks, straight into the stream, as `net` does)
+        let embed = |rows: &[f32], start: usize, n: usize, lin: &Linear| -> Result<()> {
+            let k = lin.inputs();
+            for at in (0..n).step_by(FINAL_CHUNK) {
+                let m = FINAL_CHUNK.min(n - at);
+                let input = Tensor::from_bytes(&dev, DType::F32, &[m, k], &f32_bytes(&rows[at * k..(at + m) * k]))?;
+                lin.forward(&input, &*x.rows(start + at, m)?)?;
+            }
+            Ok(())
+        };
+        let nv = ts_video.stop - ts_video.start;
+        let na = ts_audio.stop - ts_audio.start;
+        let pw = o.video_c * PATCH * PATCH;
+        let hr_all = patchify(hr, o.video_c, sh.t, 2 * sh.h, 2 * sh.w);
+        let hr_rows: Vec<f32> = p.hr_index.iter().flat_map(|i| hr_all[i * pw..(i + 1) * pw].iter().copied()).collect();
+        x.copy_rows(ts_text.start, &self.text, 0, ts_text.stop - ts_text.start)?;
+        embed(&pack_audio(audio, o.audio_c, sh.audio_t), ts_audio.start, na, &o.audio_patch)?;
+        embed(&patchify(lr, o.video_c, sh.t, sh.h, sh.w), ts_video.start, nv, &o.video_patch)?;
+        // the keyframes' half-res rows (and the sound's), embedded once, as `net` puts them in place
+        for (start, rows) in &self.cond_rows {
+            x.copy_rows(*start, rows, 0, rows.shape[0])?;
+        }
+        if nh > 0 {
+            embed(&hr_rows, ts_video.stop, nh, &o.video_patch)?;
+        }
+        let nc = tt.cond.rows();
+        if nc > 0 {
+            if tt.cond.patches.len() != nc * pw {
+                return Err(Error(format!("the keyframes' full-res rows: {} values for {nc} rows", tt.cond.patches.len())));
+            }
+            embed(&tt.cond.patches, ts_video.stop + nh, nc, &o.video_patch)?;
+        }
+        for i in 0..self.blocks.blocks.len() {
+            between(i)?;
+            let lora = self.lora.and_then(|l| l.blocks.get(i));
+            if self.taps.as_ref().is_some_and(|(b, _)| *b == i) {
+                let mut got = Vec::new();
+                let mut keep = |name: &str, t: &Tensor| -> Result<()> {
+                    if name == "qkv" || name == "att" {
+                        got.push((name.to_string(), t.to_f32()?));
+                    }
+                    Ok(())
+                };
+                self.blocks.block_split(i, x, &step, &tt.scratch, lora, Some(&mut keep), Some(tt))?;
+                if let Some((_, v)) = self.taps.as_mut() {
+                    v.extend(got);
+                }
+            } else {
+                self.blocks.block_split(i, x, &step, &tt.scratch, lora, None, Some(tt))?;
+            }
+        }
+        let (shift, scale) = o.final_tables(&cfg, &t_emb);
+        let r = ts.values.len();
+        let shift = Tensor::from_bytes(&dev, DType::F32, &[r, cfg.hidden], &f32_bytes(&shift))?;
+        let scale = Tensor::from_bytes(&dev, DType::F32, &[r, cfg.hidden], &f32_bytes(&scale))?;
+        let v = final_head(&dev, o, cfg.hidden, x, ts_video.start, nv, &final_v, &o.video_out, &shift, &scale)?;
+        let vh = final_head(&dev, o, cfg.hidden, x, ts_video.stop, nh, &vec![ts.video_index as i32; nh], &o.video_out, &shift, &scale)?;
+        let a = final_head(&dev, o, cfg.hidden, x, ts_audio.start, na, &final_a, &o.audio_out, &shift, &scale)?;
+        let mut full = vec![0f32; 4 * nv * pw];
+        for (k, i) in p.hr_index.iter().enumerate() {
+            full[i * pw..(i + 1) * pw].copy_from_slice(&vh[k * pw..(k + 1) * pw]);
+        }
+        let mut v = unpatchify(&v, o.video_c, sh.t, sh.h, sh.w);
+        let mut vh = unpatchify(&full, o.video_c, sh.t, 2 * sh.h, 2 * sh.w);
+        let mut a = unpack_audio(&a, o.audio_c, sh.audio_t);
+        v.iter_mut().chain(vh.iter_mut()).chain(a.iter_mut()).for_each(|x| *x = -*x);
+        Ok((v, vh, a))
+    }
+
+    /// `denoised` for a two-track step: (half-res x, full-res x, audio as the sampler carries it) -> their denoised
+    /// estimates (the full-res one equal to x outside the region: its velocity is zero there)
+    pub fn denoised_two_track(&mut self, tt: &crate::mpeg::TwoTrack, xv: &[f32], xh: &[f32], xa: &[f32], sigma: f32, between: Between)
+                              -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let sc = self.schedule;
+        let sigma_v = (sigma * 1000.0 / 1000.0).max(1e-6);
+        let sigma_a = time_shift_sigma(sigma_v as f64, sc.shift_video as f64, sc.shift_audio as f64) as f32;
+        let carry = sigma_a / sigma_v;
+        let audio_in: Vec<f32> = xa.iter().map(|x| x * carry).collect();
+        let (out_v, out_h, out_a) = self.net_two_track(tt, xv, xh, &audio_in, sigma, between)?;
+        let k = 1.0 + (sc.audio_scale - 1.0) * sigma_a;
+        let dv = xv.iter().zip(&out_v).map(|(x, o)| x - o * sigma).collect();
+        let dh = xh.iter().zip(&out_h).map(|(x, o)| x - o * sigma).collect();
+        let da = xa.iter().zip(audio_in.iter().zip(&out_a)).map(|(x, (ai, o))| x - ((1.0 - sc.audio_scale) * ai + k * o) * sigma).collect();
+        Ok((dv, dh, da))
     }
 
     /// The model as the sampler sees it: x (video, and audio as the sampler carries it) at `sigma` -> the denoised
@@ -1035,10 +1222,21 @@ pub fn sample_masked(
     on_step: OnStep,
     between: &mut dyn FnMut(usize, usize) -> Result<()>,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
-    let s0 = sigmas[0];
-    let xv: Vec<f32> = noise_v.iter().map(|n| n * s0).collect();
-    let xa: Vec<f32> = noise_a.iter().map(|n| n * s0).collect();
+    let (sv, sa) = start_scales(d.pure_noise, d.schedule, sigmas[0]);
+    let xv: Vec<f32> = noise_v.iter().map(|n| n * sv).collect();
+    let xa: Vec<f32> = noise_a.iter().map(|n| n * sa).collect();
     sample_from(d, xv, xa, noise_v, sigmas, inpaint, on_step, between)
+}
+
+/// What the starting noise is multiplied by, video and audio as the sampler carries them: the first level (ComfyUI's
+/// start), or with `pure_noise` the noise itself in both streams' own spaces (LakonLab's) - the audio then carried at
+/// `sigma0 / sigma0_audio`, the sampler's audio being the audio latent times sigma / sigma_audio
+pub fn start_scales(pure_noise: bool, sc: Schedule, s0: f32) -> (f32, f32) {
+    if !pure_noise {
+        return (s0, s0);
+    }
+    let sa = time_shift_sigma(s0.max(1e-6) as f64, sc.shift_video as f64, sc.shift_audio as f64) as f32;
+    (1.0, s0.max(1e-6) / sa)
 }
 
 /// `sample_masked` from a given start at `sigmas[0]` rather than noise alone: an img2img's `(1 - s0) x + s0 noise`

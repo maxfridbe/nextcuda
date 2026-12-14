@@ -22,13 +22,18 @@ pub const ARCH: &str = "minimax-h3";
 
 /// The files it takes, by role (the denoiser at load; the others go into each job, where a job does not name its own)
 pub const ROLES: &[&str] = &["denoiser", "text-encoder", "tokenizer", "vae", "audio-vae", "vision", "controlnet", "te-standin", "te-key-ridge", "te-key-lora",
-                             "te-sink", "moe-experts"];
+                             "te-sink", "moe-experts", "pi-adapter", "mpeg-maps", "region-head"];
 
 /// A role and the job key it fills
 const ROLE_KEYS: &[(&str, &str)] = &[("text-encoder", "te"), ("tokenizer", "tokenizer"), ("vae", "vae"), ("audio-vae", "audio_vae"),
                                      ("upscaler", "upscaler"), ("pixel-upscaler", "pixel_upscaler"), ("vision", "te_visual"), ("controlnet", "controlnet"),
                                      // the stand-in text encoder (a request's te_key: ridge | lora): its donor, keys and the 32B's sink row
-                                     ("te-standin", "te_standin"), ("te-key-ridge", "te_key_ridge"), ("te-key-lora", "te_key_lora"), ("te-sink", "te_sink")];
+                                     ("te-standin", "te_standin"), ("te-key-ridge", "te_key_ridge"), ("te-key-lora", "te_key_lora"), ("te-sink", "te_sink"),
+                                     ("mpeg-maps", "mpeg_maps"), ("region-head", "region_head")];
+
+/// MPEG-Diffusion's settings a model card may set (H3_MPEG=1 turns it on): the variable and the generate job's key
+const MPEG_SETTINGS: &[(&str, &str)] = &[("H3_MPEG_SWITCH", "mpeg_switch"), ("H3_MPEG_HR_STEPS", "mpeg_hr_steps"), ("H3_MPEG_ALPHA", "mpeg_alpha"),
+                                         ("H3_MPEG_FLOOR", "mpeg_floor"), ("H3_MPEG_FEATHER", "mpeg_feather")];
 
 /// The options it takes (`--opt-NAME`): at load the variables they set; per request the generate job's own keys
 pub const OPTIONS: &[EngineOption] = &[
@@ -42,6 +47,15 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "moe-experts", env: "H3_MOE_EXPERTS", value: "FILE", help: "H3's MoE experts (Agnes: a shared expert + 1 of 8 in blocks 15-34, Winnougan/MiniMax-H3-MoE-Experts): the prebuilt int8 file cut from this very denoiser; overrides the card's moe-experts file (docs/h3-moe-experts.md)", at: At::Load },
     EngineOption { name: "moe-force", env: "H3_MOE_FORCE", value: "0|1", help: "run the experts though the file names another base than the denoiser (a renamed file, a GGUF of the same finetune; untested quality)", at: At::Load },
     EngineOption { name: "moe-resident", env: "H3_MOE_RESIDENT", value: "N", help: "at most N blocks' experts (0.84 GiB each) stay on the cards, the rest stream from pinned host memory (default: as many as fit)", at: At::Load },
+    EngineOption { name: "pi-adapter", env: "H3_PI_ADAPTER", value: "FILE", help: "a pi-H3 adapter (Lakonik/pi-H3's *_dwd_adapter_int8_convrot files): H3 in 2 or 4 steps, its frames from the last step's hidden states; overrides the card's pi-adapter file (docs/ports/pi-h3.md)", at: At::Load },
+    EngineOption { name: "pi-steps", env: "H3_PI_STEPS", value: "2|4", help: "the steps the pi-H3 adapter was distilled for (default: from its file name)", at: At::Load },
+    EngineOption { name: "pi-try-steps", env: "H3_PI_TRY_STEPS", value: "6", help: "an experiment of this engine, not LakonLab's: 6 steps with the pi-H3 adapter distilled for 4 (unset: the adapter's own steps; docs/ports/pi-h3.md)", at: At::Load },
+    EngineOption { name: "mpeg", env: "H3_MPEG", value: "0|1", help: "MPEG-Diffusion: every clip made on two tracks - half resolution, then full-resolution tokens on a region the model picks (needs the mpeg-maps and region-head files; the minimax-h3-mpeg card)", at: At::Load },
+    EngineOption { name: "mpeg-switch", env: "H3_MPEG_SWITCH", value: "N", help: "with mpeg: half-resolution steps before the region joins (default 16, of 20)", at: At::Load },
+    EngineOption { name: "mpeg-hr-steps", env: "H3_MPEG_HR_STEPS", value: "N", help: "with mpeg: two-track steps after the switch, linear in sigma (default 6; 0: the schedule's rest)", at: At::Load },
+    EngineOption { name: "mpeg-alpha", env: "H3_MPEG_ALPHA", value: "X", help: "with mpeg: the region's threshold m + alpha (p - m) (default 0.5; higher: a smaller region)", at: At::Load },
+    EngineOption { name: "mpeg-floor", env: "H3_MPEG_FLOOR", value: "X", help: "with mpeg: a clip whose 99th-percentile score is under this stays half-resolution (default none)", at: At::Load },
+    EngineOption { name: "mpeg-feather", env: "H3_MPEG_FEATHER", value: "N", help: "with mpeg: the paste's ramp inside the region's edge, full-res latent pixels (default 4)", at: At::Load },
     EngineOption { name: "reserve-gib", env: "H3_RESERVE_GIB", value: "G", help: "memory kept free on each card beside the denoiser's blocks for a clip's buffers (default 2: ~11k tokens; ~3 for 16k and more - with the MoE experts it comes out of their staging buffers' room)", at: At::Load },
     EngineOption { name: "profile", env: "NSD_PROFILE", value: "", help: "the kernels' and decoders' times by part, on stderr", at: At::Load },
     EngineOption { name: "first_frame", env: "", value: "PNG", help: "the clip starts on this picture (a clip: its last frame, a still - no motion; guide_clip carries motion)", at: At::Request },
@@ -86,11 +100,21 @@ fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn Fn
         force: o.setting("H3_MOE_FORCE").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
         resident: o.setting("H3_MOE_RESIDENT").and_then(|v| v.parse().ok()),
     });
-    let mut e = jobs::Engine::load_cards_moe(devs, denoiser, None, threads, moe, log).map_err(ve)?;
+    let tried = o.setting("H3_PI_TRY_STEPS").filter(|v| !v.is_empty())
+        .map(|v| v.parse::<usize>().map_err(|_| nextcuda_video::Error(format!("{ARCH}: H3_PI_TRY_STEPS={v}? (6, or unset)")))).transpose()?;
+    // a pi-H3 adapter: the option's file, else the model card's `pi-adapter`
+    let adapter = o.setting("H3_PI_ADAPTER").filter(|f| !f.is_empty()).map(PathBuf::from).or_else(|| files.get("pi-adapter").cloned())
+        .map(|file| (file, o.setting("H3_PI_STEPS").and_then(|v| v.parse().ok()), tried));
+    let mut e = jobs::Engine::load_cards_with(devs, denoiser, None, threads, jobs::Extras { moe, adapter }, log).map_err(ve)?;
     if let Some(g) = o.setting("H3_RESERVE_GIB").and_then(|v| v.parse::<f64>().ok()).filter(|g| *g >= 0.0) {
         e.reserve = (g * 1073741824.0) as u64; // before the blocks are placed (a split engine places them at the first job)
     }
-    Ok(Box::new(H3 { e, files: files.clone(), load_s: t0.elapsed().as_secs_f64() }))
+    // MPEG-Diffusion: its card's settings, as the generate job's keys
+    let mpeg = o.setting("H3_MPEG").is_some_and(|v| v == "1").then(|| MPEG_SETTINGS.iter().filter_map(|(var, key)| Some((key.to_string(), o.setting(var)?))).collect::<Vec<_>>());
+    if let (Some(_), Some(role)) = (&mpeg, ["mpeg-maps", "region-head"].into_iter().find(|r| !files.contains_key(*r))) {
+        return Err(nextcuda_video::Error(format!("{ARCH}: H3_MPEG=1 needs the {role} file (the minimax-h3-mpeg card)")));
+    }
+    Ok(Box::new(H3 { e, files: files.clone(), load_s: t0.elapsed().as_secs_f64(), mpeg }))
 }
 
 fn ve(e: Error) -> nextcuda_video::Error {
@@ -101,6 +125,8 @@ pub struct H3 {
     pub e: jobs::Engine,
     files: ModelFiles,
     load_s: f64,
+    /// MPEG-Diffusion on (H3_MPEG=1): the card's settings as the generate job's keys
+    mpeg: Option<Vec<(String, String)>>,
 }
 
 impl H3 {
@@ -113,6 +139,13 @@ impl H3 {
                     // the tokenizer is a directory (vocab.json, merges.txt, tokenizer_config.json): a file's
                     let p = if *role == "tokenizer" && p.is_file() { p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone()) } else { p.clone() };
                     m.insert((*key).into(), json!(p));
+                }
+            }
+            // MPEG-Diffusion: the generate job's two-track sampler, unless the request says "mpeg": false
+            if let (Some(set), Some("generate")) = (&self.mpeg, m.get("kind").and_then(Value::as_str)) {
+                m.entry("mpeg").or_insert(json!(true));
+                for (k, v) in set {
+                    m.entry(k.clone()).or_insert(json!(v));
                 }
             }
             // the effect embeddings (roles embedding-NAME): `embedding:NAME` in a prompt finds them in their directory

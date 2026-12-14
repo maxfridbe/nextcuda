@@ -149,3 +149,22 @@ and the real files (no download was made). First checks to run: `check-block` co
 * Host-RAM guard (nextsycl's rule): the experts' pinned copies must leave 8 GiB of MemAvailable (or the cgroup limit) free, else
   the load fails with the reason before pinning anything.
 * Not measured: a dense baseline (does not fit), clip quality against dense, longer clips, the studio under load.
+
+## On one 16 GB card (`minimax-h3-moe`, "Agnes H3 (INT8)")
+
+The experts file cut from the FL2VA int8 denoiser (`h3_moe_minimax_h3_fl2va_pruned_int8.safetensors`) runs on one card: the
+experts stream from pinned host memory through two staging buffers (none stay on the card), beside as many of the blocks as
+fit. It is another model than `minimax-h3`, not a faster copy of it. Not with pi-H3's adapter or MPEG-Diffusion.
+
+Measured on the RTX A5000 Laptop, 5 s clips, 15 steps, the whole clip with the engine loaded:
+
+| Clip | Whole clip | Per step | Card peak |
+|---|---|---|---|
+| 832x480, from text | 245.0 s | 13.9 s | 14.1 GiB |
+| 768x576, a first and a last frame | 318.1 s | 18.2 s | 12.6 GiB |
+
+`minimax-h3` takes 249.0 s at 832x480 with another prompt ([ports/minimax-h3.md](ports/minimax-h3.md)).
+
+Checked: the clip's ends match the given first and last frame at 34.1 and 37.1 dB (a wrong picture: 14.2 dB). Against our own
+float64 arithmetic on a small clip (966 tokens), block 15 sends every token to the same expert; blocks 25 and 34 were still
+being checked when this was written. Pictures were viewed as stills; the sound was not judged by ear.

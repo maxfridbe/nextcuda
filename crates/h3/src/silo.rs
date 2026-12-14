@@ -27,6 +27,8 @@ pub struct Kernels {
     /// dev, stream, acc, rows, N, xs, ws, out, dt
     pub scale_out: unsafe extern "C" fn(c_int, M, *const i32, i64, i64, *const f32, *const f32, M, c_int) -> c_int,
     pub attention: unsafe extern "C" fn(c_int, M, P, P, P, c_int, i64, i64, i64, i64, i64, M) -> c_int,
+    /// dev, stream, q, Sq, qstride, k, v, S, stride, dt, H, D, out
+    pub attention_over: unsafe extern "C" fn(c_int, M, P, i64, i64, P, P, i64, i64, c_int, i64, i64, M) -> c_int,
 }
 
 static BOUND: Mutex<Vec<(usize, Option<Kernels>)>> = Mutex::new(Vec::new());
@@ -47,6 +49,7 @@ pub fn bind(gpu: usize, lib: Option<&'static nextcuda_core::Silo>) -> Result<()>
                     rotate_quant: std::mem::transmute::<*mut c_void, _>(sym("ns_video_h3_silo_rotate_quant")?),
                     scale_out: std::mem::transmute::<*mut c_void, _>(sym("ns_video_h3_silo_scale_out")?),
                     attention: std::mem::transmute::<*mut c_void, _>(sym("ns_video_h3_silo_attention")?),
+                    attention_over: std::mem::transmute::<*mut c_void, _>(sym("ns_video_h3_silo_attention_over")?),
                 }
             })
         }

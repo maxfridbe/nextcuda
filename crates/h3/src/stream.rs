@@ -8,13 +8,11 @@
 //! card, the ones already off stay off.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::os::unix::fs::FileExt;
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::device::{Buf, Device, Pinned};
+use crate::safetensors::Checkpoint;
 use crate::{Ctx as _, Error, Result};
 
 /// Buffers the streamed blocks take turns in: one computing, one landing
@@ -61,15 +59,15 @@ pub fn plan(bytes: &[u64], room: u64) -> std::result::Result<Vec<usize>, u64> {
     Err(SLOTS as u64 * widest)
 }
 
-/// A block's matrices, one after the other: (name, file offset, bytes, where it starts in the slot)
-pub type Parts = Vec<(String, u64, usize, usize)>;
+/// A block's matrices, one after the other: (name, bytes, where it starts in the slot)
+pub type Parts = Vec<(String, usize, usize)>;
 
 /// `parts` laid out: the starts filled in; the bytes they take
 pub fn lay_out(parts: &mut Parts) -> usize {
     let mut at = 0;
     for p in parts.iter_mut() {
-        p.3 = at;
-        at = (at + p.2).next_multiple_of(ALIGN);
+        p.2 = at;
+        at = (at + p.1).next_multiple_of(ALIGN);
     }
     at
 }
@@ -81,10 +79,10 @@ pub struct HostCache {
 }
 
 impl HostCache {
-    /// Reads the blocks of `want` that are not kept yet from `path` with `threads` readers. (Those a longer clip
+    /// Reads the blocks of `want` that are not kept yet from `ck` with `threads` readers. (Those a longer clip
     /// streamed stay: the next long clip needs them again.)
     /// Refused when the host has not the memory (a floor of 8 GiB stays free).
-    pub fn fill(&mut self, dev: &Arc<Device>, path: &Path, want: &[(usize, Parts, usize)], threads: usize) -> Result<u64> {
+    pub fn fill(&mut self, dev: &Arc<Device>, ck: &Checkpoint, want: &[(usize, Parts, usize)], threads: usize) -> Result<u64> {
         self.blocks.retain(|i, p| p.device().same(dev) && want.iter().all(|w| w.0 != *i || w.2 == p.len()));
         let new: Vec<&(usize, Parts, usize)> = want.iter().filter(|w| !self.blocks.contains_key(&w.0)).collect();
         let need: u64 = new.iter().map(|w| w.2 as u64).sum();
@@ -104,16 +102,15 @@ impl HostCache {
             for _ in 0..threads.max(1) {
                 s.spawn(|| {
                     let run = || -> Result<()> {
-                        let f = File::open(path)?;
                         loop {
                             let j = next.fetch_add(1, Ordering::Relaxed);
                             if j >= new.len() || failed.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                                 return Ok(());
                             }
-                            for (name, at, n, start) in &new[j].1 {
+                            for (name, n, start) in &new[j].1 {
                                 // SAFETY: block j's memory is this thread's alone (the counter hands each out once), and
                                 // nothing is uploaded from it before the threads are joined.
-                                f.read_exact_at(unsafe { made[j].1.region(*start, *n) }, *at).ctx(format!("reading {name}"))?;
+                                ck.read_into(name, unsafe { made[j].1.region(*start, *n) })?;
                             }
                         }
                     };
@@ -234,8 +231,8 @@ mod tests {
 
     #[test]
     fn a_blocks_matrices_start_aligned() {
-        let mut p: Parts = vec![("a".into(), 0, 100, 9), ("b".into(), 100, 256, 9), ("c".into(), 356, 1, 9)];
+        let mut p: Parts = vec![("a".into(), 100, 9), ("b".into(), 256, 9), ("c".into(), 1, 9)];
         assert_eq!(lay_out(&mut p), 768);
-        assert_eq!(p.iter().map(|x| x.3).collect::<Vec<_>>(), [0, 256, 512]);
+        assert_eq!(p.iter().map(|x| x.2).collect::<Vec<_>>(), [0, 256, 512]);
     }
 }

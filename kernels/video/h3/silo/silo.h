@@ -29,6 +29,11 @@ int ns_video_h3_silo_scale_out(int dev, void* stream, const int32_t* acc, int64_
 int ns_video_h3_silo_attention(int dev, void* stream, const void* q, const void* k, const void* v, int dt, int64_t B, int64_t S, int64_t H,
                                int64_t D, int64_t stride, void* out);
 
+/* The same for Sq queries over the S keys and values of another sequence (MPEG-Diffusion's region rows; the DWD head's
+ * global rows): row strides `qstride` and `stride`; out [Sq, H * D] (nsd_attention_qk's contract) */
+int ns_video_h3_silo_attention_over(int dev, void* stream, const void* q, int64_t Sq, int64_t qstride, const void* k, const void* v, int64_t S, int64_t stride,
+                                    int dt, int64_t H, int64_t D, void* out);
+
 #ifdef __cplusplus
 }
 #endif

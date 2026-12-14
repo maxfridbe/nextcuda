@@ -111,7 +111,7 @@ pub struct Block {
     norm1: Tensor,
     norm2: Tensor,
     q_norm: Tensor,
-    k_norm: Tensor,
+    pub(crate) k_norm: Tensor,
     qkv: Weight,
     out_proj: Weight,
     /// the dense FFN; `None` in a block that runs the MoE experts (`Config::moe`)
@@ -276,6 +276,15 @@ impl Step {
     }
 }
 
+/// An attention that is not one over every row of the sequence (MPEG-Diffusion's two tracks, mpeg.rs): told the qkv
+/// rows before and after their norms and rotations
+pub trait SplitAttention {
+    /// qkv [S, 3 H D] as the qkv linear wrote it (k_norm: this block's per-head key norm)
+    fn before_rope(&self, index: usize, qkv: &Tensor, k_norm: &Tensor) -> Result<()>;
+    /// q and k rotated in qkv; write every row's attention output into att [S, H D]
+    fn attend(&self, index: usize, qkv: &Tensor, att: &Tensor) -> Result<()>;
+}
+
 /// The buffers a block writes between its kernels; one set serves every block.
 ///
 /// Up to `WHOLE` tokens every buffer holds all of them. A longer sequence goes through the linears `chunk` rows at a time
@@ -301,10 +310,9 @@ const WHOLE: usize = 4096;
 const CHUNK: usize = 8192;
 
 impl Scratch {
-    /// The rows the linears take at a time over `tokens`. The MLP's buffers (3 ffn a row) must fit in the qkv's; the MoE
-    /// experts' forward takes the whole sequence.
+    /// The rows the linears take at a time over `tokens`. The MLP's buffers (3 ffn a row) must fit in the qkv's.
     fn chunk_of(cfg: &Config, tokens: usize) -> usize {
-        if tokens <= WHOLE || cfg.moe.is_some() {
+        if tokens <= WHOLE {
             return tokens;
         }
         (tokens * 3 * cfg.heads * cfg.head_dim / (3 * cfg.ffn)).min(CHUNK)
@@ -399,10 +407,10 @@ impl Blocks {
     }
 
     /// Block `i`'s matrices as they stream: where each is in the file and in a slot, and the bytes of a slot
-    fn parts(ck: &Checkpoint, i: usize) -> Result<(Parts, usize)> {
-        let mut p: Parts = LINEARS.iter().map(|l| {
+    fn parts(&self, ck: &Checkpoint, i: usize) -> Result<(Parts, usize)> {
+        let mut p: Parts = linears_of(self.cfg.routed("blocks", i)).iter().map(|l| {
             let e = ck.get(&format!("blocks.{i}.{l}.weight"))?;
-            Ok((e.name.clone(), e.offset, e.bytes, 0))
+            Ok((e.name.clone(), e.bytes, 0))
         }).collect::<Result<_>>()?;
         let n = stream::lay_out(&mut p);
         Ok((p, n))
@@ -439,7 +447,7 @@ impl Blocks {
         let mut n = 0;
         for i in 0..self.blocks.len() {
             if self.stream.as_ref().and_then(|s| s.slot_of(i)).is_none() {
-                n += Self::parts(ck, i)?.1 as u64;
+                n += self.parts(ck, i)?.1 as u64;
             }
         }
         Ok(n + self.stream.as_ref().map_or(0, |s| s.slot_bytes()))
@@ -461,7 +469,7 @@ impl Blocks {
         let n = self.cfg.blocks;
         let dev = self.devs[0].clone();
         let t0 = std::time::Instant::now();
-        let mut parts = (0..n).map(|i| Self::parts(ck, i)).collect::<Result<Vec<_>>>()?;
+        let mut parts = (0..n).map(|i| self.parts(ck, i)).collect::<Result<Vec<_>>>()?;
         let bytes: Vec<u64> = parts.iter().map(|p| p.1 as u64).collect();
         let g = |b: u64| b as f64 / 1073741824.0;
         let out = stream::plan(&bytes, room).map_err(|least| {
@@ -469,7 +477,7 @@ impl Blocks {
                           g(bytes.iter().sum()), g(least)))
         })?;
         let want: Vec<(usize, Parts, usize)> = out.iter().map(|i| { let p = std::mem::take(&mut parts[*i]); (*i, p.0, p.1) }).collect();
-        let mut read = cache.fill(&dev, &ck.path, &want, threads)?;
+        let mut read = cache.fill(&dev, ck, &want, threads)?;
         // whatever was or will be in a slot is assembled again, and leaves the card before anything new comes
         let was = self.stream.take().map(|s| s.blocks.clone()).unwrap_or_default();
         for i in was.iter().chain(&out) {
@@ -477,22 +485,23 @@ impl Blocks {
         }
         self.stream = if want.is_empty() { None } else { Some(Stream::new(&dev, &want, cache)?) };
         let new: Vec<usize> = (0..n).filter(|i| have[*i].is_none()).collect();
+        let cfg = self.cfg;
         let wanted = |name: &str| -> bool {
             let Some((idx, tail)) = name.strip_prefix("blocks.").and_then(|r| r.split_once('.')) else { return false };
             idx.parse::<usize>().is_ok_and(|i| new.binary_search(&i).is_ok()
-                && LINEARS.iter().any(|l| (tail == format!("{l}.weight") && out.binary_search(&i).is_err()) || tail == format!("{l}.weight_scale")))
+                && linears_of(cfg.routed("blocks", i)).iter().any(|l| (tail == format!("{l}.weight") && out.binary_search(&i).is_err()) || tail == format!("{l}.weight_scale")))
         };
         let mut loaded = load::load(&dev, ck, threads, wanted).ctx("loading the denoiser's weights")?;
         read += loaded.bytes;
         for (i, p, _) in &want {
             let slot = self.stream.as_ref().and_then(|s| s.slot_of(*i)).ok_or("a streamed block without a slot")?;
-            for (name, _, n, at) in p {
+            for (name, n, at) in p {
                 let e = ck.get(name)?;
                 loaded.tensors.insert(name.clone(), Tensor { buf: slot.part(*at, *n)?, dtype: e.dtype, shape: e.stored_shape() });
             }
         }
         for i in new {
-            have[i] = Some(Block::assemble(&dev, ck, "blocks", i, false, &mut loaded.tensors).ctx(format!("block {i}"))?);
+            have[i] = Some(Block::assemble(&dev, ck, "blocks", i, cfg.routed("blocks", i), &mut loaded.tensors).ctx(format!("block {i}"))?);
         }
         self.blocks = have.into_iter().map(|b| b.ok_or("a block was not placed")).collect::<std::result::Result<_, _>>()?;
         (self.load_seconds, self.load_bytes) = (t0.elapsed().as_secs_f64(), read);
@@ -641,6 +650,11 @@ impl Blocks {
         Ok(self)
     }
 
+    /// The first block's card
+    pub fn device(&self) -> Option<Arc<Device>> {
+        self.devs.first().cloned()
+    }
+
     /// Block `i`'s card (an index into `devs`)
     pub fn card_of(&self, i: usize) -> usize {
         self.dev_of.get(i).copied().unwrap_or(0)
@@ -676,17 +690,25 @@ impl Blocks {
     /// `lora`: this block's LoRAs, if any. `tap` sees each stage's result: the whole sequence's up to 4,096 tokens, a
     /// longer one's a chunk at a time.
     pub fn block(&self, index: usize, x: &Tensor, step: &Step, s: &Scratch, lora: Option<&crate::lora::BlockLora>, tap: Option<Tap>) -> Result<()> {
+        self.block_split(index, x, step, s, lora, tap, None)
+    }
+
+    /// `block`, with an attention of its own (`SplitAttention`) in place of the one over every row
+    #[allow(clippy::too_many_arguments)]
+    pub fn block_split(&self, index: usize, x: &Tensor, step: &Step, s: &Scratch, lora: Option<&crate::lora::BlockLora>, tap: Option<Tap>,
+                       split: Option<&dyn SplitAttention>) -> Result<()> {
         if let Some(st) = &self.stream {
             st.begin(index)?;
         }
-        self.run(index, x, step, s, lora, tap)?;
+        self.run(index, x, step, s, lora, tap, split)?;
         match &self.stream {
             Some(st) => st.end(index),
             None => Ok(()),
         }
     }
 
-    fn run(&self, index: usize, x: &Tensor, step: &Step, s: &Scratch, lora: Option<&crate::lora::BlockLora>, mut tap: Option<Tap>) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn run(&self, index: usize, x: &Tensor, step: &Step, s: &Scratch, lora: Option<&crate::lora::BlockLora>, mut tap: Option<Tap>, split: Option<&dyn SplitAttention>) -> Result<()> {
         let cfg = &self.cfg;
         let b = &self.blocks[index];
         let card = self.card_of(index);
@@ -715,10 +737,16 @@ impl Blocks {
         tap("qkv", &s.qkv)?;
         let w = cfg.heads * cfg.head_dim;
         let part = |i: usize| Rows { t: &s.qkv, offset: i * w, stride: 3 * w, tokens: step.tokens, heads: cfg.heads, dim: cfg.head_dim };
+        if let Some(sp) = split {
+            sp.before_rope(index, &s.qkv, &b.k_norm)?;
+        }
         ops::rms_rope(part(0), &b.q_norm, cfg.qk_eps, cs, cfg.rot_dim)?;
         ops::rms_rope(part(1), &b.k_norm, cfg.qk_eps, cs, cfg.rot_dim)?;
         tap("qkv_rotated", &s.qkv)?;
-        ops::attention(part(0), part(1), part(2), &s.att)?;
+        match split {
+            Some(sp) => sp.attend(index, &s.qkv, &s.att)?,
+            None => ops::attention(part(0), part(1), part(2), &s.att)?,
+        }
         tap("att", &s.att)?;
         self.ready(&b.out_proj, card)?;
         for (r, n) in chunks() {
@@ -747,7 +775,7 @@ impl Blocks {
                     side(lora, 3, &act, &proj, &s.lora)?;
                 }
                 // the MoE experts in the FFN's place (a LoRA's FFN layers have nothing to patch here)
-                _ => self.moe.as_ref().ok_or_else(|| Error(format!("block {index} runs the MoE experts, and none are loaded")))?.mlp(index, card, &s.h, &s.proj, s)?,
+                _ => self.moe.as_ref().ok_or_else(|| Error(format!("block {index} runs the MoE experts, and none are loaded")))?.mlp(index, card, &h, &proj, s)?,
             }
             tap("mlp", &proj)?;
             ops::gate_add(&xr, &proj, &rr, gate_m)?;

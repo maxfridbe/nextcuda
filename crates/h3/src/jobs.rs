@@ -46,6 +46,8 @@ pub struct Engine {
     /// bytes that ride beside each block on its card (a resident LoRA's matrices, `lora::block_bytes`), counted when the
     /// blocks are placed over the cards; empty: none
     pub side: Vec<u64>,
+    /// a pi-H3 adapter laid over the checkpoint (`piflow.rs`): its LoRAs, steps and DWD head
+    pub pi: Option<crate::piflow::Adapter>,
     /// H3's MoE experts in blocks 15..34 in place of the dense FFN (`moe.rs`), when an experts file was named
     moe: Option<(Arc<crate::moe::ExpertsFile>, MoeOptions)>,
     /// the experts' pinned host copies, kept when the blocks are released and loaded again
@@ -54,7 +56,15 @@ pub struct Engine {
     stream_host: std::sync::Mutex<crate::stream::HostCache>,
 }
 
-/// How the experts are run (`Engine::load_cards_moe`).
+/// What runs over a denoiser (`Engine::load_cards_with`): one or the other
+#[derive(Default)]
+pub struct Extras {
+    pub moe: Option<MoeOptions>,
+    /// a pi-H3 adapter file, the steps it was distilled for (`None`: its name says), and other steps to try it with
+    pub adapter: Option<(std::path::PathBuf, Option<usize>, Option<usize>)>,
+}
+
+/// How the experts are run.
 #[derive(Clone, Debug, Default)]
 pub struct MoeOptions {
     /// the experts file (prebuilt, from the base this denoiser is)
@@ -78,15 +88,24 @@ impl Engine {
 
     /// On several cards: the blocks split over them, loaded when first needed (one card: loaded now, as before)
     pub fn load_cards(devs: Vec<Arc<Device>>, path: &Path, count: Option<usize>, threads: usize, log: &mut dyn FnMut(String)) -> Result<Engine> {
-        Engine::load_cards_moe(devs, path, count, threads, None, log)
+        Engine::load_cards_with(devs, path, count, threads, Extras::default(), log)
     }
 
     /// The same with H3's MoE experts: the experts file is opened and checked against the denoiser first (a file for another
     /// base is an error, here, before anything is loaded); blocks 15..34 then load without their dense FFN, and their
     /// experts are placed beside them when the blocks load (`blocks`).
-    pub fn load_cards_moe(devs: Vec<Arc<Device>>, path: &Path, count: Option<usize>, threads: usize, moe: Option<MoeOptions>, log: &mut dyn FnMut(String)) -> Result<Engine> {
+    /// Or with a pi-H3 adapter, laid over the checkpoint before anything of it is read.
+    pub fn load_cards_with(devs: Vec<Arc<Device>>, path: &Path, count: Option<usize>, threads: usize, extras: Extras, log: &mut dyn FnMut(String)) -> Result<Engine> {
+        let Extras { moe, adapter } = extras;
+        if moe.is_some() && adapter.is_some() {
+            return Err(Error("the MoE experts and a pi-H3 adapter do not go together: the adapter's LoRAs on the FFN of blocks 15-34 were distilled on the dense FFN the experts replace".into()));
+        }
         let dev = devs.first().cloned().ok_or("no card for the engine")?;
-        let ck = Checkpoint::open(path)?;
+        let mut ck = Checkpoint::open(path)?;
+        let pi = adapter.map(|(file, steps, tried)| crate::piflow::Adapter::over(&mut ck, &file, steps, tried)).transpose().ctx("the pi-H3 adapter")?;
+        if let Some(p) = &pi {
+            log(format!("pi-h3  : {}", p.describe()));
+        }
         log(format!("device : {}", devs.iter().map(|d| d.name()).collect::<Vec<_>>().join(" + ")));
         let outer = Outer::load(&dev, &ck)?;
         let mut cfg = dit::Config::from_checkpoint(&ck)?;
@@ -108,7 +127,7 @@ impl Engine {
                 Some((Arc::new(f), o))
             }
         };
-        let e = Engine { dev, devs, ck, cfg, model: std::sync::Mutex::new(None), count, outer, threads, reserve: 2u64 << 30, side: Vec::new(), moe,
+        let e = Engine { dev, devs, ck, cfg, model: std::sync::Mutex::new(None), count, outer, threads, reserve: 2u64 << 30, side: Vec::new(), pi, moe,
                          moe_host: Default::default(), stream_host: Default::default() };
         if e.devs.len() == 1 {
             let m = e.blocks()?;
@@ -127,11 +146,10 @@ impl Engine {
         let mut b = match (&self.moe, self.devs.len() > 1) {
             (_, true) if self.moe.is_none() => dit::Blocks::load_split(&self.devs, &self.ck, &reserve, &self.side, self.threads)?,
             // one card: the blocks that fit beside a run's buffers on it, the rest (an int8 H3 on 16 GB) streamed
-            (None, _) if self.may_stream() => {
-                let side: u64 = self.side.iter().sum();
-                let room = self.dev.free_or_guess().saturating_sub(self.reserve + side);
-                let mut host = self.stream_host.lock().unwrap_or_else(|e| e.into_inner());
-                dit::Blocks::load_room(&self.dev, &self.ck, self.cfg, room, self.threads, &mut host)?
+            (_, false) if self.may_stream() => {
+                let b = Arc::new(self.one_card(self.reserve + self.side.iter().sum::<u64>())?);
+                *m = Some(b.clone());
+                return Ok(b);
             }
             (None, _) => dit::Blocks::load(&self.dev, &self.ck, self.count, self.threads)?,
             (Some((file, _)), true) => {
@@ -176,27 +194,48 @@ impl Engine {
 
     /// Whether blocks may leave the card: one card, the whole dense denoiser, a kernel library that can feed them
     fn may_stream(&self) -> bool {
-        self.devs.len() == 1 && self.moe.is_none() && self.count.is_none() && self.dev.can_feed()
+        self.devs.len() == 1 && self.count.is_none() && self.dev.can_feed()
+    }
+
+    /// The blocks on the one card with `beside` bytes left free there: those that fit, the others streamed. With the MoE
+    /// experts, theirs stream through two buffers of their own (`moe-resident` keeps some on the card)
+    fn one_card(&self, beside: u64) -> Result<dit::Blocks> {
+        let experts = self.moe.as_ref().map(|(f, o)| {
+            let n = o.resident.unwrap_or(0).min(f.spec.layers().count());
+            (f, n, (n + 2) as u64 * f.layout.bytes as u64)
+        });
+        let kept = experts.as_ref().map_or(0, |e| e.2);
+        let room = self.dev.free_or_guess().saturating_sub(beside + kept);
+        let b = {
+            let mut host = self.stream_host.lock().unwrap_or_else(|e| e.into_inner());
+            dit::Blocks::load_room(&self.dev, &self.ck, self.cfg, room, self.threads, &mut host)?
+        };
+        match experts {
+            None => Ok(b),
+            Some((file, n, bytes)) => {
+                let mut host = self.moe_host.lock().unwrap_or_else(|e| e.into_inner());
+                b.with_moe(file, &[bytes], Some(n), self.threads, &mut host, &mut |l| eprintln!("{l}"))
+            }
+        }
     }
 
     /// The blocks with at least `beside` bytes left free on the one card: more of them move to host memory when they are
     /// in the way. They do not come back for a shorter run (a copy costs a step nothing while the blocks between
-    /// compute longer); `release` starts over. (Several cards, the MoE experts: `blocks`, as they were placed.)
+    /// compute longer); `release` starts over. (Several cards: `blocks`, as they were placed.)
     pub fn blocks_beside(&self, beside: &dyn Fn(Option<&dit::Blocks>) -> u64, log: &mut dyn FnMut(String)) -> Result<Arc<dit::Blocks>> {
         if !self.may_stream() {
             return self.blocks();
         }
         let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
-        let mut host = self.stream_host.lock().unwrap_or_else(|e| e.into_inner());
         let b = match m.take().map(Arc::try_unwrap) {
             None => {
-                let room = self.dev.free_or_guess().saturating_sub(beside(None));
-                let b = dit::Blocks::load_room(&self.dev, &self.ck, self.cfg, room, self.threads, &mut host)?;
+                let b = self.one_card(beside(None))?;
                 log(format!("blocks : {}, {:.2} GiB in {:.1} s", b.placed(), gib(b.load_bytes), b.load_seconds));
                 b
             }
             Some(Ok(mut b)) => {
                 let room = (self.dev.free_or_guess() + b.on_card(&self.ck)?).saturating_sub(beside(Some(&b)));
+                let mut host = self.stream_host.lock().unwrap_or_else(|e| e.into_inner());
                 if b.refit(&self.ck, room, self.threads, &mut host)? {
                     log(format!("blocks : {} (placed again in {:.1} s)", b.placed(), b.load_seconds));
                 }
@@ -771,7 +810,7 @@ pub fn decode(dev: &Arc<Device>, threads: usize, latents: &Path, vaes: &Vaes, ou
         Some(k) => Some((crate::dtype::bytes_to_f32(&lat.read(k)?, lat.get(k)?.dtype)?, lat.get(k)?.shape[3])), // [1, 32, 2, T]
         None => None,
     };
-    decode_latents(dev, threads, Latents { video, t: shape[2], h: shape[3], w: shape[4], audio }, vaes, out, check, ctl)
+    decode_latents(dev, threads, Latents { video, t: shape[2], h: shape[3], w: shape[4], audio, dwd: None, paste: None }, vaes, out, check, ctl)
 }
 
 /// A clip's finished latents: video [24, t, h, w], and audio [32, 2, T] with its T.
@@ -781,6 +820,12 @@ pub struct Latents {
     pub h: usize,
     pub w: usize,
     pub audio: Option<(Vec<f32>, usize)>,
+    /// the frames already made (a DWD head's: [3, frames, H, W] in [0, 1], their count, the seconds it took): no video
+    /// decoder then
+    pub dwd: Option<(Vec<f32>, usize, f64)>,
+    /// MPEG-Diffusion's paste (mpeg.rs): the half-res track decoded too, enlarged and pasted under the full-res frames
+    /// outside the region
+    pub paste: Option<crate::mpeg::Paste>,
 }
 
 /// Latents in memory -> frames and sound (and an .mp4); see `decode`.
@@ -797,7 +842,10 @@ pub fn decode_latents_chain(dev: &Arc<Device>, threads: usize, lat: Latents, vae
     let (t, mut h, mut w) = (lat.t, lat.h, lat.w);
     let mut z = lat.video;
     let mut report = json!({});
-    let latent_up = if vaes.pixel.is_some() { None } else { vaes.upscale };
+    let latent_up = if vaes.pixel.is_some() || lat.dwd.is_some() { None } else { vaes.upscale };
+    if lat.dwd.is_some() && vaes.upscale.is_some() && vaes.pixel.is_none() {
+        ctl.say("upscale: the DWD head made the frames, there are no latents to enlarge before a decode: skipped (pixel_upscaler enlarges frames)".to_string());
+    }
     if let Some((up, s)) = latent_up {
         let t0 = Instant::now();
         let u = crate::upscale::Upscaler::load(dev, &Checkpoint::open(up)?)?;
@@ -825,25 +873,49 @@ pub fn decode_latents_chain(dev: &Arc<Device>, threads: usize, lat: Latents, vae
         drop(u);
         (z, h, w) = (z2, ho, wo);
     }
-    let ck = Checkpoint::open(vae)?;
-    let dec = crate::vae::VideoDecoder::load(dev, &ck, threads)?;
-    ctl.say(format!("vae    : {} loaded, {:.2} GiB in {:.1} s", vae.display(), gib(dec.load_bytes), dec.load_seconds));
-    ctl.say(format!("latents: video {t}x{h}x{w}"));
-    let t0 = Instant::now();
-    let mut tiles = 0usize;
-    let cancel = ctl.cancel;
-    let (px, frames) = dec.decode(&z, t, h, w, &mut || {
-        tiles += 1;
-        dev.wait()?;
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error("cancelled".into()));
-        }
-        Ok(())
-    })?;
-    let secs = t0.elapsed().as_secs_f64();
     let (mut fh, mut fw) = (h * 16, w * 16);
-    ctl.say(format!("decoded: {frames} frames of {fw}x{fh} in {secs:.1} s ({tiles} batches of tiles)"));
-    let mut px = px;
+    let mut tiles = 0usize;
+    let (mut px, frames, secs) = match lat.dwd {
+        Some(made) => made,
+        None => {
+            let ck = Checkpoint::open(vae)?;
+            let dec = crate::vae::VideoDecoder::load(dev, &ck, threads)?;
+            ctl.say(format!("vae    : {} loaded, {:.2} GiB in {:.1} s", vae.display(), gib(dec.load_bytes), dec.load_seconds));
+            ctl.say(format!("latents: video {t}x{h}x{w}"));
+            let t0 = Instant::now();
+            let cancel = ctl.cancel;
+            let (px, frames) = dec.decode(&z, t, h, w, &mut || {
+                tiles += 1;
+                dev.wait()?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error("cancelled".into()));
+                }
+                Ok(())
+            })?;
+            let secs = t0.elapsed().as_secs_f64();
+            ctl.say(format!("decoded: {frames} frames of {fw}x{fh} in {secs:.1} s ({tiles} batches of tiles)"));
+            let mut px = px;
+            if let Some(p) = &lat.paste {
+                // MPEG-Diffusion: the half-res track decoded at its own size, its pixels enlarged x2 (bicubic) and pasted
+                // under the full-res frames with the region's ramp
+                let t0 = Instant::now();
+                let (lp, lf) = dec.decode(&p.lr, t, p.lr_h, p.lr_w, &mut || {
+                    dev.wait()?;
+                    ctl.check()
+                })?;
+                if lf != frames || 2 * 16 * p.lr_h != fh || 2 * 16 * p.lr_w != fw {
+                    return Err(Error(format!("the half-res track decoded to {lf} frames of {}x{}, the clip {frames} of {fw}x{fh}", 16 * p.lr_w, 16 * p.lr_h)));
+                }
+                let up = crate::mpeg::bicubic2x(&lp, 3 * lf, 16 * p.lr_h, 16 * p.lr_w, 0.0, 1.0);
+                drop(lp);
+                crate::mpeg::paste(&mut px, &up, &p.weight, t, frames, fh, fw);
+                let secs = t0.elapsed().as_secs_f64();
+                ctl.say(format!("mpeg   : half-res track decoded ({}x{}), enlarged and pasted in {secs:.1} s", 16 * p.lr_w, 16 * p.lr_h));
+                report["paste_seconds"] = json!(secs);
+            }
+            (px, frames, secs)
+        }
+    };
     if let Some((pp, s)) = vaes.pixel {
         // the size the latent upscaler would have given: its latent size, in pixels
         let (ho, wo) = (((h as f32 * s).round() as usize) * 16, ((w as f32 * s).round() as usize) * 16);
@@ -1257,6 +1329,10 @@ pub struct ClipSpec<'a> {
     /// LoRAs and their strengths (they stack)
     pub lora: Vec<(&'a Path, f32)>,
     pub inputs: ClipInputs<'a>,
+    /// a file for the first call's stages of some blocks (`denoiser::Trace`), and which blocks
+    pub trace: Option<(std::path::PathBuf, Vec<usize>)>,
+    /// MPEG-Diffusion's two-track sampler (mpeg.rs) instead of the clip at full resolution all through
+    pub mpeg: Option<crate::mpeg::Spec<'a>>,
 }
 
 /// What a clip is anchored to, as the reference's options name them (reference/h3x.py gen --help).
@@ -1432,8 +1508,9 @@ fn clip_inpaint(inp: &ClipInputs, shape: Shape) -> Result<Option<denoiser::Inpai
 }
 
 /// The video keyframes and audio keyframe of a clip, encoded (the encoders loaded only when a picture or sound
-/// needs them).
-fn clip_keyframes(dev: &Arc<Device>, inp: &ClipInputs, vaes: &Vaes, (w, h, frames): (usize, usize, usize), ctl: &mut Ctl) -> Result<(Vec<KeyframeIn>, Vec<Frames>)> {
+/// needs them). `video_only`: the pictures and guides alone (MPEG-Diffusion's half-size encodings; the sound is the
+/// same at any size).
+fn clip_keyframes(dev: &Arc<Device>, inp: &ClipInputs, vaes: &Vaes, (w, h, frames): (usize, usize, usize), video_only: bool, ctl: &mut Ctl) -> Result<(Vec<KeyframeIn>, Vec<Frames>)> {
     let mut kfs: Vec<KeyframeIn> = Vec::new();
     let pictures = std::cell::RefCell::new(Vec::new());
     let needs_venc = inp.first_frame.is_some() || inp.last_frame.is_some() || !inp.guides.is_empty();
@@ -1498,7 +1575,7 @@ fn clip_keyframes(dev: &Arc<Device>, inp: &ClipInputs, vaes: &Vaes, (w, h, frame
         kfs.push(KeyframeIn { frame_index: index, video: Some((z, vt)), audio: None });
     }
     drop(venc);
-    if let Some((p, secs)) = inp.first_audio {
+    if let Some((p, secs)) = inp.first_audio.filter(|_| !video_only) {
         // the audio encoder needs ~0.6 s at least (0.5 s fails in its convolutions); H3 held it to 1 s, which with a
         // 22-frame (0.917 s) motion guide carries 2 frames more sound than picture - so the floor is 0.75 s
         let secs = secs.max(0.75);
@@ -1699,6 +1776,38 @@ pub fn temporal_shape(seconds: f64) -> (usize, usize, usize) {
     (n, lt, (n as f64 / 24.0 * 40.0).round() as usize)
 }
 
+/// Whether MPEG-Diffusion takes this clip: text, keyframes, guides and sound at a canvas of multiples of 64, Euler on
+/// H3's own schedule
+fn mpeg_takes(e: &Engine, c: &ClipSpec) -> Result<()> {
+    let i = &c.inputs;
+    let no = |what: &str| Err(Error(format!("MPEG-Diffusion {what}")));
+    if !c.width.is_multiple_of(64) || !c.height.is_multiple_of(64) {
+        return Err(Error(format!("MPEG-Diffusion: the canvas must be a multiple of 64 on both sides, got {}x{}", c.width, c.height)));
+    }
+    if e.pi.is_some() || e.cfg.moe.is_some() {
+        return no("runs on the FL2VA denoiser as it is: not with pi-H3's adapter or the MoE experts");
+    }
+    if e.devs.len() > 1 {
+        return no("runs on one card");
+    }
+    if c.knots.len() >= 2 || c.sampler != nextcuda_diffusion::Sampler::Euler || c.schedule != nextcuda_diffusion::Schedule::Shift {
+        return no("runs Euler on H3's own schedule: no knots, other samplers or schedules");
+    }
+    if !i.ref_images.is_empty() || !i.ref_videos.is_empty() || !i.ref_audio.is_empty() {
+        return no("takes no references (pictures, clips, voices): the Ref2VA model does");
+    }
+    if i.first_latent.is_some() {
+        return no("takes a first picture, not a latent (first_latent is at full resolution only): give first_frame");
+    }
+    if i.control_video.is_some() || i.control_mask.is_some() || i.source.is_some() || i.soundtrack.is_some_and(|s| s.hold == SoundHold::Keep) {
+        return no("takes no ControlNet, mask, source or kept soundtrack (masked runs): the full-res model does");
+    }
+    if c.vaes.upscale.is_some() && c.vaes.pixel.is_none() {
+        return no("pastes decoded pixels: no latent upscaler (a pixel_upscaler works)");
+    }
+    Ok(())
+}
+
 /// A whole clip in the engine: the prompt through the text encoder, the sampler on the loaded denoiser, the
 /// (upscaler and) decoders, an .mp4.
 pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<Value> {
@@ -1708,7 +1817,26 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     }
     let (frames, lt, at) = temporal_shape(c.seconds);
     let shape = Shape { t: lt, h: c.height / 16, w: c.width / 16, audio_t: at };
-    ctl.say(format!("clip   : {}x{}, {frames} frames ({:.2} s), {} steps, seed {}", c.width, c.height, frames as f64 / 24.0, c.steps, c.seed));
+    // pi-H3: the adapter's own steps, LakonLab's schedule from the noise itself, Euler, and the frames from the last
+    // step's hidden states; it is the FL2VA model distilled (text, a first and a last frame)
+    let pi = e.pi.as_ref();
+    if let Some(p) = pi {
+        if !c.inputs.ref_images.is_empty() || !c.inputs.ref_videos.is_empty() || !c.inputs.ref_audio.is_empty() {
+            return Err(Error("pi-H3 is H3's FL2VA model distilled: a prompt, a first frame, a last frame - no reference pictures, clips or voices (the Ref2VA model takes those)".into()));
+        }
+        if c.inputs.source.is_some() || c.inputs.controlnet.is_some() && (c.inputs.control_video.is_some() || c.inputs.control_mask.is_some()) {
+            return Err(Error("pi-H3 takes no masked regeneration or ControlNet (not what it was distilled for)".into()));
+        }
+        if c.steps != p.steps || c.knots.len() >= 2 || c.sampler != nextcuda_diffusion::Sampler::Euler || c.schedule != nextcuda_diffusion::Schedule::Shift || c.inputs.shift.is_some() {
+            ctl.say(format!("pi-h3  : its own {} steps, sampler and schedule run, whatever else was asked", p.steps));
+        }
+    }
+    // MPEG-Diffusion: the denoiser runs at half resolution, the full-res rows join it after the switch (mpeg.rs)
+    if c.mpeg.is_some() {
+        mpeg_takes(e, c)?;
+    }
+    let run_shape = if c.mpeg.is_some() { Shape { h: shape.h / 2, w: shape.w / 2, ..shape } } else { shape };
+    ctl.say(format!("clip   : {}x{}, {frames} frames ({:.2} s), {} steps, seed {}", c.width, c.height, frames as f64 / 24.0, pi.map_or(c.steps, |p| p.steps), c.seed));
     // the keyframes and the references first (their pictures are part of the prompt's presentation)
     let mut cond = Conditions { seed: c.seed, ..Conditions::default() };
     if let Some(a) = c.inputs.cond_noise_aug {
@@ -1717,7 +1845,7 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     if c.inputs.encodes() {
         e.room_to_encode(ctl.log)?;
     }
-    let (keyframes, kf_pictures) = clip_keyframes(&e.dev, &c.inputs, &c.vaes, (c.width, c.height, frames), ctl)?;
+    let (keyframes, kf_pictures) = clip_keyframes(&e.dev, &c.inputs, &c.vaes, (c.width, c.height, frames), false, ctl)?;
     cond.keyframes = keyframes;
     // a driving soundtrack: its stretch encoded once, then held as the clip's own sound or as a keyframe
     let soundtrack = match c.inputs.soundtrack {
@@ -1734,6 +1862,28 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
         match cond.keyframes.iter_mut().find(|k| k.frame_index == 0 && k.audio.is_none()) {
             Some(k) => k.audio = Some((z.clone(), at)),
             None => cond.keyframes.push(KeyframeIn { frame_index: 0, video: None, audio: Some((z.clone(), at)) }),
+        }
+    }
+    // MPEG-Diffusion: the denoiser (the half-res track) gets the pictures and guides encoded at half size, as H3 at half
+    // resolution would; the full-res encodings wait for the switch (mpeg::cond_rows); the sound is the same latent
+    let mut mpeg_kfs = crate::mpeg::Keyframes { visual_aug: cond.visual_aug, seed: c.seed, frames, ..Default::default() };
+    if c.mpeg.is_some() {
+        let full = std::mem::take(&mut cond.keyframes);
+        let mut small = match full.iter().any(|k| k.video.is_some()) {
+            true => {
+                ctl.say(format!("mpeg   : the keyframes again at half size ({}x{}) for the half-res track", c.width / 2, c.height / 2));
+                clip_keyframes(&e.dev, &c.inputs, &c.vaes, (c.width / 2, c.height / 2, frames), true, ctl)?.0.into_iter().filter_map(|k| k.video).collect()
+            }
+            false => Vec::new(),
+        }.into_iter();
+        for k in full {
+            let v = match &k.video {
+                Some((_, vt)) => Some(small.next().filter(|h| h.1 == *vt).ok_or("the half-size keyframes do not match the full-size ones")?),
+                None => None,
+            };
+            mpeg_kfs.list.push(crate::layout::Keyframe { frame_index: k.frame_index as f64, video_latent_t: v.as_ref().map(|v| v.1), audio_latent_t: k.audio.as_ref().map(|a| a.1) });
+            mpeg_kfs.video_hr.push(k.video.map(|v| v.0));
+            cond.keyframes.push(KeyframeIn { frame_index: k.frame_index, video: v, audio: k.audio });
         }
     }
     let (mut pieces, refs) = clip_refs(&e.dev, &c.inputs, &c.vaes, (c.width, c.height, frames), ctl)?;
@@ -1753,13 +1903,15 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     let ids = &presented.ids;
     ctl.check()?;
     // on one card: as many of the blocks on it as leave the clip its buffers (and the LoRAs, the ControlNet theirs)
-    let tokens = denoiser::layout_of(ids.len(), shape, &cond)?.tokens();
-    let files: u64 = c.lora.iter().map(|l| l.0).chain(c.inputs.controlnet).filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+    let layout = denoiser::layout_of(ids.len(), run_shape, &cond)?;
+    let tokens = layout.tokens();
+    let files: u64 = c.lora.iter().map(|l| l.0).chain(c.inputs.controlnet).filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum::<u64>() + pi.map_or(0, |p| p.lora_bytes);
     let refiner = denoiser::refiner_room(&e.ck, &e.cfg, ids.len());
-    let model = e.blocks_beside(&|b| files + refiner.max(denoiser::clip_room(&e.cfg, tokens, b)), ctl.log)?;
+    let mut model = e.blocks_beside(&|b| files + refiner.max(denoiser::clip_room(&e.cfg, tokens, b)), ctl.log)?;
     let mut lora: Option<crate::lora::LoraSet> = None;
-    for (p, strength) in &c.lora {
-        let l = crate::lora::LoraSet::load_placed(&model.devs, &|i| model.card_of(i), &Checkpoint::open(p)?, *strength, e.cfg.blocks, 2)?;
+    let own = pi.map(|p| (p.path.as_path(), 1.0));
+    for (p, strength) in own.iter().copied().chain(c.lora.iter().map(|(p, s)| (&**p, *s))) {
+        let l = crate::lora::LoraSet::load_placed(&model.devs, &|i| model.card_of(i), &Checkpoint::open(p)?, strength, e.cfg.blocks, 2)?;
         if l.max_rank > crate::dit::MAX_LORA_RANK {
             return Err(Error(format!("LoRA rank {} is over {}", l.max_rank, crate::dit::MAX_LORA_RANK)));
         }
@@ -1786,7 +1938,7 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     };
     ctl.say(format!("text   : refined in {:.1} s", t0.elapsed().as_secs_f64()));
     let mut schedule = Schedule::default();
-    if let Some((sv, sa)) = c.inputs.shift {
+    if let Some((sv, sa)) = c.inputs.shift.filter(|_| pi.is_none()) {
         schedule.shift_video = sv;
         schedule.shift_audio = sa;
     }
@@ -1840,8 +1992,11 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     };
     // vision blocks run on the video tables (tag 0), the rest on the text ones
     let tags = presented.has_vision().then(|| presented.tags.clone());
-    let mut d = Denoiser::new(&model, &e.outer, text, tags, shape, schedule, &cond)?;
+    // (the two-track run makes its denoiser twice)
+    let again = if c.mpeg.is_some() { Some((text.to_bytes()?, text.shape.clone(), tags.clone())) } else { None };
+    let mut d = Denoiser::new(&model, &e.outer, text, tags, run_shape, schedule, &cond)?;
     d.lora = lora.as_ref();
+    d.trace = c.trace.as_ref().map(|(_, blocks)| denoiser::Trace { blocks: blocks.clone(), ..Default::default() });
     if let (Some(net), Some((h, ch))) = (control.as_ref(), hint.as_ref()) {
         d.set_control(net, h, *ch)?;
     }
@@ -1854,14 +2009,20 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     let n_v = 24 * shape.t * shape.h * shape.w;
     let (noise_v, noise_a) = crate::noise::clip_noise(c.seed, n_v, 32 * 2 * shape.audio_t);
     // H3's own schedule (the video shift), or one of ComfyUI's at that shift
-    let sigmas = if c.knots.len() >= 2 {
+    let sigmas = if let Some(p) = pi {
+        p.sigmas()
+    } else if c.knots.len() >= 2 {
         c.knots.iter().map(|k| denoiser::shifted(k / 1000.0, schedule.shift_video)).collect()
     } else if c.schedule == nextcuda_diffusion::Schedule::Shift {
         denoiser::sigmas(c.steps, schedule.shift_video)
     } else {
         nextcuda_diffusion::samplers::sigmas_for(c.sampler, c.schedule, c.steps as u32, schedule.shift_video)
     };
-    if c.knots.len() >= 2 {
+    if pi.is_some() {
+        d.pure_noise = true;
+        d.dwd = Some(denoiser::DwdCapture { at: sigmas[sigmas.len() - 2], ..Default::default() });
+        ctl.say(format!("sampler: euler from the noise itself at {sigmas:?}"));
+    } else if c.knots.len() >= 2 {
         ctl.say(format!("sampler: {} on the knots {:?} ({} steps, shift {})", c.sampler.name(), c.knots, sigmas.len() - 1, schedule.shift_video));
     } else if c.sampler != nextcuda_diffusion::Sampler::Euler || c.schedule != nextcuda_diffusion::Schedule::Shift {
         ctl.say(format!("sampler: {} on the {} schedule ({} levels)", c.sampler.name(), c.schedule.name(), sigmas.len()));
@@ -1870,14 +2031,72 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     let nblocks = e.cfg.blocks;
     let steps = sigmas.len() - 1;
     let t0 = Instant::now();
-    let (v, a) = {
+    let mut mpeg_report = None;
+    let mut paste = None;
+    let (v, a) = if let (Some(m), Some((text, text_shape, tags))) = (&c.mpeg, again) {
+        // the network calls: the half-res steps, then the tail's (the settings as this run's step count has them)
+        let st = m.settings.for_steps(steps);
+        let calls = st.switch + st.tail(&sigmas).len() - 1;
+        let dev = e.dev.clone();
+        let cancel = ctl.cancel;
+        let mut progress = ctl.progress.take();
+        let times = std::cell::RefCell::new(Vec::new());
+        let t_step = std::cell::Cell::new(Instant::now());
+        let mut between = |i: usize, b: usize| -> Result<()> {
+            if b.is_multiple_of(5) {
+                dev.wait()?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error("cancelled".into()));
+                }
+            }
+            if let Some(p) = progress.as_mut() {
+                p(i * nblocks + b, calls * nblocks);
+            }
+            Ok(())
+        };
+        let mut on_step = |_: usize| -> Result<()> {
+            times.borrow_mut().push(t_step.get().elapsed().as_secs_f64());
+            t_step.set(Instant::now());
+            Ok(())
+        };
+        let mut h = crate::mpeg::half(&mut d, m, &sigmas, c.seed, &mut *ctl.log, &mut between, &mut on_step)?;
+        // the switch: the region's box through the video VAE, with the blocks out of its way
+        drop(d);
+        drop(model);
+        let vae_room = (std::fs::metadata(c.vaes.video).map_or(0, |m| m.len()) + (4u64 << 30)).max(ENCODERS);
+        model = e.blocks_beside(&|_| vae_room, ctl.log)?;
+        let start = crate::mpeg::switch(&e.dev, &mut h, run_shape, &sigmas, c.vaes.video, e.threads, c.seed, &mut *ctl.log)?;
+        // then as many of them as leave both tracks their buffers
+        drop(model);
+        let prefix = layout.segment(crate::layout::Kind::Video).map_or(0, |s| s.start);
+        let more = match start.plan.hr_count() {
+            0 => 0,
+            _ => crate::mpeg::TwoTrack::bytes(&e.cfg, &start.plan, prefix, &crate::mpeg::tracks(&start.plan, &mpeg_kfs, &layout, run_shape, e.outer.video_c)?.1) as u64,
+        };
+        model = e.blocks_beside(&|b| more + denoiser::clip_room(&e.cfg, tokens, b), ctl.log)?;
+        d = Denoiser::new(&model, &e.outer, Tensor::from_bytes(&e.dev, DType::BF16, &text_shape, &text)?, tags, run_shape, schedule, &cond)?;
+        d.lora = lora.as_ref();
+        let switched = t_step.get().elapsed().as_secs_f64();
+        t_step.set(Instant::now());
+        let r = crate::mpeg::rest(&mut d, h, start, m, &mpeg_kfs, &sigmas, &mut *ctl.log, &mut between, &mut on_step)?;
+        ctl.progress = progress;
+        let times = times.into_inner();
+        ctl.say(format!("sampled: {} steps ({} half-res, {} two-track, the switch {switched:.1} s between them) in {:.1} s ({})", r.calls.0 + r.calls.1, r.calls.0, r.calls.1,
+                        t0.elapsed().as_secs_f64(), times.iter().map(|s| format!("{s:.2}")).collect::<Vec<_>>().join(" ")));
+        let mut rep = r.report;
+        rep["step_seconds"] = json!(times);
+        rep["switch_seconds"] = json!(switched);
+        mpeg_report = Some(rep);
+        paste = Some(r.paste);
+        (r.video, r.audio)
+    } else {
         let dev = e.dev.clone();
         let cancel = ctl.cancel;
         let mut progress = ctl.progress.take();
         let mut times = Vec::new();
         let mut t_step = Instant::now();
         let preview = out.with_extension("preview.png");
-        let r = denoiser::sample_with(&mut d, c.sampler, &noise_v, &noise_a, &sigmas, inpaint.as_ref(), c.seed, &mut |_, dv, _| {
+        let r = denoiser::sample_with(&mut d, if pi.is_some() { nextcuda_diffusion::Sampler::Euler } else { c.sampler }, &noise_v, &noise_a, &sigmas, inpaint.as_ref(), c.seed, &mut |_, dv, _| {
             times.push(t_step.elapsed().as_secs_f64());
             t_step = Instant::now();
             // the shot so far: the denoised estimate's middle frame (a failed write costs the preview only)
@@ -1902,11 +2121,19 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
         (v, a)
     };
     let sample_secs = t0.elapsed().as_secs_f64();
+    let hidden_states = d.dwd.take();
+    if let (Some(t), Some(p)) = (d.trace.take(), &c.trace) {
+        crate::safetensors::write_f32(&p.0, &t.kept, &BTreeMap::new())?;
+    }
     drop(d);
+    drop(lora);
     // split over the cards, the blocks make way for the decoders (5 GiB for the video's): the next clip loads them
     // again (nextcuda: each stage holds a model that fits). On one card too when the decoder and its work would not
     // fit beside them (a 16 GB card holding Q4_K_M's 10.6 GiB)
-    let decoder_room = std::fs::metadata(c.vaes.video).map_or(0, |m| m.len()) + (4u64 << 30);
+    let decoder_room = match pi {
+        Some(p) => p.dwd.need_bytes(shape.t, shape.h, shape.w),
+        None => std::fs::metadata(c.vaes.video).map_or(0, |m| m.len()) + (4u64 << 30),
+    };
     if e.devs.len() > 1 || e.dev.mem_cap().saturating_sub(e.dev.mem_used()) < decoder_room {
         if e.devs.len() == 1 {
             ctl.say(format!("blocks : released for the decoders ({:.1} GiB free of the card's {:.1}, they want {:.1})",
@@ -1923,12 +2150,40 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
         crate::safetensors::write_f32(&p, &BTreeMap::from([("latent".to_string(), (vec![1, 24, 1, shape.h, shape.w], last))]), &BTreeMap::new())?;
         // and the whole clip's latents: a later masked run regenerates part of it or extends it
         let p = out.with_extension("latents.safetensors");
-        crate::safetensors::write_f32(&p, &BTreeMap::from([
+        let mut t = BTreeMap::from([
             ("samples.video".to_string(), (vec![1, 24, shape.t, shape.h, shape.w], v.clone())),
             ("samples.audio".to_string(), (vec![1, 32, 2, shape.audio_t], a.clone())),
-        ]), &BTreeMap::new())?;
+        ]);
+        // MPEG-Diffusion: its half-res track too
+        if let Some(p) = &paste {
+            t.insert("mpeg.half_res_video".to_string(), (vec![1, 24, shape.t, p.lr_h, p.lr_w], p.lr.clone()));
+        }
+        crate::safetensors::write_f32(&p, &t, &BTreeMap::new())?;
     }
-    let mut rep = decode_latents_chain(&e.dev, e.threads, Latents { video: v, t: shape.t, h: shape.h, w: shape.w, audio: Some((a, shape.audio_t)) }, &c.vaes, Some(out), None, Some(out), ctl)?;
+    let dwd = match (pi, hidden_states) {
+        (Some(p), Some(hs)) => {
+            let t0 = Instant::now();
+            let cancel = ctl.cancel;
+            let dev = e.dev.clone();
+            let (px, n) = p.dwd.decode(&e.dev, &hs.hidden, &hs.temb, shape.t, shape.h / 2, shape.w / 2, e.threads, &mut || {
+                dev.wait()?;
+                if cancel.load(Ordering::Relaxed) { Err(Error("cancelled".into())) } else { Ok(()) }
+            })?;
+            let secs = t0.elapsed().as_secs_f64();
+            ctl.say(format!("decoded: {n} frames of {}x{} in {secs:.1} s (the DWD head on the last step's hidden states)", shape.w * 16, shape.h * 16));
+            if let Some((p, _)) = &c.trace {
+                let (tokens, hw) = (hs.hidden.len() / 2 / e.cfg.hidden, shape.h * shape.w * 256);
+                crate::safetensors::write_f32(&p.with_extension("dwd.safetensors"), &BTreeMap::from([
+                    ("hidden".to_string(), (vec![tokens, e.cfg.hidden], crate::dtype::bytes_to_f32(&hs.hidden, DType::BF16)?)),
+                    ("temb".to_string(), (vec![hs.temb.len()], hs.temb.clone())),
+                    ("frames".to_string(), (vec![3, n, shape.h * 16, shape.w * 16], px[..3 * n * hw].to_vec())),
+                ]), &BTreeMap::new())?;
+            }
+            Some((px, n, secs))
+        }
+        _ => None,
+    };
+    let mut rep = decode_latents_chain(&e.dev, e.threads, Latents { video: v, t: shape.t, h: shape.h, w: shape.w, audio: Some((a, shape.audio_t)), dwd, paste }, &c.vaes, Some(out), None, Some(out), ctl)?;
     if let Some((st, _)) = &soundtrack {
         // the song itself under the picture, not the decoder's rendering of its latents
         crate::media::mux_sound(out, st.path, st.start, frames as f64 / 24.0)?;
@@ -1939,6 +2194,9 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     rep["text_encoder_seconds"] = json!(te_secs);
     rep["sample_seconds"] = json!(sample_secs);
     rep["total_seconds"] = json!(total);
+    if let Some(m) = mpeg_report {
+        rep["mpeg"] = m;
+    }
     ctl.say(format!("clip   : {} in {total:.1} s", out.display()));
     Ok(rep)
 }
@@ -2120,6 +2378,22 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
                     regen_box: s("regen_box").and_then(|r| {
                         let v: Vec<usize> = r.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                         (v.len() == 4).then(|| (v[0], v[1], v[2], v[3]))
+                    }),
+                },
+                trace: s("trace").map(|f| (f.into(), s("trace_blocks").map(|b| b.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default())),
+                // MPEG-Diffusion (the model card's H3_MPEG: the engine adds "mpeg" and the card's files)
+                mpeg: match spec.get("mpeg").and_then(Value::as_bool).unwrap_or(false) {
+                    false => None,
+                    true => Some(crate::mpeg::Spec {
+                        maps: Path::new(s("mpeg_maps").ok_or("mpeg needs \"mpeg_maps\": the fitted K/V maps (up_maps_tt.safetensors)")?),
+                        head: Path::new(s("region_head").ok_or("mpeg needs \"region_head\": the region head (region_head_tt.safetensors)")?),
+                        dump: s("mpeg_dump").map(Path::new),
+                        cond_dump: s("cond_dump").map(Path::new),
+                        settings: crate::mpeg::Settings::from_env(&|k: &str| {
+                            // a job's own key (mpeg_switch ...) over the variable (H3_MPEG_SWITCH ...)
+                            let key = k.trim_start_matches("H3_").to_lowercase();
+                            spec.get(&key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).or_else(|| std::env::var(k).ok())
+                        }),
                     }),
                 },
             };

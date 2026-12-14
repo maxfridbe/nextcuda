@@ -28,9 +28,10 @@ pub fn load(dev: &Arc<Device>, ckpt: &Checkpoint, threads: usize, keep: impl Fn(
     let t0 = Instant::now();
     // device memory first, in file order, so the readers below walk the file front to back
     let mut wanted: Vec<_> = ckpt.entries.values().filter(|e| keep(&e.name)).collect();
-    wanted.sort_by_key(|e| e.offset);
+    wanted.sort_by(|a, b| (&a.file, a.offset).cmp(&(&b.file, b.offset)));
     let mut tensors = BTreeMap::new();
     let mut jobs = Vec::new(); // (tensor index, offset in the tensor, file offset, bytes)
+    let files: Vec<&std::path::Path> = wanted.iter().map(|e| ckpt.file_of(e)).collect();
     let mut order = Vec::new();
     for (i, e) in wanted.iter().enumerate() {
         let t = Tensor::new(dev, e.dtype, &e.stored_shape()).ctx(format!("allocating {}", e.name))?;
@@ -50,7 +51,7 @@ pub fn load(dev: &Arc<Device>, ckpt: &Checkpoint, threads: usize, keep: impl Fn(
         for _ in 0..threads.max(1) {
             s.spawn(|| {
                 let run = || -> Result<()> {
-                    let f = File::open(&ckpt.path)?;
+                    let mut open = (ckpt.path.as_path(), File::open(&ckpt.path)?);
                     let mut block = vec![0u8; BLOCK];
                     loop {
                         let j = next.fetch_add(1, Ordering::Relaxed);
@@ -58,7 +59,10 @@ pub fn load(dev: &Arc<Device>, ckpt: &Checkpoint, threads: usize, keep: impl Fn(
                             return Ok(());
                         }
                         let (ti, off, foff, n) = jobs[j];
-                        f.read_exact_at(&mut block[..n], foff).ctx("reading the checkpoint")?;
+                        if files[ti] != open.0 {
+                            open = (files[ti], File::open(files[ti])?);
+                        }
+                        open.1.read_exact_at(&mut block[..n], foff).ctx("reading the checkpoint")?;
                         bufs[ti].write(off, &block[..n])?;
                     }
                 };

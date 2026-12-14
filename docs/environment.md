@@ -521,6 +521,15 @@ image engine shares).
 | `H3_TE_PIN_LOCK` | /tmp/h3-te-pin.lock | the lock file that lets one worker a host hold the pinned text-encoder copy | video h3 |
 | `H3_MOE_EXPERTS` | the card's moe-experts file | the MoE experts file (int8, cut from this very denoiser) the engine runs in blocks 15-34 (--opt-moe-experts; docs/h3-moe-experts.md) | video h3 |
 | `H3_MOE_FORCE` | 0 | 1: run the experts though the file names another base than the denoiser (untested quality) (--opt-moe-force) | video h3 |
+| `H3_PI_ADAPTER` | the card's pi-adapter file | a pi-H3 adapter laid over the int8 denoiser: 2 or 4 steps, the frames from the last hidden states (--opt-pi-adapter; docs/ports/pi-h3.md) | video h3 |
+| `H3_PI_STEPS` | from the file's name | 2 or 4: the steps the adapter was distilled for (--opt-pi-steps) | video h3 |
+| `H3_PI_TRY_STEPS` | unset | 6: an experiment of ours, not LakonLab's - 6 steps with the pi-H3 adapter distilled for 4 (--opt-pi-try-steps; docs/ports/pi-h3.md) | video h3 |
+| `H3_MPEG` | 0 | 1: every generate job runs MPEG-Diffusion's two-track sampler (half resolution, then full-resolution tokens on the region the region head picks; crates/h3/src/mpeg.rs, docs/ports/mpeg-diffusion.md); needs the card's mpeg-maps and region-head files (--opt-mpeg) | video h3 |
+| `H3_MPEG_SWITCH` | 16 | with H3_MPEG: half-resolution steps before the region joins, of the schedule's (20 by default) (--opt-mpeg-switch; job key mpeg_switch) | video h3 |
+| `H3_MPEG_HR_STEPS` | 6 | with H3_MPEG: two-track steps after the switch, linear in sigma to 0 (0: the schedule's rest) (--opt-mpeg-hr-steps; mpeg_hr_steps) | video h3 |
+| `H3_MPEG_ALPHA` | 0.5 | with H3_MPEG: the region's threshold m + alpha (p - m) over the smoothed head scores (higher: a smaller region) (--opt-mpeg-alpha; mpeg_alpha) | video h3 |
+| `H3_MPEG_FLOOR` | none | with H3_MPEG: a clip whose 99th-percentile smoothed score is under this stays half resolution (--opt-mpeg-floor; mpeg_floor) | video h3 |
+| `H3_MPEG_FEATHER` | 4 | with H3_MPEG: the paste's ramp inside the region's edge, in full-res latent pixels (--opt-mpeg-feather; mpeg_feather) | video h3 |
 | `H3_BASE` | - | test only (moe.rs real_files, ignored): the denoiser checkpoint to load | h3 tests |
 | `H3_EXPERTS` | - | test only (moe.rs real_files, ignored): the experts file to load beside it | h3 tests |
 | `H3_BLOCKS` | all on the first card | test only (moe.rs real_files, ignored): time at most this many of the first card's blocks | h3 tests |

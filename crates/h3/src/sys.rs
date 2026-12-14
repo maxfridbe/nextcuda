@@ -155,6 +155,11 @@ pub struct Api {
         *mut c_void,    // out
         c_int,          // out_dt
     ) -> c_int,
+    /// ctx, q, Sq, qs, k, v, Skv, kvs, dt, H, D, out, out_dt
+    #[allow(clippy::type_complexity)]
+    pub attention_qk: unsafe extern "C" fn(*mut c_void, *const c_void, i64, i64, *const c_void, *const c_void, i64, i64, c_int, i64, i64, *mut c_void, c_int) -> c_int,
+    /// ctx, x, x_dt, M, H, D, stride, cs, rot_dim
+    pub rope: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, i64, i64, i64, i64, *const f32, c_int) -> c_int,
     /// The MoE experts' kernels (`nsd_moe_*`); `None` in a kernel library built before them - everything else still
     /// loads, and only an engine given an experts file fails (at load, with the rebuild named)
     pub moe: Option<Moe>,
@@ -273,6 +278,8 @@ impl Api {
             gate_add: sym!("nsd_gate_add"),
             attention: sym!("nsd_attention"),
             attention_batch: sym!("nsd_attention_batch"),
+            attention_qk: sym!("nsd_attention_qk"),
+            rope: sym!("nsd_rope"),
             feed: {
                 let (f, w, d) = (find("nsd_feed"), find("nsd_fed"), find("nsd_fed_done"));
                 // SAFETY: the symbols' types are the ones declared in nsd.h.

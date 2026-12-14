@@ -1,0 +1,34 @@
+# MiniMax H3 in 4 steps: Lakonik/pi-H3's 4-step DWD adapter over the int8 FL2VA denoiser (docs/ports/pi-h3.md)
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets
+id: minimax-h3-pi-4step
+kind: video
+arch: minimax-h3
+license: minimax-h3-community
+commercial: true
+license_note: 'pi-H3''s adapters are Model Derivatives of MiniMax H3 under its Community License (keep their NOTICE with copies). Not licensed in the European Union, the United Kingdom, South Korea or the United States; written authorization from MiniMax is needed above US$20 million yearly revenue; show MiniMax H3 on the interface of a commercial product; its Acceptable Use Policy applies; its outputs may not train another model.'
+title: 'MiniMax H3 pi-H3, 4 steps (int8: text, a first and a last frame to video with sound; no video decoder)'
+about: 'Lakonik''s pi-H3 adapter (pi-Flow v2, 4 steps) over the minimax-h3 card''s int8 denoiser: LoRAs on 46 blocks, every AdaLN projection, the last four blocks'' out and FFN matrices and the final layer its own; the frames come from the denoiser''s last hidden states through a head of 8 decoder layers (DWD), the sound from H3''s audio decoder. A prompt, a first frame, a last frame; no reference pictures, ControlNet or masked runs'
+summary: 'MiniMax H3 distilled to 4 steps: video with sound from a prompt and, if you like, a first and a last frame. The fastest H3 here, with less detail than the full model and no reference pictures.'
+gpus: '0'
+defaults:
+  steps: 4
+  seconds: 5.0
+  size: 832x480
+env:
+  H3_PI_STEPS: '4'
+files:
+  denoiser: h3-denoiser-int8
+  text-encoder: h3-te-32b-q4km
+  tokenizer: h3-tokenizer-vocab
+  tokenizer-merges: h3-tokenizer-merges
+  tokenizer-config: h3-tokenizer-config
+  vae: h3-vae
+  audio-vae: h3-audio-vae
+  vision: h3-te-visual
+  pi-adapter:
+    key: pi-h3-4step-dwd-int8
+    url: https://huggingface.co/Lakonik/pi-H3/resolve/4a864589b0fac3d14768f932c930c4dcf1a17b56/pi_h3_4step_dwd_adapter_int8_convrot.safetensors
+    size: 2192176240
+    sha256: a2fa1caae2cd4a12f85cc3eccd2a360fe9dabf430623d47deca619605e96ee6d
+    path: pi-h3/pi_h3_4step_dwd_adapter_int8_convrot.safetensors
+guide: guides/minimax-h3-pi.md
