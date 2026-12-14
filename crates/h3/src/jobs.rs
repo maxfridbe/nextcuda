@@ -213,6 +213,17 @@ impl Engine {
         Ok(b)
     }
 
+    /// Room on the one card for the encoders a run's pictures, clips and sounds go through (the VAE's encoder, then the
+    /// vision tower) beside loaded blocks: some of them move to host memory when there is less. Nothing where the blocks
+    /// are split over cards, or not loaded.
+    pub fn room_to_encode(&self, log: &mut dyn FnMut(String)) -> Result<()> {
+        let loaded = self.model.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if self.may_stream() && loaded && self.dev.free_or_guess() < ENCODERS {
+            self.blocks_beside(&|_| ENCODERS, log)?;
+        }
+        Ok(())
+    }
+
     /// The blocks off the cards (an encode on a split engine needs them); the next `blocks` loads them again
     pub fn release(&self) {
         *self.model.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -222,6 +233,10 @@ impl Engine {
         crate::dtype::bytes_to_f32(&self.ck.read("rope.inv_freq")?, self.ck.get("rope.inv_freq")?.dtype)
     }
 }
+
+/// What `Engine::room_to_encode` leaves free: the 32B's vision tower is 1.2 GiB and works in as much again, the VAE's
+/// encoder less
+const ENCODERS: u64 = 5 << 30;
 
 /// How a running job talks back.
 pub struct Ctl<'a> {
@@ -477,8 +492,10 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, ctl: &mut 
 /// The silo against the shared kernels in one process: every kernel of block 0 on the same inputs (how far apart the
 /// results are), then the blocks' times, the two taking turns `runs` times; the medians of each.
 pub fn bench_silo(e: &Engine, tokens: usize, blocks: Option<usize>, runs: usize, ctl: &mut Ctl) -> Result<Value> {
-    let model = e.blocks()?;
     let cfg = e.cfg;
+    // the tensors compared whole up to 8,192 tokens; longer, a run's own chunked buffers and the times alone
+    let whole = tokens <= 8192;
+    let model = if whole { e.blocks()? } else { e.blocks_beside(&|b| denoiser::clip_room(&cfg, tokens, b), ctl.log)? };
     let dev = &e.dev;
     if !dev.has_silo() {
         return Err(Error("bench-silo: no silo on this card (dist/silo/libnextcuda-h3.so, NS_SILO=0?)".into()));
@@ -489,13 +506,15 @@ pub fn bench_silo(e: &Engine, tokens: usize, blocks: Option<usize>, runs: usize,
     let positions: Vec<f64> = (0..tokens * 3).map(|_| (rng.uniform() * 64.0) as f64).collect();
     let t_emb: Vec<f32> = (0..cfg.t_dim).map(|_| rng.normal()).collect();
     let step = dit::Step::new(dev, &model, &rows, &positions, &e.inv_freq()?, &t_emb)?;
-    let scratch = dit::Scratch::whole(dev, &cfg, tokens, DType::BF16)?;
+    let scratch = if whole { dit::Scratch::whole(dev, &cfg, tokens, DType::BF16)? } else { dit::Scratch::new(dev, &cfg, tokens, DType::BF16)? };
     let (pattern, _) = activations(&mut rng, 1 << 20);
     let xb: Vec<u8> = pattern.iter().copied().cycle().take(tokens * cfg.hidden * 2).collect();
     let x = Tensor::from_bytes(dev, DType::BF16, &[tokens, cfg.hidden], &xb)?;
     let mut apart = serde_json::Map::new();
-    ctl.say(format!("apart  : block 0 on {tokens} tokens, each kernel on the same inputs (over the result's RMS)"));
-    for (name, rms, most, same) in model.silo_apart(0, &x, &step, &scratch)? {
+    if whole {
+        ctl.say(format!("apart  : block 0 on {tokens} tokens, each kernel on the same inputs (over the result's RMS)"));
+    }
+    for (name, rms, most, same) in if whole { model.silo_apart(0, &x, &step, &scratch)? } else { Vec::new() } {
         ctl.say(format!("  {name:14} rms {rms:.2e}  max {most:.2e}{}", if same { "  (every bit equal)" } else { "" }));
         apart.insert(name, json!({"rms": rms, "max": most, "equal": same}));
     }
@@ -1297,6 +1316,14 @@ pub struct ClipInputs<'a> {
     pub regen_box: Option<(usize, usize, usize, usize)>,
 }
 
+impl ClipInputs<'_> {
+    /// Whether anything goes through the encoders before the prompt does
+    fn encodes(&self) -> bool {
+        self.first_latent.is_some() || self.first_frame.is_some() || self.last_frame.is_some() || self.frame_ref.is_some() || self.first_audio.is_some() || self.soundtrack.is_some()
+            || !(self.guides.is_empty() && self.ref_audio.is_empty() && self.ref_images.is_empty() && self.ref_videos.is_empty())
+    }
+}
+
 /// A clip's driving soundtrack (`ClipInputs::soundtrack`).
 #[derive(Clone, Copy)]
 pub struct Soundtrack<'a> {
@@ -1686,6 +1713,9 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     let mut cond = Conditions { seed: c.seed, ..Conditions::default() };
     if let Some(a) = c.inputs.cond_noise_aug {
         cond.visual_aug = a;
+    }
+    if c.inputs.encodes() {
+        e.room_to_encode(ctl.log)?;
     }
     let (keyframes, kf_pictures) = clip_keyframes(&e.dev, &c.inputs, &c.vaes, (c.width, c.height, frames), ctl)?;
     cond.keyframes = keyframes;

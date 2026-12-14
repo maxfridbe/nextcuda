@@ -531,6 +531,7 @@ impl PH3Image {
             log(format!("{ARCH}: the pictures as kept from the last request"));
             return Ok(s.clone());
         }
+        self.e.room_to_encode(log)?;
         let set = Arc::new(match condition {
             true => {
                 let (refs, mut pieces, canvas) = self.edit_inputs(pics, size, log)?;

@@ -34,6 +34,12 @@ pub struct Int8Linear {
     pub group: Option<usize>,
 }
 
+/// The rows the silo's int8 product takes at a time, of `m` rows with `n` outputs: the int32 sums stay under 256 MiB
+/// (64 rows at the least), and never more than there are. The shared product wants a multiple of 4.
+fn silo_rows(m: usize, n: usize) -> usize {
+    ((64 << 20) / n / 4 * 4).max(64).min(m.next_multiple_of(4))
+}
+
 impl Int8Linear {
     /// The layer, its scale one an output: nextcuda's int8 product takes N scales (nextsycl's also took one, for the
     /// whole matrix), so a single scale is spread over the outputs here, once at load
@@ -65,7 +71,7 @@ impl Int8Linear {
         if x.dtype.size() != 2 || out.dtype.size() != 2 || n % 8 != 0 || k % 4 != 0 || m == 0 {
             return Ok(false);
         }
-        let rows = ((64 << 20) / n / 4 * 4).clamp(64, m.next_multiple_of(4));
+        let rows = silo_rows(m, n);
         let head = (rows * 4).next_multiple_of(256);
         // SAFETY: the context's own buffers, sized here for `rows` rows; x, out, the weight and its scales were checked
         // against [m, k], [m, n], [n, k] and [n] by the caller. Everything queues on the context's one stream.
@@ -564,4 +570,19 @@ pub fn attention(q: Rows, k: Rows, v: Rows, out: &Tensor) -> Result<()> {
         )
     };
     dev.check(rc)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_silo_takes_every_row_and_no_more_than_there_are() {
+        for n in [8, 2048, 5376, 14336, 1 << 24] {
+            // 1 and 3: the last piece of a long sequence (15,777 tokens leave one row behind two pieces of 7,888)
+            for m in [1, 3, 4, 63, 64, 543, 7888] {
+                let rows = super::silo_rows(m, n);
+                assert!(rows >= 4 && rows % 4 == 0 && rows <= m.next_multiple_of(4), "{m} rows of {n}: {rows}");
+                assert!(rows * n * 4 <= 256 << 20 || rows <= 64, "{m} rows of {n}: {rows}");
+            }
+        }
+    }
 }
