@@ -166,5 +166,7 @@ Measured on the RTX A5000 Laptop, 5 s clips, 15 steps, the whole clip with the e
 `minimax-h3` takes 249.0 s at 832x480 with another prompt ([ports/minimax-h3.md](ports/minimax-h3.md)).
 
 Checked: the clip's ends match the given first and last frame at 34.1 and 37.1 dB (a wrong picture: 14.2 dB). Against our own
-float64 arithmetic on a small clip (966 tokens), block 15 sends every token to the same expert; blocks 25 and 34 were still
-being checked when this was written. Pictures were viewed as stills; the sound was not judged by ear.
+float64 arithmetic on a small clip (966 tokens; blocks 15, 25 and 34 of 15-34): every token goes to the same expert, and the
+experts' output agrees to 0.9% at worst, under the 1.2-1.4% that rounding the activations to int8 causes by itself. The dense
+FFN on the same input differs from the experts by 32-47%. No reference run of the experts exists to compare with.
+Pictures were viewed as stills; the sound was not judged by ear.
