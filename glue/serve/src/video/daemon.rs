@@ -611,6 +611,19 @@ fn list_gpus() -> Result<Vec<Value>> {
     Ok(v.as_array().cloned().unwrap_or_default())
 }
 
+/// The cards of `asked` that are `found`: a card that is not there is left out (a machine with fewer cards than the
+/// model's card names runs it on what it has). None of them there: an error, with what there is.
+fn cards_there(asked: &[usize], found: &[usize]) -> Result<Vec<usize>> {
+    let (there, gone): (Vec<usize>, Vec<usize>) = asked.iter().copied().partition(|g| found.contains(g));
+    if there.is_empty() && !asked.is_empty() {
+        return Err(Error(format!("--gpu {gone:?}: not on this machine, which has {found:?} (see `nextcuda video gpus`)")));
+    }
+    if !gone.is_empty() {
+        eprintln!("[daemon] no GPU {gone:?} on this machine: serving {there:?}");
+    }
+    Ok(there)
+}
+
 pub fn serve(opts: Options) -> Result<()> {
     for (name, path) in std::iter::once((&opts.model_name, &opts.model)).chain(opts.engines.iter().map(|(n, p)| (n, p))) {
         if !path.exists() {
@@ -621,9 +634,10 @@ pub fn serve(opts: Options) -> Result<()> {
         eprintln!("[daemon] {e}: serving GPU 0 blind");
         vec![json!({"index": 0, "name": "?", "mem_gib": 0.0, "pci": ""})]
     });
+    let all: Vec<usize> = found.iter().filter_map(|g| g["index"].as_u64()).map(|i| i as usize).collect();
     let indices: Vec<usize> = match &opts.gpus {
-        Some(g) => g.clone(),
-        None => found.iter().filter_map(|g| g["index"].as_u64()).map(|i| i as usize).collect(),
+        Some(g) => cards_there(g, &all)?,
+        None => all,
     };
     if indices.is_empty() {
         return Err(Error("no GPU to serve".into()));
@@ -772,4 +786,17 @@ fn rss_gib(pid: u32) -> Option<f64> {
     let st = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let kb: f64 = st.lines().find(|l| l.starts_with("VmRSS:"))?.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb / (1024.0 * 1024.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cards_there;
+
+    #[test]
+    fn a_missing_card_is_left_out_and_none_at_all_is_an_error() {
+        assert_eq!(cards_there(&[0, 1], &[0]).unwrap(), [0]);
+        assert_eq!(cards_there(&[0, 1], &[0, 1]).unwrap(), [0, 1]);
+        let e = cards_there(&[1], &[0]).unwrap_err().0;
+        assert!(e.contains("[1]") && e.contains("[0]"), "{e}");
+    }
 }

@@ -178,6 +178,17 @@ pub(super) fn vouch(m: &Value, gpus: &[usize], seen: Option<&BTreeMap<usize, u64
     (gpus.iter().map(|g| (*g, per(*g).min(cap(*g)))).collect(), false)
 }
 
+/// The cards of `asked` a machine with `there` cards has: a model card written for two cards ("0,1") runs on the one
+/// there is, and one for a card that is missing on those there are - started on a card that is not there, its server
+/// fails at every request. `there` 0: the cards are not known yet, taken as asked.
+pub(super) fn on_hand(asked: &[usize], there: usize) -> Vec<usize> {
+    if there == 0 {
+        return asked.to_vec();
+    }
+    let v: Vec<usize> = asked.iter().copied().filter(|g| *g < there).collect();
+    if v.is_empty() { (0..there).collect() } else { v }
+}
+
 /// The cards of `gpus` a picture, sound or 3D model can load on at all: its figure - its entry's `vram_gib` (a split
 /// model's first card's), else its files' estimate (a split model's files shared over its cards), never capped - within
 /// the card's whole memory. (nextsycl also keeps its 1.5 GiB spare out of the card here; nextcuda's figures are peaks
@@ -476,7 +487,7 @@ impl Home {
         self.cards.lock().unwrap().as_array().map_or(0, Vec::len).max(1)
     }
 
-    /// An entry's cards: its `gpus` ("all", "1", "0,1")
+    /// An entry's cards: its `gpus` ("all", "1", "0,1"), those this machine has (`on_hand`)
     pub(crate) fn gpus_of(&self, m: &Value) -> Vec<usize> {
         let g = s(m, "gpus");
         if g.is_empty() || g == "all" {
@@ -484,7 +495,8 @@ impl Home {
             return (0..self.ncards()).collect();
         }
         let v: Vec<usize> = g.split([',', ' ']).filter_map(|x| x.trim().parse().ok()).collect();
-        if v.is_empty() { vec![0] } else { v }
+        let there = self.cards.lock().unwrap().as_array().map_or(0, Vec::len);
+        if v.is_empty() { vec![0] } else { on_hand(&v, there) }
     }
 
     fn port_of(&self, kind: &str) -> u16 {
@@ -2033,6 +2045,16 @@ pub(crate) fn job_of_proc(p: &Value, by_port: &std::collections::HashMap<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_written_for_two_gpus_runs_on_the_one_there_is() {
+        assert_eq!(on_hand(&[0, 1], 1), [0]);
+        assert_eq!(on_hand(&[1], 1), [0], "its card is missing: the one there is");
+        assert_eq!(on_hand(&[1], 2), [1]);
+        assert_eq!(on_hand(&[0, 1], 2), [0, 1]);
+        assert_eq!(on_hand(&[0, 1], 0), [0, 1], "the cards not known yet: as asked");
+    }
+
 
     #[test]
     fn the_chat_model_unloads_after_idle_minutes_without_a_request() {
