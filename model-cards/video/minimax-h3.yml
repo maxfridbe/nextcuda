@@ -10,7 +10,7 @@ title: 'MiniMax H3 (int8 ConvRot denoiser: the fastest; text, pictures, a voice 
 about: the 50-block FL2VA DiT in ComfyUI's int8 ConvRot (int8 GEMMs), the Qwen3-VL 32B text encoder (Q4_K_M), video and audio VAEs, the latent upscaler
 summary: 'MiniMax H3 with its denoiser in int8: text, pictures and a voice to video with sound. The fastest full-quality H3, under the MiniMax H3 Community License.'
 gpus: '0'
-# nextcuda: too large for two 12 GB cards whole (the denoiser alone is over 20 GB); use q4km or q6k there
+# nextcuda: larger than two 12 GB cards hold whole; runs on one 16 GB card with some blocks streamed from host memory (docs/ports/minimax-h3.md)
 defaults:
   steps: 8
   seconds: 2.0

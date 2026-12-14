@@ -132,7 +132,8 @@ video engine runs too.
   posterior sampled at seed 42, at its own size within 1-8 MP) as an H3 ref2va reference held at t 0.999;
   `Edit <Picture 1>. ` goes before the instruction. Without a size the canvas is picture 1 at 4-8 MP.
 - **Two 12 GB cards:** the text encoder (3.6 GiB) and the decoder (2.25 GiB) resident on the 3060, the blocks 39 on
-  the 5070 and 11 on the 3060 (`NC_PH3_RESERVE_GIB`, 2, is the room each keeps); loads in ~15 s.
+  the 5070 and 11 on the 3060 (`NC_PH3_RESERVE_GIB`, 2, is the room each keeps); loads in ~15 s. On one 16 GB card the blocks that do
+  not fit stream from host memory, and the denoiser runs H3's silo: [ports/minimax-h3.md](ports/minimax-h3.md).
 - **The pDMD 2-step card (`p-h3-image-pdmd2`) and `eta`:** pDMD's 2-NFE LoRA beside the blocks, the shift-12 grid
   over N + 1 even levels (2 steps: 1, 0.923, 0), and a stochastic sampler (`image/ph3image/src/sampler.rs`): each
   step takes the model's x0, then puts the latent back at the next level as `(1 - next) x0 + next eps`, with

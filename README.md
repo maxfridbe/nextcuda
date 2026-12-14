@@ -75,7 +75,7 @@ curl -s -X POST http://127.0.0.1:8000/rpc/image.status -H "Authorization: Bearer
 | speech | Breeze TTS 2, Qwen3-TTS, VoxCPM2, VibeVoice (several speakers) | one card each; VoxCPM2 int8 fits beside the chat model | [audio.md](docs/audio.md) |
 | listening | Whisper large-v3-turbo | one card | [audio.md](docs/audio.md) |
 | songs | MiniMax Music 3 (int8), ACE-Step 1.5 | MiniMax: the language model on the 5070, the flow stage and decoder on the 3060 | [audio.md](docs/audio.md) |
-| video | MiniMax H3 (the native daemon, `--span`), LTX-2.5 (`ltx2`, `ltx2_upscale`) and the video studio | the denoiser over both cards, nothing streamed: an H3 clip in ~62 s from the SSD; LTX-2.5's 22B DiT 32 blocks on the 5070 and 16 on the 3060, 12.8 s a step at 640 x 384 for 5 s | [models.md](docs/models.md), [ports/ltx2.md](docs/ports/ltx2.md) |
+| video | MiniMax H3 (the native daemon, `--span`), LTX-2.5 (`ltx2`, `ltx2_upscale`) and the video studio | the denoiser over both cards, nothing streamed: an H3 clip in ~62 s from the SSD; LTX-2.5's 22B DiT 32 blocks on the 5070 and 16 on the 3060, 12.8 s a step at 640 x 384 for 5 s | [models.md](docs/models.md), [ports/minimax-h3.md](docs/ports/minimax-h3.md), [ports/ltx2.md](docs/ports/ltx2.md) |
 | 3D | TRELLIS.2, Hunyuan3D-2mini and 2.1 (and its paint alone), UniRig, SkinTokens, RigNet, AnimateAnyMesh, UniMate | one card each | [3d.md](docs/3d.md) |
 
 Not here yet: HunyuanImage 2.1; the bigger cards' forms (the models [marked too big](docs/models.md)). The answers'
