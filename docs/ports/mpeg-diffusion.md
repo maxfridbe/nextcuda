@@ -6,8 +6,8 @@ weights of johndpope/MiniMax-H3-MPEG-Diffusion (MiniMax H3 Community License). U
 
 Model: `minimax-h3-mpeg`, the `minimax-h3` card's int8 denoiser with two small files. Engine name in `video.generate`: `MPEG`.
 
-**State: runs on one card; clean at 832x448 in a 22-frame clip.** Judged from its first, middle and last frame. Longer clips and
-keyframes at real sizes are not checked yet. Do not use small canvases: 448x256 comes out broken (last section).
+**State: experimental. It runs on one card, faster than plain H3 and with a clearly worse picture** (one prompt, one seed). Do not
+use small canvases: 448x256 comes out broken (last section).
 
 ## How it runs
 
@@ -45,13 +45,27 @@ and schedules, latent upscalers, pi-H3's adapter, the MoE experts, and more than
   both attentions are 4-11% away. Keys rounded once to bfloat16 bring the first attention to 0.3% and 0.7% in the two clips without
   keyframes, so that is how strongly this layer answers to key rounding.
 - **Against H3's own call**: the two-track call's half-resolution video and sound are exactly H3's, in the two 448x256 clips.
-- **Not yet checked**: whole clips at real sizes, and the switch against a reference.
+- **First and last frame** at 768x576, 5 s: the clip's end frames match the given pictures at 32.0 and 32.5 dB.
+- **Not checked**: the switch against a reference, clips over 5 s, guide clips and sound conditioning on the card, and the sound by ear.
 
-## Speed
+## Speed and picture
 
-832x448, 22 frames, 20 steps, one run each on an RTX A5000 Laptop: sampling 39.7 s (with a 2.4 s dump), plain H3 int8 37.7 s. **No gain
-on a clip this short**: the switch takes 19.3 s of it, 15.0 s of that in the VAE encoder. The encoder needs about 1.9 s for each
-256-pixel tile of 17 frames, so the switch grows with the clip's length and the region's box. Longer clips are not timed yet.
+832x448 and 768x576, 124 frames (5.17 s), one run each on an RTX A5000 Laptop:
+
+| clip | whole clip | sampling | of that, the switch | peak card memory |
+|---|---|---|---|---|
+| MPEG 832x448, 20 steps | 174.0 s | 142.9 s | 66.4 s | 14,390 MiB |
+| plain H3 int8 832x448, 20 steps | 292.9 s | 266.2 s | - | 14,598 MiB |
+| MPEG 832x448, 10 steps | 136.2 s | 105.2 s | 66.3 s | 14,390 MiB |
+| MPEG 768x576, 20 steps, first and last frame | 351.9 s | 296.6 s | 188.7 s | 12,830 MiB |
+
+**The picture**, from the first, middle and last frames of the 832x448 clips (one prompt and seed): plain H3 has a sharp face and a
+clean room. MPEG's face is softer, smeared in the 20-step clip's middle frame, and its background has warped shapes, a haze that
+comes and goes and specks along the subject's outline. Whether that is the method or this port is not known.
+
+**The switch** is nearly all VAE encoder (60.4 s at 832x448, 180.7 s at 768x576): about 1.9 s for each 256-pixel tile of 17
+frames. It grows with the clip's length and the region's box, not with the steps. On a 22-frame clip MPEG is no faster than plain
+H3 (sampling 39.7 s, with a 2.4 s dump, against 37.7 s).
 
 ## Small canvases
 
