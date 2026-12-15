@@ -203,11 +203,14 @@ impl Store {
         self.tick += 1;
         let now = self.tick;
         let moe = self.layers[layer];
-        // the RAM copies this call uses are not evicted by its reads
+        // the copies this call uses, in RAM and on the card, are not evicted by its own reads and copies
         for &x in ids {
             let k = self.key(layer, x);
             if let Some(&s) = self.h.at.get(&k) {
                 self.h.used[s] = now;
+            }
+            if let Some(&s) = self.v.at.get(&k) {
+                self.v.used[s] = now;
             }
         }
         // what must come from the file first

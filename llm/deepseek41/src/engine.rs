@@ -22,7 +22,10 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "keep-free-gib", env: "NS_DS41_KEEP_FREE_GIB", value: "GIB", help: "RAM left to the machine and its page cache beside the page-locked experts (default 12)", at: At::Load },
     EngineOption { name: "pin-gib", env: "NS_DS41_PIN_GIB", value: "GIB", help: "page-locked RAM for experts at most (default: what the machine can give)", at: At::Load },
     EngineOption { name: "plan-gpu", env: "NS_DS41_PLAN_GPU", value: "N", help: "the GPU whose memory `nextcuda info` plans for (default 0)", at: At::Load },
-    EngineOption { name: "drafter", env: "NS_DS41_DRAFTER", value: "FILE", help: "the DSpark drafter (default: the *DSpark*.gguf beside the model)", at: At::Load },
+    EngineOption { name: "drafter", env: "NS_DS41_DRAFTER", value: "FILE", help: "the DSpark drafter (default: the *DSpark*.gguf beside the model; none: no drafts)", at: At::Load },
+    EngineOption { name: "draft-max", env: "NS_DS41_DRAFT_MAX", value: "N", help: "rows of a draft block, and drafts a verify pass takes at most (default 3, as llama.cpp; at most the drafter's 5; 0: no drafts)", at: At::Load },
+    EngineOption { name: "draft-p-min", env: "NS_DS41_DRAFT_P_MIN", value: "P", help: "a block is cut before its first draft of a confidence below P (default 0: never, as llama.cpp's --spec-draft-p-min)", at: At::Load },
+    EngineOption { name: "cpu-threads", env: "NS_DS41_CPU_THREADS", value: "N", help: "host threads of the drafter's experts (default: every CPU the process may use)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -102,18 +105,39 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     // page-locked RAM for experts: the option, else the plan's share of what the machine has
     let (ram_available, ram_total) = Machine::host();
     let m = Machine { vram: None, ram_available, ram_total };
+    // the drafter: when asked for, found and drafting at all
+    let dmax: usize = var("NS_DS41_DRAFT_MAX").unwrap_or(3);
+    let dpath = model::drafter_path(f).filter(|p| o.draft && dmax > 0 && p.as_os_str() != "none");
+    let dmeta = dpath.as_deref().map(Drafter::open).transpose()?;
     let pin = match (o.mirror_bytes, w.pin_cap) {
         (Some(b), _) => b as u64,
         (None, Some(c)) => c,
-        (None, None) => plan::plan(f, &hp, &layers, None, &w, &m).pinned_experts,
+        (None, None) => plan::plan(f, &hp, &layers, dmeta.as_ref(), &w, &m).pinned_experts,
     };
-    let model = Model::load(f, g, o.expert_bytes.map(|b| b as u64), pin, w.reserve, w.ctx, log)?;
-    Ok(Box::new(Served { m: model, work: Mutex::new(()) }))
+    let threads = var("NS_DS41_CPU_THREADS").unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let model = Model::load(f, g, o.expert_bytes.map(|b| b as u64), pin, w.reserve, w.ctx, dpath.as_deref().map(|p| (p, threads)), log)?;
+    let block = model.draft.as_ref().map_or(0, |d| d.block);
+    let pol = Policy { max: dmax.min(block), p_min: var("NS_DS41_DRAFT_P_MIN").unwrap_or(0.0) };
+    Ok(Box::new(Served { m: model, pol, work: Mutex::new(()) }))
 }
 
 pub struct Served<'g> {
     m: Model<'g>,
+    pol: Policy,
     work: Mutex<()>,
+}
+
+/// How a block is drafted and cut: `max` rows (0: no drafts), cut before the first draft whose confidence is below `p_min`
+#[derive(Clone, Copy, Debug)]
+pub struct Policy {
+    pub max: usize,
+    pub p_min: f32,
+}
+
+impl Policy {
+    pub fn cut(&self, block: &[(u32, f32)]) -> usize {
+        block.iter().take(self.max).take_while(|x| x.1 >= self.p_min).count()
+    }
 }
 
 impl SessionState for Sess {
@@ -135,11 +159,14 @@ impl SessionState for Sess {
 pub struct Ds41Decoder {
     logits: Option<Vec<f32>>,
     next: Option<u32>,
+    draft: bool,
+    /// drafts verified, accepted
+    counts: (u64, u64),
 }
 
 impl DecoderState for Ds41Decoder {
     fn drafts(&self) -> (u64, u64) {
-        (0, 0)
+        self.counts
     }
     fn pending(&mut self) -> Option<u32> {
         self.next.take()
@@ -161,7 +188,7 @@ impl Engine for Served<'_> {
         0.0
     }
     fn has_draft(&self) -> bool {
-        false
+        self.m.draft.is_some() && self.pol.max > 0
     }
     fn prefill_chunk(&self) -> usize {
         CHUNK
@@ -197,7 +224,7 @@ impl Engine for Served<'_> {
     }
     fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
         let _w = self.work.lock().unwrap();
-        self.m.rollback(sess_mut(s)?, keep)
+        self.m.rollback_rows(sess_mut(s)?, keep)
     }
     fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>> {
         let mut out = Vec::with_capacity(tokens.len());
@@ -209,16 +236,40 @@ impl Engine for Served<'_> {
     fn batches(&self) -> bool {
         false
     }
-    fn decoder(&self, logits: Vec<f32>, _draft: bool) -> Decoder {
-        Decoder::new(Ds41Decoder { logits: Some(logits), next: None })
+    fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
+        Decoder::new(Ds41Decoder { logits: Some(logits), next: None, draft, counts: (0, 0) })
     }
-    fn decoder_after(&self, next: u32, _draft: bool) -> Decoder {
-        Decoder::new(Ds41Decoder { logits: None, next: Some(next) })
+    fn decoder_after(&self, next: u32, draft: bool) -> Decoder {
+        Decoder::new(Ds41Decoder { logits: None, next: Some(next), draft, counts: (0, 0) })
     }
     fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let d = d.get_mut::<Ds41Decoder>().ok_or_else(|| e("a decoder of another engine"))?;
         let l = match (d.logits.take(), d.next.take()) {
             (Some(l), _) => l,
+            (None, Some(x)) if d.draft && self.has_draft() => {
+                let _w = self.work.lock().unwrap();
+                let s = sess_mut(s)?;
+                // a block of the policy's rows always (its rows see each other), as many of its drafts as are confident and fit
+                let block = self.m.draft(s, x, self.pol.max, &mut *tap)?;
+                let n = self.pol.cut(&block).min(s.max_ctx.saturating_sub(s.pos + 1));
+                let rows: Vec<u32> = std::iter::once(x).chain(block[..n].iter().map(|b| b.0)).collect();
+                let p0 = s.pos;
+                let logits = self.m.pass(s, &rows, rows.len(), &mut *tap)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for (i, l) in logits.iter().enumerate() {
+                    let y = smp.sample(l);
+                    out.push(y);
+                    if rows.get(i + 1) != Some(&y) {
+                        break;
+                    }
+                }
+                if out.len() < rows.len() {
+                    self.m.rollback(s, p0 + out.len())?;
+                }
+                d.counts = (d.counts.0 + n as u64, d.counts.1 + out.len() as u64 - 1);
+                d.next = out.last().copied();
+                return Ok(out);
+            }
             (None, Some(x)) => self.feed(s, &[x], tap)?,
             (None, None) => return Err(e("a decoder with nothing to draw from")),
         };
@@ -247,7 +298,11 @@ impl Engine for Served<'_> {
     }
     fn report(&self, _tokens: usize) -> Vec<String> {
         let s = self.m.store.lock().unwrap().stats;
-        vec![format!("deepseek41: {:?}; experts {:?}", self.m.times.lock().unwrap(), s)]
+        let mut v = vec![format!("deepseek41: {:?}; experts {:?}", self.m.times.lock().unwrap(), s)];
+        if self.has_draft() {
+            v.push(format!("deepseek41 drafts: {:?}", self.pol));
+        }
+        v
     }
 }
 
@@ -363,4 +418,18 @@ fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
     }
     println!("all matrices passed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Policy;
+
+    #[test]
+    fn a_block_is_cut_before_its_first_unconfident_draft() {
+        let b = [(1, 0.9), (2, 0.4), (3, 0.95)];
+        assert_eq!(Policy { max: 3, p_min: 0.0 }.cut(&b), 3);
+        assert_eq!(Policy { max: 2, p_min: 0.0 }.cut(&b), 2);
+        assert_eq!(Policy { max: 3, p_min: 0.5 }.cut(&b), 1);
+        assert_eq!(Policy { max: 3, p_min: 0.95 }.cut(&b), 0);
+    }
 }

@@ -16,6 +16,9 @@ use crate::model::{Hp, Layer, Rope};
 use crate::store::Store;
 use crate::{e, ModelResult};
 
+pub mod draft;
+use draft::{Drafter, DRING};
+
 /// Rows a pass takes at most
 pub const CHUNK: usize = 128;
 
@@ -53,6 +56,43 @@ fn host_f32(f: &Gguf, name: &str) -> Result<Vec<f32>> {
 
 fn vecf(f: &Gguf, g: &Arc<Gpu>, name: &str) -> Result<DevBuf> {
     DevBuf::from_f32(g, &host_f32(f, name)?)
+}
+
+/// Layer `il`'s weights on the card: attention, mixes, router, shared expert, and as `parts` says (compressor, its ratio,
+/// indexer, Engram) those. (The drafter's stages have the same names, none of the parts.)
+fn layer_w(f: &Gguf, g: &Arc<Gpu>, il: usize, parts: (bool, usize, bool, bool), stage: &mut Vec<u8>) -> Result<Lw> {
+    let (compressor, ratio, indexer, engram) = parts;
+    let b = |n: &str| format!("blk.{il}.{n}.weight");
+    let mut m = |n: &str| mat(f, g, &b(n), stage);
+    let q_a = m("attn_q_a")?;
+    let q_b = m("attn_q_b")?;
+    let kv = m("attn_kv")?;
+    let o_a = m("attn_output_a")?;
+    let o_b = m("attn_output_b")?;
+    let gate_inp = m("ffn_gate_inp")?;
+    let sh_gate = m("ffn_gate_shexp")?;
+    let sh_up = m("ffn_up_shexp")?;
+    let sh_down = m("ffn_down_shexp")?;
+    let comp = if compressor {
+        Some(Comp { kv: m("attn_compressor_kv")?, gate: if ratio > 1 { Some(m("attn_compressor_gate")?) } else { None },
+                    norm: vecf(f, g, &b("attn_compressor_norm"))?, ik: m("indexer.attn_k")?, ik_norm: vecf(f, g, &b("indexer.k_norm"))? })
+    } else {
+        None
+    };
+    let idx = if indexer { Some(Idx { q_b: m("indexer.attn_q_b")?, proj: m("indexer.proj")? }) } else { None };
+    let eng = if engram { Some(Eng { kv: m("engram_kv")?, gate: vecf(f, g, &b("engram_gate"))? }) } else { None };
+    let hc = |p: &str| -> Result<Hc> { Ok(Hc { func: vecf(f, g, &b(&format!("hc_{p}_fn")))?, scale: vecf(f, g, &b(&format!("hc_{p}_scale")))?, base: vecf(f, g, &b(&format!("hc_{p}_base")))? }) };
+    Ok(Lw {
+        attn_norm: vecf(f, g, &b("attn_norm"))?,
+        q_a_norm: vecf(f, g, &b("attn_q_a_norm"))?,
+        kv_norm: vecf(f, g, &b("attn_kv_a_norm"))?,
+        sinks: vecf(f, g, &b("attn_sinks"))?,
+        ffn_norm: vecf(f, g, &b("ffn_norm"))?,
+        bias: host_f32(f, &format!("blk.{il}.exp_probs_b.bias"))?,
+        hc_attn: hc("attn")?,
+        hc_ffn: hc("ffn")?,
+        q_a, q_b, kv, o_a, o_b, gate_inp, sh_gate, sh_up, sh_down, comp, idx, eng,
+    })
 }
 
 struct Hc {
@@ -116,6 +156,8 @@ pub struct Sess {
     hist: HashMap<usize, (DevBuf, DevBuf)>,
     /// the last chunk's first position
     last: Option<usize>,
+    /// the drafter's stages' windows [DRING][head_dim]: keys of the target's features, and a draft block's
+    dring: Vec<DevBuf>,
 }
 
 pub struct Model<'g> {
@@ -136,6 +178,7 @@ pub struct Model<'g> {
     ropes: [Rope; 2],
     pub dense_bytes: u64,
     pub times: Mutex<Times>,
+    pub draft: Option<Drafter>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -144,6 +187,9 @@ pub struct Times {
     pub passes: u64,
     pub experts_s: f64,
     pub engram_s: f64,
+    pub draft_s: f64,
+    pub draft_experts_s: f64,
+    pub drafts: u64,
     pub total_s: f64,
 }
 
@@ -151,7 +197,9 @@ pub struct Times {
 pub const RING: usize = 128 + CHUNK;
 
 impl<'g> Model<'g> {
-    pub fn load(f: &'g Gguf, g: &Arc<Gpu>, expert_vram: Option<u64>, pin_bytes: u64, reserve: u64, ctx: usize, log: &mut dyn FnMut(String)) -> Result<Model<'g>> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(f: &'g Gguf, g: &Arc<Gpu>, expert_vram: Option<u64>, pin_bytes: u64, reserve: u64, ctx: usize, drafter: Option<(&std::path::Path, usize)>,
+                log: &mut dyn FnMut(String)) -> Result<Model<'g>> {
         let t0 = std::time::Instant::now();
         let hp = Hp::of(f)?;
         let layers = hp.layers(f)?;
@@ -161,37 +209,7 @@ impl<'g> Model<'g> {
         let mut dense_bytes = 0u64;
         for l in &layers {
             let il = l.il;
-            let b = |n: &str| format!("blk.{il}.{n}.weight");
-            let mut m = |n: &str| mat(f, g, &b(n), &mut stage);
-            let q_a = m("attn_q_a")?;
-            let q_b = m("attn_q_b")?;
-            let kv = m("attn_kv")?;
-            let o_a = m("attn_output_a")?;
-            let o_b = m("attn_output_b")?;
-            let gate_inp = m("ffn_gate_inp")?;
-            let sh_gate = m("ffn_gate_shexp")?;
-            let sh_up = m("ffn_up_shexp")?;
-            let sh_down = m("ffn_down_shexp")?;
-            let comp = if l.compressor {
-                Some(Comp { kv: m("attn_compressor_kv")?, gate: if l.ratio > 1 { Some(m("attn_compressor_gate")?) } else { None },
-                            norm: vecf(f, g, &b("attn_compressor_norm"))?, ik: m("indexer.attn_k")?, ik_norm: vecf(f, g, &b("indexer.k_norm"))? })
-            } else {
-                None
-            };
-            let idx = if l.indexer { Some(Idx { q_b: m("indexer.attn_q_b")?, proj: m("indexer.proj")? }) } else { None };
-            let eng = if l.engram.is_some() { Some(Eng { kv: m("engram_kv")?, gate: vecf(f, g, &b("engram_gate"))? }) } else { None };
-            let hc = |p: &str| -> Result<Hc> { Ok(Hc { func: vecf(f, g, &b(&format!("hc_{p}_fn")))?, scale: vecf(f, g, &b(&format!("hc_{p}_scale")))?, base: vecf(f, g, &b(&format!("hc_{p}_base")))? }) };
-            let lw = Lw {
-                attn_norm: vecf(f, g, &b("attn_norm"))?,
-                q_a_norm: vecf(f, g, &b("attn_q_a_norm"))?,
-                kv_norm: vecf(f, g, &b("attn_kv_a_norm"))?,
-                sinks: vecf(f, g, &b("attn_sinks"))?,
-                ffn_norm: vecf(f, g, &b("ffn_norm"))?,
-                bias: host_f32(f, &format!("blk.{il}.exp_probs_b.bias"))?,
-                hc_attn: hc("attn")?,
-                hc_ffn: hc("ffn")?,
-                q_a, q_b, kv, o_a, o_b, gate_inp, sh_gate, sh_up, sh_down, comp, idx, eng,
-            };
+            let lw = layer_w(f, g, il, (l.compressor, l.ratio, l.indexer, l.engram.is_some()), &mut stage)?;
             w.push(lw);
             if il % 8 == 7 {
                 log(format!("dense weights: {} of {} layers on the card", il + 1, hp.n_layer));
@@ -213,6 +231,11 @@ impl<'g> Model<'g> {
             None => None,
         };
         let arena = Arena::new(g, work_bytes(&hp, ctx))?;
+        // the drafter before the experts: they take what VRAM it leaves
+        let draft = match drafter {
+            Some((p, threads)) => Some(Drafter::load(p, g, &hp, threads, log)?),
+            None => None,
+        };
         let ropes = [hp.rope(0), hp.rope(1)];
         // the experts: what VRAM is left, less the sessions' share (`ctx`) and the reserve
         let sess = session_bytes(&hp, &layers, ctx) as u64;
@@ -223,7 +246,7 @@ impl<'g> Model<'g> {
         log(format!("loaded in {:.1} s: dense {:.2} GiB on the card, {nv} expert slots in VRAM, RAM slots up to {:.1} GiB as wanted",
                     t0.elapsed().as_secs_f64(), dense_bytes as f64 / (1u64 << 30) as f64, pin_bytes as f64 / (1u64 << 30) as f64));
         Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, store: Mutex::new(store), arena, ropes,
-                   dense_bytes, times: Mutex::new(Times::default()) })
+                   dense_bytes, times: Mutex::new(Times::default()), draft })
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Sess> {
@@ -239,13 +262,23 @@ impl<'g> Model<'g> {
                 hist.insert(l.il, (DevBuf::f32(&self.g, (l.ratio + CHUNK) * d)?, DevBuf::f32(&self.g, (l.ratio + CHUNK) * d)?));
             }
         }
-        Ok(Sess { pos: 0, max_ctx, toks: Vec::new(), ring, comp, pend, hist, last: None })
+        let dring = match &self.draft {
+            Some(dr) => (0..dr.stages()).map(|_| DevBuf::f32(&self.g, DRING * d)).collect::<Result<_>>()?,
+            None => Vec::new(),
+        };
+        Ok(Sess { pos: 0, max_ctx, toks: Vec::new(), ring, comp, pend, hist, last: None, dring })
     }
 
     pub fn reset(&self, s: &mut Sess) {
         s.pos = 0;
         s.toks.clear();
         s.last = None;
+    }
+
+    /// The first `keep` rows of the last pass kept (`Engine::rollback`; a verify pass is one chunk)
+    pub fn rollback_rows(&self, s: &mut Sess, keep: usize) -> Result<()> {
+        let p0 = s.last.ok_or_else(|| e("no pass to keep rows of"))?;
+        self.rollback(s, p0 + keep)
     }
 
     /// Back to the first `keep` positions, inside the last chunk: the windows and the compressed rows past it are not
@@ -302,7 +335,11 @@ impl<'g> Model<'g> {
 
     #[allow(clippy::too_many_arguments)]
     fn rope(&self, x: &DevBuf, rs: usize, t: usize, h: usize, hs: usize, off: usize, pos0: usize, pstep: usize, ratio: usize, inverse: bool) -> Result<()> {
-        let r = &self.ropes[usize::from(ratio != 0)];
+        self.rope_with(&self.ropes[usize::from(ratio != 0)], x, rs, t, h, hs, off, pos0, pstep, inverse)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rope_with(&self, r: &Rope, x: &DevBuf, rs: usize, t: usize, h: usize, hs: usize, off: usize, pos0: usize, pstep: usize, inverse: bool) -> Result<()> {
         // SAFETY: T rows of H heads, dims [off, off + n_dims) of each, inside the buffer.
         ffi::check(unsafe {
             (self.k.rope)(self.raw(), x.fp(), rs as i64, t as i64, h as i64, hs as i64, off as i64, r.n_dims as i64, pos0 as i64, pstep as i64, r.theta_scale, r.freq_scale,
@@ -344,19 +381,7 @@ impl<'g> Model<'g> {
         let (t, c, pos0) = (toks.len(), hp.n_embd, s.pos);
         ar.reset();
         // the streams: every one a copy of the token's embedding row
-        let mut raw = Vec::with_capacity(t * self.embed_rb);
-        for &x in toks {
-            let x = x as usize;
-            if x >= hp.n_vocab {
-                return Err(e(format!("token {x} past the vocabulary of {}", hp.n_vocab)));
-            }
-            raw.extend_from_slice(&self.embed[x * self.embed_rb..(x + 1) * self.embed_rb]);
-        }
-        let rb = ar.bytes(raw.len())?;
-        rb.write(0, &raw)?;
-        let emb = ar.f32(t * c)?;
-        // SAFETY: T rows of the embedding's type into T rows of C floats.
-        ffi::check(unsafe { (self.k.dequant)(self.raw(), self.embed_ty.code() as c_int, rb.ptr(), t as i64, c as i64, emb.ptr(), 0) }, "dequant")?;
+        let emb = self.embed_rows(toks)?;
         let x = ar.f32(t * 4 * c)?;
         let x2 = ar.f32(t * 4 * c)?;
         for h in 0..4 {
@@ -379,6 +404,11 @@ impl<'g> Model<'g> {
                 cand = Some((ar.bytes(t * hp.cand_blocks * 4)?, 0));
             }
         }
+        // the drafter's features [T][taps][C]: the streams' mean into its target layers
+        let feats = match &self.draft {
+            Some(dr) => Some(ar.f32(t * dr.taps.len() * c)?),
+            None => None,
+        };
         let mut have_pre = false;
         for l in &self.layers {
             let il = l.il;
@@ -387,6 +417,16 @@ impl<'g> Model<'g> {
             if let (Some(m), Some(eg)) = (l.engram, &w.eng) {
                 self.engram(s, toks, m, eg, &x)?;
                 self.tap(tap, "engram_out", Some(il), &x)?;
+            }
+            if let (Some(dr), Some(fb)) = (&self.draft, &feats) {
+                if let Some(j) = dr.taps.iter().position(|&x| x == il) {
+                    let mean = ar.f32(t * c)?;
+                    // SAFETY: T rows of 4 streams of C, T rows of C.
+                    ffi::check(unsafe { (self.k.hc_mean)(self.raw(), x.fp(), mean.fp(), t as i64, c as i64) }, "hc_mean")?;
+                    self.tap(tap, "layer_inp", Some(il), &mean)?;
+                    let nt = dr.taps.len();
+                    fb.copy_2d(j * c * 4, nt * c * 4, &mean, 0, c * 4, c * 4, t)?;
+                }
             }
             self.mix(&x, &w.hc_attn, &pre_a, &post_a, &comb_a, &part, t)?;
             let a_in = ar.f32(t * c)?;
@@ -429,10 +469,32 @@ impl<'g> Model<'g> {
             let v = lg.to_f32()?;
             rows = v.chunks_exact(hp.n_vocab).map(<[f32]>::to_vec).collect();
         }
+        if let (Some(dr), Some(fb)) = (&self.draft, &feats) {
+            self.inject(dr, s, fb, t, pos0, tap)?;
+        }
         s.toks.extend_from_slice(toks);
         s.last = Some(pos0);
         s.pos += t;
         Ok(rows)
+    }
+
+    /// The tokens' embedding rows [T][C], in the arena
+    fn embed_rows(&self, toks: &[u32]) -> Result<DevBuf> {
+        let (t, c) = (toks.len(), self.hp.n_embd);
+        let mut raw = Vec::with_capacity(t * self.embed_rb);
+        for &x in toks {
+            let x = x as usize;
+            if x >= self.hp.n_vocab {
+                return Err(e(format!("token {x} past the vocabulary of {}", self.hp.n_vocab)));
+            }
+            raw.extend_from_slice(&self.embed[x * self.embed_rb..(x + 1) * self.embed_rb]);
+        }
+        let rb = self.arena.bytes(raw.len())?;
+        rb.write(0, &raw)?;
+        let emb = self.arena.f32(t * c)?;
+        // SAFETY: T rows of the embedding's type into T rows of C floats.
+        ffi::check(unsafe { (self.k.dequant)(self.raw(), self.embed_ty.code() as c_int, rb.ptr(), t as i64, c as i64, emb.ptr(), 0) }, "dequant")?;
+        Ok(emb)
     }
 
     #[allow(clippy::too_many_arguments)]

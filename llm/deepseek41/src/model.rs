@@ -332,7 +332,8 @@ impl Drafter {
             target_layers: tl,
             n_expert: m("expert_count").unwrap_or(0),
             n_used: m("expert_used_count").unwrap_or(0),
-            mask_token: m("mask_token_id").or_else(|| m("dspark.mask_token_id")).unwrap_or(0) as u32,
+            // (the file has it with the tokenizer's ids)
+            mask_token: m("mask_token_id").or_else(|| f.meta("tokenizer.ggml.mask_token_id").and_then(Value::as_u64).map(|v| v as usize)).unwrap_or(0) as u32,
             expert_ty: exp.first().map_or(GType::F32, |t| t.ty),
             expert_bytes,
             other_bytes: f.total_bytes() - expert_bytes,

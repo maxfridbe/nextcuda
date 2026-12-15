@@ -192,8 +192,11 @@ load takes them.
 | `DS41_STRINGS` | none | Ds41-ref: a JSON list of strings to tokenize | reference/deepseek41 |
 | `NS_DS41_CHUNK` | 128 | Rows of a prompt the plan sets work buffers aside for; a pass takes 128 at most for now (--opt-chunk) | llm deepseek41 |
 | `NS_DS41_CPU` | the vector products where the CPU has them | `plain`: the CPU expert products one value at a time (their reference) | llm deepseek41 |
+| `NS_DS41_CPU_THREADS` | every CPU the process may use | Host threads of the drafter's experts (--opt-cpu-threads) | llm deepseek41 |
 | `NS_DS41_CTX` | 65536 | The context `nextcuda info` plans the compressed rows for (--opt-ctx) | llm deepseek41 |
-| `NS_DS41_DRAFTER` | the `*DSpark*.gguf` beside the model | The DSpark drafter file (--opt-drafter) | llm deepseek41 |
+| `NS_DS41_DRAFTER` | the `*DSpark*.gguf` beside the model | The DSpark drafter file; `none`: no drafts (--opt-drafter) | llm deepseek41 |
+| `NS_DS41_DRAFT_MAX` | 3 | Rows of a draft block, and drafts a verify pass takes at most (at most the drafter's 5; 0: no drafts) (--opt-draft-max) | llm deepseek41 |
+| `NS_DS41_DRAFT_P_MIN` | 0 | A block is cut before its first draft of a confidence below this, as llama.cpp's --spec-draft-p-min (--opt-draft-p-min) | llm deepseek41 |
 | `NS_DS41_KEEP_FREE_GIB` | 12 | RAM (GiB) left to the machine and its page cache beside the page-locked experts (--opt-keep-free-gib) | llm deepseek41 |
 | `NS_DS41_PIN_GIB` | the plan's share of the machine's | Page-locked RAM (GiB) for experts at most: the RAM cache over the file, got as it is wanted (--opt-pin-gib) | llm deepseek41 |
 | `NS_DS41_PLAN_GPU` | 0 | The GPU whose memory `nextcuda info` plans for (--opt-plan-gpu) | llm deepseek41 |

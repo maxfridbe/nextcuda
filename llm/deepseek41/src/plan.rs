@@ -115,7 +115,9 @@ pub fn plan(f: &Gguf, hp: &Hp, layers: &[Layer], drafter: Option<&Drafter>, w: &
     let ring = (hp.window + w.chunk) as u64;
     p.fixed = w.sessions as u64 * (layers.len() as u64 * ring * hp.head_dim as u64 * 4 + srcs.len() as u64 * 2 * 2 * hp.head_dim as u64 * 4);
     p.work = work_bytes(hp, w.chunk, w.ctx);
-    let on_card = p.dense + p.cache + p.fixed + p.work + w.reserve;
+    // the drafter: its experts page-locked on the host, the rest on the card
+    let (d_host, d_card) = drafter.map_or((0, 0), |d| (d.expert_bytes, d.other_bytes));
+    let on_card = p.dense + p.cache + p.fixed + p.work + w.reserve + d_card;
     p.vram_experts = match m.vram {
         Some(v) => v.saturating_sub(on_card),
         None => 0,
@@ -125,10 +127,10 @@ pub fn plan(f: &Gguf, hp: &Hp, layers: &[Layer], drafter: Option<&Drafter>, w: &
     }
     p.vram_experts = p.vram_experts.min(p.experts);
     // page-locked RAM: what the machine can give less what it keeps, the token table beside it
-    let can = m.ram_available.saturating_sub(w.keep_free + p.embed);
+    let can = m.ram_available.saturating_sub(w.keep_free + p.embed + d_host);
     p.pinned_experts = can.min(w.pin_cap.unwrap_or(u64::MAX)).min(p.experts - p.vram_experts);
     p.file_experts = p.experts - p.vram_experts - p.pinned_experts;
-    p.ram_left = m.ram_available.saturating_sub(p.pinned_experts + p.embed);
+    p.ram_left = m.ram_available.saturating_sub(p.pinned_experts + p.embed + d_host);
     if m.vram.is_some_and(|v| v < on_card) {
         p.notes.push(format!("the card has {:.2} GiB, less than the {:.2} GiB the dense weights, caches and work buffers take", m.vram.unwrap_or(0) as f64 / GIB, on_card as f64 / GIB));
     }
@@ -138,7 +140,7 @@ pub fn plan(f: &Gguf, hp: &Hp, layers: &[Layer], drafter: Option<&Drafter>, w: &
     }
     if let Some(d) = drafter {
         p.notes.push(format!("drafter {} ({} blocks of {} rows, {} experts of {} used, {}: {:.2} GiB of experts + {:.2} GiB else; target layers {:?}): with the target's dense \
-                              weights on one card it leaves little VRAM for target experts - its experts on the host (an engine option, phase 2)",
+                              weights on one card it leaves little VRAM for target experts - its experts page-locked on the host, multiplied there",
                              d.path.file_name().and_then(|n| n.to_str()).unwrap_or("?"), d.blocks, d.block_size, d.n_expert, d.n_used, d.expert_ty.name(),
                              d.expert_bytes as f64 / GIB, d.other_bytes as f64 / GIB, d.target_layers));
     }
