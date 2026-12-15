@@ -8,6 +8,15 @@ pub const Q2_K: i32 = 10;
 pub const IQ2_XXS: i32 = 16;
 pub const IQ2_XS: i32 = 17;
 pub const IQ1_M: i32 = 29;
+pub const MXFP4: i32 = 39;
+
+/// MXFP4's values, twice those of E2M1 (the scale is halved for it)
+pub const FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Half an E8M0 scale, 2^(e - 128) (ggml's ggml_e8m0_to_fp32_half)
+pub fn e8m0_half(e: u8) -> f32 {
+    f32::from_bits(if e < 2 { 0x0020_0000 << e } else { ((e as u32) - 1) << 23 })
+}
 
 /// Bytes a block of 256 values
 pub fn block(ty: i32) -> Option<usize> {
@@ -16,6 +25,8 @@ pub fn block(ty: i32) -> Option<usize> {
         IQ2_XXS => 66,
         IQ2_XS => 74,
         IQ1_M => 56,
+        // (8 blocks of 32, a scale byte and 16 bytes of nibbles each)
+        MXFP4 => 136,
         _ => return None,
     })
 }
@@ -98,6 +109,15 @@ pub fn dequant(ty: i32, src: &[u8], out: &mut [f32]) {
                     let delta = if qh & (if l % 2 == 0 { 0x08 } else { 0x80 }) != 0 { -0.125f32 } else { 0.125 };
                     let g = (IQ1S_GRID[idx] >> (8 * (j % 8))) as u8 as i8;
                     *v = dl * (g as f32 + delta);
+                }
+            }
+        }
+        MXFP4 => {
+            // value j of a block of 32: the low nibble of byte j, j - 16's high
+            for (o, b) in out.chunks_exact_mut(32).zip(src.chunks_exact(17)) {
+                let d = e8m0_half(b[0]);
+                for (j, v) in o.iter_mut().enumerate() {
+                    *v = FP4[(b[1 + j % 16] >> (4 * (j / 16)) & 15) as usize] as f32 * d;
                 }
             }
         }

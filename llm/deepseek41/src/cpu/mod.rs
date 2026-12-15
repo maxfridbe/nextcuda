@@ -1,13 +1,14 @@
 //! The CPU's share of a layer's routed experts: multiplied where they lie, in page-locked host memory, by the host's
 //! cores, instead of crossing PCIe. An expert is down . (silu(min(gate . x, c)) * clamp(up . x, -c, c)), 5120 -> 2304 ->
 //! 5120, times its routing weight. The matrices stay in the file's layout and exactly the file's values (IQ1_M, IQ2_XXS
-//! and IQ2_XS); the activation is taken as 8-bit integers a block of 256, as every CPU reader of these types does, and
+//! and IQ2_XS; the drafter's MXFP4); the activation is taken as 8-bit integers a block of 256, as every CPU reader of these types does, and
 //! where that loses too much (a block with one value far above the others) a second 8-bit part holds what the first missed.
 //!
 //! glm5next's module (llm/glm5next/src/cpu, commit 19af72c: the pool, the two-part activations, the IQ2_XXS product from
 //! ergo's, the gated middle), copied because engines do not link each other. This engine's: the IQ2_XS product, IQ1_M's
 //! plain one (its vector product is ergo's other layout, not ported yet), each expert's three matrices where the store put
-//! them. Q2_K stays: glm5next's tests use it as the second type.
+//! them, MXFP4's product, rows of an odd number of blocks (2304 = 4.5 pairs: the last pair's second block zero on both
+//! sides). Q2_K stays: glm5next's tests use it as the second type.
 
 // (the lints the newer clippy finds in glm5next's code: kept as it is there, so that the two stay one diff apart)
 #![allow(clippy::chunks_exact_to_as_chunks, clippy::type_complexity, clippy::excessive_precision, clippy::needless_range_loop)]
@@ -103,19 +104,31 @@ fn lay(ty: i32, v: &[i8; 512], q: &mut [Block], s: &mut [Sums]) {
             }
         } else {
             for (s, v) in s[0].0.iter_mut().zip(v.chunks_exact(32)) {
-                *s = -UP * v.iter().map(|v| *v as i32).sum::<i32>();
+                *s = -up(ty) * v.iter().map(|v| *v as i32).sum::<i32>();
             }
         }
     }
 }
 
 /// What the IQ2_XXS product adds to a weight to have it unsigned (its largest magnitude)
-const UP: i32 = 43;
+pub(crate) const UP: i32 = 43;
+/// The same for MXFP4
+pub(crate) const UP4: i32 = 12;
+
+fn up(ty: i32) -> i32 {
+    if ty == blocks::MXFP4 { UP4 } else { UP }
+}
 
 impl Act {
-    /// x for a product with `ty`. `loss`: as LOSS; infinite: one part a block, whatever it loses
+    /// x for a product with `ty`. `loss`: as LOSS; infinite: one part a block, whatever it loses. An odd number of blocks
+    /// gets a zero one
     pub fn new(ty: i32, x: &[f32], loss: f32) -> Act {
-        assert!(x.len().is_multiple_of(512), "activations come in pairs of 256");
+        assert!(x.len().is_multiple_of(256), "activations come in blocks of 256");
+        if !x.len().is_multiple_of(512) {
+            let mut p = x.to_vec();
+            p.resize(x.len() + 256, 0.0);
+            return Act::new(ty, &p, loss);
+        }
         let n = x.len() / 256;
         let (zero, none) = (Block([0; 256]), Sums([0; 64]));
         let mut a = Act { ty, q: [vec![zero; n], Vec::new()], s: [vec![none; n], Vec::new()], d: [vec![0.0; n], vec![0.0; n]] };
@@ -187,8 +200,8 @@ fn vector() -> bool {
 /// # Safety
 /// w points at n rows of whole blocks; each out[r] at n floats nobody else writes.
 pub unsafe fn rows(ty: i32, w: *const u8, n: usize, cols: usize, x: &[&Act], out: &[*mut f32]) {
-    assert!(supports(ty) && cols.is_multiple_of(512) && x.len() == out.len());
-    assert!(x.iter().all(|a| a.q[0].len() * 256 == cols && a.ty == ty));
+    assert!(supports(ty) && cols.is_multiple_of(256) && x.len() == out.len());
+    assert!(x.iter().all(|a| a.q[0].len() == cols.div_ceil(512) * 2 && a.ty == ty));
     let rb = blocks::row_bytes(ty, cols);
     for (x, out) in x.chunks(MAX_ROWS).zip(out.chunks(MAX_ROWS)) {
         #[cfg(target_arch = "x86_64")]

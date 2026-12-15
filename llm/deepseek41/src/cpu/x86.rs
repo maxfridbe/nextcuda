@@ -7,9 +7,9 @@
 //! slow on this CPU family; the order of the work is glm5next's (llm/glm5next/src/cpu/x86.rs), IQ2_XS's product this
 //! engine's on the same plan.
 
-use super::blocks::{IQ2_XS, IQ2_XXS, Q2_K};
+use super::blocks::{e8m0_half, FP4, IQ2_XS, IQ2_XXS, MXFP4, Q2_K};
 use super::grids::{IQ2XS_GRID, IQ2XXS_GRID};
-use super::{Act, UP};
+use super::{Act, UP, UP4};
 use std::arch::x86_64::*;
 
 pub fn available() -> bool {
@@ -156,7 +156,9 @@ unsafe fn z(p: *const u8) -> __m512i {
 /// vectors add up in one sum a piece, and only that meets the scale. `Act` has the activation in the same order.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,gfni,f16c,fma,bmi2")]
 unsafe fn iq2xxs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usize, x: &[&Act], out: &[*mut f32]) {
-    let np = cols / 512;
+    // (an odd number of blocks: the last pair from a copy whose second block is 0)
+    let (np, full) = (cols.div_ceil(512), cols / 512);
+    let mut tail = [0u8; 132];
     let qs: [[*const u8; 2]; R] = std::array::from_fn(|r| [x[r].q[0].as_ptr().cast(), x[r].q[1].as_ptr().cast()]);
     let ss: [[*const i32; 2]; R] = std::array::from_fn(|r| [x[r].s[0].as_ptr().cast(), x[r].s[1].as_ptr().cast()]);
     let ds: [[*const f32; 2]; R] = std::array::from_fn(|r| [x[r].d[0].as_ptr(), x[r].d[1].as_ptr()]);
@@ -169,9 +171,12 @@ unsafe fn iq2xxs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: u
     let two = |a: f32, b: f32| _mm512_mask_broadcastss_ps(_mm512_set1_ps(a), 0xff00, _mm_set_ss(b));
     for i in 0..n {
         let row = w.add(i * rb);
+        if np > full {
+            std::ptr::copy_nonoverlapping(row.add(full * 132), tail.as_mut_ptr(), 66);
+        }
         let mut acc = [_mm512_setzero_ps(); R];
         for p in 0..np {
-            let b = row.add(p * 132);
+            let b = if p < full { row.add(p * 132) } else { tail.as_ptr() };
             // the lines ahead: the matrix is read straight through
             _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
             _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
@@ -227,7 +232,9 @@ unsafe fn nibbles<const K: usize>(code: &[[__m512i; 4]; 4], sign: &[__m512i; 4],
 /// sums a piece, each with the other half's bytes 0 (and the activation's sums, `lay`, a 16)
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,gfni,f16c,fma,bmi2")]
 unsafe fn iq2xs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usize, x: &[&Act], out: &[*mut f32]) {
-    let np = cols / 512;
+    // (an odd number of blocks: the last pair from a copy whose second block is 0)
+    let (np, full) = (cols.div_ceil(512), cols / 512);
+    let mut tail = [0u8; 148];
     let qs: [[*const u8; 2]; R] = std::array::from_fn(|r| [x[r].q[0].as_ptr().cast(), x[r].q[1].as_ptr().cast()]);
     let ss: [[*const i32; 2]; R] = std::array::from_fn(|r| [x[r].s[0].as_ptr().cast(), x[r].s[1].as_ptr().cast()]);
     let ds: [[*const f32; 2]; R] = std::array::from_fn(|r| [x[r].d[0].as_ptr(), x[r].d[1].as_ptr()]);
@@ -241,9 +248,12 @@ unsafe fn iq2xs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: us
     let (first, second) = (0x3333_3333_3333_3333u64, 0xcccc_cccc_cccc_cccc_u64);
     for i in 0..n {
         let row = w.add(i * rb);
+        if np > full {
+            std::ptr::copy_nonoverlapping(row.add(full * 148), tail.as_mut_ptr(), 74);
+        }
         let mut acc = [_mm512_setzero_ps(); R];
         for p in 0..np {
-            let b = row.add(p * 148);
+            let b = if p < full { row.add(p * 148) } else { tail.as_ptr() };
             _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
             _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
             _mm_prefetch::<_MM_HINT_T0>(b.add(1152).cast());
@@ -296,6 +306,82 @@ unsafe fn nibbles2<const K: usize>(code: &[[__m512i; 8]; 4], sign: &[__m512i; 4]
     let t0 = _mm512_mask_mov_epi8(_mm512_permutex2var_epi8(c[0], idx, c[1]), b7, _mm512_permutex2var_epi8(c[2], idx, c[3]));
     let t1 = _mm512_mask_mov_epi8(_mm512_permutex2var_epi8(c[4], idx, c[5]), b7, _mm512_permutex2var_epi8(c[6], idx, c[7]));
     _mm512_or_si512(_mm512_mask_mov_epi8(t0, b8, t1), _mm512_gf2p8affine_epi64_epi8::<0>(sg, sign[K]))
+}
+
+/// The same for MXFP4: a pair is 16 blocks of 32, each a lane: an E8M0 scale and 16 bytes of nibbles, value j the low
+/// nibble of byte j and j + 16 the high one. Vector j takes value j of the 4 groups of 8 of every block: bytes j and 8 + j,
+/// low nibbles for the first two groups, high for the last two
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,gfni,f16c,fma,bmi2")]
+unsafe fn mxfp4_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usize, x: &[&Act], out: &[*mut f32]) {
+    let (np, full) = (cols.div_ceil(512), cols / 512);
+    let mut tail = [0u8; 272];
+    let qs: [[*const u8; 2]; R] = std::array::from_fn(|r| [x[r].q[0].as_ptr().cast(), x[r].q[1].as_ptr().cast()]);
+    let ss: [[*const i32; 2]; R] = std::array::from_fn(|r| [x[r].s[0].as_ptr().cast(), x[r].s[1].as_ptr().cast()]);
+    let ds: [[*const f32; 2]; R] = std::array::from_fn(|r| [x[r].d[0].as_ptr(), x[r].d[1].as_ptr()]);
+    // byte o = 4 b + g of vector j: byte 8 (g % 2) + j of block b (mod 8: blocks 0-7 from the first two vectors, 8-15 the
+    // last two)
+    let at: [__m512i; 8] = std::array::from_fn(|j| {
+        let mut t = A64([0u8; 64]);
+        for (o, v) in t.0.iter_mut().enumerate() {
+            *v = (16 * (o / 4 % 8) + 8 * (o % 2) + j) as u8;
+        }
+        z(t.0.as_ptr())
+    });
+    let values = {
+        let mut t = A64([0u8; 64]);
+        for (i, v) in t.0.iter_mut().enumerate() {
+            *v = (FP4[i % 16] as i32 + UP4) as u8;
+        }
+        z(t.0.as_ptr())
+    };
+    let (lo4, hi_groups) = (_mm512_set1_epi8(15), 0xcccc_cccc_cccc_cccc_u64);
+    let two = |a: f32, b: f32| _mm512_mask_broadcastss_ps(_mm512_set1_ps(a), 0xff00, _mm_set_ss(b));
+    let mut scale = A64([0f32; 16]);
+    for i in 0..n {
+        let row = w.add(i * rb);
+        if np > full {
+            std::ptr::copy_nonoverlapping(row.add(full * 272), tail.as_mut_ptr(), 136);
+        }
+        let mut acc = [_mm512_setzero_ps(); R];
+        for p in 0..np {
+            let b = if p < full { row.add(p * 272) } else { tail.as_ptr() };
+            _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.add(1152).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.add(1216).cast());
+            let q: [__m512i; 4] = std::array::from_fn(|m| {
+                let l = |k: usize| _mm_loadu_si128(b.add(17 * (4 * m + k) + 1).cast());
+                let v = _mm512_castsi128_si512(l(0));
+                let v = _mm512_inserti32x4::<1>(v, l(1));
+                let v = _mm512_inserti32x4::<2>(v, l(2));
+                _mm512_inserti32x4::<3>(v, l(3))
+            });
+            for (k, s) in scale.0.iter_mut().enumerate() {
+                *s = e8m0_half(*b.add(17 * k));
+            }
+            let sc = _mm512_load_ps(scale.0.as_ptr());
+            let u: [__m512i; 8] = std::array::from_fn(|j| {
+                let v = _mm512_mask_mov_epi8(_mm512_permutex2var_epi8(q[0], at[j], q[1]), 0xffff_ffff_0000_0000, _mm512_permutex2var_epi8(q[2], at[j], q[3]));
+                let v = _mm512_mask_mov_epi8(_mm512_and_si512(v, lo4), hi_groups, _mm512_and_si512(_mm512_srli_epi16::<4>(v), lo4));
+                _mm512_shuffle_epi8(values, v)
+            });
+            for r in 0..R {
+                for k in 0..2 {
+                    let (d0, d1) = (*ds[r][k].add(2 * p), *ds[r][k].add(2 * p + 1));
+                    if k == 0 || d0 != 0.0 || d1 != 0.0 {
+                        let mut s = _mm512_load_si512(ss[r][k].add(128 * p).cast());
+                        for (j, u) in u.iter().enumerate() {
+                            s = _mm512_dpbusd_epi32(s, *u, _mm512_load_si512(qs[r][k].add(512 * p + 64 * j).cast()));
+                        }
+                        acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s), _mm512_mul_ps(sc, two(d0, d1)), acc[r]);
+                    }
+                }
+            }
+        }
+        for r in 0..R {
+            *out[r].add(i) = _mm512_reduce_add_ps(acc[r]);
+        }
+    }
 }
 
 /// The same for Q2_K: values of 0 to 3 with a 4-bit scale and a 4-bit min a 16. `Act` has the bytes a plane's 64 weights
@@ -373,6 +459,7 @@ pub fn kernel(ty: i32, r: usize) -> Option<Rows> {
     Some(match ty {
         IQ2_XXS => pick!(iq2xxs_rows),
         IQ2_XS => pick!(iq2xs_rows),
+        MXFP4 => pick!(mxfp4_rows),
         Q2_K => pick!(q2k_rows),
         _ => return None,
     })

@@ -1,7 +1,7 @@
 //! The products against the plain definitions (blocks.rs) on made-up blocks: every bit pattern of a block is a valid one
 //! but for its half scales.
 
-use super::blocks::{IQ1_M, IQ2_XS, IQ2_XXS, Q2_K};
+use super::blocks::{IQ1_M, IQ2_XS, IQ2_XXS, MXFP4, Q2_K};
 use super::*;
 
 fn rng(seed: u64) -> impl FnMut() -> u64 {
@@ -22,6 +22,13 @@ fn matrix(ty: i32, rows: usize, cols: usize, next: &mut impl FnMut() -> u64) -> 
     let mut w: Vec<u8> = (0..rows * blocks::row_bytes(ty, cols)).map(|_| (next() >> 32) as u8).collect();
     for b in w.chunks_exact_mut(blocks::block(ty).unwrap()) {
         // scales of 2^-8 to 2^-5
+        if ty == MXFP4 {
+            // scales of 2^-9 to 2^-6 (the values go to 6 times that)
+            for s in b.chunks_exact_mut(17) {
+                s[0] = 118 + (next() % 4) as u8;
+            }
+            continue;
+        }
         if ty == IQ1_M {
             // its half scale in the top nibbles of four words
             let h = 0x1c00 + (next() as u16 & 0x0fff);
@@ -41,14 +48,15 @@ fn matrix(ty: i32, rows: usize, cols: usize, next: &mut impl FnMut() -> u64) -> 
 fn plain(ty: i32, row: &[u8], a: &Act, cols: usize) -> f64 {
     let mut v = vec![0f32; cols];
     blocks::dequant(ty, row, &mut v);
+    assert!(v.iter().all(|v| v.is_finite()));
     v.iter().enumerate().map(|(i, w)| *w as f64 * a.value(i)).sum()
 }
 
 #[test]
 fn products_match_the_plain_definition() {
     let mut next = rng(99);
-    for ty in [IQ2_XXS, IQ2_XS, IQ1_M, Q2_K] {
-        for cols in [4096, 2048, 512] {
+    for ty in [IQ2_XXS, IQ2_XS, IQ1_M, MXFP4, Q2_K] {
+        for cols in [4096, 2304, 512, 256] {
             let n = 24;
             let w = matrix(ty, n, cols, &mut next);
             let rb = blocks::row_bytes(ty, cols);
@@ -92,7 +100,7 @@ fn products_match_the_plain_definition() {
 #[test]
 fn a_block_with_an_outlier_keeps_its_small_values() {
     let mut next = rng(3);
-    for ty in [IQ2_XXS, IQ2_XS, Q2_K] {
+    for ty in [IQ2_XXS, IQ2_XS, MXFP4, Q2_K] {
         let mut x = floats(4096, &mut next);
         x[700] = 70.0;
         x[4095] = 40.0;
@@ -119,15 +127,16 @@ fn the_exponential_is_the_exponential() {
 
 #[test]
 fn experts_match_float_arithmetic() {
-    for (gu, down) in [(IQ2_XXS, Q2_K), (IQ2_XS, IQ1_M), (IQ1_M, IQ2_XS)] {
-        experts_of(Layout { d: 1024, n_ff: 512, gu, down, clamp: 10.0 });
+    // (the inputs' size such that some of the middle meets the clamp)
+    for (gu, down, n_ff, amp) in [(IQ2_XXS, Q2_K, 512, 4.0), (IQ2_XS, IQ1_M, 768, 4.0), (IQ1_M, IQ2_XS, 768, 1.0), (MXFP4, MXFP4, 768, 16.0)] {
+        experts_of(Layout { d: 1024, n_ff, gu, down, clamp: 10.0 }, amp);
     }
 }
 
-fn experts_of(l: Layout) {
+fn experts_of(l: Layout, amp: f32) {
     let (d, n_ff, rows, ne) = (l.d, l.n_ff, 3, 5);
     let mut next = rng(5);
-    let x: Vec<f32> = floats(rows * d, &mut next).iter().map(|v| v * 4.0).collect();
+    let x: Vec<f32> = floats(rows * d, &mut next).iter().map(|v| v * amp).collect();
     let es: Vec<[Vec<u8>; 3]> = (0..ne).map(|_| [matrix(l.gu, n_ff, d, &mut next), matrix(l.gu, n_ff, d, &mut next), matrix(l.down, d, n_ff, &mut next)]).collect();
     let mut jobs = Vec::new();
     let mut want = vec![1f64; rows * d];
@@ -151,7 +160,8 @@ fn experts_of(l: Layout) {
             mul(l.down, &es[e][2], d, &h).iter().enumerate().for_each(|(c, y)| want[row * d + c] += weight as f64 * y);
         }
     }
-    assert!(clamped > 0, "the clamp is not tested");
+    let all = rows * n_ff * ne;
+    assert!(clamped > 0 && clamped < all, "{l:?}: {clamped} of {all} clamped");
     let mut first = Vec::new();
     for threads in [1, 7] {
         let pool = Pool::new(threads);
