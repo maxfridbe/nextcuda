@@ -571,12 +571,35 @@ placement options measured on this card.
   - `nextcuda llm kernels <shard 1>` checks the products on the file's own matrices.
 - The Engram hash is a port of `engram_hash` with tests, including the sequence start and DEAD tokens.
 
-**Phase 2 (not started).**
+**Phase 2 (in progress).**
 
-- The forward pass (`load`): sessions, the layer of section 1 on these kernels, the router, the expert store.
-  - Tiers: VRAM cache, page-locked RAM, O_DIRECT file reads as in ergo's store.
-  - The Engram row reads from the file.
-- CPU expert products for IQ2_XS: ergo's cpu module has IQ1_M and IQ2_XXS.
-- The drafter, the llama.cpp reference dump (`reference/deepseek41`) and its tap comparison, spec-check, then the gate
-  baseline.
+Done:
+- The forward pass (`forward.rs`): sessions, the layer of section 1 on these kernels, the router on the host, rollback
+  inside the last chunk.
+  - Expert store (`store.rs`): a VRAM cache over page-locked RAM slots, filled by O_DIRECT reads of the file.
+  - Engram rows are read from the file.
+- CPU expert products (`cpu/`, from glm5next): IQ2_XXS, IQ2_XS and MXFP4 on AVX-512; IQ1_M plain. Rows of an odd number of
+  256-blocks (2304) are handled. `nextcuda llm kernels` checks the CPU decoders against the card's: same bits.
+- The DSpark drafter (`forward/draft.rs`).
+  - Features are injected after every target chunk.
+  - Its MXFP4 experts sit in page-locked host memory and are multiplied by the CPU.
+  - Blocks use the anchor's window plus the whole block (non-causal), then the greedy Markov head and the confidence.
+  - Options: `draft-max` (3), `draft-p-min` (0), `cpu-threads`.
+- The llama.cpp reference: `reference/deepseek41/{build,run}.sh`, `to_check.py` (a dump as `llm check` reads it) and
+  `compare.py`.
+
+Results on a stand-in file (the real shards 1, 2 and 6, zeros elsewhere) with the real drafter:
+- spec-check: 2-, 3- and 5-row verify passes bit-exact.
+- Drafted greedy text equals undrafted. A block takes about 15 ms, 6.5 ms of it in host experts.
+- `llm check` against llama.cpp (CPU):
+  - Layers 0-22 agree within 1.4e-6.
+  - The first real attention products differ by about 6e-3, because llama.cpp's CPU products quantize activations to
+    8 bits. The experts chosen are still the same.
+  - That noise flips near-tied experts from layer 24 on.
+
+To do:
+- Greedy tokens, `llm check` and KL against llama.cpp on the real file.
+- Drafter acceptance against llama.cpp's `--spec-type draft-dspark`.
+- Checkpoints and session copies.
+- The gate baseline.
 - A silo, only once phase 2 runs and is measured.
