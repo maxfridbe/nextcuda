@@ -328,6 +328,14 @@ impl Store {
         if self.guessed.0 == layer {
             let keys: std::collections::HashSet<u32> = ids.iter().map(|&x| self.key(layer, x)).collect();
             self.stats.fetch_used += self.guessed.1.iter().filter(|k| keys.contains(k)).count() as u64;
+            // NS_DS41_PROBATION: a guess the layer did not take is the first RAM slot reclaimed (its reads are joined)
+            if probation() {
+                for k in self.guessed.1.iter().filter(|k| !keys.contains(k)) {
+                    if let Some(&s) = self.h.at.get(k) {
+                        self.h.used[s] = 0;
+                    }
+                }
+            }
         }
         self.guessed.0 = usize::MAX;
         self.tick += 1;
@@ -663,4 +671,10 @@ fn read(files: &Files, moe: &Moe, first: usize, reads: &[(u32, usize)]) -> std::
 fn scan_cold() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_SCAN_COLD").as_deref() == Ok("1"))
+}
+
+/// NS_DS41_PROBATION=1: a decode step's guessed expert that its layer did not take is reclaimed first
+fn probation() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_PROBATION").as_deref() == Ok("1"))
 }

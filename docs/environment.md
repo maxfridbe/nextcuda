@@ -214,6 +214,7 @@ load takes them.
 | `NS_DS41_PLACE_TRACE` | unset | A file: every expert a layer's placement asks for, 14 bytes each (forward.rs `place_trace`: the pass, its rows, the layer, what the store did - VRAM hit, upload from RAM or after a read, host from RAM, after a read or staged - scan, host allowed, the expert, its rows), a request's start a record of layer 255; for offline cache replays | llm deepseek41 |
 | `NS_DS41_PIN_GIB` | the plan's share of the machine's | Page-locked RAM (GiB) for experts at most, a server's share included: the RAM cache over the file, got as it is wanted, and (when that leaves the cache two layers) two layers' staging slots for prompt passes, made at load (--opt-pin-gib) | llm deepseek41 |
 | `NS_DS41_PLAN_GPU` | 0 | The GPU whose memory `nextcuda info` plans for (--opt-plan-gpu) | llm deepseek41 |
+| `NS_DS41_PROBATION` | unset | `1`: a decode step's guessed expert (`NS_DS41_PREFETCH`) that the next layer did not take is the first RAM slot reclaimed afterwards, so wrong guesses do not push out cached experts; an experiment (~/try_deepseek.md step 2) | llm deepseek41 |
 | `NS_DS41_RESERVE_MIB` | 300 | VRAM (MiB) kept free beside the weights, the caches and the experts (--opt-reserve-mib) | llm deepseek41 |
 
 ### glm5next
