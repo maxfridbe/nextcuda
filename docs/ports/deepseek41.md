@@ -623,7 +623,7 @@ Measured on the real file: RTX A5000 Laptop (16 GB), 124 GB RAM with 80 GiB of e
   - VRAM holds 926 expert slots (~5 GB, 12% of the experts).
   - So most routed experts cross PCIe from pinned RAM, one at a time, with the GPU idle while each copy runs.
   - The rest come from the drive.
-- The dense part reads 5.46 GiB a token. At this card's ~400 GB/s that is ~14 ms at best; it takes about 55 ms.
+- The dense part reads 5.46 GiB a token. At this card's ~450 GB/s that is ~13 ms at best; it takes about 55 ms.
 
 **Why the drafted verify is slower (3.4 against 4.3 tok/s, 45% of drafts accepted).**
 - A 4-row verify pass routes up to 24 experts a layer instead of 6. Here it took 11,726 host copies for 103 tokens, against
@@ -660,8 +660,9 @@ Engine (exact; same text, only placement and overlap change):
      still to port).
    - The host multiplies the experts where they lie while the card does the shared expert and the next layer's dense
      products. ergo and glm5next work this way.
-   - A layer's 6 RAM experts are ~34 MB. At ~20 GB/s of host bandwidth that is ~1.7 ms; copying them over PCIe takes about
-     the same or more, and also evicts VRAM experts.
+   - A layer's 6 RAM experts are ~34 MB. At this laptop's ~38-40 GB/s of RAM bandwidth (7 usable cores, AVX-512 VNNI)
+     that is ~0.9 ms; over PCIe (~12.5 GB/s) it is ~2.7 ms, and the copies also evict VRAM experts.
+     For 40 layers: ~36 ms a token on the host against ~110 ms of copies.
    - Exactness: the host's 8-bit activations differ from the card's f32 products (glm5next measured ~1e-2 relative an
      expert). It needs the spec-check and KL gates, and an option, like ergo's.
 2. **Asynchronous copies for what still goes to VRAM.**
@@ -690,3 +691,63 @@ KL against the exact card before they are offered.
 
 **Order:** 1, 2, 3 first; they decide whether 4 pays. Then 5-6 once a per-section trace (synced timers, no
 CUPTI/nsys/ncu on this machine) shows where the remaining ~55 ms goes.
+
+### The qwen4 Ampere silo's lessons, one by one
+
+Sources: docs/moe-decode-playbook.md, docs/perf-lessons-llamampere.md (all rounds), and the qwen4 silo
+(kernels/llm/qwen4/silo/decmoe.cu, silo.h).
+
+Machine: A5000 Laptop, ~450 GB/s VRAM; PCIe ~12.5 GB/s; RAM ~38-40 GB/s; 7 usable cores with AVX-512 VNNI.
+
+What makes this model different from qwen4:
+- qwen4 keeps nearly every expert in VRAM, so its lessons are about GPU time.
+- Here ~200 of a token's 232 ms is moving experts, and only ~55 ms is GPU compute. The GPU-side lessons can win at most
+  that ~55 ms (floor ~13 ms of dense bytes). Items 1-3 of the plan come first.
+- The engine is f32 end to end (exact before fast). The int8 tensor-core lessons change results by ~1% relative RMS,
+  so they go into the silo only, behind `_supported` and an `NS_SILO=0` fallback, and are checked against it.
+
+Exactness rules for every row below:
+- `llm spec-check` stays bit-exact (verify rows equal one-row passes).
+- Every silo kernel is compared with `NS_SILO=0`:
+  - greedy text, where the sum order is unchanged;
+  - otherwise `llm check` per layer, plus KL against llama.cpp no worse than the engine's (mean 0.0176, top-1 94.7%).
+
+Before / after: tok/s on the real file (greedy, 103 tokens, the `real.sh` prompt), or µs a pass as stated. "-" = not
+measured yet.
+
+| # | Lesson (source) | Applies here? | Where | Before | After |
+|---|---|---|---|---|---|
+| P0 | Measure first: host vs GPU time a pass, per-part GPU events, event inflation, warm vs warm (playbook "before you start") | yes. Today's split comes from `report` timers only. Add synced per-section timers (no CUPTI/nsys/ncu here) before any silo work | engine | - | - |
+| P1 | MTP speculation, PIPESTOP 0.88/0.70, adaptive depth (playbook 1, 3rd round) | partly. DSpark replaces MTP and is wired in. Today drafts lose (3.4 vs 4.3 tok/s): a verify pass's extra experts are cold. Add PIPESTOP on the drafter's conf/top-1 (`draft-p-min` is the hook) and a cut by resident experts. Pays only after plan items 1-3 | engine | 3.4 drafted / 4.3 plain | - |
+| P2 | Verify of 2-8 rows costs ~1 row: rows as the MMA's N (playbook 2, 3rd and 7th rounds) | yes, in spirit. The CPU expert path (plan 1) already groups jobs by expert, so rows share each read. On the card: `mv_k`/`mv_ptrs_k` read the weights once for T rows; check their cost at T = 1..5 with a microbenchmark | engine (CPU), silo (card) | - | - |
+| P3 | Int8 tensor-core matvecs, activations in fragment byte order (playbook 3, 2nd round) | yes, silo only. Dense weights are Q8_0 / q-k types, f32 activations. An `mma.m16n8k32.s8` path for the dense products (q_a, kv, o_a/o_b, shared expert, head) with a per-256 activation scale. ~1% RMS, so silo, compared with `NS_SILO=0` | silo | - | - |
+| P4 | Flash-decoding split-K for decode attention (playbook 4, 7th round) | yes. `attend_k` runs a (row, head) grid over window + top-512: 64 heads × 1 row = 64 blocks on 48 SMs, with one pass over up to 640 keys. Split the keys over 8-32 parts with a combine, at long context first | silo (engine if exact) | - | - |
+| P5 | One CUDA graph a pass, replayed unchanged; position in device memory (playbook 5, 2nd round) | not yet. A pass is host-driven: the store picks experts on the host between layers (synchronous routing read-back). Graphs need device-side routing and expert tables first. Possible now: per-layer dense parts as graphs | engine | - | - |
+| P6 | Fast-path format predicates in sync with the weight formats; log which path a layer takes (playbook 6, 5th round) | yes. Log each layer's product path (`mv_k` type, CPU or card experts, silo or not) once at load, so a silent fallback shows | engine + silo | - | - |
+| P7 | Greedy argmax on the GPU (playbook 7, 2nd round) | yes, small. Each pass copies 129,280 × 4 bytes of logits per row to the host (~0.05 ms a row over PCIe plus a host scan). A 4-byte argmax read-back; draws on the GPU (9th round) after that | engine | - | - |
+| P8 | Second stream inside the graph for independent work (playbook 8) | yes, as a copy stream first. Overlap expert copies with attention (plan 2) and the shared expert with routed experts. The CPU experts overlap the card's next work (plan 1) | engine | - | - |
+| P9 | Expert-cache upkeep off the critical path; swaps kept, sorting only when needed (playbook 9, 3rd round) | yes. `store.ensure` sorts and evicts on the host between layers, with the GPU idle. Return early when every pick is resident; partial-sort only as many victims as needed; time it | engine | - | - |
+| P10 | Radix select for the indexer's top-k (playbook 10) | yes, at long context. `topk_k` picks 512 of n compressed rows; at a 15-token prompt it is nothing. Measure at 8K/32K, then port qwen4's radix select | silo (exact: same set; ties by index) | - | - |
+| S1 | Column-blocked short products (2 output rows a block) for wide, short matrices (smaller wins) | yes. The router (5120 → 384), the hc gate and mix dots are short and wide; check `mv_k`'s blocks re-reading x | engine/silo | - | - |
+| S2 | Async expert copies, table updates staged and copied after the last ticket (smaller wins) | yes. This is plan item 2 | engine | - | - |
+| N1 | Tried, no gain: one attention kernel over the union of verify rows' keys; HC norm folded into the next matvec; 64/128 splits, bigger buckets, split-K matvec, Q8_1 + dp4a HC gate; copy-first speculation (playbook) | skip them | - | - | - |
+| L1 | Every expert in VRAM: budget the card first, spill last (lessons technique 2) | no, the model is 223 GB. What carries over is the budget order: weights, caches, scratch, then experts. The plan already does that | engine (plan.rs) | - | - |
+| L2 | Expert cache following decode, with many swaps (3rd round: swaps every pass beat no swaps) | yes; the store already swaps every pass (LRU, VRAM ← pinned ← file). Tune `NS_DS41_PIN_GIB` and the VRAM slots, and add an expert profile at load (nextsycl) | engine / variant | - | - |
+| L3 | Next layer's host experts staged on the copy lane during prompt passes (`NS_QW4_STAGE`) | yes. A prompt pass routes most experts every layer. Copy layer l+1's host experts while layer l computes; it needs the routing early, which the lagged mHC does not give. Stage on the guess, or overlap within a layer | engine | - | - |
+| L4 | Grouped tensor-core expert GEMM for prompts (5th round) | yes, for prompt speed. Today prompt experts run through `mv_ptrs_k`. A grouped int8 MMA over IQ2 grids (decode into A fragments) | silo | - | - |
+| L5 | 2048-row prompt passes when they fit (qwen35/inkling2 `CHUNK`) | partly. Bigger chunks mean fewer re-reads of cold experts (nextsycl: 8-16K). Bound by VRAM beside the experts; a variant setting | variant | - | - |
+| L6 | Hyper-connection read in 2 launches (`NS_QW4_HC2`: norm folded into a split-K gate, up-mix normalizing on the fly) | yes. hc=4 here as in qwen4: `hc_dots_k` + `hc_mix_k` + `hc_pre_k` (+ rms) are 3-4 launches, twice a layer. Changes rounding, so silo | silo | - | - |
+| L7 | Unfused `__fmul_rn`/`__fadd_rn` so verify rows equal one-row passes (lessons.md) | yes, already followed in ds41.cu (rope, scale). Check every new kernel's row sums against `llm spec-check` | engine + silo | spec-check 0 diffs | - |
+| L8 | Replay, not re-capture; fingerprint tool (2nd round) | later, with P5 | engine | - | - |
+| L9 | Draft head over a frequent-token shortlist; draft step as one graph (3rd round) | no for now. The drafter's head is small next to its host experts (9 of its ~17 ms) | - | - | - |
+| L10 | Exact 5-row kernels; 4 output rows a block at 5-8 rows (8th round) | after P2, if verify is used | silo | - | - |
+| L11 | Device-side sampling (9th round) | yes, after P7, for sampled requests | engine | - | - |
+| Q1 | The qwen4 silo layout (silo.h: `_ok` predicate, scratch size, one entry a pass) | yes, as the template for `kernels/llm/deepseek41/silo` (`ns_ds41s_*`, `_supported`, `NS_SILO=0` fallback) | silo | - | - |
+| Q2 | decmoe.cu: a decode pass's routed experts by entry (an expert's rows), weights read once for its rows, gate+up+SwiGLU in a warp, down eight lanes a row, dp4a on int8 activations with a scale a 32 | yes, as the starting copy for card-resident experts at T = 1..5. IQ2_XXS/IQ2_XS/IQ1_M grids → int8 lanes in place of E2M1. ~1e-2 relative (int8 activations), so silo; it competes with `mv_ptrs_k` + `swiglu_k` (3 launches a layer) | silo | - | - |
+
+Order once builds are allowed again:
+1. P0 timers.
+2. Plan 1-3 (CPU experts, async copies with P8/S2, read-ahead and profile with L2) and P9.
+3. P1 drafts re-measured.
+4. P7.
+5. Then the silo: Q1/Q2, P3, L6, P4, P10, L4. Each one is measured and compared with `NS_SILO=0` before the next.
