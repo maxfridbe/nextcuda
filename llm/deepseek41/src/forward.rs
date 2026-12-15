@@ -21,7 +21,7 @@ pub mod draft;
 use draft::{Drafter, DRING};
 
 /// Rows a pass takes at most, by default (NS_DS41_CHUNK)
-pub const CHUNK: usize = 512;
+pub const CHUNK: usize = 1024;
 
 /// A pass of this many rows takes most of a layer's experts: the store's reads past a full cache do not evict (`Store::place`)
 const SCAN_ROWS: usize = 32;
