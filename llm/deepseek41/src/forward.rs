@@ -492,6 +492,14 @@ impl<'g> Model<'g> {
     fn mv(&self, m: &Mat, row0: usize, rows: usize, x: *const f32, xs: usize, y: *mut f32, ys: usize, n: usize) -> Result<()> {
         // SAFETY: rows [row0, row0 + rows) of the matrix; x n rows of xs floats (cols read), y n rows of ys (rows written).
         let w = unsafe { (m.buf.ptr() as *const u8).add(row0 * m.rb) };
+        // a one-row pass on the silo's product of the same bits (the weights staged in shared memory)
+        if let Some(s) = self.silo.filter(|_| n == 1 && (x as usize).is_multiple_of(16) && (w as usize).is_multiple_of(16)) {
+            let ty = m.ty.code() as c_int;
+            // SAFETY: as above; the silo takes the type at this many columns.
+            if unsafe { (s.mv1_supported)(ty, m.cols as i64) } != 0 {
+                return ffi::check(unsafe { (s.mv1)(self.raw(), ty, w.cast(), m.rb as i64, x, y, rows as i64, m.cols as i64) }, "silo mv1");
+            }
+        }
         // a pass of many rows on the silo's tensor-core product (not the same bits: never a decode step or a draft's check)
         if let Some(s) = self.silo.filter(|_| n >= self.silo_rows && xs.is_multiple_of(4) && (x as usize).is_multiple_of(16)) {
             let ty = m.ty.code() as c_int;
@@ -501,6 +509,44 @@ impl<'g> Model<'g> {
             }
         }
         ffi::check(unsafe { (self.k.mv)(self.raw(), m.ty.code() as c_int, w.cast(), x, xs as i64, y, ys as i64, rows as i64, m.cols as i64, n as i64) }, "mv")
+    }
+
+    /// One-row products of one type and width in one launch of the silo's (the same bits as one at a time): entries (the
+    /// matrix, its first row, rows, x, y). False when the silo is not there or does not take them (nothing done)
+    fn mv1_many(&self, m: &Mat, e: &[(usize, usize, *const f32, *mut f32)], others: &[(&Mat, usize, usize, *const f32, *mut f32)]) -> Result<bool> {
+        let Some(s) = self.silo else { return Ok(false) };
+        let ty = m.ty.code() as c_int;
+        let all: Vec<(&Mat, usize, usize, *const f32, *mut f32)> = e.iter().map(|&(r0, n, x, y)| (m, r0, n, x, y)).chain(others.iter().copied()).collect();
+        // SAFETY: arithmetic only.
+        if all.len() > 8 || all.iter().any(|a| a.0.ty != m.ty || a.0.cols != m.cols || !(a.3 as usize).is_multiple_of(16)) || unsafe { (s.mv1_supported)(ty, m.cols as i64) } == 0 {
+            return Ok(false);
+        }
+        // SAFETY: rows [r0, r0 + n) of each matrix (rb bytes apart); x a row of cols, y n values.
+        let w: Vec<*const c_void> = all.iter().map(|a| unsafe { (a.0.buf.ptr() as *const u8).add(a.1 * a.0.rb) as *const c_void }).collect();
+        if w.iter().any(|p| !(*p as usize).is_multiple_of(16)) {
+            return Ok(false);
+        }
+        let rb: Vec<i64> = all.iter().map(|a| a.0.rb as i64).collect();
+        let xs: Vec<*const f32> = all.iter().map(|a| a.3).collect();
+        let ys: Vec<*mut f32> = all.iter().map(|a| a.4).collect();
+        let rows: Vec<i64> = all.iter().map(|a| a.2 as i64).collect();
+        // SAFETY: as above, n entries each.
+        ffi::check(unsafe { (s.mv1_many)(self.raw(), ty, all.len() as c_int, w.as_ptr(), rb.as_ptr(), xs.as_ptr(), ys.as_ptr(), rows.as_ptr(), m.cols as i64) }, "silo mv1_many")?;
+        Ok(true)
+    }
+
+    /// (m1 . x1, m2 . x2) for T rows: one launch of the silo's for a one-row pass when it takes both
+    fn mm_pair(&self, m1: &Mat, x1: &DevBuf, m2: &Mat, x2: &DevBuf, t: usize) -> Result<(DevBuf, DevBuf)> {
+        if t == 1 {
+            let (y1, y2) = (self.arena.f32(m1.rows)?, self.arena.f32(m2.rows)?);
+            if self.mv1_many(m1, &[(0, m1.rows, x1.fp(), y1.fp())], &[(m2, 0, m2.rows, x2.fp(), y2.fp())])? {
+                return Ok((y1, y2));
+            }
+            self.mv(m1, 0, m1.rows, x1.fp(), m1.cols, y1.fp(), m1.rows, 1)?;
+            self.mv(m2, 0, m2.rows, x2.fp(), m2.cols, y2.fp(), m2.rows, 1)?;
+            return Ok((y1, y2));
+        }
+        Ok((self.mm(m1, x1, t)?, self.mm(m2, x2, t)?))
     }
 
     /// y [T][rows] = m . x [T][cols]
@@ -798,13 +844,12 @@ impl<'g> Model<'g> {
         let mut st = self.stage_timer();
         self.rms(a_in, Some(&w.attn_norm), &a, t, c)?;
         self.tap(tap, "attn_norm", Some(il), &a)?;
-        let qr = self.mm(&w.q_a, &a, t)?;
+        let (qr, kv) = self.mm_pair(&w.q_a, &a, &w.kv, &a, t)?;
         self.rms(&qr, Some(&w.q_a_norm), &qr, t, hp.q_lora)?;
         self.tap(tap, "qr_norm", Some(il), &qr)?;
         let q = self.mm(&w.q_b, &qr, t)?;
         self.rope(&q, h * d, t, h, d, d - rd, pos0, 1, l.ratio, false)?;
         self.tap(tap, "q", Some(il), &q)?;
-        let kv = self.mm(&w.kv, &a, t)?;
         self.rms(&kv, Some(&w.kv_norm), &kv, t, d)?;
         self.rope(&kv, d, t, 1, d, d - rd, pos0, 1, l.ratio, false)?;
         self.tap(tap, "kv", Some(il), &kv)?;
@@ -879,7 +924,10 @@ impl<'g> Model<'g> {
         let (og, ol) = (hp.o_groups, hp.o_lora);
         let gw = h * d / og;
         let oa = ar.f32(t * og * ol)?;
-        for gi in 0..og {
+        // SAFETY: as below.
+        let groups: Vec<(usize, usize, *const f32, *mut f32)> = (0..og).map(|gi| (gi * ol, ol, unsafe { out.fp().add(gi * gw) } as *const f32, unsafe { oa.fp().add(gi * ol) })).collect();
+        let one = t == 1 && self.mv1_many(&w.o_a, &groups, &[])?;
+        for gi in (0..og).filter(|_| !one) {
             // SAFETY: group gi's columns of out, its rows of oa.
             self.mv(&w.o_a, gi * ol, ol, unsafe { out.fp().add(gi * gw) }, h * d, unsafe { oa.fp().add(gi * ol) }, og * ol, t)?;
         }
@@ -992,8 +1040,7 @@ impl<'g> Model<'g> {
             }
         }
         // the shared expert queued behind them
-        let sg = self.mm(&w.sh_gate, &fx, t)?;
-        let su = self.mm(&w.sh_up, &fx, t)?;
+        let (sg, su) = self.mm_pair(&w.sh_gate, &fx, &w.sh_up, &fx, t)?;
         // SAFETY: T rows of ff.
         ffi::check(unsafe { (self.k.swiglu)(self.raw(), sg.fp(), su.fp(), sg.fp(), (t * ff) as i64, hp.clamp_shared[il]) }, "swiglu")?;
         let sh = self.mm(&w.sh_down, &sg, t)?;

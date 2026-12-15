@@ -362,6 +362,59 @@ fn noise(n: usize, seed: u64) -> Vec<f32> {
 /// The decoders and products on the file's own matrices: one of each type (an expert stack's middle expert too), 64 rows.
 /// The expansion's bits are ggml's (kernels/llm/deepseek41/test checks them against ggml-quants.c); here the products
 /// against double sums of the expansion, and the products' forms (columns 1, 3, 8; the experts' pointer form) the same bits.
+/// NS_DS41_MV_BENCH=1: a one-row product's time on layer 3's whole dense matrices, the engine's and the silo's (GB/s of
+/// weights read)
+fn mv_bench(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api, silo: Option<&ffi::Silo>) -> std::result::Result<(), String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    {
+        // the card's copy rate: bytes read and written a second, for the ceiling
+        let n = 256usize << 20;
+        let (a, b) = (DevBuf::new(g, n).map_err(er)?, DevBuf::new(g, n).map_err(er)?);
+        b.copy_within(0, &a, 0, n).map_err(er)?;
+        g.sync().map_err(er)?;
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            b.copy_within(0, &a, 0, n).map_err(er)?;
+        }
+        g.sync().map_err(er)?;
+        println!("a copy on the card: {:.0} GB/s (read + written)", 2.0 * n as f64 * 20.0 / t0.elapsed().as_secs_f64() / 1e9);
+    }
+    println!("{:<40} {:>6} {:>14} {:>10} {:>10}", "one-row product", "type", "rows x cols", "engine", "silo");
+    for t in f.tensors.iter().filter(|t| t.name.starts_with("blk.3.") && t.shape.len() == 2 && !t.name.contains("hc_")) {
+        let (ty, cols, rows) = (t.ty, t.shape[1] as usize, t.shape[0] as usize);
+        // SAFETY: arithmetic only.
+        if unsafe { (k.supported)(ty.code() as c_int, cols as i64) } == 0 {
+            continue;
+        }
+        let raw = f.read(t).map_err(|x| x.0)?;
+        let rb = raw.len() / rows;
+        let src = DevBuf::new(g, raw.len()).map_err(er)?;
+        src.write(0, &raw).map_err(er)?;
+        let xd = DevBuf::from_f32(g, &noise(cols, 7)).map_err(er)?;
+        let y = DevBuf::f32(g, rows).map_err(er)?;
+        let n = 200;
+        let time = |f: &dyn Fn() -> c_int| -> std::result::Result<f64, String> {
+            ffi::check(f(), "mv").map_err(er)?;
+            g.sync().map_err(er)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                ffi::check(f(), "mv").map_err(er)?;
+            }
+            g.sync().map_err(er)?;
+            Ok(raw.len() as f64 * n as f64 / t0.elapsed().as_secs_f64() / 1e9)
+        };
+        // SAFETY: the matrix, a column of x, rows of y.
+        let eng = time(&|| unsafe { (k.mv)(g.raw(), ty.code() as c_int, src.ptr(), xd.fp(), cols as i64, y.fp(), rows as i64, rows as i64, cols as i64, 1) })?;
+        let sl = match silo.filter(|s| unsafe { (s.mv1_supported)(ty.code() as c_int, cols as i64) } != 0) {
+            // SAFETY: as above.
+            Some(s) => format!("{:.0}", time(&|| unsafe { (s.mv1)(g.raw(), ty.code() as c_int, src.ptr(), rb as i64, xd.fp(), y.fp(), rows as i64, cols as i64) })?),
+            None => "-".into(),
+        };
+        println!("{:<40} {:>6} {:>14} {:>10.0} {:>10}", t.name, ty.name(), format!("{rows} x {cols}"), eng, sl);
+    }
+    Ok(())
+}
+
 fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
     let er = |x: nextcuda_core::Error| x.0;
     let f = Gguf::open(model).map_err(|x| x.0)?;
@@ -460,6 +513,17 @@ fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
         bad += usize::from(!ok);
         let label = if ex > 0 { format!("{name}[{ex}]") } else { name.clone() };
         println!("{label:<44} {:>8} {:>12} {rel:>12.1e} {:>10}{}{cpu}", ty.name(), format!("{rows} x {cols}"), if same { "same bits" } else { "DIFFER" }, if ok { "" } else { "  BAD" });
+        // the silo's one-row product: the same bits as the one-column product above
+        if let Some(sl) = silo.filter(|sl| unsafe { (sl.mv1_supported)(ty.code() as c_int, cols as i64) } != 0) {
+            let y = DevBuf::f32(&g, rows).map_err(er)?;
+            // SAFETY: x holds a column of cols, y rows.
+            ffi::check(unsafe { (sl.mv1)(g.raw(), ty.code() as c_int, src.ptr(), rb as i64, xd.fp(), y.fp(), rows as i64, cols as i64) }, "silo mv1").map_err(er)?;
+            let y = y.to_f32().map_err(er)?;
+            let diff = y.iter().zip(&outs[0].1[..rows]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            bad += usize::from(diff > 0);
+            println!("{:<44} {:>8} {:>12} {:>12} {:>10}", format!("{label}, silo, 1 row"), ty.name(), format!("{rows} x {cols}"), "",
+                     if diff == 0 { "same bits".to_string() } else { format!("{diff} differ  BAD") });
+        }
         // the silo's prompt product (tensor cores; not the same bits as the products above): 80 rows of x, against the sums
         // in double
         if let Some(sl) = silo.filter(|sl| unsafe { (sl.mm_supported)(ty.code() as c_int, cols as i64) } != 0) {
@@ -485,6 +549,9 @@ fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
     }
     bad += q8_experts_check(&f, &g, k)?;
     bad += attend_check(&f, &g, k)?;
+    if std::env::var("NS_DS41_MV_BENCH").as_deref() == Ok("1") {
+        mv_bench(&f, &g, k, silo)?;
+    }
     if bad > 0 {
         return Err(format!("{bad} matrices failed"));
     }

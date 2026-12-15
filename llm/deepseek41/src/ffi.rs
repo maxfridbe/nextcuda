@@ -89,6 +89,9 @@ pub struct Silo {
     pub path: std::path::PathBuf,
     pub mm_supported: unsafe extern "C" fn(c_int, i64) -> c_int,
     pub mm: unsafe extern "C" fn(G, c_int, P, i64, F, i64, FM, i64, i64, i64, i64) -> c_int,
+    pub mv1_supported: unsafe extern "C" fn(c_int, i64) -> c_int,
+    pub mv1: unsafe extern "C" fn(G, c_int, P, i64, F, FM, i64, i64) -> c_int,
+    pub mv1_many: unsafe extern "C" fn(G, c_int, c_int, *const P, *const i64, *const F, *const FM, *const i64, i64) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -118,6 +121,9 @@ pub fn silo_on(gpu: usize) -> nextcuda_core::Result<Option<&'static Silo>> {
             path: lib.path.clone(),
             mm_supported: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_mm_supported")?),
             mm: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_mm")?),
+            mv1_supported: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_mv1_supported")?),
+            mv1: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_mv1")?),
+            mv1_many: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_mv1_many")?),
         }
     };
     let s: &'static Silo = Box::leak(Box::new(s));
