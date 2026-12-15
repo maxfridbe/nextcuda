@@ -492,8 +492,9 @@ impl<'g> Model<'g> {
     fn mv(&self, m: &Mat, row0: usize, rows: usize, x: *const f32, xs: usize, y: *mut f32, ys: usize, n: usize) -> Result<()> {
         // SAFETY: rows [row0, row0 + rows) of the matrix; x n rows of xs floats (cols read), y n rows of ys (rows written).
         let w = unsafe { (m.buf.ptr() as *const u8).add(row0 * m.rb) };
-        // a one-row pass on the silo's product of the same bits (the weights staged in shared memory)
-        if let Some(s) = self.silo.filter(|_| n == 1 && (x as usize).is_multiple_of(16) && (w as usize).is_multiple_of(16)) {
+        // a one-row pass on the silo's product of the same bits (Q5_K: the faster one; F32 and Q8_0 alone stay on the
+        // engine's, as fast)
+        if let Some(s) = self.silo.filter(|_| n == 1 && m.ty.code() == 13 && (x as usize).is_multiple_of(16) && (w as usize).is_multiple_of(16)) {
             let ty = m.ty.code() as c_int;
             // SAFETY: as above; the silo takes the type at this many columns.
             if unsafe { (s.mv1_supported)(ty, m.cols as i64) } != 0 {

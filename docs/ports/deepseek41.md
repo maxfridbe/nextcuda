@@ -797,12 +797,58 @@ Where a decode token goes now (pin 100, steady state, ~92 ms): dense and attenti
 latency-bound, not bandwidth); host experts ~32 ms (IQ1_M is the slow type: 24 GB/s a row against ~39 GB/s for IQ2_XXS
 and IQ2_XS, in `host_rate`); placing experts ~11 ms; the rest ~20 ms. 7 and 14 host threads give the same speed.
 
+### Decode dense kernels in the silo (2026-12-15, after merge 87efc4b)
+
+The silo's decode kernels (`silo/dec.cu`, `silo/attn.cu`) use the engine's arithmetic, and `llm kernels` checks every
+one bit for bit against the engine's. `NS_SILO=0` turns them off.
+- `ns_ds41s_mv1` / `ns_ds41s_mv1_many`: one-row F32 / Q8_0 / Q5_K products with the engine's `mv_k` sums. Each lane's raw
+  words are read whole. The quants become floats by the 2^23 trick (byte permute into 0x4B000000's mantissa, minus 2^23)
+  in place of the quarter-rate integer conversion, and the nibble and high-bit work runs four bytes at a time. One
+  launch covers o_a's 8 groups, q_a with kv, the shared gate with up, and the router with the next layer's guess.
+- `ns_ds41s_attend`: `attend_k` on 512 threads a (row, head) in place of 128, for passes of 1 to 15 rows. The first 128
+  threads still make the denominator the engine's way.
+
+`NS_DS41_MV_BENCH=1` makes `llm kernels` measure layer 3's one-row products in GB/s of weights read, engine then silo.
+A copy on the card runs at 416 GB/s (read + write).
+
+| matrix | type | engine | silo |
+|---|---|---|---|
+| q_b 32768x1280 | Q5_K | 216-228 | 242-266 |
+| o_a 8192x4096 | Q5_K | 233 | 279-299 |
+| o_b 5120x8192 | Q5_K | 198-214 | 241-254 |
+| shared gate / up / down | Q5_K | 144-199 | 195-235 |
+| q_a / kv | Q8_0 | 266-300 / 270 | 265-303 / 286 |
+| router | F32 | 350 | 338 |
+
+Decode stage times over 300 tokens (synced timers, `dec.sh`, pin 100), `NS_SILO=0` against all of the above:
+
+| stage | `NS_SILO=0` | silo |
+|---|---|---|
+| projections | 2.18 s | 1.79 s |
+| attention core | 1.16 s | 0.66 s |
+| output | 3.11 s | 1.91 s |
+| decode rate | 7.57 tok/s | 8.01 tok/s |
+
+That is ~7 ms a token. The gates after the change:
+- the kernels check passes;
+- spec-check: 0 of 22/30/40 rows differ;
+- a decode step agrees with the whole prompt pass (rel err 0);
+- KL against llama.cpp is 0.01579, top-1 97.0%, unchanged.
+
+Tried, no gain:
+- shared-memory row staging (proj 2.48 against 2.18 s);
+- reading U pieces ahead;
+- R rows a warp;
+- grid-stride warps over all rows at 4, 12 or 32 blocks an SM (q_b 160-225 against 253 GB/s);
+- the silo Q8_0 product, which is no faster than the engine's: the engine's is used for single matrices, the silo's
+  only inside the batched launches.
+
 Next, by expected gain:
 1. Host IQ1_M product (44 of the 120 expert matrices): its codebook lookups limit it, and gathers do not help. A
    re-layout at load (2-bit ternary codes in place of the 11-bit grid index) would make decoding pure SIMD for ~28%
    more bytes; the card's q8 product would need the same layout to stay bit-exact.
-2. The dense decode products' own time (proj ~7 ms, output ~10 ms a token: ~240-300 GB/s against ~450): not launch
-   overhead (graphs measured).
+2. The dense decode products' own time: down ~7 ms a token with the silo (above). Q5_K is at 240-300 GB/s against the
+   copy's 416. The rest is shexp's small matrices and the per-launch tail.
 3. A grouped tensor-core expert product for prompt passes (L4). Of a 10K prompt's 142 s of FFN, the place, host and
    tail timers account for ~92 s; the card's own share is not timed yet.
 
