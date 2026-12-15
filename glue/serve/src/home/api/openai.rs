@@ -78,6 +78,25 @@ fn chat(h: &Arc<Home>, cx: &mut Cx, req: ChatBody) -> Result<Sent<ChatCompletion
     r.map(|_| Sent::new())
 }
 
+/// A completion (OpenAI's legacy completions API: the prompt continued as it is, no chat template), to the chat model
+/// named, as a chat is routed
+#[route(post = "/v1/completions", tags = "openai", produces = "application/json, text/event-stream",
+        example = r#"{"prompt": "The capital of France is", "max_tokens": 16}"#)]
+fn completion(h: &Arc<Home>, cx: &mut Cx, req: crate::serve::routes::CompletionBody) -> Result<Sent<Value>, Fail> {
+    let model = req.model;
+    if !model.as_deref().is_some_and(|m| h.not_downloaded(m).is_some()) {
+        need(h, "llm")?;
+    }
+    let t = h.chat_target(model.as_deref())?;
+    let r = pass(cx, &t);
+    if let Some(secs) = crate::switch::keep_up_s(&cx.req.head) {
+        if let Some(id) = h.chat_loaded(&h.models()) {
+            h.keep_chat(&id, secs);
+        }
+    }
+    r.map(|_| Sent::new())
+}
+
 /// A picture, an edit or a sound's request to the kind's server for the model it names (a JSON field, or a multipart
 /// part): a model not downloaded refused (409 model_not_downloaded) or, with NS_AUTO_PULL, fetched first; OpenAI's own
 /// names (dall-e-3, tts-1 ...) mean "the kind's model"; speech with a voice or a recording and no model of ours named:
@@ -247,7 +266,7 @@ fn voice_sample(h: &Arc<Home>, cx: &mut Cx, req: FileName) -> Result<Sent, Fail>
     Ok(Sent::new())
 }
 
-routes![sync Arc<Home>, Cx, Fail; models, chat, generations, edits, speech, transcriptions, image_file, audio_file, model3d_file,
+routes![sync Arc<Home>, Cx, Fail; models, chat, completion, generations, edits, speech, transcriptions, image_file, audio_file, model3d_file,
         video_file, video_thumb, voice_sample, realtime];
 
 /// The table, made once

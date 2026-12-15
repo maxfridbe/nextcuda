@@ -14,6 +14,8 @@
 //!                              logprob_chain: true - each entry also "chain": its logprob chained through the
 //!                              attention to this turn's own earlier tokens (see chain_entry), and each
 //!                              alternative a "chained_logprob" (decoded one token a pass, no draft block)
+//! POST /v1/completions         OpenAI's (legacy) completions: prompt (a string, or token ids) continued as it is - no
+//!                              chat template, no thinking; max_tokens (16), temperature, top_p, stream, logprobs (N), seed
 //! POST /internal_api/chat               the same for a web page, simpler: {"messages": [{"role", "content", "thinking"?}],
 //!                              "effort"?, "max_tokens"?, "temperature"?, "top_p"?, "stream"? (default true)};
 //!                              streamed as JSON lines - {"thinking": text} and {"content": text} as they come,
@@ -150,6 +152,28 @@ struct Ask {
     chain: bool,
     /// the request's `seed`: the same seed and prompt give the same text where the engine draws on the GPU
     seed: Option<u64>,
+    /// /v1/completions: the prompt as it is (no chat template, no thinking or tool parsing; the text not trimmed)
+    raw: Option<String>,
+}
+
+/// Tokens' logprob entries (the chat form: {token, logprob, top_logprobs: [{token, logprob}]}) in the completions API's
+/// form: {tokens, token_logprobs, top_logprobs: [{token: logprob}], text_offset}
+fn completion_logprobs(lps: &[Value]) -> Value {
+    let mut off = 0usize;
+    let (mut tokens, mut lp, mut top, mut offs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for e in lps {
+        let t = e["token"].as_str().unwrap_or("").to_string();
+        offs.push(off);
+        off += t.len();
+        tokens.push(Value::String(t));
+        lp.push(e["logprob"].clone());
+        let mut m = serde_json::Map::new();
+        for a in e["top_logprobs"].as_array().into_iter().flatten() {
+            m.insert(a["token"].as_str().unwrap_or("").to_string(), a["logprob"].clone());
+        }
+        top.push(Value::Object(m));
+    }
+    json!({"tokens": tokens, "token_logprobs": lp, "top_logprobs": top, "text_offset": offs})
 }
 
 /// LogProbChain on one generated token's entry: for its token and each alternative, the logprob plus, over this
@@ -218,6 +242,8 @@ fn logprob_entry(tok: &Tokenizer, l: &[f32], y: u32, k: usize) -> Value {
 enum Api {
     OpenAi,
     Lines,
+    /// OpenAI's (legacy) completions: a raw prompt, the text continued, `text_completion` objects
+    Completions,
 }
 
 /// The CORS header lines for a request from `origin`, when that origin may call
@@ -737,6 +763,40 @@ impl Server {
         }
     }
 
+    /// /v1/completions: the prompt (a string, or a list of one) continued as it is, no chat template
+    pub(crate) fn completion_route(&self, cx: &mut Cx, b: Value) -> Result<rpcgen::Sent<Value>, page::Fail> {
+        let prompt = match &b["prompt"] {
+            Value::String(p) => p.clone(),
+            Value::Array(a) if a.len() == 1 && a[0].is_string() => a[0].as_str().unwrap_or("").to_string(),
+            Value::Array(a) if !a.is_empty() && a.iter().all(|v| v.is_u64()) => {
+                self.tok.decode(&a.iter().map(|v| v.as_u64().unwrap_or(0) as u32).collect::<Vec<u32>>())
+            }
+            Value::Array(_) => return Err((400, "prompt: one string (a batch of prompts is not served)".into())),
+            _ => return Err((400, "prompt is required".into())),
+        };
+        if b["n"].as_u64().is_some_and(|n| n > 1) || b["best_of"].as_u64().is_some_and(|n| n > 1) {
+            return Err((400, "n / best_of: one completion a request".into()));
+        }
+        let mut body = b.clone();
+        body["messages"] = json!([]);
+        let mut ask = self.ask(&body, Api::Completions).map_err(|e| (400, e))?;
+        ask.raw = Some(prompt);
+        // (the completions API's default: 16 tokens)
+        ask.max = ask.max.or(Some(16));
+        let mut rid = 0;
+        let via = cx.s.kind();
+        let r = self.chat(&mut cx.s, &ask, Api::Completions, &cx.cors, via, &mut rid);
+        if let Some(mut row) = self.running.lock().unwrap().remove(&rid) {
+            row["state"] = json!("failed");
+            row["error"] = json!(r.as_ref().err());
+            self.remember(row);
+        }
+        if let Err(e) = r {
+            cx.json(500, &routes::fail(e));
+        }
+        Ok(rpcgen::Sent::new())
+    }
+
     /// A chat route's work: the body as an Ask, the answer written (streamed or whole) on the connection, the request
     /// recorded however it ended
     fn chat_route(&self, cx: &mut Cx, req: routes::ChatBody, api: Api) -> Result<rpcgen::Sent<Value>, page::Fail> {
@@ -783,11 +843,12 @@ impl Server {
                   calls: calls_of(&m["tool_calls"]) }
         }).collect();
         let tools = match (api, req["tool_choice"].as_str()) {
-            (Api::OpenAi, Some("none")) | (Api::Lines, _) => Vec::new(),
+            (Api::OpenAi, Some("none")) | (Api::Lines, _) | (Api::Completions, _) => Vec::new(),
             _ => req["tools"].as_array().cloned().unwrap_or_default(),
         };
         let effort = match api {
             Api::Lines => req["effort"].as_str(),
+            Api::Completions => None,
             Api::OpenAi => req["reasoning_effort"].as_str().or_else(|| req["chat_template_kwargs"]["reasoning_effort"].as_str()),
         };
         let effort = match effort {
@@ -812,7 +873,7 @@ impl Server {
                      _ if chain => Some(req["top_logprobs"].as_u64().unwrap_or(5).min(20) as usize),
                      _ => None,
                  },
-                 chain, seed: req["seed"].as_u64().or_else(|| req["seed"].as_i64().map(|s| s as u64)) })
+                 chain, seed: req["seed"].as_u64().or_else(|| req["seed"].as_i64().map(|s| s as u64)), raw: None })
     }
 
     /// A prompt's pictures in place: each `<|image_pad|>` (in order) becomes its picture's tokens, the picture given to
@@ -1331,15 +1392,19 @@ impl Server {
         let messages: Vec<Message> = ask.messages.iter()
             .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls }).collect();
         let tools: Vec<String> = ask.tools.iter().map(py_json).collect();
-        let text = (self.chat)(&messages, ask.effort, &tools);
+        let raw_prompt = ask.raw.is_some();
+        let text = match &ask.raw {
+            Some(r) => r.clone(),
+            None => (self.chat)(&messages, ask.effort, &tools),
+        };
         // the answer starts in its thinking when the prompt opens it (a template's non-thinking mode closes it there)
-        let opens_thinking = text.trim_end().ends_with("<think>");
+        let opens_thinking = !raw_prompt && text.trim_end().ends_with("<think>");
         // Muse Glimmer's channels: the answer after `<|start|>assistant` is a to=self message, then the to=user one
-        let channels = text.ends_with("<|start|>assistant");
+        let channels = !raw_prompt && text.ends_with("<|start|>assistant");
         // Inkling 2's messages: the model opens its own turn, its thinking and answer each a message of its own kind
-        let ink = text.ends_with("<|end_message|>") && text.contains("<|message_system|><|content_text|>Thinking effort level: ");
+        let ink = !raw_prompt && text.ends_with("<|end_message|>") && text.contains("<|message_system|><|content_text|>Thinking effort level: ");
         // Ergo's: its reasoning ends at <ctrl2>, its tool calls are <ctrl3>json<ctrl4>
-        let ergo = nextcuda_tok::is_ergo_prompt(&text);
+        let ergo = !raw_prompt && nextcuda_tok::is_ergo_prompt(&text);
         let ergo_thinks = ergo && !text.ends_with("<ctrl2>");
         let ids = self.tok.encode(&text);
         // the pictures through the vision tower (before the prompt is queued: its time is not in read_seconds)
@@ -1353,14 +1418,14 @@ impl Server {
         // think is never cut off before its answer unless asked
         let max = ask.max.or(self.default_max).unwrap_or(usize::MAX).min(self.max_ctx - ids.len() - 1);
         let (temp, top_p, stream) = (ask.temp, ask.top_p, ask.stream);
-        let id = format!("chatcmpl-{}", now());
+        let id = format!("{}-{}", if raw_prompt { "cmpl" } else { "chatcmpl" }, now());
         let rid = self.next_id.fetch_add(1, Ordering::Relaxed);
         *rid_out = rid;
         let effort = ask.effort.name();
         let last_user = ask.messages.iter().rev().find(|m| m.role == "user").map_or("", |m| m.content.as_str());
         self.running.lock().unwrap().insert(rid, json!({"id": rid, "via": via, "state": "waiting", "started": now(), "prompt_tokens": ids.len(),
                                                     "max_tokens": max, "generated": 0, "model": self.name,
-                                                    "api": if api == Api::Lines { "/internal_api/chat" } else { "/v1/chat/completions" },
+                                                    "api": match api { Api::Lines => "/internal_api/chat", Api::Completions => "/v1/completions", Api::OpenAi => "/v1/chat/completions" },
                                                     "settings": {"effort": effort, "temperature": round4(temp), "top_p": round4(top_p), "stream": stream,
                                                                  "max_tokens": max},
                                                     "messages": ask.messages.len(),
@@ -1412,6 +1477,12 @@ impl Server {
                     }
                     write!(s, "data: {chunk}\n\n").and_then(|_| s.flush()).is_ok()
                 }
+                Api::Completions => {
+                    let lp = if lp_on && !lps.is_empty() { completion_logprobs(&lps) } else { Value::Null };
+                    let chunk = json!({"id": id, "object": "text_completion", "created": now(), "model": self.name,
+                                       "choices": [{"index": 0, "text": text, "logprobs": lp, "finish_reason": null}]});
+                    write!(s, "data: {chunk}\n\n").and_then(|_| s.flush()).is_ok()
+                }
                 Api::Lines => {
                     let mut line = if thinking { json!({"thinking": text}) } else { json!({"content": text}) };
                     if !lps.is_empty() {
@@ -1424,6 +1495,7 @@ impl Server {
         if stream && api == Api::OpenAi {
             send(s, json!({"role": "assistant"}), None);
         }
+        let _ = &send;
         let (mut reasoning, mut content) = (String::new(), String::new());
         let mut thinking = opens_thinking || channels || ink || ergo_thinks;
         // the channel model's text so far, and how much of each part has gone out
@@ -1500,7 +1572,7 @@ impl Server {
             } else {
                 // the answer starts at its first visible character (the blank line after </think> is not part of it,
                 // as the non-streamed answer and llama.cpp have it)
-                let piece = if content.is_empty() { piece.trim_start().to_string() } else { piece };
+                let piece = if content.is_empty() && !raw_prompt { piece.trim_start().to_string() } else { piece };
                 content.push_str(&piece);
                 parts.push((false, piece));
             }
@@ -1528,6 +1600,12 @@ impl Server {
         let mounted = if source == "disk" || source == "cache" { format!(" in {:.1} s", saved.mount) } else { String::new() };
         eprintln!("[request #{rid}: {} prompt tokens ({} reused from {source}{mounted}, {} fed in {prefill:.1} s, {} checkpoint(s) saved: {:.1} s copying, {:.1} s into the cache), {n} generated in {dt:.1} s ({:.2} tok/s), drafts {}/{} accepted, {finish}]",
                   ids.len(), from, ids.len() - from, saved.n, saved.copy, saved.store, n as f64 / dt.max(1e-9), accepted, drafted);
+        // NS_REPORT_EACH=1: the engine's report after each request (its part timings with NS_QW4_TIME; no control socket on Windows)
+        if std::env::var("NS_REPORT_EACH").is_ok_and(|v| v == "1") {
+            for line in self.engine.report(0) {
+                eprintln!("[{line}]");
+            }
+        }
         // the energy both cards drew while it ran (idle power included): joules, and watt-hours in the answer
         let e = energy();
         let wh = e.map(|j| (j / 3600.0 * 1e4).round() / 1e4);
@@ -1566,6 +1644,25 @@ impl Server {
             if !tool_calls.is_empty() {
                 send(s, json!({"tool_calls": tool_calls}), None);
             }
+        }
+        if api == Api::Completions {
+            if stream {
+                if !lp_pending.is_empty() {
+                    emit(s, false, String::new(), std::mem::take(&mut lp_pending));
+                }
+                let last = json!({"id": id, "object": "text_completion", "created": now(), "model": self.name,
+                                  "choices": [{"index": 0, "text": "", "logprobs": null, "finish_reason": finish}]});
+                let _ = write!(s, "data: {last}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                               json!({"id": id, "object": "text_completion", "created": now(), "model": self.name, "choices": [], "usage": usage}));
+            } else {
+                http::respond_with(s, 200, &json!({"id": id, "object": "text_completion", "created": now(), "model": self.name,
+                                        "choices": [{"index": 0, "text": content, "finish_reason": finish,
+                                                     "logprobs": if lp_on { completion_logprobs(&lp_all) } else { Value::Null }}],
+                                        "usage": usage,
+                                        "timings": {"prompt_n": ids.len() - from, "prompt_ms": prefill * 1000.0, "predicted_n": n,
+                                                    "predicted_per_second": n as f64 / dt.max(1e-9), "energy_wh": wh}}), cors);
+            }
+            return Ok(());
         }
         if api == Api::Lines {
             let mut end = json!({"done": true, "finish": finish, "model": self.name, "prompt_tokens": ids.len(), "reused": from, "generated": n,

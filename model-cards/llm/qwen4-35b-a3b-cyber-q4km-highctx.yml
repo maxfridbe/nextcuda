@@ -1,0 +1,31 @@
+# qwen4-35b-a3b-cyber-q4km with 700K of context: the same files and engine as qwen4-35b-a3b-cyber-q4km.yml (defined there), the sealed
+# cache (sjk4) only - past 64K its records sit in page-locked host memory, ~5.9 KiB a token, ~1.1 KiB a token on the
+# card. brainiac-nvidia (31 GB host, 2026-12-12): 963,531 tokens fit at most, decode 71 tok/s at 1M.
+id: qwen4-35b-a3b-cyber-q4km-highctx
+kind: llm
+arch: qwen4exp
+license: apache-2.0
+commercial: true
+license_note: 'Apache-2.0 (Qwen/Qwen4-35B-A3B and the Cyber edit). The uploader: reduced refusals on offensive-security prompts, for authorized research; not to be served unfiltered to untrusted users.'
+title: Qwen4-35B-A3B-Cyber Q4_K_M (one 12 GB card + host memory; 700K context)
+about: 'Qwen4-35B-A3B (a 35B mixture of experts with 3B active, 40 layers of gated DeltaNet and QSA sparse attention, four hyper-connection streams, a 20B-parameter n-gram embedding) with sergiogmn''s Cyber edit: a rank-2 projection on 84 tensors of layers 8-35 that removes most refusals on security work (red-teaming, exploit reproduction, vulnerability analysis, CTI) while keeping general ability (MMLU-Pro 57.0% vs 55.0% stock on Q4_K_M, per the uploader). Q4_K experts, the n-gram table IQ4_NL (the uploader''s recommended file). On the RTX 5070: dense weights and part of the experts in VRAM, the rest read from host memory, the n-gram table from the file. Thinks before it answers (thinking lowers refusals most). Pictures in (the mmproj beside it). 32.9 GB on disk.'
+summary: Qwen4-35B-A3B-Cyber (reduced refusals for authorized security work) in the Q4_K_M GGUF on one 12 GB card with host memory. About 75 tok/s decode, ~820 tok/s reading an 8K prompt (RTX 5070); thinks before it answers; text and pictures. 700K of context (the sealed cache's records in host memory past 64K).
+gpus: '0'
+vram_gib: 11.3
+ctx: '716800'
+tools: true
+tasks: true
+env:
+  NS_EXPERT_PROFILE: '{model}.experts'
+  NS_PARALLEL: '1'
+  NS_QW4_KV: sjk4
+presets:
+  sjk4:
+    env:
+      NS_QW4_KV: sjk4
+recommended: sjk4
+files:
+  model: qwen4-35b-a3b-cyber-q4km
+  mtp: qwen4-35b-a3b-cyber-mtp-q5k
+  mmproj: qwen4-35b-a3b-cyber-mmproj-bf16
+guide: guides/chat.md

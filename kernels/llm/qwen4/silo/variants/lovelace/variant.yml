@@ -1,0 +1,26 @@
+# The qwen4 silo on Ada Lovelace cards of 12 GB or less (compute capability 8.9: the RTX 4070 class and its laptop and
+# workstation kin). A GGUF's experts do not all fit: about 2,200-3,700 of 10,240 in VRAM, the rest in host memory behind
+# a fast link (PCIe 4.0 x8: 12.8 GB/s for a pinned copy), which the engine's default answers by reading them in place on
+# the GPU. Decode pays for that - a few rows a pass, each read crossing the link - while the CPU computes the same experts
+# faster; a prompt pass's rows are the other way round (staged to VRAM a layer ahead, then the tensor cores). So: split.
+#
+# A prompt pass, where its time went on the RTX 3500 Ada Laptop (4,096 rows, 961 / 1,020 tok/s at 3.7K / 8K tokens) and
+# what the variant does about each:
+#   - the routed experts one at a time, eight launches each: moe.cu takes a batch of experts a launch (ns_qw4s_gguf_moe:
+#     49 -> 11 ms a layer; its rows against the engine's own, NS_QW4_MOE_SILO_CHECK=1: relative RMS 7e-5 at most);
+#   - the DeltaNet's Q5_K projection (no int8 tiles for the type) eight rows a launch, 512 launches a matrix:
+#     prompt-products=half, the matrix expanded once and one GEMM (38 -> 3 ms a layer);
+#   - the next layer's staging copy started before the layer's own small uploads: under WDDM a stream's small copy
+#     waits behind the copy lane's large one, so each layer waited out the whole 24 ms copy and nothing of it was
+#     hidden behind the layer's work: stage-order=late starts it after the layer's tables and kernels are queued.
+# Together 1,922 / 2,094 tok/s; the same pass with no copies at all (a timing run) 2,148 / 2,211.
+description: Ada Lovelace, 12 GB or less - the experts without a VRAM slot on the CPU for decode, staged to the GPU for prompts
+measured: RTX 3500 Ada Laptop (12 GB, PCIe 4.0 x8, i9-13950HX, Windows 11), Qwen4-35B-A3B UD-IQ4_XS, 2026-12-11 - decode 43-53 -> 50-60 tok/s (split); prompts at 3.7K / 8K tokens 234 / 325 tok/s as the engine runs alone -> 1,922 / 2,094 (the lovelace preset's 4,096-row passes; this variant's rows reader, experts, prompt-products=half and stage-order=late)
+match:
+  cc_min: 89
+  cc_max: 89
+  vram_mb_max: 12500
+settings:
+  host-experts: split
+  prompt-products: half
+  stage-order: late

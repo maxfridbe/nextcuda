@@ -1,0 +1,34 @@
+# qwen4-35b-a3b-nvfp4 with 256K of context: the same files and engine as qwen4-35b-a3b-nvfp4.yml (defined there), the sealed
+# cache (sjk4) only - past 64K its records sit in page-locked host memory, ~5.9 KiB a token, ~1.1 KiB a token on the
+# card. brainiac-nvidia (31 GB host, 2026-12-12): 1,032,601 tokens fit at most, decode 54 tok/s at 1M (51 filled to 1,020,000).
+id: qwen4-35b-a3b-nvfp4-medctx
+kind: llm
+arch: qwen4exp
+license: apache-2.0
+commercial: true
+license_note: Qwen/Qwen4-35B-A3B and RadixArk's NVFP4 checkpoint are Apache-2.0; the pack (kaushikvira/Qwen4-35B-A3B-nvfp4-basalt) is too, though its embedded meta carries the Basalt converter's default licence text.
+title: Qwen4-35B-A3B NVFP4 (one 12 GB card + host memory; 256K context)
+about: 'Qwen''s first Qwen4 (2026-12): a 35B mixture of experts with 3B active - 40 layers of gated DeltaNet and QSA sparse attention (an indexer picks 2,048 tokens of context a query), four hyper-connection streams, a 20B-parameter n-gram embedding, 256 experts of 512 (8 a token) and a shared one. RadixArk''s NVFP4 experts with calibrated scales, Q6_K dense, in a Basalt pack. On the RTX 5070: dense weights and about 4,700 of the 10,240 experts in VRAM, every expert also in page-locked host memory (read over PCIe when routed there; the VRAM slots follow what decode asks for), the n-gram table read from the file. Thinks before it answers (reasoning effort off / low / high / max). Pictures in (Qwen3-VL''s tower from the mmproj beside it, its weights read on the first picture and never kept on the card). The MTP drafter (unsloth''s standalone layer) is beside it but off: on this card it did not pay (NS_QW4_DRAFTS=1 turns it on). 32K of context. 45 GB on disk, 17 GiB of host memory.'
+summary: Qwen4-35B-A3B, a 35B mixture of experts with 3B active, in its NVFP4 Basalt pack on the RTX 5070 with the experts that do not fit VRAM in host memory. About 75 tok/s decode and 1,400-2,000 tok/s reading a prompt (RTX 5070, sjk4 cache), thinking before it answers; text and pictures. 256K of context (the sealed cache's records in host memory past 64K).
+gpus: '0'
+vram_gib: 11.3
+ctx: '262144'
+tools: true
+tasks: true
+env:
+  NS_EXPERT_PROFILE: '{model}.experts'
+  NS_PARALLEL: '1'
+  NS_QW4_DRAFTS: '0'
+  NS_QW4_Q6_DP4A: '1'
+  NS_QW4_KV: sjk4
+presets:
+  sjk4:
+    env:
+      NS_QW4_KV: sjk4
+recommended: sjk4
+files:
+  model: qwen4-35b-a3b-nvfp4-basalt
+  profile: qwen4-35b-a3b-nvfp4-prof
+  mtp: qwen4-35b-a3b-mtp-q5k
+  mmproj: qwen4-35b-a3b-mmproj-f16
+guide: guides/chat.md

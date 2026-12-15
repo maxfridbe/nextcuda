@@ -547,6 +547,13 @@ fn generate(args: &[String]) -> Result<(), String> {
             .collect::<Result<Vec<u32>, String>>()?,
         None => tok.encode(&chat_of(&f)?(&[nextcuda_tok::Message { role: "user", content: &prompt, ..Default::default() }], effort, &[])),
     };
+    // --prompt-ids-out FILE: the prompt's token ids written (comma-separated) and nothing run - the same ids for another
+    // engine (Basalt's --tokens-file) or a later --ids
+    if let Some(f) = opt("--prompt-ids-out") {
+        std::fs::write(&f, ids.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")).map_err(|x| format!("{f}: {x}"))?;
+        eprintln!("[{} prompt tokens written to {f}]", ids.len());
+        return Ok(());
+    }
     let gs: Vec<std::sync::Arc<nextcuda_core::Gpu>> = gpus.iter().map(|i| nextcuda_core::Gpu::open(*i)).collect::<Result<_, _>>().map_err(e)?;
     let expert_gib: Option<f64> = opt("--expert-gib").and_then(|v| v.parse().ok());
     let mirror_gib: Option<f64> = opt("--mirror-gib").and_then(|v| v.parse().ok());
@@ -1147,6 +1154,13 @@ fn main() -> ExitCode {
         unsafe { std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID") };
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // an `llm` command's kernels loaded with its libraries, not at each kernel's first launch (CUDA's lazy default): the
+    // first prompt after a load paid the loads (Qwen4-35B-A3B on the 5070: 913 tokens 0.70 -> 0.52 s, 6,834 1.47 ->
+    // 1.35 s; the load no slower measurably). CUDA_MODULE_LOADING given: as given
+    if args.first().is_some_and(|a| a == "llm") && std::env::var_os("CUDA_MODULE_LOADING").is_none() {
+        // SAFETY: before any thread starts and before CUDA initializes.
+        unsafe { std::env::set_var("CUDA_MODULE_LOADING", "EAGER") };
+    }
     // every --opt-NAME [VALUE]: the engine's own options, checked and forwarded where it loads (nextcuda_core::options)
     let _ = ENGINE_OPTS.set(nextcuda_core::options::given(&args));
     let cfg = config::Config::load();

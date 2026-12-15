@@ -406,3 +406,44 @@ on the copy lane (~0.1 s) and the arena of its own (176 MiB, 64 rows) returns. A
 
 Teacher-forced at 2,900 tokens against transformers: the silo off 0.0077; every pass in FP4 0.036; the last 511 tokens
 precise 0.025.
+
+## Against Basalt, its source read again (2026-12-11)
+
+The same token ids (the chat template, thinking off) to both engines on the 5070: a fresh load a run, a 128K context, 128
+greedy tokens, one draft a step (ours: the MTP layer; Basalt `--spec 2 --prefill auto`, KV its default fp16). Ours with
+16K-row prompt passes (`62bcc67`):
+
+| prompt | ours prompt | Basalt prompt | ours decode | Basalt decode |
+|---|---|---|---|---|
+| 913 | 606 tok/s | 2,074 | 86 | 101 |
+| 6,834 | 1,887 | 5,497 | 83 | 129 |
+| 28,495 | 2,391 | 6,158 | 74 | 126 |
+| 59,361 | 2,434 | 6,425 | 66 | 127 |
+| 115,143 | 2,482 | 7,063 | 71 | 126 |
+
+What differs, most important first. Kernels for these go in the qwen4 silo (`kernels/llm/qwen4/silo`), not the shared
+kernel libraries: the shared GEMMs (`ns_hgemm.cu`, the mmq tiles, `nh.cu`) serve every other model.
+
+Prompt (2.5-3.4x behind):
+1. **Dense projections.** Basalt reads the pack's `dense` section: int8 rows with one FP32 scale each, multiplied by
+   int8 activations on the int8 tensor cores (W8A8), the epilogue writing BF16 rows. We read the `gguf` section's Q6_K
+   through the shared mmq tiles (Q8_1 activations). gdn proj alone is 0.66 s of a 24,850-token prompt's 8.2 s.
+2. **Hyper-connections.** Basalt keeps the four streams in BF16 (we keep f32: twice the bytes each read and write), reads
+   them in one kernel (the RMS scales, the injection logits and the normed rows' int8/FP8 image), does `hc_down` as an
+   FP8/int8 GEMM, `up` and the mix fused, and fuses each half's write with the next half's read and with the MoE's
+   combine. Ours: norm, down, up, mix, read and write as separate launches, 1.4 s of the 8.2.
+3. **Routed experts.** One fused flat NVFP4 path a layer: the rows grouped on the GPU, the tiles planned on the GPU,
+   batches of experts a launch, a TMA down product writing BF16. Ours: 2.1 s of the 8.2.
+4. **Fixed cost a pass.** At 913 tokens Basalt is 3.4x ahead: it reads the next chunk's n-gram rows on a thread while the
+   GPU runs this one (ours start with the pass), and warms its products' kernels for the row counts a prompt reaches.
+5. **Passes.** Up to 32K rows for NVFP4 packs (16K before ours' sub-chunks; ours now 16K). Its streaming guesses the next
+   layer's experts by running that layer's router on this layer's rows (copy-ahead); ours stages by score.
+
+Decode (126 at depth against ours 66-86):
+6. **After a long prompt.** Ours decodes slowly for the first ~100 tokens while the expert cache re-adapts (59K: 66 tok/s
+   over 128 tokens, 82 over 256; 92% of routes in VRAM). Basalt refills the lent slots after a prompt and swaps every
+   4 rounds; it is at 126 from the first token.
+7. **Misses on the CPU.** Basalt computes every miss on the CPU (0.00 experts a layer over PCIe; 3-4 a layer) with
+   AVX-VNNI `vpdpbusd` and blocks decoded once for all of a window's tokens. Ours on the CPU = ours over PCIe on this VM
+   (79 vs 82 tok/s at 59K); the VM has AVX-512 VNNI.
+8. **Short context.** 86 against 101: the per-token kernel count (the decode profile's small launches) as before.
