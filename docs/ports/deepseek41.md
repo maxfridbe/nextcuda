@@ -844,6 +844,19 @@ Tried, no gain:
 - the silo Q8_0 product, which is no faster than the engine's: the engine's is used for single matrices, the silo's
   only inside the batched launches.
 
+### The 10K prompt drop, controlled (2026-12-15)
+
+A replay with the same token IDs (`work/port/replay.py`, a frozen corpus) at 773 VRAM slots and pin 96, 3 alternating
+pairs: decode silo on against `NS_DS41_SILO_DECODE=0`. Results:
+- The 10K prompt alone took 178.57 against 178.53 s (median), with identical work counts (`NS_DS41_TRACE`) and identical
+  answers. That is 56.4 tok/s, the old 57.6's level.
+- Decode is 9-12% faster with the silo.
+
+The bench's 51.6 came from that run's input: ab_bench reads the live docs tree. Single runs vary by up to 4%.
+
+A 10K prompt is disk-bound: 507 GB read from the drive. Each 1024-row chunk reaches nearly every expert, and RAM holds
+9290 of 15360.
+
 ### IQ1_M without its codebook (tried 2026-12-15, not kept)
 
 IQ1_M re-laid out at read time ("IQ1_T", 76 bytes a block of 256):

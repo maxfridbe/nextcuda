@@ -205,6 +205,26 @@ pub struct Store {
     /// the share of host experts sent to the card instead, summed (`place`)
     credit: f32,
     pub stats: Stats,
+    /// what the last `place` did with each id (NS_DS41_PLACE_TRACE): Kind as u8
+    pub kinds: Vec<u8>,
+}
+
+/// What `place` did with an expert
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u8)]
+pub enum Kind {
+    /// on the card already
+    VramHit = 0,
+    /// copied to the card from its RAM slot
+    UploadRam = 1,
+    /// read from the file into RAM, then copied
+    UploadRead = 2,
+    /// multiplied by the host in its RAM slot
+    HostRam = 3,
+    /// read from the file into RAM, multiplied by the host
+    HostRead = 4,
+    /// read into a staging slot (a prompt pass past a full cache), multiplied by the host
+    HostStaged = 5,
 }
 
 impl Store {
@@ -237,7 +257,7 @@ impl Store {
         let mut s = Store { gpu: gpu.clone(), layers, experts, files: Arc::new(Files { direct, plain }), vram, vslot, v, slabs: Vec::new(), bases: Vec::new(),
                             in_slab: Vec::new(), stage: [None, None], staging: hmax + 2 * experts <= (ram_bytes / hslot as u64) as usize, ahead: None, fetch: None,
                             guessed: (usize::MAX, Vec::new()), hslot, hmax,
-                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default() };
+                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default(), kinds: Vec::new() };
         // the staging slabs now, before the RAM slots take what the driver will pin: without them a prompt's reads evict
         if s.staging && (s.stage_at(0, 0).is_err() || s.stage_at(1, 0).is_err()) {
             s.stage = [None, None];
@@ -366,11 +386,14 @@ impl Store {
         }
         let mut out = Vec::with_capacity(ids.len());
         let (mut after, mut last) = (None, None);
+        self.kinds.clear();
         for (&x, &h) in ids.iter().zip(host) {
             let k = self.key(layer, x);
+            let read_now = reads.iter().any(|r| r.0 == k);
             if let Some(&s) = self.v.at.get(&k) {
                 self.v.used[s] = now;
                 self.stats.vram_hits += 1;
+                self.kinds.push(Kind::VramHit as u8);
             } else {
                 let offs = self.hoff[&k];
                 // its slab and where it starts there; its address
@@ -391,6 +414,7 @@ impl Store {
                     if self.credit < 1.0 || staged.contains_key(&k) {
                         self.credit = self.credit.min(1.0);
                         self.stats.host += 1;
+                        self.kinds.push(if staged.contains_key(&k) { Kind::HostStaged } else if read_now { Kind::HostRead } else { Kind::HostRam } as u8);
                         out.push(Where::Host(std::array::from_fn(|i| (addr + offs[i]) as *const u8)));
                         continue;
                     }
@@ -398,9 +422,10 @@ impl Store {
                 }
                 let s = self.v.victim(now).ok_or_else(|| e("no VRAM slot free for an expert"))?;
                 self.v.take(s, k, now);
-                if !reads.iter().any(|r| r.0 == k) {
+                if !read_now {
                     self.stats.ram_hits += 1;
                 }
+                self.kinds.push(if read_now { Kind::UploadRead } else { Kind::UploadRam } as u8);
                 self.stats.uploads += 1;
                 // (the slot's last readers are queued before this: the copy waits for them)
                 if after.is_none() {

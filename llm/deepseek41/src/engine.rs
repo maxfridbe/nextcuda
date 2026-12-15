@@ -132,7 +132,7 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     let model = Model::load(f, g, o.expert_bytes.map(|b| b as u64), pin, w.reserve, w.ctx, w.chunk, dpath.as_deref(), hx, log)?;
     let block = model.draft.as_ref().map_or(0, |d| d.block);
     let pol = Policy { max: dmax.min(block), p_min: var("NS_DS41_DRAFT_P_MIN").unwrap_or(0.0) };
-    Ok(Box::new(Served { m: model, pol, work: Mutex::new(()) }))
+    Ok(Box::new(Served { m: model, pol, work: Mutex::new(()), last: Mutex::new(Default::default()) }))
 }
 
 /// A session's state in host memory (`Engine::save`)
@@ -157,6 +157,8 @@ pub struct Served<'g> {
     m: Model<'g>,
     pol: Policy,
     work: Mutex<()>,
+    /// NS_DS41_TRACE: the counts at the last session's start
+    last: Mutex<(crate::forward::Times, crate::store::Stats)>,
 }
 
 /// How a block is drafted and cut: `max` rows (0: no drafts), cut before the first draft whose confidence is below `p_min`
@@ -212,6 +214,37 @@ fn sess_mut(s: &mut Session) -> Result<&mut Sess> {
     s.get_mut().ok_or_else(|| e("a session of another engine"))
 }
 
+impl Served<'_> {
+    /// NS_DS41_TRACE=1: at each new session (a request read from its start), what the engine did since the last one -
+    /// the times and the store's counts as differences, the token hashes, the RAM slots held - one line on stderr
+    fn trace(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("NS_DS41_TRACE").as_deref() == Ok("1")) {
+            return;
+        }
+        let (st, slots) = {
+            let s = self.m.store.lock().unwrap();
+            (s.stats, s.slots())
+        };
+        let mut tm = self.m.times.lock().unwrap();
+        let mut last = self.last.lock().unwrap();
+        let (t0, s0) = *last;
+        let d = |a: f64, b: f64| format!("{:.3}", a - b);
+        eprintln!("[ds41 trace: tokens {} passes {} multi {} chunks {} one-row {} last-chunk {} prompt-hash {:016x} fed-hash {:016x} | mv1 {} mv1-many {} attend1 {} | \
+                   total {} layers {} ffn {} experts {} host {} card {} place {} tail {} | vram-hits {} ram-hits {} host-experts {} uploads {} reads {} read-MB {} read {} \
+                   cached {} ahead {} ahead-wait {} fetched {} fetch-used {} fetch-wait {} | slots vram {} ram {}]",
+                  tm.tokens - t0.tokens, tm.passes - t0.passes, tm.multi_passes - t0.multi_passes, tm.multi_chunks - t0.multi_chunks, tm.one_row_chunks - t0.one_row_chunks,
+                  tm.last_chunk, tm.prompt_hash, tm.fed_hash, tm.mv1 - t0.mv1, tm.mv1_many - t0.mv1_many, tm.attend1 - t0.attend1, d(tm.total_s, t0.total_s),
+                  d(tm.layers_s, t0.layers_s), d(tm.ffn_s, t0.ffn_s), d(tm.experts_s, t0.experts_s), d(tm.host_s, t0.host_s), d(tm.card_s, t0.card_s), d(tm.place_s, t0.place_s),
+                  d(tm.tail_s, t0.tail_s), st.vram_hits - s0.vram_hits, st.ram_hits - s0.ram_hits, st.host - s0.host, st.uploads - s0.uploads, st.reads - s0.reads,
+                  (st.read_bytes - s0.read_bytes) >> 20, d(st.read_s, s0.read_s), st.cached_reads - s0.cached_reads, st.ahead - s0.ahead, d(st.ahead_wait_s, s0.ahead_wait_s),
+                  st.fetched - s0.fetched, st.fetch_used - s0.fetch_used, d(st.fetch_wait_s, s0.fetch_wait_s), slots.0, slots.1);
+        tm.prompt_hash = 0;
+        tm.fed_hash = 0;
+        *last = (*tm, st);
+    }
+}
+
 impl Engine for Served<'_> {
     fn arch(&self) -> &'static str {
         ARCH
@@ -240,6 +273,14 @@ impl Engine for Served<'_> {
     }
     fn reset_session(&self, s: &mut Session) -> Result<()> {
         self.m.reset(sess_mut(s)?);
+        if let Some(tr) = crate::forward::place_trace() {
+            use std::io::Write;
+            let pass = self.m.times.lock().unwrap().passes as u32;
+            let mut w = tr.lock().unwrap();
+            let _ = w.write_all(&[&pass.to_le_bytes()[..], &[0, 0, 255, 0, 0, 0, 0, 0, 0, 0]].concat());
+            let _ = w.flush();
+        }
+        self.trace();
         Ok(())
     }
     fn copy_session(&self, dst: &mut Session, src: &Session) -> Result<()> {

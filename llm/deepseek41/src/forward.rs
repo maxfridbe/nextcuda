@@ -233,6 +233,47 @@ pub struct Times {
     pub draft_experts_s: f64,
     pub drafts: u64,
     pub total_s: f64,
+    /// the silo's one-row decode paths taken (n == 1 products alone, batched launches, the few-row attention)
+    pub mv1: u64,
+    pub mv1_many: u64,
+    pub attend1: u64,
+    /// passes of more than one token (prompts, draft checks): how many, their chunks, those of one row, the last's size
+    pub multi_passes: u64,
+    pub multi_chunks: u64,
+    pub one_row_chunks: u64,
+    pub last_chunk: u64,
+    /// FNV-1a over the tokens of passes of more than one token (the prompts as read), and over every token fed
+    pub prompt_hash: u64,
+    pub fed_hash: u64,
+}
+
+/// NS_DS41_SILO_DECODE=0: the silo's one-row products and few-row attention off (its prompt products stay)
+fn silo_decode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_SILO_DECODE").as_deref() != Ok("0"))
+}
+
+/// NS_DS41_PLACE_TRACE=FILE: every expert `place` is asked for, 12 bytes each (little-endian): u32 the pass (Times::passes
+/// before it ends: its index from 0), u16 its rows, u8 the layer, u8 store::Kind, u8 whether a scan, u8 whether the host
+/// may take it, u16 the expert, u16 the rows that take it. A request's start: a record with layer 255 (engine.rs)
+pub(crate) fn place_trace() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
+    static T: std::sync::OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let p = std::env::var("NS_DS41_PLACE_TRACE").ok().filter(|p| !p.is_empty())?;
+        std::fs::File::create(p).ok().map(|f| Mutex::new(std::io::BufWriter::with_capacity(1 << 20, f)))
+    }).as_ref()
+}
+
+fn fnv(mut h: u64, toks: &[u32]) -> u64 {
+    if h == 0 {
+        h = 0xcbf2_9ce4_8422_2325;
+    }
+    for t in toks {
+        for b in t.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
 }
 
 /// A session's state in host memory (`Model::save`): its tokens (the Engram reads them) and `parts`' bytes
@@ -494,10 +535,11 @@ impl<'g> Model<'g> {
         let w = unsafe { (m.buf.ptr() as *const u8).add(row0 * m.rb) };
         // a one-row pass on the silo's product of the same bits (Q5_K: the faster one; F32 and Q8_0 alone stay on the
         // engine's, as fast)
-        if let Some(s) = self.silo.filter(|_| n == 1 && m.ty.code() == 13 && (x as usize).is_multiple_of(16) && (w as usize).is_multiple_of(16)) {
+        if let Some(s) = self.silo.filter(|_| n == 1 && m.ty.code() == 13 && silo_decode() && (x as usize).is_multiple_of(16) && (w as usize).is_multiple_of(16)) {
             let ty = m.ty.code() as c_int;
             // SAFETY: as above; the silo takes the type at this many columns.
             if unsafe { (s.mv1_supported)(ty, m.cols as i64) } != 0 {
+                self.times.lock().unwrap().mv1 += 1;
                 return ffi::check(unsafe { (s.mv1)(self.raw(), ty, w.cast(), m.rb as i64, x, y, rows as i64, m.cols as i64) }, "silo mv1");
             }
         }
@@ -515,7 +557,7 @@ impl<'g> Model<'g> {
     /// One-row products of one type and width in one launch of the silo's (the same bits as one at a time): entries (the
     /// matrix, its first row, rows, x, y). False when the silo is not there or does not take them (nothing done)
     fn mv1_many(&self, m: &Mat, e: &[(usize, usize, *const f32, *mut f32)], others: &[(&Mat, usize, usize, *const f32, *mut f32)]) -> Result<bool> {
-        let Some(s) = self.silo else { return Ok(false) };
+        let Some(s) = self.silo.filter(|_| silo_decode()) else { return Ok(false) };
         let ty = m.ty.code() as c_int;
         let all: Vec<(&Mat, usize, usize, *const f32, *mut f32)> = e.iter().map(|&(r0, n, x, y)| (m, r0, n, x, y)).chain(others.iter().copied()).collect();
         // SAFETY: arithmetic only.
@@ -532,6 +574,7 @@ impl<'g> Model<'g> {
         let ys: Vec<*mut f32> = all.iter().map(|a| a.4).collect();
         let rows: Vec<i64> = all.iter().map(|a| a.2 as i64).collect();
         // SAFETY: as above, n entries each.
+        self.times.lock().unwrap().mv1_many += 1;
         ffi::check(unsafe { (s.mv1_many)(self.raw(), ty, all.len() as c_int, w.as_ptr(), rb.as_ptr(), xs.as_ptr(), ys.as_ptr(), rows.as_ptr(), m.cols as i64) }, "silo mv1_many")?;
         Ok(true)
     }
@@ -602,6 +645,15 @@ impl<'g> Model<'g> {
         let mut tm = self.times.lock().unwrap();
         tm.tokens += toks.len() as u64;
         tm.passes += 1;
+        tm.fed_hash = fnv(tm.fed_hash, toks);
+        if toks.len() > 1 {
+            let n = toks.len().div_ceil(self.chunk) as u64;
+            tm.multi_passes += 1;
+            tm.multi_chunks += n;
+            tm.last_chunk = (toks.len() - (n as usize - 1) * self.chunk) as u64;
+            tm.one_row_chunks += u64::from(tm.last_chunk == 1);
+            tm.prompt_hash = fnv(tm.prompt_hash, toks);
+        }
         tm.total_s += t0.elapsed().as_secs_f64();
         Ok(out)
     }
@@ -914,7 +966,10 @@ impl<'g> Model<'g> {
             _ => (std::ptr::null(), 0, std::ptr::null(), 0, l.ratio.max(1)),
         };
         // a few rows (a decode step, a draft's check) on the silo's attention: the same bits, 512 threads a head
-        let fast = self.silo.filter(|sl| unsafe { (sl.attend_supported)(t as i64, h as i64, d as i64, hp.window as i64, kk as i64) } != 0);
+        let fast = self.silo.filter(|_| silo_decode()).filter(|sl| unsafe { (sl.attend_supported)(t as i64, h as i64, d as i64, hp.window as i64, kk as i64) } != 0);
+        if fast.is_some() {
+            self.times.lock().unwrap().attend1 += 1;
+        }
         // SAFETY: q [T][h][d], the ring, the rows and their top-k as checked above.
         ffi::check(unsafe {
             (fast.map_or(self.k.attend, |sl| sl.attend))(self.raw(), q.fp(), ring.fp(), ring_rows(self.chunk) as i64, comp, cs as i64, sp, kk as i64, w.sinks.fp(), out.fp(), t as i64, h as i64, d as i64, pos0 as i64,
@@ -989,7 +1044,24 @@ impl<'g> Model<'g> {
         ids.iter().for_each(|x| uses[at[x]] += 1);
         let host: Vec<bool> = uses.iter().map(|&n| self.hx.on && n <= self.hx.rows).collect();
         let t1 = std::time::Instant::now();
-        let (places, ticket) = self.store.lock().unwrap().place(il, &uniq, &host, self.hx.upload, t >= SCAN_ROWS)?;
+        let (places, ticket) = {
+            let mut st = self.store.lock().unwrap();
+            let r = st.place(il, &uniq, &host, self.hx.upload, t >= SCAN_ROWS)?;
+            if let Some(tr) = place_trace() {
+                let pass = self.times.lock().unwrap().passes;
+                let mut b = Vec::with_capacity(uniq.len() * 12);
+                for (i, &x) in uniq.iter().enumerate() {
+                    b.extend((pass as u32).to_le_bytes());
+                    b.extend((t as u16).to_le_bytes());
+                    b.extend([il as u8, st.kinds[i], u8::from(t >= SCAN_ROWS), u8::from(host[i])]);
+                    b.extend((x as u16).to_le_bytes());
+                    b.extend((uses[i] as u16).to_le_bytes());
+                }
+                use std::io::Write;
+                let _ = tr.lock().unwrap().write_all(&b);
+            }
+            r
+        };
         if let Some(g) = guess {
             let mut g = g;
             g.sort_unstable();
