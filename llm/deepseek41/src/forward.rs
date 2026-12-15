@@ -912,9 +912,11 @@ impl<'g> Model<'g> {
             }
             _ => (std::ptr::null(), 0, std::ptr::null(), 0, l.ratio.max(1)),
         };
+        // a few rows (a decode step, a draft's check) on the silo's attention: the same bits, 512 threads a head
+        let fast = self.silo.filter(|sl| unsafe { (sl.attend_supported)(t as i64, h as i64, d as i64, hp.window as i64, kk as i64) } != 0);
         // SAFETY: q [T][h][d], the ring, the rows and their top-k as checked above.
         ffi::check(unsafe {
-            (self.k.attend)(self.raw(), q.fp(), ring.fp(), ring_rows(self.chunk) as i64, comp, cs as i64, sp, kk as i64, w.sinks.fp(), out.fp(), t as i64, h as i64, d as i64, pos0 as i64,
+            (fast.map_or(self.k.attend, |sl| sl.attend))(self.raw(), q.fp(), ring.fp(), ring_rows(self.chunk) as i64, comp, cs as i64, sp, kk as i64, w.sinks.fp(), out.fp(), t as i64, h as i64, d as i64, pos0 as i64,
                             hp.window as i64, ratio as i64, scale)
         }, "attend")?;
         self.tap(tap, if l.ratio == 0 { "attn_raw" } else { "attn_comp" }, Some(il), &out)?;

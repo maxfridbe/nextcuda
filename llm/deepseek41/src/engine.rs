@@ -589,7 +589,26 @@ fn attend_check(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api) -> std::result::Result<usi
     let (a, b) = (all.to_f32().map_err(er)?, one.to_f32().map_err(er)?);
     let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
     println!("{:<44} {:>8} {:>12} {:>12} {}", "attention, 24 rows at once vs one at a time", "f32", format!("{t} rows"), "", if diff == 0 { "same bits".to_string() } else { format!("{diff} values differ  BAD") });
-    Ok(usize::from(diff > 0))
+    let mut bad = usize::from(diff > 0);
+    // the silo's (rows one at a time, and 5 at once) against the engine's one at a time
+    if let Some(sl) = ffi::silo_on(g.index).map_err(er)? {
+        let sone = DevBuf::f32(g, t * h * d).map_err(er)?;
+        // SAFETY: as above.
+        unsafe {
+            for r in 0..t {
+                ffi::check((sl.attend)(g.raw(), qd.fp().add(r * h * d), rd.fp(), cap as i64, cd.fp(), d as i64, (seld.ptr() as *const i32).add(r * kk), kk as i64, sd.fp(),
+                                       sone.fp().add(r * h * d), 1, h as i64, d as i64, (pos0 + r) as i64, hp.window.min(cap) as i64, 1, scale), "silo attend").map_err(er)?;
+            }
+            ffi::check((sl.attend)(g.raw(), qd.fp(), rd.fp(), cap as i64, cd.fp(), d as i64, seld.ptr().cast(), kk as i64, sd.fp(), sone.fp(), 5, h as i64, d as i64,
+                                   pos0 as i64, hp.window.min(cap) as i64, 1, scale), "silo attend").map_err(er)?;
+        }
+        let c = sone.to_f32().map_err(er)?;
+        let diff = c.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        println!("{:<44} {:>8} {:>12} {:>12} {}", "attention, silo, 1 and 5 rows vs the engine's", "f32", format!("{t} rows"), "",
+                 if diff == 0 { "same bits".to_string() } else { format!("{diff} values differ  BAD") });
+        bad += usize::from(diff > 0);
+    }
+    Ok(bad)
 }
 
 /// The card's int8 expert products (NS_DS41_EXPERT_MATH q8) against the host's (cpu::expert_rows), bit for bit: an expert

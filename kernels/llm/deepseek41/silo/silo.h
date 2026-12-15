@@ -35,6 +35,12 @@ int ns_ds41s_mv1(ns_gpu* g, int type, const void* w, int64_t rowb, const float* 
 #define NS_DS41S_MANY 8
 int ns_ds41s_mv1_many(ns_gpu* g, int type, int n, const void* const* w, const int64_t* rowb, const float* const* x, float* const* y, const int64_t* rows, int64_t cols);
 
+/* attn.cu: the attention of a pass of a few rows (1 to 15: a decode step, a draft's check), the same bits as ds41.h's
+ * ns_llm_deepseek41_attend (its attend_k), the same arguments; 512 threads a row's head in place of 128 */
+int ns_ds41s_attend_supported(int64_t T, int64_t H, int64_t D, int64_t window, int64_t K);
+int ns_ds41s_attend(ns_gpu* g, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K, const float* sinks,
+                    float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale);
+
 #ifdef __cplusplus
 }
 #endif
