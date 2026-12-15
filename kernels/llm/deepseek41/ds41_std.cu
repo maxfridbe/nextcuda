@@ -457,77 +457,85 @@ __device__ __forceinline__ int q8_signed4(uint32_t e, uint32_t s) {
 }
 __device__ __forceinline__ int ld_i32(const int8_t* p) { return *reinterpret_cast<const int*>(p); }
 
-// lane L's integer sum(s) for pair p's block h = L / 8 (IQ2_XS: the piece's two halves; IQ1_M: already times the scales)
+// lane L's piece of pair p's block h = L / 8, decoded once for all of a tile's rows: 8 words of 4 int8 weights, each
+// with its multiplier (IQ1_M's 16's scale, else 1), the offset of its 4 activation values in the block, its part (IQ2_XS:
+// the 16 with the low nibble's scale or the high's); the parts' scales (times the block's d)
+struct Q8Piece {
+    int w[8], mul[8], off[8], part[8];
+    float sc[2];
+};
 template <int T> struct Q8Lane;
 
 // IQ2_XXS: lane l = piece l of the block (32 values: 4 grid bytes, a word of 4 x 7 sign bits and a 4-bit scale)
 template <> struct Q8Lane<T_IQ2_XXS> {
     static constexpr int PARTS = 1;
-    __device__ static void sums(const uint8_t* b, int l, const int8_t* a, int* s, float dh, float* sc) {
+    __device__ static void decode(const uint8_t* b, int l, float dh, Q8Piece& p) {
         const uint8_t* q2 = b + 2 + 8 * l;
         const uint32_t aux = ld32(q2 + 4);
-        int acc = 0;
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const uint64_t e = nsq_iq2xxs_grid[q2[g]];
             const uint32_t sg = ksign(aux >> (7 * g));
-            acc = __dp4a(q8_signed4((uint32_t) e, sg), ld_i32(a + 8 * g), acc);
-            acc = __dp4a(q8_signed4((uint32_t) (e >> 32), sg >> 4), ld_i32(a + 8 * g + 4), acc);
+            p.w[2 * g] = q8_signed4((uint32_t) e, sg);
+            p.w[2 * g + 1] = q8_signed4((uint32_t) (e >> 32), sg >> 4);
+            p.off[2 * g] = 32 * l + 8 * g;
+            p.off[2 * g + 1] = 32 * l + 8 * g + 4;
+            p.mul[2 * g] = p.mul[2 * g + 1] = 1;
+            p.part[2 * g] = p.part[2 * g + 1] = 0;
         }
-        s[0] = acc;
-        sc[0] = __fmul_rn((float) (2 * (aux >> 28) + 1) * 0.125f, dh);
+        p.sc[0] = __fmul_rn((float) (2 * (aux >> 28) + 1) * 0.125f, dh);
+        p.sc[1] = 0.f;
     }
 };
 
 // IQ2_XS: lane l = piece l: 4 words (9 grid bits, 7 sign bits), a scale byte (a nibble a 16)
 template <> struct Q8Lane<T_IQ2_XS> {
     static constexpr int PARTS = 2;
-    __device__ static void sums(const uint8_t* b, int l, const int8_t* a, int* s, float dh, float* sc) {
-        int acc[2] = {0, 0};
+    __device__ static void decode(const uint8_t* b, int l, float dh, Q8Piece& p) {
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const uint32_t w = ld16(b + 2 + 2 * (4 * l + g));
             const uint64_t e = nsq_iq2xs_grid[w & 511];
             const uint32_t sg = ksign(w >> 9);
-            acc[g >> 1] = __dp4a(q8_signed4((uint32_t) e, sg), ld_i32(a + 8 * g), acc[g >> 1]);
-            acc[g >> 1] = __dp4a(q8_signed4((uint32_t) (e >> 32), sg >> 4), ld_i32(a + 8 * g + 4), acc[g >> 1]);
+            p.w[2 * g] = q8_signed4((uint32_t) e, sg);
+            p.w[2 * g + 1] = q8_signed4((uint32_t) (e >> 32), sg >> 4);
+            p.off[2 * g] = 32 * l + 8 * g;
+            p.off[2 * g + 1] = 32 * l + 8 * g + 4;
+            p.mul[2 * g] = p.mul[2 * g + 1] = 1;
+            p.part[2 * g] = p.part[2 * g + 1] = g >> 1;
         }
         const uint32_t sb = b[66 + l];
-        s[0] = acc[0]; s[1] = acc[1];
-        sc[0] = __fmul_rn((float) (2 * (sb & 15) + 1) * 0.125f, dh);
-        sc[1] = __fmul_rn((float) (2 * (sb >> 4) + 1) * 0.125f, dh);
+        p.sc[0] = __fmul_rn((float) (2 * (sb & 15) + 1) * 0.125f, dh);
+        p.sc[1] = __fmul_rn((float) (2 * (sb >> 4) + 1) * 0.125f, dh);
     }
 };
 
 // IQ1_M: lane l = values 64 j + 4 l and 64 j + 32 + 4 l (4 each) for j < 4, each 4 times its 16's scale 2 s + 1; the weights
 // 8 times the codebook's -1 / 0 / 1 plus the group's delta sign (dh is the half scale / 8)
-__device__ __forceinline__ int q8_iq1m4(const uint8_t* b, int v0, const int8_t* a) {
-    const int grp = v0 >> 3;
-    const uint32_t qh = b[32 + (grp >> 1)];
-    const uint32_t nib = (grp & 1) ? (qh >> 4) : (qh & 15u);
-    const uint32_t e = nsq_iq1s_grid[b[grp] | ((nib & 7u) << 8)];
-    const int delta = (nib & 8u) ? -1 : 1;
-    int w = 0;
-#pragma unroll
-    for (int t = 0; t < 4; ++t) w |= ((8 * iq1v(e, (v0 & 7) + t) + delta) & 0xff) << (8 * t);
-    return __dp4a(w, ld_i32(a + v0), 0);
-}
 template <> struct Q8Lane<T_IQ1_M> {
     static constexpr int PARTS = 1;
-    __device__ static void sums(const uint8_t* b, int l, const int8_t* a, int* s, float dh, float* sc) {
-        int acc = 0;
+    __device__ static void decode(const uint8_t* b, int l, float dh, Q8Piece& p) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
 #pragma unroll
-            for (int o = 0; o < 64; o += 32) {
-                const int v0 = 64 * j + o + 4 * l, c16 = v0 >> 4;
+            for (int h = 0; h < 2; ++h) {
+                const int v0 = 64 * j + 32 * h + 4 * l, c16 = v0 >> 4, grp = v0 >> 3, i = 2 * j + h;
                 const uint32_t sw = ld16(b + 48 + 2 * (c16 >> 2));
-                const int ls = 2 * (int) ((sw >> (3 * (c16 & 3))) & 7u) + 1;
-                acc += ls * q8_iq1m4(b, v0, a);
+                const uint32_t qh = b[32 + (grp >> 1)];
+                const uint32_t nib = (grp & 1) ? (qh >> 4) : (qh & 15u);
+                const uint32_t e = nsq_iq1s_grid[b[grp] | ((nib & 7u) << 8)];
+                const int delta = (nib & 8u) ? -1 : 1;
+                int w = 0;
+#pragma unroll
+                for (int t = 0; t < 4; ++t) w |= ((8 * iq1v(e, (v0 & 7) + t) + delta) & 0xff) << (8 * t);
+                p.w[i] = w;
+                p.mul[i] = 2 * (int) ((sw >> (3 * (c16 & 3))) & 7u) + 1;
+                p.off[i] = v0;
+                p.part[i] = 0;
             }
         }
-        s[0] = acc;
-        sc[0] = dh;
+        p.sc[0] = dh;
+        p.sc[1] = 0.f;
     }
 };
 
@@ -542,41 +550,58 @@ template <int T> __device__ __forceinline__ float q8_dh(const uint8_t* b) {
 
 constexpr int Q8_ROWS = 8;  // output rows a block (a half-warp each)
 
-// y [e][rows] = the matrix at wptrs[e] . activation row arow[e] (q, d as q8_act_k made them for T rows): the host's order
-template <int T>
-__global__ void __launch_bounds__(16 * Q8_ROWS) q8_mv_k(const uint64_t* __restrict__ wptrs, const int32_t* __restrict__ arow, const int8_t* __restrict__ q,
-                                                        const float* __restrict__ d, int64_t T_, int64_t nq, float* __restrict__ y, int64_t rows, int64_t nb) {
+// y [e][rows] = the matrix at wptrs[e] . activation row arow[e] (q, d as q8_act_k made them for T rows): the host's order.
+// A block's tile: entries first .. first + n (n <= R) that share their matrix, each weight read and decoded once for them
+template <int T, int R>
+__global__ void __launch_bounds__(16 * Q8_ROWS) q8_mv_k(const uint64_t* __restrict__ wptrs, const int32_t* __restrict__ tiles, const int32_t* __restrict__ arow,
+                                                        const int8_t* __restrict__ q, const float* __restrict__ d, int64_t T_, int64_t nq, float* __restrict__ y,
+                                                        int64_t rows, int64_t nb) {
     constexpr int SB = sb_bytes(T);
-    const int e = blockIdx.y, L = threadIdx.x & 15, h = L >> 3, l = L & 7;
+    const int L = threadIdx.x & 15, h = L >> 3, l = L & 7;
+    const int first = tiles ? tiles[2 * blockIdx.y] : (int) blockIdx.y, n = tiles ? tiles[2 * blockIdx.y + 1] : 1;
     const int64_t r = (int64_t) blockIdx.x * Q8_ROWS + (threadIdx.x >> 4);
     const unsigned mask = 0xffffu << (threadIdx.x & 16);
-    const int64_t ar = arow ? arow[e] : e;
     const int nb2 = (int) (nq / 256), np = nb2 / 2;
-    const uint8_t* row = reinterpret_cast<const uint8_t*>(wptrs[e]) + (r < rows ? r : 0) * nb * SB;
+    const uint8_t* row = reinterpret_cast<const uint8_t*>(wptrs[first]) + (r < rows ? r : 0) * nb * SB;
     const uint8_t zero[SB > 0 ? SB : 1] = {};
-    float acc = 0.f;
+    int64_t ar[R];
+    float acc[R];
+#pragma unroll
+    for (int k = 0; k < R; ++k) {
+        ar[k] = k < n ? (arow ? arow[first + k] : first + k) : 0;
+        acc[k] = 0.f;
+    }
     for (int p = 0; p < np; ++p) {
         const int blk = 2 * p + h;
         const uint8_t* b = blk < nb ? row + (int64_t) blk * SB : zero;
-        const float dh = q8_dh<T>(b);
-        const bool more = d[(T_ + ar) * nb2 + 2 * p] != 0.f || d[(T_ + ar) * nb2 + 2 * p + 1] != 0.f;
-        for (int k = 0; k < 2; ++k) {
-            if (k == 1 && !more) break;
-            const int8_t* a = q + (k * T_ + ar) * nq + (int64_t) blk * 256 + (T == T_IQ1_M ? 0 : 32 * l);
-            const float dx = d[(k * T_ + ar) * nb2 + blk];
-            int s[2];
-            float sc[2];
-            Q8Lane<T>::sums(b, l, a, s, dh, sc);
+        Q8Piece pc;
+        Q8Lane<T>::decode(b, l, q8_dh<T>(b), pc);
 #pragma unroll
-            for (int i = 0; i < Q8Lane<T>::PARTS; ++i) acc = __fmaf_rn((float) s[i], __fmul_rn(sc[i], dx), acc);
+        for (int k = 0; k < R; ++k) {
+            if (k >= n) break;
+            const bool more = d[(T_ + ar[k]) * nb2 + 2 * p] != 0.f || d[(T_ + ar[k]) * nb2 + 2 * p + 1] != 0.f;
+            for (int part = 0; part < 2; ++part) {
+                if (part == 1 && !more) break;
+                const int8_t* a = q + (part * T_ + ar[k]) * nq + (int64_t) blk * 256;
+                const float dx = d[(part * T_ + ar[k]) * nb2 + blk];
+                int s[2] = {0, 0};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s[pc.part[i]] += pc.mul[i] * __dp4a(pc.w[i], ld_i32(a + pc.off[i]), 0);
+#pragma unroll
+                for (int i = 0; i < Q8Lane<T>::PARTS; ++i) acc[k] = __fmaf_rn((float) s[i], __fmul_rn(pc.sc[i], dx), acc[k]);
+            }
         }
     }
     // the host's tree: lanes i and i + 8, i and i + 4, i and i + 2, 0 and 1
-    acc = __fadd_rn(acc, __shfl_down_sync(mask, acc, 8, 16));
-    acc = __fadd_rn(acc, __shfl_down_sync(mask, acc, 4, 16));
-    acc = __fadd_rn(acc, __shfl_down_sync(mask, acc, 2, 16));
-    acc = __fadd_rn(acc, __shfl_down_sync(mask, acc, 1, 16));
-    if (L == 0 && r < rows) y[(int64_t) e * rows + r] = acc;
+#pragma unroll
+    for (int k = 0; k < R; ++k) {
+        float v = acc[k];
+        v = __fadd_rn(v, __shfl_down_sync(mask, v, 8, 16));
+        v = __fadd_rn(v, __shfl_down_sync(mask, v, 4, 16));
+        v = __fadd_rn(v, __shfl_down_sync(mask, v, 2, 16));
+        v = __fadd_rn(v, __shfl_down_sync(mask, v, 1, 16));
+        if (L == 0 && r < rows && k < n) y[(int64_t) (first + k) * rows + r] = v;
+    }
 }
 
 // cpu::exp: e^x for x in -87 .. 87, its operations one at a time
@@ -661,21 +686,26 @@ int ns_llm_deepseek41_q8_act(ns_gpu* g, const float* x, int64_t xs, int64_t T, i
     NS_CATCH
 }
 
-int ns_llm_deepseek41_q8_mv(ns_gpu* g, int type, const void* wptrs, const int32_t* arow, const int8_t* q, const float* d, int64_t T, float* y, int64_t rows,
-                            int64_t cols, int64_t entries) {
+int ns_llm_deepseek41_q8_mv(ns_gpu* g, int type, const void* wptrs, const int32_t* tiles, int64_t ntiles, int64_t tile_max, const int32_t* arow, const int8_t* q,
+                            const float* d, int64_t T, float* y, int64_t rows, int64_t cols) {
     NS_TRY
-    if (rows <= 0 || entries <= 0) return 0;
-    if (cols % 256 || cols > 8192 || entries > 65535) return ns_fail("ns_llm_deepseek41_q8_mv: columns a multiple of 256 up to 8192, 65535 entries at most");
+    if (rows <= 0 || ntiles <= 0) return 0;
+    if (cols % 256 || cols > 8192 || ntiles > 65535) return ns_fail("ns_llm_deepseek41_q8_mv: columns a multiple of 256 up to 8192, 65535 tiles at most");
+    if (tile_max < 1 || tile_max > 8 || (!tiles && tile_max != 1)) return ns_fail("ns_llm_deepseek41_q8_mv: tiles of 1 to 8 entries");
     NS_CU(cudaSetDevice(g->dev));
     const int64_t nq = (cols + 511) / 512 * 512, nb = cols / 256;
-    const dim3 grid((unsigned) ((rows + Q8_ROWS - 1) / Q8_ROWS), (unsigned) entries);
+    const dim3 grid((unsigned) ((rows + Q8_ROWS - 1) / Q8_ROWS), (unsigned) ntiles);
     const uint64_t* p = reinterpret_cast<const uint64_t*>(wptrs);
+#define Q8R(TY, RR) q8_mv_k<TY, RR><<<grid, 16 * Q8_ROWS, 0, g->q>>>(p, tiles, arow, q, d, T, nq, y, rows, nb)
+#define Q8T(TY) if (tile_max == 1) Q8R(TY, 1); else if (tile_max <= 2) Q8R(TY, 2); else if (tile_max <= 4) Q8R(TY, 4); else Q8R(TY, 8); break
     switch (type) {
-        case T_IQ2_XXS: q8_mv_k<T_IQ2_XXS><<<grid, 16 * Q8_ROWS, 0, g->q>>>(p, arow, q, d, T, nq, y, rows, nb); break;
-        case T_IQ2_XS: q8_mv_k<T_IQ2_XS><<<grid, 16 * Q8_ROWS, 0, g->q>>>(p, arow, q, d, T, nq, y, rows, nb); break;
-        case T_IQ1_M: q8_mv_k<T_IQ1_M><<<grid, 16 * Q8_ROWS, 0, g->q>>>(p, arow, q, d, T, nq, y, rows, nb); break;
+        case T_IQ2_XXS: Q8T(T_IQ2_XXS);
+        case T_IQ2_XS: Q8T(T_IQ2_XS);
+        case T_IQ1_M: Q8T(T_IQ1_M);
         default: return ns_fail("ns_llm_deepseek41_q8_mv: type " + std::to_string(type) + " (IQ2_XXS, IQ2_XS, IQ1_M)");
     }
+#undef Q8T
+#undef Q8R
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

@@ -218,6 +218,9 @@ pub struct Times {
     pub place_s: f64,
     pub tail_s: f64,
     pub engram_s: f64,
+    /// the layers' wall time: in all, in the FFN (route, experts, combine)
+    pub layers_s: f64,
+    pub ffn_s: f64,
     pub draft_s: f64,
     pub draft_experts_s: f64,
     pub drafts: u64,
@@ -569,6 +572,7 @@ impl<'g> Model<'g> {
             None => None,
         };
         let mut have_pre = false;
+        let tl = std::time::Instant::now();
         for l in &self.layers {
             let il = l.il;
             let w = &self.w[il];
@@ -604,13 +608,16 @@ impl<'g> Model<'g> {
             // SAFETY: as above.
             ffi::check(unsafe { (self.k.hc_pre)(self.raw(), x2.fp(), pre_a.fp(), f_in.fp(), t as i64, c as i64) }, "hc_pre")?;
             self.tap(tap, "hc_ffn_pre", Some(il), &f_in)?;
+            let tf = std::time::Instant::now();
             let z = self.ffn(l, w, &f_in, t, tap)?;
+            self.times.lock().unwrap().ffn_s += tf.elapsed().as_secs_f64();
             self.tap(tap, "ffn_out", Some(il), &z)?;
             // SAFETY: as above.
             ffi::check(unsafe { (self.k.hc_post)(self.raw(), z.fp(), x2.fp(), post_f.fp(), comb_f.fp(), x.fp(), t as i64, c as i64) }, "hc_post")?;
             self.tap(tap, "l_out", Some(il), &x)?;
             ar.rewind(mark);
         }
+        self.times.lock().unwrap().layers_s += tl.elapsed().as_secs_f64();
         // the head: the last layer's FFN pre-mix
         let h = ar.f32(t * c)?;
         // SAFETY: as above.
@@ -859,6 +866,8 @@ impl<'g> Model<'g> {
         self.tap(tap, "ffn_moe_logits", Some(il), &lg)?;
         let tw = std::time::Instant::now();
         let logits = lg.to_f32()?;
+        // (the host's input now, while the stream is idle: once the store has queued its copies, reading waits for them)
+        let x = if self.hx.on { fx.to_f32()? } else { Vec::new() };
         self.times.lock().unwrap().card_s += tw.elapsed().as_secs_f64();
         let (ids, wts) = route(&logits, &w.bias, hp.n_expert, kx, hp.expert_scale);
         let mut uniq: Vec<usize> = ids.clone();
@@ -873,14 +882,22 @@ impl<'g> Model<'g> {
         self.times.lock().unwrap().place_s += t1.elapsed().as_secs_f64();
         let n = t * kx;
         // the card's entries first, then the host's: entry i's row of the experts' outputs
-        let (card, on_host): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| matches!(places[at[&ids[i]]], Where::Card(_)));
+        let (mut card, on_host): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| matches!(places[at[&ids[i]]], Where::Card(_)));
+        // the card's entries of an expert together, in tiles of up to 8 that read its weights once
+        card.sort_by_key(|&i| ids[i]);
+        let mut tiles: Vec<[i32; 2]> = Vec::new();
+        for (j, &i) in card.iter().enumerate() {
+            match tiles.last_mut() {
+                Some(tl) if ids[card[tl[0] as usize]] == ids[i] && tl[1] < 8 => tl[1] += 1,
+                _ => tiles.push([j as i32, 1]),
+            }
+        }
+        let tmax = tiles.iter().map(|tl| tl[1]).max().unwrap_or(1) as i64;
         let mut row_of = vec![0i32; n];
         for (r, &i) in card.iter().chain(&on_host).enumerate() {
             row_of[i] = r as i32;
         }
         let nc = card.len();
-        // (the host's input before the card's work is queued: reading it waits for the stream)
-        let x = if on_host.is_empty() { Vec::new() } else { fx.to_f32()? };
         // the small arrays in one copy: the card's entries' matrices, their rows of x; every entry's row of the outputs
         // and its weight; the ids as floats (llama.cpp's ffn_moe_topk, its int32 ids: to_check.py converts the reference's)
         let mut small: Vec<u8> = Vec::with_capacity(3 * nc * 8 + nc * 4 + 3 * n * 4);
@@ -891,24 +908,27 @@ impl<'g> Model<'g> {
             }
         }
         card.iter().for_each(|&i| small.extend(((i / kx) as i32).to_le_bytes()));
+        tiles.iter().flatten().for_each(|v| small.extend(v.to_le_bytes()));
         row_of.iter().for_each(|r| small.extend(r.to_le_bytes()));
         wts.iter().for_each(|w| small.extend(w.to_le_bytes()));
         ids.iter().for_each(|&x| small.extend((x as f32).to_le_bytes()));
         let sb = ar.bytes(small.len())?;
-        sb.write(0, &small)?;
-        let (o_x, o_r) = (3 * nc * 8, 3 * nc * 8 + nc * 4);
+        // (async: a sync would wait for the store's copies before the host starts)
+        sb.write_async(0, &small)?;
+        let (o_x, o_t) = (3 * nc * 8, 3 * nc * 8 + nc * 4);
+        let o_r = o_t + tiles.len() * 8;
         let (rb, wb, ti) = (sb.view(o_r, n * 4)?, sb.view(o_r + n * 4, n * 4)?, sb.view(o_r + 2 * n * 4, n * 4)?);
         self.tap(tap, "ffn_moe_topk", Some(il), &ti)?;
         let db = ar.f32(n * c)?;
         if nc > 0 {
-            let (pb, xb) = (sb.view(0, o_x)?, sb.view(o_x, nc * 4)?);
+            let (pb, xb, tb) = (sb.view(0, o_x)?, sb.view(o_x, nc * 4)?, sb.view(o_t, tiles.len() * 8)?);
             let (gb, ub, hb) = (ar.f32(nc * ff)?, ar.f32(nc * ff)?, ar.f32(nc * ff)?);
             let pp = |k: usize| unsafe { (pb.ptr() as *const u8).add(k * nc * 8) as *const c_void };
             if let Some(tk) = ticket {
                 self.g.await_ticket(tk)?;
             }
             if self.hx.q8 {
-                self.q8_experts(l, &fx, t, &pp, &xb, nc, &db)?;
+                self.q8_experts(l, &fx, t, &pp, &xb, (&tb, tiles.len(), tmax), nc, &db)?;
             } else {
             // SAFETY: nc entries: the pointers on the card, x rows of fx, outputs nc rows (the first of db).
             unsafe {
@@ -966,7 +986,9 @@ impl Model<'_> {
     /// The card's nc routed entries as the host multiplies them (cpu::expert_rows): fx's rows as int8 (`xb` the row of
     /// each entry), gate and up, the middle, its int8, down into db's first nc rows
     #[allow(clippy::too_many_arguments)]
-    fn q8_experts(&self, l: &Layer, fx: &DevBuf, t: usize, pp: &dyn Fn(usize) -> *const c_void, xb: &DevBuf, nc: usize, db: &DevBuf) -> Result<()> {
+    fn q8_experts(&self, l: &Layer, fx: &DevBuf, t: usize, pp: &dyn Fn(usize) -> *const c_void, xb: &DevBuf, tiles: (&DevBuf, usize, i64), nc: usize, db: &DevBuf)
+                  -> Result<()> {
+        let (tb, nt, tmax) = (tiles.0.ptr() as *const i32, tiles.1 as i64, tiles.2);
         let (hp, ar) = (&self.hp, &self.arena);
         let (c, ff) = (hp.n_embd, hp.ffn_expert);
         let (nq, nf) = (c.next_multiple_of(512), ff.next_multiple_of(512));
@@ -978,11 +1000,11 @@ impl Model<'_> {
         unsafe {
             ffi::check((self.k.q8_act)(raw, fx.fp(), c as i64, t as i64, c as i64, cpu::LOSS, qx.ptr(), dx.fp()), "q8_act")?;
             let gu = l.gate_ty.code() as c_int;
-            ffi::check((self.k.q8_mv)(raw, gu, pp(0), xb.ptr().cast(), qx.ptr(), dx.fp(), t as i64, gb.fp(), ff as i64, c as i64, nc as i64), "q8_mv")?;
-            ffi::check((self.k.q8_mv)(raw, gu, pp(1), xb.ptr().cast(), qx.ptr(), dx.fp(), t as i64, ub.fp(), ff as i64, c as i64, nc as i64), "q8_mv")?;
+            ffi::check((self.k.q8_mv)(raw, gu, pp(0), tb, nt, tmax, xb.ptr().cast(), qx.ptr(), dx.fp(), t as i64, gb.fp(), ff as i64, c as i64), "q8_mv")?;
+            ffi::check((self.k.q8_mv)(raw, gu, pp(1), tb, nt, tmax, xb.ptr().cast(), qx.ptr(), dx.fp(), t as i64, ub.fp(), ff as i64, c as i64), "q8_mv")?;
             ffi::check((self.k.q8_middle)(raw, gb.fp(), ub.fp(), hb.fp(), (nc * ff) as i64, hp.clamp[l.il]), "q8_middle")?;
             ffi::check((self.k.q8_act)(raw, hb.fp(), ff as i64, nc as i64, ff as i64, cpu::LOSS_MIDDLE, qh.ptr(), dh.fp()), "q8_act")?;
-            ffi::check((self.k.q8_mv)(raw, l.down_ty.code() as c_int, pp(2), std::ptr::null(), qh.ptr(), dh.fp(), nc as i64, db.fp(), c as i64, ff as i64, nc as i64),
+            ffi::check((self.k.q8_mv)(raw, l.down_ty.code() as c_int, pp(2), tb, nt, tmax, std::ptr::null(), qh.ptr(), dh.fp(), nc as i64, db.fp(), c as i64, ff as i64),
                        "q8_mv")?;
         }
         Ok(())

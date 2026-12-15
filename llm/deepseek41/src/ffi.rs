@@ -52,7 +52,7 @@ api! {
     combine = "ns_llm_deepseek41_combine"(F, F, FM, i64, i64, i64);
     combine_at = "ns_llm_deepseek41_combine_at"(F, I, F, FM, i64, i64, i64);
     q8_act = "ns_llm_deepseek41_q8_act"(F, i64, i64, i64, f32, M, FM);
-    q8_mv = "ns_llm_deepseek41_q8_mv"(c_int, P, I, P, F, i64, FM, i64, i64, i64);
+    q8_mv = "ns_llm_deepseek41_q8_mv"(c_int, P, I, i64, i64, I, P, F, i64, FM, i64, i64);
     q8_middle = "ns_llm_deepseek41_q8_middle"(F, F, FM, i64, f32);
     swiglu = "ns_llm_deepseek41_swiglu"(F, F, FM, i64, f32);
     scale = "ns_llm_deepseek41_scale"(FM, i64, f32);

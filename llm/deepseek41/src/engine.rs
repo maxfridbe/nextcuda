@@ -504,6 +504,10 @@ fn q8_experts_check(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api) -> std::result::Result
         let ptrs = |b: &DevBuf| up(&(0..t).flat_map(|_| (b.ptr() as u64).to_le_bytes()).collect::<Vec<u8>>());
         let (pg, pu, pd) = (ptrs(&gd)?, ptrs(&ud)?, ptrs(&dd)?);
         let rows = up(&(0..t as i32).flat_map(i32::to_le_bytes).collect::<Vec<u8>>())?;
+        // the matrices' rows read once for all three rows (a tile of 3), or once a row (three tiles of 1): the same bits
+        let grouped = il % 2 == 0;
+        let tl = up(&if grouped { vec![0i32, t as i32] } else { (0..t as i32).flat_map(|r| [r, 1]).collect() }.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        let (nt, tm) = if grouped { (1i64, t as i64) } else { (t as i64, 1i64) };
         let xd = DevBuf::from_f32(g, &x).map_err(er)?;
         let (nq, nf) = (c.next_multiple_of(512), ff.next_multiple_of(512));
         let (qx, dx) = (DevBuf::new(g, 2 * t * nq).map_err(er)?, DevBuf::f32(g, 2 * t * nq / 256).map_err(er)?);
@@ -515,18 +519,18 @@ fn q8_experts_check(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api) -> std::result::Result
         // SAFETY: the buffers above, of the sizes the kernels take.
         unsafe {
             ffi::check((k.q8_act)(raw, xd.fp(), c as i64, t as i64, c as i64, crate::cpu::LOSS, qx.ptr(), dx.fp()), "q8_act").map_err(er)?;
-            ffi::check((k.q8_mv)(raw, gu, pg.ptr(), rows.ptr().cast(), qx.ptr(), dx.fp(), t as i64, gb.fp(), ff as i64, c as i64, t as i64), "q8_mv").map_err(er)?;
-            ffi::check((k.q8_mv)(raw, gu, pu.ptr(), rows.ptr().cast(), qx.ptr(), dx.fp(), t as i64, ub.fp(), ff as i64, c as i64, t as i64), "q8_mv").map_err(er)?;
+            ffi::check((k.q8_mv)(raw, gu, pg.ptr(), tl.ptr().cast(), nt, tm, rows.ptr().cast(), qx.ptr(), dx.fp(), t as i64, gb.fp(), ff as i64, c as i64), "q8_mv").map_err(er)?;
+            ffi::check((k.q8_mv)(raw, gu, pu.ptr(), tl.ptr().cast(), nt, tm, rows.ptr().cast(), qx.ptr(), dx.fp(), t as i64, ub.fp(), ff as i64, c as i64), "q8_mv").map_err(er)?;
             ffi::check((k.q8_middle)(raw, gb.fp(), ub.fp(), hb.fp(), (t * ff) as i64, hp.clamp[il]), "q8_middle").map_err(er)?;
             ffi::check((k.q8_act)(raw, hb.fp(), ff as i64, t as i64, ff as i64, crate::cpu::LOSS_MIDDLE, qh.ptr(), dh.fp()), "q8_act").map_err(er)?;
-            ffi::check((k.q8_mv)(raw, dn, pd.ptr(), std::ptr::null(), qh.ptr(), dh.fp(), t as i64, y.fp(), c as i64, ff as i64, t as i64), "q8_mv").map_err(er)?;
+            ffi::check((k.q8_mv)(raw, dn, pd.ptr(), tl.ptr().cast(), nt, tm, std::ptr::null(), qh.ptr(), dh.fp(), t as i64, y.fp(), c as i64, ff as i64), "q8_mv").map_err(er)?;
         }
         let got = y.to_f32().map_err(er)?;
         let diff = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         let top = want.iter().fold(0f32, |m, v| m.max(v.abs()));
         let worst = got.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / top.max(1e-30);
         bad += usize::from(diff > 0);
-        println!("{:<44} {:>8} {:>12} {:>12} {}", format!("experts of blk.{il} [{ex}], q8, card vs host"), format!("{}/{}", gt.ty.name(), dt.ty.name()),
+        println!("{:<44} {:>8} {:>12} {:>12} {}", format!("experts of blk.{il} [{ex}], q8{}, card vs host", if grouped { " tile" } else { "" }), format!("{}/{}", gt.ty.name(), dt.ty.name()),
                  format!("{t} rows"), format!("{worst:.1e}"), if diff == 0 { "same bits".to_string() } else { format!("{diff} of {} values differ  BAD", got.len()) });
     }
     Ok(bad)

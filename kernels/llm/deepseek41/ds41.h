@@ -31,11 +31,12 @@ int ns_llm_deepseek41_mv_ptrs(ns_gpu* g, int type, const void* wptrs, const int3
  * either side: the activation T rows of n floats (rows xs apart, n a multiple of 256 up to 8192) -> q [2][T][nq] int8 and
  * d [2][T][nq / 256] (nq: n up to a multiple of 512; part 1 the second parts, 0 where a block has none) as cpu::Act::new
  * makes it with `loss`; then y [entries][rows] = the matrix [rows][cols] at wptrs[e] . activation row arow[e] (arow null:
- * row e); the middle h = silu(min(g, c)) * clamp(u, -c, c) with the host's exponential. Types IQ2_XXS, IQ2_XS, IQ1_M */
+ * row e); tiles: ntiles pairs (first entry, count up to tile_max <= 8) of entries that share their matrix, each weight
+ * read once for them (null: an entry a tile, tile_max 1); the middle h = silu(min(g, c)) * clamp(u, -c, c) with the host's exponential. Types IQ2_XXS, IQ2_XS, IQ1_M */
 int ns_llm_deepseek41_q8_supported(int type);
 int ns_llm_deepseek41_q8_act(ns_gpu* g, const float* x, int64_t xs, int64_t T, int64_t n, float loss, int8_t* q, float* d);
-int ns_llm_deepseek41_q8_mv(ns_gpu* g, int type, const void* wptrs, const int32_t* arow, const int8_t* q, const float* d, int64_t T, float* y, int64_t rows,
-                            int64_t cols, int64_t entries);
+int ns_llm_deepseek41_q8_mv(ns_gpu* g, int type, const void* wptrs, const int32_t* tiles, int64_t ntiles, int64_t tile_max, const int32_t* arow, const int8_t* q,
+                            const float* d, int64_t T, float* y, int64_t rows, int64_t cols);
 int ns_llm_deepseek41_q8_middle(ns_gpu* g, const float* gate, const float* up, float* h, int64_t n, float c);
 /* the matrix [rows][cols] to float32 (f16 0) or half (f16 1) */
 int ns_llm_deepseek41_dequant(ns_gpu* g, int type, const void* src, int64_t rows, int64_t cols, void* out, int f16);
