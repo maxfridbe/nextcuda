@@ -191,6 +191,7 @@ load takes them.
 | `DS41_REF` | ~/models/nextcuda/dsv41-iq2/work/ref | Where ds41-ref is built (beside the llama.cpp image's libraries) | reference/deepseek41 |
 | `DS41_STRINGS` | none | Ds41-ref: a JSON list of strings to tokenize | reference/deepseek41 |
 | `NS_DS41_CHUNK` | 128 | Rows of a prompt the plan sets work buffers aside for; a pass takes 128 at most for now (--opt-chunk) | llm deepseek41 |
+| `NS_DS41_CPU` | the vector products where the CPU has them | `plain`: the CPU expert products one value at a time (their reference) | llm deepseek41 |
 | `NS_DS41_CTX` | 65536 | The context `nextcuda info` plans the compressed rows for (--opt-ctx) | llm deepseek41 |
 | `NS_DS41_DRAFTER` | the `*DSpark*.gguf` beside the model | The DSpark drafter file (--opt-drafter) | llm deepseek41 |
 | `NS_DS41_KEEP_FREE_GIB` | 12 | RAM (GiB) left to the machine and its page cache beside the page-locked experts (--opt-keep-free-gib) | llm deepseek41 |

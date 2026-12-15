@@ -111,6 +111,11 @@ pub struct Sess {
     ring: Vec<DevBuf>,
     comp: HashMap<usize, DevBuf>,
     pend: HashMap<usize, (DevBuf, DevBuf)>,
+    /// the last chunk's rows of each compressor of more than one row a block, behind its unfinished block then: what a
+    /// rollback into that chunk takes its unfinished block from
+    hist: HashMap<usize, (DevBuf, DevBuf)>,
+    /// the last chunk's first position
+    last: Option<usize>,
 }
 
 pub struct Model<'g> {
@@ -226,16 +231,49 @@ impl<'g> Model<'g> {
         let ring = (0..self.hp.n_layer).map(|_| DevBuf::f32(&self.g, RING * d)).collect::<Result<_>>()?;
         let mut comp = HashMap::new();
         let mut pend = HashMap::new();
+        let mut hist = HashMap::new();
         for l in self.layers.iter().filter(|l| l.compressor) {
             comp.insert(l.il, DevBuf::f32(&self.g, (max_ctx / l.ratio + 1) * (d + self.hp.idx_dim))?);
             pend.insert(l.il, (DevBuf::f32(&self.g, l.ratio * d)?, DevBuf::f32(&self.g, l.ratio * d)?));
+            if l.ratio > 1 {
+                hist.insert(l.il, (DevBuf::f32(&self.g, (l.ratio + CHUNK) * d)?, DevBuf::f32(&self.g, (l.ratio + CHUNK) * d)?));
+            }
         }
-        Ok(Sess { pos: 0, max_ctx, toks: Vec::new(), ring, comp, pend })
+        Ok(Sess { pos: 0, max_ctx, toks: Vec::new(), ring, comp, pend, hist, last: None })
     }
 
     pub fn reset(&self, s: &mut Sess) {
         s.pos = 0;
         s.toks.clear();
+        s.last = None;
+    }
+
+    /// Back to the first `keep` positions, inside the last chunk: the windows and the compressed rows past it are not
+    /// seen again before they are written; a compressor's unfinished block comes back from the chunk's rows
+    pub fn rollback(&self, s: &mut Sess, keep: usize) -> Result<()> {
+        if keep == s.pos {
+            return Ok(());
+        }
+        let pos0 = s.last.ok_or_else(|| e("a rollback with no pass to undo"))?;
+        if keep > s.pos || keep < pos0 {
+            return Err(e(format!("a rollback to {keep}: only inside the last chunk ({pos0}..{})", s.pos)));
+        }
+        let d = self.hp.head_dim;
+        for l in self.layers.iter().filter(|l| l.compressor && l.ratio > 1) {
+            let (r, np) = (l.ratio, pos0 % l.ratio);
+            let rem = keep % r;
+            if rem > 0 {
+                let (hk, hs) = &s.hist[&l.il];
+                let (pk, ps) = &s.pend[&l.il];
+                // rows keep - rem .. keep, at np + (p - pos0) in the chunk's rows
+                let at = (np + keep - rem - pos0) * d * 4;
+                pk.copy_within(0, hk, at, rem * d * 4)?;
+                ps.copy_within(0, hs, at, rem * d * 4)?;
+            }
+        }
+        s.toks.truncate(keep);
+        s.pos = keep;
+        Ok(())
     }
 
     fn raw(&self) -> *mut c_void {
@@ -392,6 +430,7 @@ impl<'g> Model<'g> {
             rows = v.chunks_exact(hp.n_vocab).map(<[f32]>::to_vec).collect();
         }
         s.toks.extend_from_slice(toks);
+        s.last = Some(pos0);
         s.pos += t;
         Ok(rows)
     }
@@ -460,6 +499,12 @@ impl<'g> Model<'g> {
         } else {
             (skv, ssc)
         };
+        if let Some((hk, hs)) = s.hist.get(&l.il) {
+            hk.copy_within(0, &kv, 0, (np + t) * d * 4)?;
+            if let Some(x) = &sc {
+                hs.copy_within(0, x, 0, (np + t) * d * 4)?;
+            }
+        }
         let nb = (np + t) / r;
         let b0 = (pos0 - np) / r;
         if nb > 0 {

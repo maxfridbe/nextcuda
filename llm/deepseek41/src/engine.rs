@@ -149,10 +149,6 @@ impl DecoderState for Ds41Decoder {
     }
 }
 
-fn sess(s: &Session) -> Result<&Sess> {
-    s.get().ok_or_else(|| e("a session of another engine"))
-}
-
 fn sess_mut(s: &mut Session) -> Result<&mut Sess> {
     s.get_mut().ok_or_else(|| e("a session of another engine"))
 }
@@ -171,7 +167,7 @@ impl Engine for Served<'_> {
         CHUNK
     }
     fn max_verify(&self) -> usize {
-        1
+        8
     }
     fn cache_fingerprint(&self) -> String {
         "deepseek41 f32 nsds41-0".into()
@@ -200,10 +196,8 @@ impl Engine for Served<'_> {
         self.m.pass(sess_mut(s)?, tokens, n_out, tap)
     }
     fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
-        if keep == sess(s)?.pos {
-            return Ok(());
-        }
-        Err(e("deepseek41: rollback is not ported yet"))
+        let _w = self.work.lock().unwrap();
+        self.m.rollback(sess_mut(s)?, keep)
     }
     fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>> {
         let mut out = Vec::with_capacity(tokens.len());
@@ -315,6 +309,16 @@ fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
         // SAFETY: rows x cols values of the type, the output as long.
         ffi::check(unsafe { (k.dequant)(g.raw(), ty.code() as c_int, src.ptr(), rows as i64, cols as i64, deq.ptr(), 0) }, "dequant").map_err(er)?;
         let w = deq.to_f32().map_err(er)?;
+        // the CPU's plain decoder (cpu/blocks.rs, the reference of its products) against the card's, bit for bit
+        let cpu = if crate::cpu::blocks::block(ty.code() as i32).is_some() {
+            let mut v = vec![0f32; rows * cols];
+            crate::cpu::blocks::dequant(ty.code() as i32, &raw, &mut v);
+            let diff = v.iter().zip(&w).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            bad += usize::from(diff > 0);
+            if diff == 0 { "; CPU decoder the same bits".to_string() } else { format!("; CPU decoder: {diff} values differ  BAD") }
+        } else {
+            String::new()
+        };
         let nc = 8usize;
         let x = noise(nc * cols, 0x2545F4914F6CDD1D ^ ty.code() as u64);
         let xd = DevBuf::from_f32(&g, &x).map_err(er)?;
@@ -352,7 +356,7 @@ fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
         let ok = rel < 2e-6 && same;
         bad += usize::from(!ok);
         let label = if ex > 0 { format!("{name}[{ex}]") } else { name.clone() };
-        println!("{label:<44} {:>8} {:>12} {rel:>12.1e} {:>10}{}", ty.name(), format!("{rows} x {cols}"), if same { "same bits" } else { "DIFFER" }, if ok { "" } else { "  BAD" });
+        println!("{label:<44} {:>8} {:>12} {rel:>12.1e} {:>10}{}{cpu}", ty.name(), format!("{rows} x {cols}"), if same { "same bits" } else { "DIFFER" }, if ok { "" } else { "  BAD" });
     }
     if bad > 0 {
         return Err(format!("{bad} matrices failed"));

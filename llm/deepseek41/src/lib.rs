@@ -4,6 +4,7 @@
 //! (kernels/llm/deepseek41) bit-exact against ggml's decoders (`nextcuda kernels`, and kernels/llm/deepseek41/test).
 //! Phase 2: the forward pass (`forward`) with the experts in VRAM, page-locked RAM and the file (`store`).
 
+pub mod cpu;
 pub mod engine;
 pub mod engram;
 mod ffi;
