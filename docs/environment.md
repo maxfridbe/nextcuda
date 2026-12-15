@@ -203,7 +203,7 @@ load takes them.
 | `NS_DS41_DRAFT_MAX` | 3 | Rows of a draft block, and drafts a verify pass takes at most (at most the drafter's 5; 0: no drafts) (--opt-draft-max) | llm deepseek41 |
 | `NS_DS41_DRAFT_P_MIN` | 0 | A block is cut before its first draft of a confidence below this, as llama.cpp's --spec-draft-p-min (--opt-draft-p-min) | llm deepseek41 |
 | `NS_DS41_KEEP_FREE_GIB` | 12 | RAM (GiB) left to the machine and its page cache beside the page-locked experts (--opt-keep-free-gib) | llm deepseek41 |
-| `NS_DS41_PIN_GIB` | the plan's share of the machine's | Page-locked RAM (GiB) for experts at most: the RAM cache over the file, got as it is wanted (--opt-pin-gib) | llm deepseek41 |
+| `NS_DS41_PIN_GIB` | the plan's share of the machine's | Page-locked RAM (GiB) for experts at most, a server's share included: the RAM cache over the file, got as it is wanted, and (when that leaves the cache two layers) two layers' staging slots for prompt passes, made at load (--opt-pin-gib) | llm deepseek41 |
 | `NS_DS41_PLAN_GPU` | 0 | The GPU whose memory `nextcuda info` plans for (--opt-plan-gpu) | llm deepseek41 |
 | `NS_DS41_RESERVE_MIB` | 300 | VRAM (MiB) kept free beside the weights, the caches and the experts (--opt-reserve-mib) | llm deepseek41 |
 

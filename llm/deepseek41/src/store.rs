@@ -180,6 +180,8 @@ pub struct Store {
     ahead: Option<Ahead>,
     hslot: usize,
     hmax: usize,
+    /// prompt passes past a full cache read into the staging slabs (made at open, when the budget and the driver allow)
+    staging: bool,
     h: Lru,
     /// where an expert's matrices start in its RAM slot (the skew inside the first page)
     hoff: HashMap<u32, [usize; 3]>,
@@ -216,9 +218,16 @@ impl Store {
             plain.push(File::open(p).map_err(|x| e(format!("{}: {x}", p.display())))?);
             direct.push(std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(p).ok());
         }
-        Ok(Store { gpu: gpu.clone(), layers, experts, files: Arc::new(Files { direct, plain }), vram, vslot, v, slabs: Vec::new(), bases: Vec::new(), in_slab: Vec::new(),
-                   stage: [None, None], ahead: None, hslot, hmax, h: Lru::new(),
-                   hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default() })
+        let mut s = Store { gpu: gpu.clone(), layers, experts, files: Arc::new(Files { direct, plain }), vram, vslot, v, slabs: Vec::new(), bases: Vec::new(),
+                            in_slab: Vec::new(), stage: [None, None], staging: hmax + 2 * experts <= (ram_bytes / hslot as u64) as usize, ahead: None, hslot, hmax,
+                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default() };
+        // the staging slabs now, before the RAM slots take what the driver will pin: without them a prompt's reads evict
+        if s.staging && (s.stage_at(0, 0).is_err() || s.stage_at(1, 0).is_err()) {
+            s.stage = [None, None];
+            s.staging = false;
+            s.hmax += 2 * experts;
+        }
+        Ok(s)
     }
 
     pub fn slots(&self) -> (usize, usize) {
@@ -304,7 +313,7 @@ impl Store {
             };
             let slot = match free {
                 Some(s) => s,
-                None if scan => {
+                None if scan && self.staging => {
                     let j = staged.len();
                     let base = self.stage_at(cur, j)?;
                     staged.insert(k, j);
@@ -392,7 +401,7 @@ impl Store {
             out.push(Where::Card(Place { gate: base, up: base + g, down: base + g + moe.up.stride.next_multiple_of(256) as u64 }));
         }
         // a prompt pass past a full cache: the next layer's experts not in either cache read meanwhile
-        if scan && layer + 1 < self.layers.len() && self.h.owner.len() >= self.hmax && !self.h.owner.iter().any(Option::is_none) {
+        if scan && self.staging && layer + 1 < self.layers.len() && self.h.owner.len() >= self.hmax && !self.h.owner.iter().any(Option::is_none) {
             let (nl, nb) = (layer + 1, 1 - cur);
             let mut keys = HashMap::new();
             let mut reads = Vec::new();

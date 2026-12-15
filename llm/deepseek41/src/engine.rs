@@ -115,7 +115,7 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     let dmeta = dpath.as_deref().map(Drafter::open).transpose()?;
     // (a mirror of 0 - `llm check` on one card - is no answer: the store needs RAM slots under the file's reads)
     let pin = match (o.mirror_bytes.filter(|&b| b > 0), w.pin_cap) {
-        (Some(b), _) => b as u64,
+        (Some(b), c) => c.map_or(b as u64, |c| c.min(b as u64)),
         (None, Some(c)) => c,
         (None, None) => plan::plan(f, &hp, &layers, dmeta.as_ref(), &w, &m).pinned_experts,
     };
