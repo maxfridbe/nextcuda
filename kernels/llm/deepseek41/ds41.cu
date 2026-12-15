@@ -75,6 +75,16 @@ __global__ void combine_k(const float* d, const float* w, float* y, int64_t T, i
     y[i] = v;
 }
 
+// combine_k with entry e's row of d at at[e]: the same sum in the same order
+__global__ void combine_at_k(const float* d, const int32_t* at, const float* w, float* y, int64_t T, int64_t K, int64_t C) {
+    const int64_t i = tid();
+    if (i >= T * C) return;
+    const int64_t t = i / C, c = i % C;
+    float v = 0.f;
+    for (int64_t k = 0; k < K; ++k) v += w[t * K + k] * d[(int64_t) at[t * K + k] * C + c];
+    y[i] = v;
+}
+
 __global__ void scale_k(float* x, int64_t n, float s) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = __fmul_rn(x[i], s);
@@ -473,6 +483,12 @@ int ns_llm_deepseek41_add(ns_gpu* g, float* y, const float* x, int64_t n) {
 int ns_llm_deepseek41_combine(ns_gpu* g, const float* d, const float* w, float* y, int64_t T, int64_t K, int64_t C) {
     DS41_BEGIN(T <= 0);
     combine_k<<<blocks_for(T * C, 256), 256, 0, g->q>>>(d, w, y, T, K, C);
+    DS41_END
+}
+
+int ns_llm_deepseek41_combine_at(ns_gpu* g, const float* d, const int32_t* at, const float* w, float* y, int64_t T, int64_t K, int64_t C) {
+    DS41_BEGIN(T <= 0);
+    combine_at_k<<<blocks_for(T * C, 256), 256, 0, g->q>>>(d, at, w, y, T, K, C);
     DS41_END
 }
 

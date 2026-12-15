@@ -192,7 +192,11 @@ load takes them.
 | `DS41_STRINGS` | none | Ds41-ref: a JSON list of strings to tokenize | reference/deepseek41 |
 | `NS_DS41_CHUNK` | 128 | Rows of a prompt the plan sets work buffers aside for; a pass takes 128 at most for now (--opt-chunk) | llm deepseek41 |
 | `NS_DS41_CPU` | the vector products where the CPU has them | `plain`: the CPU expert products one value at a time (their reference) | llm deepseek41 |
-| `NS_DS41_CPU_THREADS` | every CPU the process may use | Host threads of the drafter's experts (--opt-cpu-threads) | llm deepseek41 |
+| `NS_DS41_CPU_THREADS` | every CPU the process may use | Host threads of the experts the host multiplies, the drafter's too (--opt-cpu-threads) | llm deepseek41 |
+| `NS_DS41_CPU_EXPERTS` | 1 | Routed experts not in VRAM multiplied by the host where they lie in page-locked RAM (8-bit activations, as llama.cpp's CPU products); 0: every one copied to the card and multiplied there in float32 (--opt-cpu-experts) | llm deepseek41 |
+| `NS_DS41_EXPERT_MATH` | q8 | `q8`: the card's routed-expert products the host's int8 ones bit for bit (activations as int8 a block of 256 with a second part where a block loses more than its share, the host's sum order), so that where an expert is multiplied does not change a result; `f32`: float32 products on the card (--opt-expert-math) | llm deepseek41 |
+| `NS_DS41_CPU_ROWS` | 8 | An expert more rows of a pass take than this goes to the card (--opt-cpu-rows) | llm deepseek41 |
+| `NS_DS41_UPLOAD` | 0.15 | Of the experts the host would multiply, the share copied to the card all the same (on the copy lane), so that VRAM follows what is used (--opt-upload) | llm deepseek41 |
 | `NS_DS41_CTX` | 65536 | The context `nextcuda info` plans the compressed rows for (--opt-ctx) | llm deepseek41 |
 | `NS_DS41_DRAFTER` | the `*DSpark*.gguf` beside the model | The DSpark drafter file; `none`: no drafts (--opt-drafter) | llm deepseek41 |
 | `NS_DS41_DRAFT_MAX` | 3 | Rows of a draft block, and drafts a verify pass takes at most (at most the drafter's 5; 0: no drafts) (--opt-draft-max) | llm deepseek41 |

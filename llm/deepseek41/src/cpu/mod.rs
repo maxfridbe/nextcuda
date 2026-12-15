@@ -6,8 +6,8 @@
 //!
 //! glm5next's module (llm/glm5next/src/cpu, commit 19af72c: the pool, the two-part activations, the IQ2_XXS product from
 //! ergo's, the gated middle), copied because engines do not link each other. This engine's: the IQ2_XS product, IQ1_M's
-//! plain one (its vector product is ergo's other layout, not ported yet), each expert's three matrices where the store put
-//! them, MXFP4's product, rows of an odd number of blocks (2304 = 4.5 pairs: the last pair's second block zero on both
+//! (ergo's decoding, the activation in order and the weights the unsigned side), each expert's three matrices where the store
+//! put them, MXFP4's product, rows of an odd number of blocks (2304 = 4.5 pairs: the last pair's second block zero on both
 //! sides). Q2_K stays: glm5next's tests use it as the second type.
 
 // (the lints the newer clippy finds in glm5next's code: kept as it is there, so that the two stay one diff apart)
@@ -74,6 +74,10 @@ fn bytes(x: &[f32], m: f32, q: &mut [i8]) -> f32 {
 /// Where the product of `ty` reads value j of a pair of blocks. Q2_K: a block's vector k (of 4) takes the two-bit plane k of
 /// both halves. IQ2_XXS and IQ2_XS (and the plain types): vector k (of 8) takes value k of each of the pair's 64 groups of 8
 fn place(ty: i32, j: usize) -> usize {
+    if ty == blocks::IQ1_M {
+        // (IQ1_M: in order, a lane of 4 values the 4 a 16-value scale shares)
+        return j;
+    }
     if ty == blocks::Q2_K { (j & 256) + (j % 128 / 32) * 64 + (j % 256 / 128) * 32 + j % 32 } else { (j % 8) * 64 + j / 8 }
 }
 
@@ -91,6 +95,14 @@ fn lay(ty: i32, v: &[i8; 512], q: &mut [Block], s: &mut [Sums]) {
             for (s, v) in s[b].0.iter_mut().zip(v[256 * b..][..256].chunks_exact(16)) {
                 *s = v.iter().map(|v| *v as i32).sum();
             }
+        }
+    } else if ty == blocks::IQ1_M {
+        // in order, and minus UP1 times each 4's sum
+        for (j, v) in v.iter().enumerate() {
+            q[j / 256].0[j % 256] = *v;
+        }
+        for (i, v) in v.chunks_exact(4).enumerate() {
+            s[i / 64].0[i % 64] = -UP1 * v.iter().map(|v| *v as i32).sum::<i32>();
         }
     } else {
         for (g, v) in v.chunks_exact(8).enumerate() {
@@ -114,9 +126,15 @@ fn lay(ty: i32, v: &[i8; 512], q: &mut [Block], s: &mut [Sums]) {
 pub(crate) const UP: i32 = 43;
 /// The same for MXFP4
 pub(crate) const UP4: i32 = 12;
+/// The same for IQ1_M, whose weights are taken as 8 times the codebook's -1 / 0 / 1 plus or minus 1
+pub(crate) const UP1: i32 = 9;
 
 fn up(ty: i32) -> i32 {
-    if ty == blocks::MXFP4 { UP4 } else { UP }
+    match ty {
+        blocks::MXFP4 => UP4,
+        blocks::IQ1_M => UP1,
+        _ => UP,
+    }
 }
 
 impl Act {
@@ -206,7 +224,6 @@ pub unsafe fn rows(ty: i32, w: *const u8, n: usize, cols: usize, x: &[&Act], out
     for (x, out) in x.chunks(MAX_ROWS).zip(out.chunks(MAX_ROWS)) {
         #[cfg(target_arch = "x86_64")]
         if vector() {
-            // (IQ1_M: the plain product below)
             if let Some(k) = x86::kernel(ty, x.len()) {
                 // SAFETY: vector() found the features; the rows and outputs are the caller's.
                 k(w, rb, n, cols, x, out);
@@ -323,8 +340,36 @@ pub unsafe fn warm(pool: &Pool, of: &[*const u8], bytes: usize) {
 /// # Safety
 /// Every job's pointers hold whole matrices of this layout for the length of the call.
 pub unsafe fn experts(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], out: &mut [f32]) {
+    let d = l.d;
+    assert!(x.len() == out.len());
+    if jobs.is_empty() {
+        return;
+    }
+    let mut y = vec![0f32; jobs.len() * d];
+    // SAFETY: the caller's word
+    unsafe { expert_rows(pool, jobs, l, x, &mut y) };
+    let (oo, y) = (Out(out.as_mut_ptr()), &y);
+    // by columns, a part 1024 of them: no two parts write the same value
+    const COLS: usize = 1024;
+    pool.run(d.div_ceil(COLS), &|p| {
+        let c = p * COLS..((p + 1) * COLS).min(d);
+        for (j, job) in jobs.iter().enumerate() {
+            // SAFETY: columns c of the job's output row are this part's
+            let o = unsafe { std::slice::from_raw_parts_mut(oo.at(job.row * d + c.start), c.len()) };
+            for (o, y) in o.iter_mut().zip(&y[j * d + c.start..]) {
+                *o += job.weight * y;
+            }
+        }
+    });
+}
+
+/// y[j] = expert j(x[row j]), unweighted, a row of d a job, in the jobs' order; x [rows][d]
+///
+/// # Safety
+/// Every job's pointers hold whole matrices of this layout for the length of the call.
+pub unsafe fn expert_rows(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &mut [f32]) {
     let (d, n_ff) = (l.d, l.n_ff);
-    assert!(x.len() == out.len() && x.len().is_multiple_of(d) && jobs.iter().all(|j| (j.row + 1) * d <= x.len()));
+    assert!(x.len().is_multiple_of(d) && jobs.iter().all(|j| (j.row + 1) * d <= x.len()) && y.len() == jobs.len() * d);
     assert!(n_ff.is_multiple_of(ROWS) && d.is_multiple_of(ROWS));
     if jobs.is_empty() {
         return;
@@ -374,23 +419,9 @@ pub unsafe fn experts(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], out: &mu
         // SAFETY: as above
         unsafe { *ho.at(j) = Some(Act::new(l.down, g, LOSS_MIDDLE)) };
     });
-    let mut y = vec![0f32; jobs.len() * d];
     let (yo, dc, hr) = (Out(y.as_mut_ptr()), d / ROWS, &h);
     let of_h = |j: usize| hr[j].as_ref().expect("made above") as *const Act;
     pool.run(groups.len() * dc, &|i| product(l.down, 2, n_ff, i / dc, i % dc, &of_h, yo, d));
-    let (oo, y) = (Out(out.as_mut_ptr()), &y);
-    // by columns, a part 1024 of them: no two parts write the same value
-    const COLS: usize = 1024;
-    pool.run(d.div_ceil(COLS), &|p| {
-        let c = p * COLS..((p + 1) * COLS).min(d);
-        for (j, job) in jobs.iter().enumerate() {
-            // SAFETY: columns c of the job's output row are this part's
-            let o = unsafe { std::slice::from_raw_parts_mut(oo.at(job.row * d + c.start), c.len()) };
-            for (o, y) in o.iter_mut().zip(&y[j * d + c.start..]) {
-                *o += job.weight * y;
-            }
-        }
-    });
 }
 
 #[cfg(test)]

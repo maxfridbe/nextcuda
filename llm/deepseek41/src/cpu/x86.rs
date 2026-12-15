@@ -5,11 +5,12 @@
 //!
 //! The IQ2_XXS codebook is read from in-register tables, after the Ergo engine (llm/ergo/src/cpu/x86.rs), as gathers are
 //! slow on this CPU family; the order of the work is glm5next's (llm/glm5next/src/cpu/x86.rs), IQ2_XS's product this
-//! engine's on the same plan.
+//! engine's on the same plan. IQ1_M's decoding is the Ergo engine's (its ternary codebook from plain loads), against an
+//! activation in order.
 
-use super::blocks::{e8m0_half, FP4, IQ2_XS, IQ2_XXS, MXFP4, Q2_K};
-use super::grids::{IQ2XS_GRID, IQ2XXS_GRID};
-use super::{Act, UP, UP4};
+use super::blocks::{e8m0_half, FP4, IQ1_M, IQ2_XS, IQ2_XXS, MXFP4, Q2_K};
+use super::grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID};
+use super::{Act, UP, UP1, UP4};
 use std::arch::x86_64::*;
 
 pub fn available() -> bool {
@@ -149,6 +150,17 @@ unsafe fn z(p: *const u8) -> __m512i {
     _mm512_loadu_si512(p.cast())
 }
 
+/// The sum of the 16 lanes in a fixed order, one a card's kernel can follow: lanes i and i + 8, then those i and i + 4, i and
+/// i + 2, 0 and 1
+#[inline(always)]
+unsafe fn hsum(v: __m512) -> f32 {
+    let a = _mm512_add_ps(v, _mm512_shuffle_f32x4::<0b1110_1110>(v, v));
+    let a = _mm512_castps512_ps256(a);
+    let b = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a));
+    let c = _mm_add_ps(b, _mm_movehl_ps(b, b));
+    _mm_cvtss_f32(_mm_add_ss(c, _mm_movehdup_ps(c)))
+}
+
 /// out[r][i] = row i of the IQ2_XXS matrix at w . activation row r, for R rows of x and n rows of the matrix.
 ///
 /// Two blocks at a time: 16 pieces of 32 weights, each 4 indices of 8 weights, their signs and a small scale. A look-up
@@ -213,7 +225,7 @@ unsafe fn iq2xxs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: u
             }
         }
         for r in 0..R {
-            *out[r].add(i) = _mm512_reduce_add_ps(acc[r]);
+            *out[r].add(i) = hsum(acc[r]);
         }
     }
 }
@@ -294,7 +306,7 @@ unsafe fn iq2xs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: us
             }
         }
         for r in 0..R {
-            *out[r].add(i) = _mm512_reduce_add_ps(acc[r]);
+            *out[r].add(i) = hsum(acc[r]);
         }
     }
 }
@@ -379,7 +391,7 @@ unsafe fn mxfp4_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: us
             }
         }
         for r in 0..R {
-            *out[r].add(i) = _mm512_reduce_add_ps(acc[r]);
+            *out[r].add(i) = hsum(acc[r]);
         }
     }
 }
@@ -432,7 +444,149 @@ unsafe fn q2k_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usiz
             }
         }
         for r in 0..R {
-            *out[r].add(i) = _mm512_reduce_add_ps(acc[r]);
+            *out[r].add(i) = hsum(acc[r]);
+        }
+    }
+}
+
+/// IQ1_M's ternary codebook times 8, plus UP1: with the block's delta (+-1/8) as +-1 a weight is an unsigned byte
+static GRID8: A64<[u64; 2048]> = {
+    let mut t = [0u64; 2048];
+    let mut i = 0;
+    while i < 2048 {
+        let mut j = 0;
+        while j < 8 {
+            let v = ((IQ1S_GRID[i] >> (8 * j)) & 0xff) as u8 as i8;
+            t[i] |= ((v as i32 * 8 + UP1) as u8 as u64) << (8 * j);
+            j += 1;
+        }
+        i += 1;
+    }
+    A64(t)
+};
+
+/// bit offsets of the 16 3-bit scales in IQ1_M's 4 words of 4 (moved up by one: a scale n stands for 2n + 1)
+static SCALE3: A64<[u8; 64]> = A64({
+    let mut t = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        t[i] = 16 * (i as u8 >> 2 & 3) + 3 * (i as u8 & 3);
+        i += 1;
+    }
+    t
+});
+
+/// a vector's bytes taken from entry c * (64 / of) + (its place / of) of `step`-byte entries, their byte `at`
+const fn spread(of: usize, step: usize, at: usize) -> A64<[[u8; 64]; 4]> {
+    let mut t = [[0u8; 64]; 4];
+    let mut c = 0;
+    while c < 4 {
+        let mut i = 0;
+        while i < 64 {
+            t[c][i] = (((c * 64 + i) / of * step + at) & 63) as u8;
+            i += 1;
+        }
+        c += 1;
+    }
+    A64(t)
+}
+/// each group of 8: the high byte of its 16-bit entry
+static GROUP: A64<[[u8; 64]; 4]> = spread(8, 2, 1);
+/// each 4 (a lane): the byte of its 16
+static FIRST16: A64<[[u8; 64]; 4]> = spread(16, 1, 0);
+
+/// An IQ1_M block's 32 nibbles (3 high index bits, the delta's sign), each in bits 8-11 of 16
+#[inline(always)]
+unsafe fn iq1m_nibbles(p: *const u8) -> __m512i {
+    let h = _mm512_cvtepu8_epi32(_mm_loadu_si128(p.add(32).cast()));
+    _mm512_or_si512(_mm512_slli_epi32::<8>(h), _mm512_slli_epi32::<20>(h))
+}
+
+/// out[r][i] = row i of the IQ1_M matrix at w . activation row r. A block: 32 low bytes of codebook indices, 16 bytes of a
+/// nibble a group of 8 (3 high bits, the delta's sign), 4 words of 4 x 3-bit scales a 16 whose top nibbles are the half
+/// scale. A row's codebook entries are looked up first, all of them (a vector put together from 8 entries just stored would
+/// wait for the stores); then a vector of 64 weights in order meets 64 activation bytes, a lane's 4 sharing a scale, which
+/// multiplies the lane's exact sum (it fits 16 bits: 4 x 18 x 127)
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,gfni,f16c,fma,bmi2")]
+unsafe fn iq1m_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usize, x: &[&Act], out: &[*mut f32]) {
+    let (np, full) = (cols.div_ceil(512), cols / 512);
+    assert!(np <= 16, "rows of up to 8192 values");
+    let mut tail = [0u8; 112];
+    let qs: [[*const u8; 2]; R] = std::array::from_fn(|r| [x[r].q[0].as_ptr().cast(), x[r].q[1].as_ptr().cast()]);
+    let ss: [[*const i32; 2]; R] = std::array::from_fn(|r| [x[r].s[0].as_ptr().cast(), x[r].s[1].as_ptr().cast()]);
+    let ds: [[*const f32; 2]; R] = std::array::from_fn(|r| [x[r].d[0].as_ptr(), x[r].d[1].as_ptr()]);
+    let (one, low) = (_mm512_set1_epi8(1), _mm512_set1_epi32(0xff));
+    let (scale3, group, first16) = (z(SCALE3.0.as_ptr()), GROUP.0.map(|v| z(v.as_ptr())), FIRST16.0.map(|v| z(v.as_ptr())));
+    let mut grid = A64([[0u64; 64]; 16]);
+    for i in 0..n {
+        let row = w.add(i * rb);
+        if np > full {
+            std::ptr::copy_nonoverlapping(row.add(full * 112), tail.as_mut_ptr(), 56);
+        }
+        let at = |p: usize| if p < full { row.add(p * 112) } else { tail.as_ptr() };
+        for p in 0..np {
+            let b = at(p);
+            let mut t = A64([[0u64; 8]; 2]);
+            for h in 0..2 {
+                let q = b.add(56 * h);
+                let idx = _mm512_ternarylogic_epi64::<0xF8>(_mm512_cvtepu8_epi16(_mm256_loadu_si256(q.cast())), iq1m_nibbles(q), _mm512_set1_epi16(0x700));
+                _mm512_store_si512(t.0[h].as_mut_ptr().cast(), idx);
+            }
+            let t: *const u64 = t.0.as_ptr().cast();
+            let o = grid.0[p].as_mut_ptr();
+            for k in 0..16 {
+                // (volatile: else the compiler takes the indices out of the vectors and puts the entries together in others, on
+                // the ports the products need)
+                let v = t.add(k).read_volatile();
+                for e in 0..4 {
+                    o.add(4 * k + e).write_volatile(*GRID8.0.as_ptr().add((v >> (16 * e)) as usize & 0xffff));
+                }
+            }
+        }
+        let mut acc = [_mm512_setzero_ps(); R];
+        for p in 0..np {
+            let b = at(p);
+            _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
+            let mut u = [_mm512_setzero_si512(); 8];
+            let mut ls = [_mm512_setzero_si512(); 8];
+            let mut d = [0f32; 2];
+            for h in 0..2 {
+                let q = b.add(56 * h);
+                // +1 or -1 in the high byte of each group's 16 bits
+                let delta = _mm512_or_si512(_mm512_srai_epi16::<15>(_mm512_slli_epi16::<4>(iq1m_nibbles(q))), one);
+                let sc = q.add(48).cast::<u64>().read_unaligned();
+                d[h] = half(_pext_u64(sc, 0xf000_f000_f000_f000) as u16) * 0.125;
+                let l = _mm512_multishift_epi64_epi8(scale3, _mm512_set1_epi64((sc << 1) as i64));
+                let l = _mm512_ternarylogic_epi64::<0xF8>(one, l, _mm512_set1_epi8(0xe));
+                for c in 0..4 {
+                    let dl = _mm512_permutexvar_epi8(group[c], delta);
+                    u[4 * h + c] = _mm512_add_epi8(_mm512_load_si512(grid.0[p].as_ptr().add(32 * h + 8 * c).cast()), dl);
+                    ls[4 * h + c] = _mm512_and_si512(_mm512_permutexvar_epi8(first16[c], l), low);
+                }
+            }
+            let two = _mm512_mask_broadcastss_ps(_mm512_set1_ps(d[0]), 0xff00, _mm_set_ss(d[1]));
+            for r in 0..R {
+                for k in 0..2 {
+                    let (d0, d1) = (*ds[r][k].add(2 * p), *ds[r][k].add(2 * p + 1));
+                    if k == 0 || d0 != 0.0 || d1 != 0.0 {
+                        // a block's 4 vectors' scaled lane sums, then the two blocks side by side (block 0 in lanes 0-7)
+                        let mut blk = [_mm512_setzero_si512(); 2];
+                        for (j, u) in u.iter().enumerate() {
+                            let v = _mm512_dpbusd_epi32(_mm512_load_si512(ss[r][k].add(128 * p + 16 * j).cast()), *u, _mm512_load_si512(qs[r][k].add(512 * p + 64 * j).cast()));
+                            blk[j / 4] = _mm512_add_epi32(blk[j / 4], _mm512_madd_epi16(v, ls[j]));
+                        }
+                        // (lanes 0-7 hold block 0's halves summed, 8-15 block 1's: the float scales a block)
+                        let lo = _mm512_add_epi32(blk[0], _mm512_shuffle_i64x2::<0x4E>(blk[0], blk[0]));
+                        let hi = _mm512_add_epi32(blk[1], _mm512_shuffle_i64x2::<0x4E>(blk[1], blk[1]));
+                        let both = _mm512_mask_blend_epi64(0xf0, lo, hi);
+                        acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(both), _mm512_mul_ps(two, _mm512_mask_broadcastss_ps(_mm512_set1_ps(d0), 0xff00, _mm_set_ss(d1))), acc[r]);
+                    }
+                }
+            }
+        }
+        for r in 0..R {
+            *out[r].add(i) = hsum(acc[r]);
         }
     }
 }
@@ -459,6 +613,7 @@ pub fn kernel(ty: i32, r: usize) -> Option<Rows> {
     Some(match ty {
         IQ2_XXS => pick!(iq2xxs_rows),
         IQ2_XS => pick!(iq2xs_rows),
+        IQ1_M => pick!(iq1m_rows),
         MXFP4 => pick!(mxfp4_rows),
         Q2_K => pick!(q2k_rows),
         _ => return None,

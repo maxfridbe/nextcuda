@@ -27,6 +27,16 @@ int ns_llm_deepseek41_mv(ns_gpu* g, int type, const void* w, const float* x, int
 /* the experts' products: entry e multiplies the matrix [rows][cols] at wptrs[e] (a device array of addresses) by x row
  * xrow[e] (xrow null: row e; rows of cols floats): y [entries][rows] */
 int ns_llm_deepseek41_mv_ptrs(ns_gpu* g, int type, const void* wptrs, const int32_t* xrow, const float* x, float* y, int64_t rows, int64_t cols, int64_t entries);
+/* the experts' int8 products, the host's (llm/deepseek41/src/cpu) bit for bit, so that an expert gives the same bits on
+ * either side: the activation T rows of n floats (rows xs apart, n a multiple of 256 up to 8192) -> q [2][T][nq] int8 and
+ * d [2][T][nq / 256] (nq: n up to a multiple of 512; part 1 the second parts, 0 where a block has none) as cpu::Act::new
+ * makes it with `loss`; then y [entries][rows] = the matrix [rows][cols] at wptrs[e] . activation row arow[e] (arow null:
+ * row e); the middle h = silu(min(g, c)) * clamp(u, -c, c) with the host's exponential. Types IQ2_XXS, IQ2_XS, IQ1_M */
+int ns_llm_deepseek41_q8_supported(int type);
+int ns_llm_deepseek41_q8_act(ns_gpu* g, const float* x, int64_t xs, int64_t T, int64_t n, float loss, int8_t* q, float* d);
+int ns_llm_deepseek41_q8_mv(ns_gpu* g, int type, const void* wptrs, const int32_t* arow, const int8_t* q, const float* d, int64_t T, float* y, int64_t rows,
+                            int64_t cols, int64_t entries);
+int ns_llm_deepseek41_q8_middle(ns_gpu* g, const float* gate, const float* up, float* h, int64_t n, float c);
 /* the matrix [rows][cols] to float32 (f16 0) or half (f16 1) */
 int ns_llm_deepseek41_dequant(ns_gpu* g, int type, const void* src, int64_t rows, int64_t cols, void* out, int f16);
 
@@ -38,6 +48,8 @@ int ns_llm_deepseek41_rms_norm(ns_gpu* g, const float* x, int64_t xs, const floa
 int ns_llm_deepseek41_add(ns_gpu* g, float* y, const float* x, int64_t n);
 /* y [T][C] = sum over k < K of w[t K + k] d[t K + k] (d [T K][C]), k in order */
 int ns_llm_deepseek41_combine(ns_gpu* g, const float* d, const float* w, float* y, int64_t T, int64_t K, int64_t C);
+/* the same with entry e's row of d at row at[e] (the routed experts some on the card, some on the host) */
+int ns_llm_deepseek41_combine_at(ns_gpu* g, const float* d, const int32_t* at, const float* w, float* y, int64_t T, int64_t K, int64_t C);
 /* x [n] *= s */
 int ns_llm_deepseek41_scale(ns_gpu* g, float* x, int64_t n, float s);
 /* out [n] = silu(min(gate, c)) * clamp(up, -c, c) */

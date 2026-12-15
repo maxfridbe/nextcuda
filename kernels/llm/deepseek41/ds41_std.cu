@@ -379,6 +379,231 @@ int mv_launch(ns_gpu* g, const uint8_t* w, const float* x, int64_t xs, float* y,
     return 0;
 }
 
+
+// ---- the experts' int8 products: the host's (llm/deepseek41/src/cpu), bit for bit ----
+// The activation as cpu::Act::new makes it: blocks of 256 (an odd count padded with a zero block), each a scale and int8
+// values, and where a block loses more than its share a second part (both parts' sums in the host's 16-lane order). The
+// products: integer sums a piece (IQ2_XXS, IQ2_XS: 32 values; IQ1_M: a lane's 2 x 4 x 4 values) exact, then a float
+// accumulator a lane of 16 over the pairs of blocks with the host's multiplies in its order, then its tree of the lanes.
+
+// bytes(): the activation's int8 at 127 / m (ties to even through 1.5 x 2^23), the scale
+__device__ __forceinline__ int q8_byte(float v, float k) { return (int) (int8_t) (__float_as_uint(__fadd_rn(__fmul_rn(v, k), 12582912.0f)) & 0xffu); }
+
+// a block's largest magnitude and sum of squares, 16 lanes of 16 values summed in order (cpu::size)
+__device__ __forceinline__ void q8_size16(const float* v, int j, float& m, float& s) {
+    m = 0.f; s = 0.f;
+    for (int c = 0; c < 16; ++c) {
+        const float a = v[16 * c + j];
+        m = fabsf(a) > m ? fabsf(a) : m;
+        s = __fadd_rn(s, __fmul_rn(a, a));
+    }
+}
+
+// one row a block of 256 threads; nq values a row (nb2 = nq / 256 blocks, the padding zero)
+__global__ void __launch_bounds__(256) q8_act_k(const float* __restrict__ x, int64_t xs, int64_t n, int64_t T, int64_t nq, float loss, int8_t* __restrict__ q,
+                                              float* __restrict__ d) {
+    __shared__ float v[256], left[256], lm[16], ls[16], bm[32], bs[32], share;
+    const int64_t t = blockIdx.x;
+    const int tid = threadIdx.x, nb2 = (int) (nq / 256);
+    const float* xr = x + t * xs;
+    int8_t* q0 = q + t * nq;
+    int8_t* q1 = q + (T + t) * nq;
+    float* d0 = d + t * nb2;
+    float* d1 = d + (T + t) * nb2;
+    // the blocks' sizes, then the row's share
+    for (int b = 0; b < nb2; ++b) {
+        v[tid] = b * 256 + tid < n ? xr[b * 256 + tid] : 0.f;
+        __syncthreads();
+        if (tid < 16) q8_size16(v, tid, lm[tid], ls[tid]);
+        __syncthreads();
+        if (tid == 0) {
+            float m = 0.f, ss = 0.f;
+            for (int j = 0; j < 16; ++j) { m = fmaxf(m, lm[j]); ss = __fadd_rn(ss, ls[j]); }
+            bm[b] = m; bs[b] = ss;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float tot = 0.f;
+        for (int b = 0; b < nb2; ++b) tot = __fadd_rn(tot, bs[b]);
+        share = __fdiv_rn(__fmul_rn(__fmul_rn(loss, loss), tot), (float) nb2);
+    }
+    __syncthreads();
+    for (int b = 0; b < nb2; ++b) {
+        const float a = b * 256 + tid < n ? xr[b * 256 + tid] : 0.f;
+        const float m = bm[b];
+        const float k = m > 1e-30f ? __fdiv_rn(127.f, m) : 0.f, dd = m > 1e-30f ? __fdiv_rn(m, 127.f) : 0.f;
+        const int qa = q8_byte(a, k);
+        q0[b * 256 + tid] = (int8_t) qa;
+        left[tid] = __fsub_rn(a, __fmul_rn(dd, (float) qa));
+        if (tid == 0) d0[b] = dd;
+        __syncthreads();
+        if (tid < 16) q8_size16(left, tid, lm[tid], ls[tid]);
+        __syncthreads();
+        float m2 = 0.f, s2 = 0.f;
+        for (int j = 0; j < 16; ++j) { m2 = fmaxf(m2, lm[j]); s2 = __fadd_rn(s2, ls[j]); }
+        const bool more = s2 > share;
+        const float k2 = more && m2 > 1e-30f ? __fdiv_rn(127.f, m2) : 0.f, e2 = more && m2 > 1e-30f ? __fdiv_rn(m2, 127.f) : 0.f;
+        q1[b * 256 + tid] = (int8_t) (more ? q8_byte(left[tid], k2) : 0);
+        if (tid == 0) d1[b] = e2;
+        __syncthreads();
+    }
+}
+
+// four int8 weights: the magnitudes (bytes of e) with signs (bits of s) applied
+__device__ __forceinline__ int q8_signed4(uint32_t e, uint32_t s) {
+    const uint32_t m = ((s & 1u) ? 0xffu : 0u) | ((s & 2u) ? 0xff00u : 0u) | ((s & 4u) ? 0xff0000u : 0u) | ((s & 8u) ? 0xff000000u : 0u);
+    return (int) __vsub4(e ^ m, m);
+}
+__device__ __forceinline__ int ld_i32(const int8_t* p) { return *reinterpret_cast<const int*>(p); }
+
+// lane L's integer sum(s) for pair p's block h = L / 8 (IQ2_XS: the piece's two halves; IQ1_M: already times the scales)
+template <int T> struct Q8Lane;
+
+// IQ2_XXS: lane l = piece l of the block (32 values: 4 grid bytes, a word of 4 x 7 sign bits and a 4-bit scale)
+template <> struct Q8Lane<T_IQ2_XXS> {
+    static constexpr int PARTS = 1;
+    __device__ static void sums(const uint8_t* b, int l, const int8_t* a, int* s, float dh, float* sc) {
+        const uint8_t* q2 = b + 2 + 8 * l;
+        const uint32_t aux = ld32(q2 + 4);
+        int acc = 0;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint64_t e = nsq_iq2xxs_grid[q2[g]];
+            const uint32_t sg = ksign(aux >> (7 * g));
+            acc = __dp4a(q8_signed4((uint32_t) e, sg), ld_i32(a + 8 * g), acc);
+            acc = __dp4a(q8_signed4((uint32_t) (e >> 32), sg >> 4), ld_i32(a + 8 * g + 4), acc);
+        }
+        s[0] = acc;
+        sc[0] = __fmul_rn((float) (2 * (aux >> 28) + 1) * 0.125f, dh);
+    }
+};
+
+// IQ2_XS: lane l = piece l: 4 words (9 grid bits, 7 sign bits), a scale byte (a nibble a 16)
+template <> struct Q8Lane<T_IQ2_XS> {
+    static constexpr int PARTS = 2;
+    __device__ static void sums(const uint8_t* b, int l, const int8_t* a, int* s, float dh, float* sc) {
+        int acc[2] = {0, 0};
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t w = ld16(b + 2 + 2 * (4 * l + g));
+            const uint64_t e = nsq_iq2xs_grid[w & 511];
+            const uint32_t sg = ksign(w >> 9);
+            acc[g >> 1] = __dp4a(q8_signed4((uint32_t) e, sg), ld_i32(a + 8 * g), acc[g >> 1]);
+            acc[g >> 1] = __dp4a(q8_signed4((uint32_t) (e >> 32), sg >> 4), ld_i32(a + 8 * g + 4), acc[g >> 1]);
+        }
+        const uint32_t sb = b[66 + l];
+        s[0] = acc[0]; s[1] = acc[1];
+        sc[0] = __fmul_rn((float) (2 * (sb & 15) + 1) * 0.125f, dh);
+        sc[1] = __fmul_rn((float) (2 * (sb >> 4) + 1) * 0.125f, dh);
+    }
+};
+
+// IQ1_M: lane l = values 64 j + 4 l and 64 j + 32 + 4 l (4 each) for j < 4, each 4 times its 16's scale 2 s + 1; the weights
+// 8 times the codebook's -1 / 0 / 1 plus the group's delta sign (dh is the half scale / 8)
+__device__ __forceinline__ int q8_iq1m4(const uint8_t* b, int v0, const int8_t* a) {
+    const int grp = v0 >> 3;
+    const uint32_t qh = b[32 + (grp >> 1)];
+    const uint32_t nib = (grp & 1) ? (qh >> 4) : (qh & 15u);
+    const uint32_t e = nsq_iq1s_grid[b[grp] | ((nib & 7u) << 8)];
+    const int delta = (nib & 8u) ? -1 : 1;
+    int w = 0;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) w |= ((8 * iq1v(e, (v0 & 7) + t) + delta) & 0xff) << (8 * t);
+    return __dp4a(w, ld_i32(a + v0), 0);
+}
+template <> struct Q8Lane<T_IQ1_M> {
+    static constexpr int PARTS = 1;
+    __device__ static void sums(const uint8_t* b, int l, const int8_t* a, int* s, float dh, float* sc) {
+        int acc = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int o = 0; o < 64; o += 32) {
+                const int v0 = 64 * j + o + 4 * l, c16 = v0 >> 4;
+                const uint32_t sw = ld16(b + 48 + 2 * (c16 >> 2));
+                const int ls = 2 * (int) ((sw >> (3 * (c16 & 3))) & 7u) + 1;
+                acc += ls * q8_iq1m4(b, v0, a);
+            }
+        }
+        s[0] = acc;
+        sc[0] = dh;
+    }
+};
+
+template <int T> __device__ __forceinline__ float q8_dh(const uint8_t* b) {
+    if (T == T_IQ1_M) {
+        const uint32_t s0 = ld16(b + 48), s1 = ld16(b + 50), s2 = ld16(b + 52), s3 = ld16(b + 54);
+        const uint32_t dbits = (s0 >> 12) | ((s1 >> 8) & 0x00f0) | ((s2 >> 4) & 0x0f00) | (s3 & 0xf000);
+        return __fmul_rn(__half2float(__ushort_as_half((unsigned short) dbits)), 0.125f);
+    }
+    return h2f(b);
+}
+
+constexpr int Q8_ROWS = 8;  // output rows a block (a half-warp each)
+
+// y [e][rows] = the matrix at wptrs[e] . activation row arow[e] (q, d as q8_act_k made them for T rows): the host's order
+template <int T>
+__global__ void __launch_bounds__(16 * Q8_ROWS) q8_mv_k(const uint64_t* __restrict__ wptrs, const int32_t* __restrict__ arow, const int8_t* __restrict__ q,
+                                                        const float* __restrict__ d, int64_t T_, int64_t nq, float* __restrict__ y, int64_t rows, int64_t nb) {
+    constexpr int SB = sb_bytes(T);
+    const int e = blockIdx.y, L = threadIdx.x & 15, h = L >> 3, l = L & 7;
+    const int64_t r = (int64_t) blockIdx.x * Q8_ROWS + (threadIdx.x >> 4);
+    const unsigned mask = 0xffffu << (threadIdx.x & 16);
+    const int64_t ar = arow ? arow[e] : e;
+    const int nb2 = (int) (nq / 256), np = nb2 / 2;
+    const uint8_t* row = reinterpret_cast<const uint8_t*>(wptrs[e]) + (r < rows ? r : 0) * nb * SB;
+    const uint8_t zero[SB > 0 ? SB : 1] = {};
+    float acc = 0.f;
+    for (int p = 0; p < np; ++p) {
+        const int blk = 2 * p + h;
+        const uint8_t* b = blk < nb ? row + (int64_t) blk * SB : zero;
+        const float dh = q8_dh<T>(b);
+        const bool more = d[(T_ + ar) * nb2 + 2 * p] != 0.f || d[(T_ + ar) * nb2 + 2 * p + 1] != 0.f;
+        for (int k = 0; k < 2; ++k) {
+            if (k == 1 && !more) break;
+            const int8_t* a = q + (k * T_ + ar) * nq + (int64_t) blk * 256 + (T == T_IQ1_M ? 0 : 32 * l);
+            const float dx = d[(k * T_ + ar) * nb2 + blk];
+            int s[2];
+            float sc[2];
+            Q8Lane<T>::sums(b, l, a, s, dh, sc);
+#pragma unroll
+            for (int i = 0; i < Q8Lane<T>::PARTS; ++i) acc = __fmaf_rn((float) s[i], __fmul_rn(sc[i], dx), acc);
+        }
+    }
+    // the host's tree: lanes i and i + 8, i and i + 4, i and i + 2, 0 and 1
+    acc = __fadd_rn(acc, __shfl_down_sync(mask, acc, 8, 16));
+    acc = __fadd_rn(acc, __shfl_down_sync(mask, acc, 4, 16));
+    acc = __fadd_rn(acc, __shfl_down_sync(mask, acc, 2, 16));
+    acc = __fadd_rn(acc, __shfl_down_sync(mask, acc, 1, 16));
+    if (L == 0 && r < rows) y[(int64_t) e * rows + r] = acc;
+}
+
+// cpu::exp: e^x for x in -87 .. 87, its operations one at a time
+__device__ __forceinline__ float q8_exp(float x) {
+    x = fminf(fmaxf(x, -87.f), 87.f);
+    const float r = __fadd_rn(__fmul_rn(x, 1.44269504088896340736f), 12582912.0f);
+    const float n = __fsub_rn(r, 12582912.0f);
+    x = __fadd_rn(__fsub_rn(x, __fmul_rn(n, 0.6933594f)), __fmul_rn(n, 2.1219444e-4f));
+    float p = 1.9875691e-4f;
+    p = __fadd_rn(__fmul_rn(p, x), 1.3981999e-3f);
+    p = __fadd_rn(__fmul_rn(p, x), 8.333452e-3f);
+    p = __fadd_rn(__fmul_rn(p, x), 4.1665796e-2f);
+    p = __fadd_rn(__fmul_rn(p, x), 1.6666665e-1f);
+    p = __fadd_rn(__fmul_rn(p, x), 5.0000001e-1f);
+    const float yv = __fadd_rn(__fadd_rn(__fmul_rn(__fmul_rn(p, x), x), x), 1.0f);
+    return __fmul_rn(yv, __uint_as_float((__float_as_uint(r) << 23) + 0x3f800000u));
+}
+
+// cpu::middle: silu(min(g, c)) * clamp(u, -c, c)
+__global__ void q8_middle_k(const float* g, const float* u, float* h, int64_t n, float c) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = g[i] < c ? g[i] : c;
+    const float uc = u[i] < -c ? -c : (u[i] > c ? c : u[i]);
+    h[i] = __fmul_rn(__fdiv_rn(a, __fadd_rn(1.0f, q8_exp(-a))), uc);
+}
+
 }  // namespace
 
 extern "C" {
@@ -421,6 +646,52 @@ int ns_llm_deepseek41_mv_ptrs(ns_gpu* g, int type, const void* wptrs, const int3
 #undef CASE
         default: return ns_fail("ns_llm_deepseek41_mv_ptrs: type");
     }
+    NS_CATCH
+}
+
+int ns_llm_deepseek41_q8_act(ns_gpu* g, const float* x, int64_t xs, int64_t T, int64_t n, float loss, int8_t* q, float* d) {
+    NS_TRY
+    if (T <= 0) return 0;
+    if (n <= 0 || n % 256 || n > 8192) return ns_fail("ns_llm_deepseek41_q8_act: rows of 256 to 8192 values, a multiple of 256");
+    NS_CU(cudaSetDevice(g->dev));
+    const int64_t nq = (n + 511) / 512 * 512;
+    q8_act_k<<<(unsigned) T, 256, 0, g->q>>>(x, xs, n, T, nq, loss, q, d);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_deepseek41_q8_mv(ns_gpu* g, int type, const void* wptrs, const int32_t* arow, const int8_t* q, const float* d, int64_t T, float* y, int64_t rows,
+                            int64_t cols, int64_t entries) {
+    NS_TRY
+    if (rows <= 0 || entries <= 0) return 0;
+    if (cols % 256 || cols > 8192 || entries > 65535) return ns_fail("ns_llm_deepseek41_q8_mv: columns a multiple of 256 up to 8192, 65535 entries at most");
+    NS_CU(cudaSetDevice(g->dev));
+    const int64_t nq = (cols + 511) / 512 * 512, nb = cols / 256;
+    const dim3 grid((unsigned) ((rows + Q8_ROWS - 1) / Q8_ROWS), (unsigned) entries);
+    const uint64_t* p = reinterpret_cast<const uint64_t*>(wptrs);
+    switch (type) {
+        case T_IQ2_XXS: q8_mv_k<T_IQ2_XXS><<<grid, 16 * Q8_ROWS, 0, g->q>>>(p, arow, q, d, T, nq, y, rows, nb); break;
+        case T_IQ2_XS: q8_mv_k<T_IQ2_XS><<<grid, 16 * Q8_ROWS, 0, g->q>>>(p, arow, q, d, T, nq, y, rows, nb); break;
+        case T_IQ1_M: q8_mv_k<T_IQ1_M><<<grid, 16 * Q8_ROWS, 0, g->q>>>(p, arow, q, d, T, nq, y, rows, nb); break;
+        default: return ns_fail("ns_llm_deepseek41_q8_mv: type " + std::to_string(type) + " (IQ2_XXS, IQ2_XS, IQ1_M)");
+    }
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_deepseek41_q8_supported(int type) {
+    return type == T_IQ2_XXS || type == T_IQ2_XS || type == T_IQ1_M;
+}
+
+int ns_llm_deepseek41_q8_middle(ns_gpu* g, const float* gate, const float* up, float* h, int64_t n, float c) {
+    NS_TRY
+    if (n <= 0) return 0;
+    NS_CU(cudaSetDevice(g->dev));
+    q8_middle_k<<<(unsigned) ((n + 255) / 256), 256, 0, g->q>>>(gate, up, h, n, c);
+    NS_LAUNCH_CHECK();
+    return 0;
     NS_CATCH
 }
 

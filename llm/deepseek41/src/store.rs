@@ -4,10 +4,11 @@
 //! - page-locked RAM slots, got a slab at a time as they are first wanted, up to the plan's share; an expert missing there
 //!   is read into one past the page cache (O_DIRECT, its three matrices at once, the file's page offset kept so that the
 //!   drive writes straight into the slot);
-//! - VRAM slots, which the products read: an expert a pass routes to crosses there from its RAM slot.
+//! - VRAM slots, which the card's products read: an expert a pass routes to crosses there from its RAM slot (on the copy
+//!   lane), or the host multiplies it where it lies (`place`: most of them, as llama.cpp does with its CPU share).
 //!
 //! The scheme is ergo's store (llm/ergo/src/store.rs: direct reads into aligned slots, RAM under VRAM), cut down: no
-//! prefetch, no heat, no profile yet. `ensure` is synchronous: it returns once a layer's experts are on the card.
+//! prefetch, no heat, no profile yet. The file's reads are synchronous.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -79,14 +80,29 @@ pub struct Place {
     pub down: u64,
 }
 
+/// Where a routed expert is multiplied: on the card, or by the host where it lies in page-locked RAM (its three
+/// matrices; valid until the store's next call)
+#[derive(Clone, Copy, Debug)]
+pub enum Where {
+    Card(Place),
+    Host([*const u8; 3]),
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub vram_hits: u64,
+    /// RAM -> VRAM copies of experts read before
     pub ram_hits: u64,
+    /// experts the host multiplied
+    pub host: u64,
+    pub uploads: u64,
     pub reads: u64,
     pub read_bytes: u64,
     pub read_s: f64,
     pub cached_reads: u64,
+    /// of the reads, a prompt pass's of the next layer while this one computed; the seconds waited for them after
+    pub ahead: u64,
+    pub ahead_wait_s: f64,
 }
 
 struct Lru {
@@ -121,12 +137,33 @@ impl Lru {
     }
 }
 
+/// The model's files, read direct where they can be (and through the page cache where not)
+struct Files {
+    direct: Vec<Option<File>>,
+    plain: Vec<File>,
+}
+
+/// A prompt pass's reads of the next layer's experts into a staging slab while this layer computes
+struct Ahead {
+    layer: usize,
+    buf: usize,
+    /// the experts' places in the slab
+    keys: HashMap<u32, usize>,
+    job: std::thread::JoinHandle<std::result::Result<Read, String>>,
+}
+
+/// What a read did: each expert's matrices' places in its slot, the reads through the page cache, the seconds
+struct Read {
+    offs: Vec<(u32, [usize; 3])>,
+    cached: u64,
+    secs: f64,
+}
+
 pub struct Store {
     gpu: Arc<Gpu>,
     pub layers: Vec<Moe>,
     experts: usize,
-    direct: Vec<Option<File>>,
-    plain: Vec<File>,
+    files: Arc<Files>,
     /// VRAM: one allocation of slots of `vslot` bytes
     vram: DevBuf,
     vslot: usize,
@@ -134,12 +171,21 @@ pub struct Store {
     /// RAM: slabs of slots of `hslot` bytes, page-aligned; up to `hmax` slots
     slabs: Vec<HostBuf>,
     bases: Vec<usize>,
+    /// each RAM slot's slab and its offset there
+    in_slab: Vec<(usize, usize)>,
+    /// two layers' slots outside the cache, for a prompt pass's reads once the cache is full (a pass over every layer's
+    /// experts in turn would else evict what the next pass wants first): each slab, its slots' start. The next layer's
+    /// reads go into the one this layer does not use, while it computes
+    stage: [Option<(HostBuf, usize)>; 2],
+    ahead: Option<Ahead>,
     hslot: usize,
     hmax: usize,
     h: Lru,
     /// where an expert's matrices start in its RAM slot (the skew inside the first page)
     hoff: HashMap<u32, [usize; 3]>,
     tick: u64,
+    /// the share of host experts sent to the card instead, summed (`place`)
+    credit: f32,
     pub stats: Stats,
 }
 
@@ -154,7 +200,9 @@ impl Store {
         let vslot = layers.iter().map(|l| l.mats().iter().map(|m| m.stride.next_multiple_of(256)).sum::<usize>()).max().unwrap_or(0);
         let hslot = layers.iter().map(|l| l.mats().iter().map(|m| m.room()).sum::<usize>()).max().unwrap_or(0);
         let nv = (vram_bytes / vslot as u64) as usize;
+        // (two layers' staging slots for prompt passes out of the same budget, when that leaves the cache two layers)
         let hmax = (ram_bytes / hslot as u64) as usize;
+        let hmax = if hmax >= 4 * experts { hmax - 2 * experts } else { hmax };
         // a prompt's layer may route to every expert: both caches hold at least a layer's
         if nv < experts || hmax < experts {
             return Err(e(format!("room for {nv} experts in VRAM and {hmax} in RAM: a layer's {experts} need to fit both")));
@@ -168,8 +216,9 @@ impl Store {
             plain.push(File::open(p).map_err(|x| e(format!("{}: {x}", p.display())))?);
             direct.push(std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(p).ok());
         }
-        Ok(Store { gpu: gpu.clone(), layers, experts, direct, plain, vram, vslot, v, slabs: Vec::new(), bases: Vec::new(), hslot, hmax, h: Lru::new(),
-                   hoff: HashMap::new(), tick: 0, stats: Stats::default() })
+        Ok(Store { gpu: gpu.clone(), layers, experts, files: Arc::new(Files { direct, plain }), vram, vslot, v, slabs: Vec::new(), bases: Vec::new(), in_slab: Vec::new(),
+                   stage: [None, None], ahead: None, hslot, hmax, h: Lru::new(),
+                   hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default() })
     }
 
     pub fn slots(&self) -> (usize, usize) {
@@ -188,18 +237,24 @@ impl Store {
         }
         let n = (SLAB / self.hslot).max(1).min(self.hmax - have);
         let Ok(mut b) = HostBuf::new(&self.gpu, n * self.hslot + PAGE) else { return false };
-        let base = b.as_mut_slice().as_mut_ptr() as usize;
-        let base = base.next_multiple_of(PAGE);
+        let start = b.as_mut_slice().as_mut_ptr() as usize;
+        let base = start.next_multiple_of(PAGE);
         self.slabs.push(b);
         for i in 0..n {
             self.bases.push(base + i * self.hslot);
+            self.in_slab.push((self.slabs.len() - 1, base - start + i * self.hslot));
         }
         self.h.add_slots(n);
         true
     }
 
-    /// Layer `layer`'s experts `ids` on the card, in that order. They stay there until the next call.
-    pub fn ensure(&mut self, layer: usize, ids: &[usize]) -> Result<Vec<Place>> {
+    /// Layer `layer`'s experts `ids`, in that order: each on the card, or where it lies in RAM when `host[i]` allows that.
+    /// What is in VRAM stays there; of the others, `upload` (0 to 1) of them are copied to the card all the same, so that
+    /// VRAM keeps up with what is used, and the rest the host multiplies. The copies go on the copy lane after the work
+    /// queued so far: the ticket returned is the last one's (the stream awaits it before reading them). The places hold
+    /// until the next call. `scan`: a pass that takes most of the layer's experts (a prompt's), whose reads past a full
+    /// cache go to staging slots instead of evicting what the next pass wants; the host multiplies those.
+    pub fn place(&mut self, layer: usize, ids: &[usize], host: &[bool], upload: f32, scan: bool) -> Result<(Vec<Where>, Option<i64>)> {
         self.tick += 1;
         let now = self.tick;
         let moe = self.layers[layer];
@@ -213,116 +268,231 @@ impl Store {
                 self.v.used[s] = now;
             }
         }
-        // what must come from the file first
+        // what the last call read ahead: this layer's, staged
+        let mut staged: HashMap<u32, usize> = HashMap::new();
+        let mut cur = 0;
+        if let Some(a) = self.ahead.take() {
+            let t0 = Instant::now();
+            let r = a.job.join().unwrap_or_else(|_| Err("a reader panicked".into())).map_err(|x| e(format!("reading layer {}'s experts ahead: {x}", a.layer)))?;
+            self.stats.ahead_wait_s += t0.elapsed().as_secs_f64();
+            self.stats.ahead += r.offs.len() as u64;
+            let m = self.layers[a.layer];
+            self.count(&m, &r);
+            if a.layer == layer {
+                cur = a.buf;
+                self.hoff.extend(r.offs);
+                staged = a.keys;
+            }
+        }
+        // what must come from the file first: into a free or a least recently used RAM slot; in a prompt pass, once
+        // RAM is full, into the staging slots
         let mut reads: Vec<(u32, usize)> = Vec::new();
+        let mut slots: Vec<(u32, usize)> = Vec::new();
         for &x in ids {
             let k = self.key(layer, x);
-            if self.v.at.contains_key(&k) || self.h.at.contains_key(&k) || reads.iter().any(|r| r.0 == k) {
+            if self.v.at.contains_key(&k) || self.h.at.contains_key(&k) || staged.contains_key(&k) || reads.iter().any(|r| r.0 == k) {
                 continue;
             }
-            let slot = loop {
+            let free = loop {
                 if let Some(s) = self.h.owner.iter().position(Option::is_none) {
-                    break s;
+                    break Some(s);
                 }
                 if self.grow() {
                     continue;
                 }
-                break self.h.victim(now).ok_or_else(|| e("no RAM slot free for an expert"))?;
+                break None;
+            };
+            let slot = match free {
+                Some(s) => s,
+                None if scan => {
+                    let j = staged.len();
+                    let base = self.stage_at(cur, j)?;
+                    staged.insert(k, j);
+                    reads.push((k, base));
+                    continue;
+                }
+                None => self.h.victim(now).ok_or_else(|| e("no RAM slot free for an expert"))?,
             };
             self.h.take(slot, k, now);
-            reads.push((k, slot));
+            slots.push((k, slot));
+            reads.push((k, self.bases[slot]));
         }
         if !reads.is_empty() {
-            self.read(&moe, layer, &reads)?;
+            match read(&self.files, &moe, layer * self.experts, &reads) {
+                Ok(r) => {
+                    self.count(&moe, &r);
+                    self.hoff.extend(r.offs);
+                }
+                Err(x) => {
+                    for &(k, slot) in &slots {
+                        self.h.owner[slot] = None;
+                        self.h.at.remove(&k);
+                    }
+                    return Err(e(format!("reading layer {layer}'s experts: {x}")));
+                }
+            }
         }
         let mut out = Vec::with_capacity(ids.len());
-        for &x in ids {
+        let (mut after, mut last) = (None, None);
+        for (&x, &h) in ids.iter().zip(host) {
             let k = self.key(layer, x);
             if let Some(&s) = self.v.at.get(&k) {
                 self.v.used[s] = now;
                 self.stats.vram_hits += 1;
             } else {
+                let offs = self.hoff[&k];
+                // its slab and where it starts there; its address
+                let (slab, base, addr) = match staged.get(&k) {
+                    Some(&j) => {
+                        let (b, off) = self.stage[cur].as_ref().expect("a staging slab its experts are in");
+                        (None, off + j * self.hslot, b.as_slice().as_ptr() as usize + off + j * self.hslot)
+                    }
+                    None => {
+                        let hs = *self.h.at.get(&k).ok_or_else(|| e("an expert neither in VRAM nor in RAM"))?;
+                        self.h.used[hs] = now;
+                        let (sl, b) = self.in_slab[hs];
+                        (Some(sl), b, self.bases[hs])
+                    }
+                };
+                if h {
+                    self.credit += upload;
+                    if self.credit < 1.0 || staged.contains_key(&k) {
+                        self.credit = self.credit.min(1.0);
+                        self.stats.host += 1;
+                        out.push(Where::Host(std::array::from_fn(|i| (addr + offs[i]) as *const u8)));
+                        continue;
+                    }
+                    self.credit -= 1.0;
+                }
                 let s = self.v.victim(now).ok_or_else(|| e("no VRAM slot free for an expert"))?;
                 self.v.take(s, k, now);
-                let hs = *self.h.at.get(&k).ok_or_else(|| e("an expert neither in VRAM nor in RAM"))?;
-                self.h.used[hs] = now;
                 if !reads.iter().any(|r| r.0 == k) {
                     self.stats.ram_hits += 1;
                 }
-                let offs = self.hoff[&k];
+                self.stats.uploads += 1;
+                // (the slot's last readers are queued before this: the copy waits for them)
+                if after.is_none() {
+                    after = Some(self.gpu.ticket()?.into_iter().collect::<Vec<i64>>());
+                }
+                let src = match slab {
+                    Some(sl) => &self.slabs[sl],
+                    None => &self.stage[cur].as_ref().expect("a staging slab its experts are in").0,
+                };
                 let mut at = s * self.vslot;
                 for (m, off) in moe.mats().iter().zip(offs) {
-                    // SAFETY: the slot's bytes, written by the reads (joined) and not changed while this copy runs.
-                    let src = unsafe { std::slice::from_raw_parts((self.bases[hs] + off) as *const u8, m.stride) };
-                    self.vram.write(at, src)?;
+                    // the slot's bytes, written by the reads (joined) and not changed until the copy is done: the next
+                    // call that could reuse the slot comes after the stream has waited for it
+                    last = Some(self.vram.copy_from_host_async(at, src, base + off, m.stride, after.as_deref().unwrap_or(&[]))?);
                     at += m.stride.next_multiple_of(256);
                 }
             }
             let s = self.v.at[&k];
             let base = self.vram.ptr() as u64 + (s * self.vslot) as u64;
             let g = moe.gate.stride.next_multiple_of(256) as u64;
-            out.push(Place { gate: base, up: base + g, down: base + g + moe.up.stride.next_multiple_of(256) as u64 });
+            out.push(Where::Card(Place { gate: base, up: base + g, down: base + g + moe.up.stride.next_multiple_of(256) as u64 }));
         }
-        Ok(out)
+        // a prompt pass past a full cache: the next layer's experts not in either cache read meanwhile
+        if scan && layer + 1 < self.layers.len() && self.h.owner.len() >= self.hmax && !self.h.owner.iter().any(Option::is_none) {
+            let (nl, nb) = (layer + 1, 1 - cur);
+            let mut keys = HashMap::new();
+            let mut reads = Vec::new();
+            for x in 0..self.experts {
+                let k = self.key(nl, x);
+                if !self.v.at.contains_key(&k) && !self.h.at.contains_key(&k) {
+                    reads.push((k, self.stage_at(nb, keys.len())?));
+                    keys.insert(k, keys.len());
+                }
+            }
+            if !reads.is_empty() {
+                let (files, moe, first) = (self.files.clone(), self.layers[nl], nl * self.experts);
+                // (the slab stays until the store's next call or its drop, which join this first)
+                let job = std::thread::Builder::new().name("ds41-ahead".into()).spawn(move || read(&files, &moe, first, &reads))
+                    .map_err(|x| e(format!("a reader thread: {x}")))?;
+                self.ahead = Some(Ahead { layer: nl, buf: nb, keys, job });
+            }
+        }
+        Ok((out, last.filter(|&t| t != 0)))
     }
 
-    /// The experts' matrices into their RAM slots, READERS reads at a time
-    fn read(&mut self, moe: &Moe, layer: usize, reads: &[(u32, usize)]) -> Result<()> {
-        let t0 = Instant::now();
-        let mut jobs = Vec::new();
-        for &(k, slot) in reads {
-            let x = k as usize - layer * self.experts;
-            let mut room = self.bases[slot];
-            let mut offs = [0usize; 3];
-            for (i, m) in moe.mats().iter().enumerate() {
-                let at = m.at(x);
-                let head = (at % PAGE as u64) as usize;
-                offs[i] = room - self.bases[slot] + head;
-                jobs.push((m.shard, at - head as u64, room, head + m.stride));
-                room += m.room();
-            }
-            self.hoff.insert(k, offs);
+    /// Slot j of staging slab b, the slab made when first wanted
+    fn stage_at(&mut self, b: usize, j: usize) -> Result<usize> {
+        if self.stage[b].is_none() {
+            let mut s = HostBuf::new(&self.gpu, self.experts * self.hslot + PAGE)?;
+            let start = s.as_mut_slice().as_mut_ptr() as usize;
+            self.stage[b] = Some((s, start.next_multiple_of(PAGE) - start));
         }
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let cached = std::sync::atomic::AtomicU64::new(0);
-        let (direct, plain) = (&self.direct, &self.plain);
-        let errs: Vec<String> = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..READERS.min(jobs.len())).map(|_| sc.spawn(|| -> std::result::Result<(), String> {
-                loop {
-                    let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&(shard, at, to, need)) = jobs.get(j) else { return Ok(()) };
-                    // SAFETY: a room of a slot this read alone writes; whole pages, inside the slab.
-                    let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, need.next_multiple_of(PAGE)) };
-                    let mut f = direct[shard].as_ref().unwrap_or(&plain[shard]);
-                    let mut got = 0;
-                    while got < need {
-                        match f.read_at(&mut dst[got..], at + got as u64) {
-                            Ok(0) => return Err(format!("the file ends at {}, {} bytes early", at + got as u64, need - got)),
-                            Ok(n) => got += n,
-                            Err(x) if x.kind() == std::io::ErrorKind::Interrupted => {}
-                            // EINVAL / EFAULT: not possible as a direct read; through the page cache then
-                            Err(x) if matches!(x.raw_os_error(), Some(22 | 14)) && !std::ptr::eq(f, &plain[shard]) => {
-                                f = &plain[shard];
-                                cached.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            Err(x) => return Err(x.to_string()),
-                        }
-                    }
-                }
-            })).collect();
-            hs.into_iter().filter_map(|h| h.join().unwrap_or_else(|_| Err("a reader panicked".into())).err()).collect()
-        });
-        if let Some(x) = errs.first() {
-            for &(k, slot) in reads {
-                self.h.owner[slot] = None;
-                self.h.at.remove(&k);
-            }
-            return Err(e(format!("reading layer {layer}'s experts: {x}")));
-        }
-        self.stats.reads += reads.len() as u64;
-        self.stats.read_bytes += reads.len() as u64 * moe.mats().iter().map(|m| m.stride as u64).sum::<u64>();
-        self.stats.read_s += t0.elapsed().as_secs_f64();
-        self.stats.cached_reads += cached.into_inner();
-        Ok(())
+        let (s, off) = self.stage[b].as_ref().unwrap();
+        Ok(s.as_slice().as_ptr() as usize + off + j * self.hslot)
+    }
+
+    fn count(&mut self, moe: &Moe, r: &Read) {
+        self.stats.reads += r.offs.len() as u64;
+        self.stats.read_bytes += r.offs.len() as u64 * moe.mats().iter().map(|m| m.stride as u64).sum::<u64>();
+        self.stats.read_s += r.secs;
+        self.stats.cached_reads += r.cached;
     }
 }
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // the reads ahead write into a staging slab: done before it goes
+        if let Some(a) = self.ahead.take() {
+            let _ = a.job.join();
+        }
+    }
+
+}
+
+/// The experts' matrices (keys from `first`, the layer's first) into the slots at the given addresses, READERS reads at a time
+fn read(files: &Files, moe: &Moe, first: usize, reads: &[(u32, usize)]) -> std::result::Result<Read, String> {
+    let t0 = Instant::now();
+    let mut jobs = Vec::new();
+    let mut out = Vec::with_capacity(reads.len());
+    for &(k, base) in reads {
+        let x = k as usize - first;
+        let mut room = base;
+        let mut offs = [0usize; 3];
+        for (i, m) in moe.mats().iter().enumerate() {
+            let at = m.at(x);
+            let head = (at % PAGE as u64) as usize;
+            offs[i] = room - base + head;
+            jobs.push((m.shard, at - head as u64, room, head + m.stride));
+            room += m.room();
+        }
+        out.push((k, offs));
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let cached = std::sync::atomic::AtomicU64::new(0);
+    let (direct, plain) = (&files.direct, &files.plain);
+    let errs: Vec<String> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..READERS.min(jobs.len())).map(|_| sc.spawn(|| -> std::result::Result<(), String> {
+            loop {
+                let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&(shard, at, to, need)) = jobs.get(j) else { return Ok(()) };
+                // SAFETY: a room of a slot this read alone writes; whole pages, inside the slab.
+                let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, need.next_multiple_of(PAGE)) };
+                let mut f = direct[shard].as_ref().unwrap_or(&plain[shard]);
+                let mut got = 0;
+                while got < need {
+                    match f.read_at(&mut dst[got..], at + got as u64) {
+                        Ok(0) => return Err(format!("the file ends at {}, {} bytes early", at + got as u64, need - got)),
+                        Ok(n) => got += n,
+                        Err(x) if x.kind() == std::io::ErrorKind::Interrupted => {}
+                        // EINVAL / EFAULT: not possible as a direct read; through the page cache then
+                        Err(x) if matches!(x.raw_os_error(), Some(22 | 14)) && !std::ptr::eq(f, &plain[shard]) => {
+                            f = &plain[shard];
+                            cached.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(x) => return Err(x.to_string()),
+                    }
+                }
+            }
+        })).collect();
+        hs.into_iter().filter_map(|h| h.join().unwrap_or_else(|_| Err("a reader panicked".into())).err()).collect()
+    });
+    if let Some(x) = errs.first() {
+        return Err(x.clone());
+    }
+    Ok(Read { offs: out, cached: cached.into_inner(), secs: t0.elapsed().as_secs_f64() })
+}
+

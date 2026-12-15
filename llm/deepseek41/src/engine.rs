@@ -10,14 +10,14 @@ use nextcuda_core::{At, DevBuf, EngineOption, Gpu, Result};
 use nextcuda_gguf::{GType, Gguf};
 use nextcuda_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, EngineKind, ExpertStats, GpuInfo, LoadOptions, Sampler, Session, SessionState, Tap};
 
-use crate::forward::{Model, Saved, Sess, CHUNK};
+use crate::forward::{HostExperts, Model, Saved, Sess, CHUNK};
 use crate::model::{self, Drafter, Hp, ARCH};
 use crate::plan::{self, Machine, Want};
 use crate::{e, ffi};
 
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "ctx", env: "NS_DS41_CTX", value: "TOKENS", help: "the context `nextcuda info` plans the compressed rows for (default 65536)", at: At::Load },
-    EngineOption { name: "chunk", env: "NS_DS41_CHUNK", value: "ROWS", help: "rows of a prompt the plan sets work buffers aside for (default and, for now, the most a pass takes: 128)", at: At::Load },
+    EngineOption { name: "chunk", env: "NS_DS41_CHUNK", value: "ROWS", help: "rows a prompt pass takes at most, and the plan sets work buffers aside for (default 128; 16 to 2048)", at: At::Load },
     EngineOption { name: "reserve-mib", env: "NS_DS41_RESERVE_MIB", value: "MIB", help: "VRAM kept free beside the weights, the caches and the experts (default 300)", at: At::Load },
     EngineOption { name: "keep-free-gib", env: "NS_DS41_KEEP_FREE_GIB", value: "GIB", help: "RAM left to the machine and its page cache beside the page-locked experts (default 12)", at: At::Load },
     EngineOption { name: "pin-gib", env: "NS_DS41_PIN_GIB", value: "GIB", help: "page-locked RAM for experts at most (default: what the machine can give)", at: At::Load },
@@ -25,7 +25,11 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "drafter", env: "NS_DS41_DRAFTER", value: "FILE", help: "the DSpark drafter (default: the *DSpark*.gguf beside the model; none: no drafts)", at: At::Load },
     EngineOption { name: "draft-max", env: "NS_DS41_DRAFT_MAX", value: "N", help: "rows of a draft block, and drafts a verify pass takes at most (default 3, as llama.cpp; at most the drafter's 5; 0: no drafts)", at: At::Load },
     EngineOption { name: "draft-p-min", env: "NS_DS41_DRAFT_P_MIN", value: "P", help: "a block is cut before its first draft of a confidence below P (default 0: never, as llama.cpp's --spec-draft-p-min)", at: At::Load },
-    EngineOption { name: "cpu-threads", env: "NS_DS41_CPU_THREADS", value: "N", help: "host threads of the drafter's experts (default: every CPU the process may use)", at: At::Load },
+    EngineOption { name: "cpu-threads", env: "NS_DS41_CPU_THREADS", value: "N", help: "host threads of the experts the host multiplies, the drafter's too (default: every CPU the process may use)", at: At::Load },
+    EngineOption { name: "cpu-experts", env: "NS_DS41_CPU_EXPERTS", value: "0|1", help: "1 (default): routed experts not in VRAM multiplied by the host where they lie in RAM; 0: every one copied to the card", at: At::Load },
+    EngineOption { name: "cpu-rows", env: "NS_DS41_CPU_ROWS", value: "N", help: "an expert more rows of a pass take than this goes to the card (default 8)", at: At::Load },
+    EngineOption { name: "expert-math", env: "NS_DS41_EXPERT_MATH", value: "q8|f32", help: "q8 (default): the card's expert products the host's int8 ones bit for bit, so that where an expert is multiplied does not change the result; f32: float32 on the card", at: At::Load },
+    EngineOption { name: "upload", env: "NS_DS41_UPLOAD", value: "SHARE", help: "of the experts the host would multiply, the share copied to the card all the same, so that VRAM follows what is used (default 0.15)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -116,7 +120,14 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
         (None, None) => plan::plan(f, &hp, &layers, dmeta.as_ref(), &w, &m).pinned_experts,
     };
     let threads = var("NS_DS41_CPU_THREADS").unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let model = Model::load(f, g, o.expert_bytes.map(|b| b as u64), pin, w.reserve, w.ctx, dpath.as_deref().map(|p| (p, threads)), log)?;
+    let hx = HostExperts {
+        threads,
+        on: var::<u8>("NS_DS41_CPU_EXPERTS").unwrap_or(1) != 0,
+        rows: var("NS_DS41_CPU_ROWS").unwrap_or(8),
+        upload: var::<f32>("NS_DS41_UPLOAD").unwrap_or(0.15).clamp(0.0, 1.0),
+        q8: std::env::var("NS_DS41_EXPERT_MATH").as_deref() != Ok("f32"),
+    };
+    let model = Model::load(f, g, o.expert_bytes.map(|b| b as u64), pin, w.reserve, w.ctx, w.chunk, dpath.as_deref(), hx, log)?;
     let block = model.draft.as_ref().map_or(0, |d| d.block);
     let pol = Policy { max: dmax.min(block), p_min: var("NS_DS41_DRAFT_P_MIN").unwrap_or(0.0) };
     Ok(Box::new(Served { m: model, pol, work: Mutex::new(()) }))
@@ -210,7 +221,7 @@ impl Engine for Served<'_> {
         self.m.draft.is_some() && self.pol.max > 0
     }
     fn prefill_chunk(&self) -> usize {
-        CHUNK
+        self.m.chunk
     }
     fn max_verify(&self) -> usize {
         8
@@ -442,11 +453,83 @@ fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
         let label = if ex > 0 { format!("{name}[{ex}]") } else { name.clone() };
         println!("{label:<44} {:>8} {:>12} {rel:>12.1e} {:>10}{}{cpu}", ty.name(), format!("{rows} x {cols}"), if same { "same bits" } else { "DIFFER" }, if ok { "" } else { "  BAD" });
     }
+    bad += q8_experts_check(&f, &g, k)?;
     if bad > 0 {
         return Err(format!("{bad} matrices failed"));
     }
     println!("all matrices passed");
     Ok(())
+}
+
+/// The card's int8 expert products (NS_DS41_EXPERT_MATH q8) against the host's (cpu::expert_rows), bit for bit: an expert
+/// of each pair of types the file has, three activation rows (one with values far above the others: second parts)
+fn q8_experts_check(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api) -> std::result::Result<usize, String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let hp = Hp::of(f).map_err(er)?;
+    let (c, ff, t) = (hp.n_embd, hp.ffn_expert, 3usize);
+    let pool = crate::cpu::Pool::new(std::thread::available_parallelism().map_or(4, |n| n.get()).min(8));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut bad = 0;
+    for il in 0..hp.n_layer {
+        let m = |n: &str| f.tensor(&format!("blk.{il}.ffn_{n}_exps.weight"));
+        let (Some(gt), Some(ut), Some(dt)) = (m("gate"), m("up"), m("down")) else { continue };
+        if !seen.insert((gt.ty.code(), dt.ty.code())) {
+            continue;
+        }
+        let ex = hp.n_expert / 2;
+        let one = |tn: &nextcuda_gguf::Tensor| -> std::result::Result<Vec<u8>, String> {
+            let per = (tn.bytes / tn.shape[0]) as usize;
+            let mut v = vec![0u8; per];
+            f.read_into(tn, (ex * per) as u64, &mut v).map_err(|x| x.0)?;
+            Ok(v)
+        };
+        let (gw, uw, dw) = (one(gt)?, one(ut)?, one(dt)?);
+        if gw.iter().all(|b| *b == 0) || dw.iter().all(|b| *b == 0) {
+            continue;
+        }
+        let mut x = noise(t * c, 0x9E3779B97F4A7C15 ^ il as u64);
+        x.iter_mut().for_each(|v| *v *= 2.0);
+        (0..c).step_by(700).for_each(|i| x[c + i] *= 60.0);
+        let lay = crate::cpu::Layout { d: c, n_ff: ff, gu: gt.ty.code() as i32, down: dt.ty.code() as i32, clamp: hp.clamp[il] };
+        let jobs: Vec<crate::cpu::Job> = (0..t).map(|r| crate::cpu::Job { gate: gw.as_ptr(), up: uw.as_ptr(), down: dw.as_ptr(), weight: 1.0, row: r }).collect();
+        let mut want = vec![0f32; t * c];
+        // SAFETY: the expert's whole matrices above.
+        unsafe { crate::cpu::expert_rows(&pool, &jobs, &lay, &x, &mut want) };
+        let up = |v: &[u8]| -> std::result::Result<DevBuf, String> {
+            let b = DevBuf::new(g, v.len()).map_err(er)?;
+            b.write(0, v).map_err(er)?;
+            Ok(b)
+        };
+        let (gd, ud, dd) = (up(&gw)?, up(&uw)?, up(&dw)?);
+        let ptrs = |b: &DevBuf| up(&(0..t).flat_map(|_| (b.ptr() as u64).to_le_bytes()).collect::<Vec<u8>>());
+        let (pg, pu, pd) = (ptrs(&gd)?, ptrs(&ud)?, ptrs(&dd)?);
+        let rows = up(&(0..t as i32).flat_map(i32::to_le_bytes).collect::<Vec<u8>>())?;
+        let xd = DevBuf::from_f32(g, &x).map_err(er)?;
+        let (nq, nf) = (c.next_multiple_of(512), ff.next_multiple_of(512));
+        let (qx, dx) = (DevBuf::new(g, 2 * t * nq).map_err(er)?, DevBuf::f32(g, 2 * t * nq / 256).map_err(er)?);
+        let (gb, ub, hb) = (DevBuf::f32(g, t * ff).map_err(er)?, DevBuf::f32(g, t * ff).map_err(er)?, DevBuf::f32(g, t * ff).map_err(er)?);
+        let (qh, dh) = (DevBuf::new(g, 2 * t * nf).map_err(er)?, DevBuf::f32(g, 2 * t * nf / 256).map_err(er)?);
+        let y = DevBuf::f32(g, t * c).map_err(er)?;
+        let raw = g.raw();
+        let (gu, dn) = (gt.ty.code() as c_int, dt.ty.code() as c_int);
+        // SAFETY: the buffers above, of the sizes the kernels take.
+        unsafe {
+            ffi::check((k.q8_act)(raw, xd.fp(), c as i64, t as i64, c as i64, crate::cpu::LOSS, qx.ptr(), dx.fp()), "q8_act").map_err(er)?;
+            ffi::check((k.q8_mv)(raw, gu, pg.ptr(), rows.ptr().cast(), qx.ptr(), dx.fp(), t as i64, gb.fp(), ff as i64, c as i64, t as i64), "q8_mv").map_err(er)?;
+            ffi::check((k.q8_mv)(raw, gu, pu.ptr(), rows.ptr().cast(), qx.ptr(), dx.fp(), t as i64, ub.fp(), ff as i64, c as i64, t as i64), "q8_mv").map_err(er)?;
+            ffi::check((k.q8_middle)(raw, gb.fp(), ub.fp(), hb.fp(), (t * ff) as i64, hp.clamp[il]), "q8_middle").map_err(er)?;
+            ffi::check((k.q8_act)(raw, hb.fp(), ff as i64, t as i64, ff as i64, crate::cpu::LOSS_MIDDLE, qh.ptr(), dh.fp()), "q8_act").map_err(er)?;
+            ffi::check((k.q8_mv)(raw, dn, pd.ptr(), std::ptr::null(), qh.ptr(), dh.fp(), t as i64, y.fp(), c as i64, ff as i64, t as i64), "q8_mv").map_err(er)?;
+        }
+        let got = y.to_f32().map_err(er)?;
+        let diff = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let top = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let worst = got.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / top.max(1e-30);
+        bad += usize::from(diff > 0);
+        println!("{:<44} {:>8} {:>12} {:>12} {}", format!("experts of blk.{il} [{ex}], q8, card vs host"), format!("{}/{}", gt.ty.name(), dt.ty.name()),
+                 format!("{t} rows"), format!("{worst:.1e}"), if diff == 0 { "same bits".to_string() } else { format!("{diff} of {} values differ  BAD", got.len()) });
+    }
+    Ok(bad)
 }
 
 #[cfg(test)]

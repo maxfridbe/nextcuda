@@ -257,3 +257,35 @@ fn the_sum_of_exponentials_is_the_plain_one() {
     let want: f64 = x.iter().map(|x| (*x as f64).exp()).sum();
     assert!((super::sum_exp(&x, 0.0) as f64 / want - 1.0).abs() < 1e-5);
 }
+
+/// The host's rate on the model's expert shapes, out of cache: `cargo test --release -p nextcuda-llm-deepseek41 -- --ignored
+/// --nocapture host_rate` (NS_DS41_CPU_THREADS threads, default 7)
+#[test]
+#[ignore]
+fn host_rate() {
+    let threads = std::env::var("NS_DS41_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let pool = Pool::new(threads);
+    let mut next = rng(11);
+    for (gu, down) in [(IQ2_XXS, IQ1_M), (IQ1_M, IQ1_M), (IQ2_XS, IQ2_XS), (IQ2_XXS, IQ2_XXS)] {
+        let l = Layout { d: 5120, n_ff: 2304, gu, down, clamp: 10.0 };
+        // 96 experts (about 800 MB): every token's 6 new to the caches
+        let es: Vec<[Vec<u8>; 3]> = (0..96).map(|_| [matrix(gu, 2304, 5120, &mut next), matrix(gu, 2304, 5120, &mut next), matrix(down, 5120, 2304, &mut next)]).collect();
+        let bytes: usize = es[0].iter().map(Vec::len).sum();
+        for rows in [1usize, 4] {
+            let x = floats(rows * 5120, &mut next);
+            let mut y = vec![0f32; rows * 6 * 5120];
+            let t0 = std::time::Instant::now();
+            let n = 64;
+            for k in 0..n {
+                let jobs: Vec<Job> = (0..6 * rows).map(|j| {
+                    let e = &es[(k * 6 + j / rows) % es.len()];
+                    Job { gate: e[0].as_ptr(), up: e[1].as_ptr(), down: e[2].as_ptr(), weight: 1.0, row: j % rows }
+                }).collect();
+                // SAFETY: the experts above
+                unsafe { expert_rows(&pool, &jobs, &l, &x, &mut y) };
+            }
+            let s = t0.elapsed().as_secs_f64() / n as f64;
+            println!("{gu}/{down}, {rows} rows, {threads} threads: 6 experts ({:.1} MB) in {:.3} ms, {:.1} GB/s", 6.0 * bytes as f64 / 1e6, s * 1e3, 6.0 * bytes as f64 / s / 1e9);
+        }
+    }
+}

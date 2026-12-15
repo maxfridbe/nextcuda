@@ -55,14 +55,14 @@ pub struct Drafter {
     at: Vec<[usize; 3]>,
     per: [usize; 3],
     layout: cpu::Layout,
-    pool: cpu::Pool,
+    pool: Arc<cpu::Pool>,
     /// bytes on the card, and on the host
     pub vram_bytes: u64,
     pub host_bytes: u64,
 }
 
 impl Drafter {
-    pub fn load(path: &Path, g: &Arc<Gpu>, hp: &Hp, threads: usize, log: &mut dyn FnMut(String)) -> Result<Drafter> {
+    pub fn load(path: &Path, g: &Arc<Gpu>, hp: &Hp, pool: Arc<cpu::Pool>, log: &mut dyn FnMut(String)) -> Result<Drafter> {
         let t0 = std::time::Instant::now();
         let meta = crate::model::Drafter::open(path)?;
         let f = Gguf::open(path).map_err(|x| e(x.0))?;
@@ -159,7 +159,7 @@ impl Drafter {
             at,
             per,
             layout,
-            pool: cpu::Pool::new(threads.max(1)),
+            pool,
             vram_bytes,
             host_bytes: total,
         };
@@ -167,7 +167,7 @@ impl Drafter {
             return Err(e("the drafter: clamps, gating (sqrt-softplus) or expert width not as DSpark has them"));
         }
         log(format!("drafter {}: {} stages, blocks of {} at most, {:.2} GiB on the card, {:.2} GiB of experts page-locked ({} host threads, {}) in {:.1} s",
-                    path.display(), meta.blocks, d.block, vram_bytes as f64 / (1u64 << 30) as f64, total as f64 / (1u64 << 30) as f64, threads,
+                    path.display(), meta.blocks, d.block, vram_bytes as f64 / (1u64 << 30) as f64, total as f64 / (1u64 << 30) as f64, d.pool.threads(),
                     cpu::path(), t0.elapsed().as_secs_f64()));
         Ok(d)
     }
@@ -195,8 +195,11 @@ impl Model<'_> {
             self.rms(&kv, Some(&w.kv_norm), &kv, t, hd)?;
             self.rope_with(&d.rope, &kv, hd, t, 1, hd, hd - hp.rope_dims, pos0, 1, false)?;
             self.tap(tap, "kv_injected", Some(i), &kv)?;
-            // SAFETY: T rows of hd into the stage's ring of DRING rows.
-            ffi::check(unsafe { (self.k.window_put)(self.raw(), kv.fp(), s.dring[i].fp(), DRING as i64, pos0 as i64, t as i64, hd as i64) }, "window_put")?;
+            // (a pass longer than the ring: its last rows, the window's)
+            let skip = t.saturating_sub(DRING - d.block);
+            // SAFETY: T - skip rows of hd into the stage's ring of DRING rows.
+            ffi::check(unsafe { (self.k.window_put)(self.raw(), kv.fp().add(skip * hd), s.dring[i].fp(), DRING as i64, (pos0 + skip) as i64, (t - skip) as i64, hd as i64) },
+                       "window_put")?;
         }
         Ok(())
     }
@@ -372,7 +375,7 @@ impl Model<'_> {
     }
 }
 
-fn bytes_of(v: &[f32]) -> &[u8] {
+pub(crate) fn bytes_of(v: &[f32]) -> &[u8] {
     // SAFETY: plain floats as bytes.
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
