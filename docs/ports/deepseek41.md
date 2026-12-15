@@ -543,3 +543,40 @@ placement options measured on this card.
     first record);
   - commit the baseline keyed by the id `nextcuda silo` prints for this card;
   - a variant PR needs its own baseline on a matching card (CONTRIBUTING.md:100-106).
+
+## 8. State of the port
+
+**Phase 1 (done, 2026-12-14).**
+
+- `llm/deepseek41` reads the file and checks it: hyper-parameters, every tensor's shape, each layer's role (compressor,
+  indexer, candidate source, rows from / top-k from), expert types, Engram constants, the DSpark drafter beside it.
+- `nextcuda llm info <shard 1>` prints the memory plan from what the device reports and /proc/meminfo:
+  - dense weights on the card;
+  - the routed experts split over VRAM, page-locked RAM and the file;
+  - the Engram table in the file.
+
+  On this machine, at a 64K context, the plan is:
+
+  | tier | experts |
+  |---|---|
+  | VRAM | 8.4 GiB |
+  | page-locked RAM | 109 GiB |
+  | file | 5.6 GiB |
+
+  A token routes 2.06 GB of experts.
+- The kernels are `kernels/llm/deepseek41/ds41_std.cu` (decoders and products) and `ds41.cu` (the rest of the
+  layer).
+  - `kernels/llm/deepseek41/test` checks every expansion bit-exact against ggml-quants.c on real and made-up blocks,
+    and every other kernel against double.
+  - `nextcuda llm kernels <shard 1>` checks the products on the file's own matrices.
+- The Engram hash is a port of `engram_hash` with tests, including the sequence start and DEAD tokens.
+
+**Phase 2 (not started).**
+
+- The forward pass (`load`): sessions, the layer of section 1 on these kernels, the router, the expert store.
+  - Tiers: VRAM cache, page-locked RAM, O_DIRECT file reads as in ergo's store.
+  - The Engram row reads from the file.
+- CPU expert products for IQ2_XS: ergo's cpu module has IQ1_M and IQ2_XXS.
+- The drafter, the llama.cpp reference dump (`reference/deepseek41`) and its tap comparison, spec-check, then the gate
+  baseline.
+- A silo, only once phase 2 runs and is measured.

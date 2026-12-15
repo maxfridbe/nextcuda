@@ -1,0 +1,80 @@
+//! The kernels this engine launches, bound by name from the llm kernel library: its own (`kernels/llm/deepseek41/ds41.h`).
+
+use std::ffi::{c_int, c_void};
+use std::sync::OnceLock;
+
+type G = *mut c_void;
+type P = *const c_void;
+type M = *mut c_void;
+type F = *const f32;
+type FM = *mut f32;
+type I = *const i32;
+type IM = *mut i32;
+
+macro_rules! api {
+    ($($f:ident = $name:literal ( $($a:ty),* );)*) => {
+        // (the forward pass, phase 2, launches the ones `nextcuda kernels` does not)
+        #[allow(dead_code)]
+        pub struct Api {
+            $(pub $f: unsafe extern "C" fn(G, $($a),*) -> c_int,)*
+            pub supported: unsafe extern "C" fn(c_int, i64) -> c_int,
+            pub row_bytes: unsafe extern "C" fn(c_int, i64) -> usize,
+            pub hc_part: unsafe extern "C" fn() -> i64,
+        }
+        impl Api {
+            fn bind() -> std::result::Result<Api, String> {
+                let lib = nextcuda_core::api().map_err(|e| e.0)?;
+                let sym = |name: &str| {
+                    let p = lib.symbol(name);
+                    if p.is_null() { Err(format!("{name} is not in the kernel library (the llm library, rebuilt: kernels/build.sh)")) } else { Ok(p) }
+                };
+                // SAFETY: each symbol is declared in ds41.h with its field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                unsafe {
+                    Ok(Api {
+                        $($f: std::mem::transmute::<*mut c_void, _>(sym($name)?),)*
+                        supported: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_deepseek41_std_supported")?),
+                        row_bytes: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_deepseek41_row_bytes")?),
+                        hc_part: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_deepseek41_hc_part")?),
+                    })
+                }
+            }
+        }
+    };
+}
+
+api! {
+    mv = "ns_llm_deepseek41_mv"(c_int, P, F, i64, FM, i64, i64, i64, i64);
+    mv_ptrs = "ns_llm_deepseek41_mv_ptrs"(c_int, P, I, F, FM, i64, i64, i64);
+    dequant = "ns_llm_deepseek41_dequant"(c_int, P, i64, i64, M, c_int);
+    rms_norm = "ns_llm_deepseek41_rms_norm"(F, i64, F, FM, i64, i64, i64, f32);
+    add = "ns_llm_deepseek41_add"(FM, F, i64);
+    combine = "ns_llm_deepseek41_combine"(F, F, FM, i64, i64, i64);
+    swiglu = "ns_llm_deepseek41_swiglu"(F, F, FM, i64, f32);
+    hc_mix = "ns_llm_deepseek41_hc_mix"(F, F, F, F, FM, FM, FM, FM, i64, i64, f32, f32, c_int);
+    hc_pre = "ns_llm_deepseek41_hc_pre"(F, F, FM, i64, i64);
+    hc_post = "ns_llm_deepseek41_hc_post"(F, F, F, F, FM, i64, i64);
+    hc_mean = "ns_llm_deepseek41_hc_mean"(F, FM, i64, i64);
+    rope = "ns_llm_deepseek41_rope"(FM, i64, i64, i64, i64, i64, i64, i64, i64, f32, f32, f32, f32, f32, f32, c_int);
+    window_put = "ns_llm_deepseek41_window_put"(F, FM, i64, i64, i64, i64);
+    comp_pool = "ns_llm_deepseek41_comp_pool"(F, F, FM, i64, i64, i64);
+    idx_score = "ns_llm_deepseek41_idx_score"(F, F, F, i64, i64, FM, i64, i64, i64, i64, i64, i64, i64, I, i64, i64);
+    block_max = "ns_llm_deepseek41_block_max"(F, FM, i64, i64, i64, i64, i64, i64, i64);
+    topk = "ns_llm_deepseek41_topk"(F, IM, i64, i64, i64, i64);
+    attend = "ns_llm_deepseek41_attend"(F, F, i64, F, i64, I, i64, F, FM, i64, i64, i64, i64, i64, i64, f32);
+    engram = "ns_llm_deepseek41_engram"(FM, F, F, i64, i64, f32);
+}
+
+pub fn api() -> nextcuda_core::Result<&'static Api> {
+    static API: OnceLock<std::result::Result<Api, String>> = OnceLock::new();
+    API.get_or_init(Api::bind).as_ref().map_err(|e| nextcuda_core::Error(e.clone()))
+}
+
+/// A kernel's status as an error naming what it was doing
+pub fn check(r: c_int, what: &str) -> nextcuda_core::Result<()> {
+    if r == 0 {
+        return Ok(());
+    }
+    let msg = nextcuda_core::api().map(|a| a.error()).unwrap_or_default();
+    Err(nextcuda_core::Error(format!("{what}: {msg}")))
+}

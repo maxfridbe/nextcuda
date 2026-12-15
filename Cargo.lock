@@ -957,6 +957,7 @@ dependencies = [
  "nextcuda-image-upscale",
  "nextcuda-image-zimage",
  "nextcuda-llm",
+ "nextcuda-llm-deepseek41",
  "nextcuda-llm-ergo",
  "nextcuda-llm-glm5next",
  "nextcuda-llm-inkling2",
@@ -1401,6 +1402,16 @@ dependencies = [
  "nextcuda-gguf",
  "nextcuda-tok",
  "serde_json",
+]
+
+[[package]]
+name = "nextcuda-llm-deepseek41"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-gguf",
+ "nextcuda-llm",
+ "nextcuda-tok",
 ]
 
 [[package]]

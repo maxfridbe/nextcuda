@@ -1,0 +1,201 @@
+//! The registry entry: `nextcuda info` reads and checks the file and prints the memory plan for the device and the machine;
+//! `nextcuda kernels` runs the decoders and products on the file's own matrices; `load` is phase 2's.
+
+use std::ffi::c_int;
+use std::path::Path;
+use std::sync::Arc;
+
+use nextcuda_core::{At, DevBuf, EngineOption, Gpu, Result};
+use nextcuda_gguf::{GType, Gguf};
+use nextcuda_llm::{Engine, EngineKind, LoadOptions};
+
+use crate::model::{self, Drafter, Hp, ARCH};
+use crate::plan::{self, Machine, Want};
+use crate::{e, ffi};
+
+pub const OPTIONS: &[EngineOption] = &[
+    EngineOption { name: "ctx", env: "NS_DS41_CTX", value: "TOKENS", help: "the context `nextcuda info` plans the compressed rows for (default 65536)", at: At::Load },
+    EngineOption { name: "chunk", env: "NS_DS41_CHUNK", value: "ROWS", help: "rows of a prompt a pass takes at most: its work buffers (default 512)", at: At::Load },
+    EngineOption { name: "reserve-mib", env: "NS_DS41_RESERVE_MIB", value: "MIB", help: "VRAM kept free beside the weights, the caches and the experts (default 300)", at: At::Load },
+    EngineOption { name: "keep-free-gib", env: "NS_DS41_KEEP_FREE_GIB", value: "GIB", help: "RAM left to the machine and its page cache beside the page-locked experts (default 12)", at: At::Load },
+    EngineOption { name: "pin-gib", env: "NS_DS41_PIN_GIB", value: "GIB", help: "page-locked RAM for experts at most (default: what the machine can give)", at: At::Load },
+    EngineOption { name: "plan-gpu", env: "NS_DS41_PLAN_GPU", value: "N", help: "the GPU whose memory `nextcuda info` plans for (default 0)", at: At::Load },
+    EngineOption { name: "drafter", env: "NS_DS41_DRAFTER", value: "FILE", help: "the DSpark drafter (default: the *DSpark*.gguf beside the model)", at: At::Load },
+];
+
+pub fn kind() -> EngineKind {
+    EngineKind { archs: &[ARCH], name: "DeepSeek-V4.1-Flash (compressed sparse attention, hyper-connections, 384 experts a layer, Engram): plan and kernels; the forward pass is phase 2",
+                 load, info, kernels: Some(kernels), chat: nextcuda_tok::deepseek4_chat, options: OPTIONS, prepare: None }
+}
+
+fn var<T: std::str::FromStr>(k: &str) -> Option<T> {
+    std::env::var(k).ok().filter(|v| !v.is_empty())?.parse().ok()
+}
+
+impl Want {
+    pub fn of_env() -> Want {
+        Want {
+            ctx: var("NS_DS41_CTX").unwrap_or(65536),
+            sessions: 1,
+            chunk: var("NS_DS41_CHUNK").unwrap_or(512),
+            reserve: var::<u64>("NS_DS41_RESERVE_MIB").unwrap_or(300) << 20,
+            keep_free: var::<u64>("NS_DS41_KEEP_FREE_GIB").unwrap_or(12) << 30,
+            pin_cap: var::<u64>("NS_DS41_PIN_GIB").map(|g| g << 30),
+            expert_cap: None,
+        }
+    }
+}
+
+/// The device's memory as it reports it, without opening it (None: no kernel library, no such GPU)
+fn device_mib(index: usize) -> Option<u64> {
+    nextcuda_core::api().ok()?.device_info(index).ok()?.vram_mb
+}
+
+fn info(f: &Gguf) -> std::result::Result<String, String> {
+    let hp = Hp::of(f).map_err(|x| x.0)?;
+    let layers = hp.layers(f).map_err(|x| x.0)?;
+    let mut s = format!("{ARCH}: {} layers of {}, {} heads of {} (rope on {}), q rank {}, window {}; {} of {} experts of {} and {} shared; vocabulary {}; trained context {}\n",
+                        hp.n_layer, hp.n_embd, hp.n_head, hp.head_dim, hp.rope_dims, hp.q_lora, hp.window, hp.n_used, hp.n_expert, hp.ffn_expert, hp.n_shared,
+                        hp.n_vocab, hp.ctx_train);
+    s += &format!("  hyper-connections {} (Sinkhorn {}, eps {:e}); rms eps {:e}; rope base {} / compressed {} with YaRN x{} from {}\n", hp.hc, hp.hc_iters, hp.hc_eps,
+                  hp.eps, hp.rope_base, hp.comp_rope_base, hp.yarn_factor, hp.yarn_orig_ctx);
+    s += &format!("  compressed rows written by layers {:?}; indexer ({} heads of {}, top {}) on {:?}, candidates from layer {} ({} blocks of {})\n", hp.kv_sources,
+                  hp.idx_heads, hp.idx_dim, hp.idx_top_k, hp.idx_sources, hp.cand_source.map_or("-".into(), |c| c.to_string()), hp.cand_blocks, hp.cand_block);
+    for l in &layers {
+        let role = [(l.compressor, "compressor"), (l.indexer, "indexer"), (l.cand_source, "candidate source"), (l.use_cand, "inside candidates")]
+            .iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join(", ");
+        s += &format!("  layer {:>2}: ratio {}, rows of {:>2}, top-k of {:>2}{}{}; experts {}/{}\n", l.il, l.ratio, l.kv_src.map_or("-".into(), |x| x.to_string()),
+                      l.topk_src.map_or("-".into(), |x| x.to_string()), if role.is_empty() { String::new() } else { format!(" ({role})") },
+                      l.engram.map_or(String::new(), |m| format!("; Engram module {m} before it")), l.gate_ty.name(), l.down_ty.name());
+    }
+    if let Some(g) = &hp.engram {
+        s += &format!("  Engram: {}-grams, {} heads each, rows of {}, before layers {:?}; pad {} -> {}\n", g.ngram, g.heads_per_ngram, g.dim, g.layers, g.pad_id,
+                      g.token_map.get(g.pad_id as usize).copied().unwrap_or(-1));
+    }
+    let drafter = model::drafter_path(f).map(|p| Drafter::open(&p));
+    match &drafter {
+        Some(Ok(d)) => s += &format!("  drafter: {}\n", d.path.display()),
+        Some(Err(x)) => s += &format!("  drafter: {}\n", x.0),
+        None => s += "  drafter: none beside the model\n",
+    }
+    for x in model::check(f, &hp, &layers) {
+        s += &format!("  {x}\n");
+    }
+    let (ram_available, ram_total) = Machine::host();
+    let gpu: usize = var("NS_DS41_PLAN_GPU").unwrap_or(0);
+    let m = Machine { vram: device_mib(gpu).map(|mb| mb << 20), ram_available, ram_total };
+    let w = Want::of_env();
+    let p = plan::plan(f, &hp, &layers, drafter.as_ref().and_then(|d| d.as_ref().ok()), &w, &m);
+    s += &format!("for a context of {} on GPU {gpu}, with {:.1} of {:.1} GiB of RAM available:\n{p}", w.ctx, ram_available as f64 / (1u64 << 30) as f64,
+                  ram_total as f64 / (1u64 << 30) as f64);
+    Ok(s)
+}
+
+fn load<'g>(f: &'g Gguf, _gpus: &[Arc<Gpu>], _o: &LoadOptions, _log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>> {
+    let hp = Hp::of(f)?;
+    Err(e(format!("{ARCH}: {} layers read; the forward pass is not ported yet (phase 2 of docs/ports/deepseek41.md): `nextcuda info` and `nextcuda kernels` work", hp.n_layer)))
+}
+
+/// A fixed pseudo-random input in [-1, 1)
+fn noise(n: usize, seed: u64) -> Vec<f32> {
+    let mut st = seed | 1;
+    (0..n).map(|_| {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        (st >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    }).collect()
+}
+
+/// The decoders and products on the file's own matrices: one of each type (an expert stack's middle expert too), 64 rows.
+/// The expansion's bits are ggml's (kernels/llm/deepseek41/test checks them against ggml-quants.c); here the products
+/// against double sums of the expansion, and the products' forms (columns 1, 3, 8; the experts' pointer form) the same bits.
+fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let f = Gguf::open(model).map_err(|x| x.0)?;
+    let g = Gpu::open(gpu).map_err(er)?;
+    let k = ffi::api().map_err(er)?;
+    println!("gpu: {}", g.name);
+    // one matrix of each type and form (an expert stack's middle expert too) whose sample is not all zeros: a file being
+    // fetched (or a sparse stand-in of one) has holes, and a sample of zeros tests nothing
+    let mut done = std::collections::BTreeSet::new();
+    let mut bad = 0usize;
+    println!("{:<44} {:>8} {:>12} {:>12} {:>10}", "matrix", "type", "rows x cols", "mv rel err", "forms");
+    for (t, ex) in f.tensors.iter().filter(|t| t.shape.len() >= 2).flat_map(|t| {
+        let mid = if t.shape.len() == 3 { Some(t.shape[0] as usize / 2) } else { None };
+        std::iter::once((t, 0)).chain(mid.map(|m| (t, m)))
+    }) {
+        let name = &t.name;
+        let key = (t.ty.code(), t.shape.len(), ex > 0);
+        if done.contains(&key) {
+            continue;
+        }
+        let (ty, cols) = (t.ty, t.shape[t.shape.len() - 1] as usize);
+        let rows_all = t.shape[t.shape.len() - 2] as usize;
+        // SAFETY: arithmetic only.
+        if unsafe { (k.supported)(ty.code() as c_int, cols as i64) } == 0 {
+            if ty != GType::F32 && ty != GType::I32 {
+                println!("{name:<44} {:>8} not a type the kernels take", ty.name());
+            }
+            done.insert(key);
+            continue;
+        }
+        let rb = ty.bytes(cols as u64).ok_or("row size")? as usize;
+        let rows = rows_all.min(64);
+        let mut raw = vec![0u8; rows * rb];
+        f.read_into(t, (ex * rows_all * rb) as u64, &mut raw).map_err(|x| x.0)?;
+        if raw.iter().all(|b| *b == 0) {
+            continue;
+        }
+        done.insert(key);
+        let src = DevBuf::new(&g, raw.len()).map_err(er)?;
+        src.write(0, &raw).map_err(er)?;
+        let deq = DevBuf::f32(&g, rows * cols).map_err(er)?;
+        // SAFETY: rows x cols values of the type, the output as long.
+        ffi::check(unsafe { (k.dequant)(g.raw(), ty.code() as c_int, src.ptr(), rows as i64, cols as i64, deq.ptr(), 0) }, "dequant").map_err(er)?;
+        let w = deq.to_f32().map_err(er)?;
+        let nc = 8usize;
+        let x = noise(nc * cols, 0x2545F4914F6CDD1D ^ ty.code() as u64);
+        let xd = DevBuf::from_f32(&g, &x).map_err(er)?;
+        let mut outs = Vec::new();
+        for c in [1usize, 3, 8] {
+            let y = DevBuf::f32(&g, nc * rows).map_err(er)?;
+            // SAFETY: x holds c columns of cols, y c of rows.
+            ffi::check(unsafe { (k.mv)(g.raw(), ty.code() as c_int, src.ptr(), xd.fp(), cols as i64, y.fp(), rows as i64, rows as i64, cols as i64, c as i64) }, "mv").map_err(er)?;
+            outs.push((c, y.to_f32().map_err(er)?));
+        }
+        // the pointer form: entry i is row block 0 against column i (two entries)
+        let ptrs = DevBuf::new(&g, 16).map_err(er)?;
+        let p = src.ptr() as u64;
+        ptrs.write(0, &[p.to_le_bytes(), p.to_le_bytes()].concat()).map_err(er)?;
+        let xr = DevBuf::new(&g, 8).map_err(er)?;
+        xr.write(0, &[0i32.to_le_bytes(), 1i32.to_le_bytes()].concat()).map_err(er)?;
+        let yp = DevBuf::f32(&g, 2 * rows).map_err(er)?;
+        // SAFETY: two entries, each rows of the matrix against a column of x.
+        ffi::check(unsafe { (k.mv_ptrs)(g.raw(), ty.code() as c_int, ptrs.ptr(), xr.ptr() as *const i32, xd.fp(), yp.fp(), rows as i64, cols as i64, 2) }, "mv_ptrs").map_err(er)?;
+        let yp = yp.to_f32().map_err(er)?;
+        let mut rel = 0f64;
+        for (c, y) in &outs {
+            for col in 0..*c {
+                for r in 0..rows {
+                    let want: f64 = (0..cols).map(|i| w[r * cols + i] as f64 * x[col * cols + i] as f64).sum();
+                    let scale: f64 = (0..cols).map(|i| (w[r * cols + i] as f64 * x[col * cols + i] as f64).abs()).sum::<f64>().max(1e-30);
+                    rel = rel.max((y[col * rows + r] as f64 - want).abs() / scale);
+                }
+            }
+        }
+        let first = &outs[0].1[..rows];
+        let same = outs.iter().all(|(c, y)| (0..*c).all(|col| y[col * rows..(col + 1) * rows].iter().zip(&outs[2].1[col * rows..]).all(|(a, b)| a.to_bits() == b.to_bits())))
+            && first.iter().zip(&yp[..rows]).all(|(a, b)| a.to_bits() == b.to_bits())
+            && outs[2].1[rows..2 * rows].iter().zip(&yp[rows..]).all(|(a, b)| a.to_bits() == b.to_bits());
+        let ok = rel < 2e-6 && same;
+        bad += usize::from(!ok);
+        let label = if ex > 0 { format!("{name}[{ex}]") } else { name.clone() };
+        println!("{label:<44} {:>8} {:>12} {rel:>12.1e} {:>10}{}", ty.name(), format!("{rows} x {cols}"), if same { "same bits" } else { "DIFFER" }, if ok { "" } else { "  BAD" });
+    }
+    if bad > 0 {
+        return Err(format!("{bad} matrices failed"));
+    }
+    println!("all matrices passed");
+    Ok(())
+}

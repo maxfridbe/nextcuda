@@ -177,6 +177,21 @@ The llm kind's common options (`nextsycl_llm::COMMON_OPTIONS`); what each engine
 | `NS_SPLIT` | even by layer count (glm5next); planned by free VRAM (qwen4exp, qwen35) | Layers per GPU. glm5next: A,B,... layer counts of each GPU but the last; qwen4exp, qwen35: the first layer of each GPU after the first (same for two GPUs) (--opt-split) | llm glm5next, llm qwen4exp, llm qwen35 |
 | `NS_VRAM_GUARD_GIB` | glm5next: off; qwen4exp: 1.5 | VRAM (GiB) to keep free. glm5next: a prompt read stops with an error once a GPU has less free after a chunk; qwen4exp: the load plan's margin a GPU (--opt-vram-guard-gib) | llm glm5next, llm qwen4exp; cli (passes it to the container) |
 
+### deepseek41
+
+DeepSeek-V4.1-Flash (`llm/deepseek41`, `kernels/llm/deepseek41`; docs/ports/deepseek41.md). Phase 1: `nextcuda info` prints
+the memory plan with these; the forward pass that will load with them is phase 2.
+
+| Variable | Default | What it does | Read by |
+|---|---|---|---|
+| `NS_DS41_CHUNK` | 512 | Rows of a prompt a pass takes at most: the work buffers the plan sets aside (--opt-chunk) | llm deepseek41 |
+| `NS_DS41_CTX` | 65536 | The context `nextcuda info` plans the compressed rows for (--opt-ctx) | llm deepseek41 |
+| `NS_DS41_DRAFTER` | the `*DSpark*.gguf` beside the model | The DSpark drafter file (--opt-drafter) | llm deepseek41 |
+| `NS_DS41_KEEP_FREE_GIB` | 12 | RAM (GiB) left to the machine and its page cache beside the page-locked experts (--opt-keep-free-gib) | llm deepseek41 |
+| `NS_DS41_PIN_GIB` | what the machine can give | Page-locked RAM (GiB) for experts at most (--opt-pin-gib) | llm deepseek41 |
+| `NS_DS41_PLAN_GPU` | 0 | The GPU whose memory `nextcuda info` plans for (--opt-plan-gpu) | llm deepseek41 |
+| `NS_DS41_RESERVE_MIB` | 300 | VRAM (MiB) kept free beside the weights, the caches and the experts (--opt-reserve-mib) | llm deepseek41 |
+
 ### glm5next
 
 GLM-5.3-Flash (`llm/glm5next`, `kernels/llm/glm5next`; docs/ports/glm5next.md).
@@ -677,6 +692,8 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `NS_GATE_RECORD` | 0 | 1: write the measured values into tooling/gate-baselines.json instead of comparing - under each card's id, with what it reports and the box | tooling/gate.sh |
 | `NS_GATE_WAIT` | 7200 | seconds a run waits for the box to be idle (no other process on its GPUs, nothing running or queued for the creative platform) before it is skipped | tooling/gate.sh |
 | `NS_GATE_SKIP_BUILD` | 0 | 1: run what the build copy holds already (a second pass over the same <head>) | tooling/gate.sh |
+| `LLAMA` | - | deepseek41's kernel check: the llama.cpp checkout whose ggml-quants.c it links (the decoders' reference) | kernels/llm/deepseek41/test/build.sh |
+| `DIST` | - | deepseek41's kernel check: the directory of the libnextcuda-llm.so it links (OUT: where the check and a copy of the library go) | kernels/llm/deepseek41/test/build.sh |
 | `NC_Z3_EDIT_DUMP` | unset | a directory: speech editing's first region's prompt written there for the reference (ids.npy, ids.cond.json) | audio zonos3 (check) |
 | `NC_Z3_ENC_DUMP` | unset | a directory: the reference encoder's first lane's stages as .npy, named as zac-encoder-cli --dump names them | audio zonos3 (check) |
 | `NC_Z3_ENC_F32` | 0 | 1: the reference encoder in float32 activations and matrices instead of the production BF16 recipe (a diagnostic) | audio zonos3 (check) |
