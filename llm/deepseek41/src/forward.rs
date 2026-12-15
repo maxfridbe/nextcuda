@@ -248,10 +248,11 @@ pub struct Times {
 }
 
 /// NS_DS41_AHEAD_ROWS: the fewest rows of a prompt pass whose layers read the next layer's uncached experts ahead
-/// (default SCAN_ROWS: every scan)
+/// (default 128: a pass of fewer routes to a minority of a layer's experts, and reading all the others ahead cost a
+/// 35-token prompt 6.4 s)
 fn ahead_rows() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("NS_DS41_AHEAD_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(SCAN_ROWS))
+    *N.get_or_init(|| std::env::var("NS_DS41_AHEAD_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(128))
 }
 
 /// NS_DS41_SILO_DECODE=0: the silo's one-row products and few-row attention off (its prompt products stay)

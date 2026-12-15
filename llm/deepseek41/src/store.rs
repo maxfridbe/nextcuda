@@ -108,6 +108,12 @@ pub struct Stats {
     pub fetched: u64,
     pub fetch_used: u64,
     pub fetch_wait_s: f64,
+    /// of fetch_wait_s: by how much of the guess the call then asked for - none, part, all - and the calls of each
+    pub fetch_wait_by: [f64; 3],
+    pub fetch_calls_by: [u64; 3],
+    /// reads the call waited for itself (demand misses) and their seconds
+    pub demand_reads: u64,
+    pub sync_read_s: f64,
 }
 
 struct Lru {
@@ -207,6 +213,8 @@ pub struct Store {
     pub stats: Stats,
     /// what the last `place` did with each id (NS_DS41_PLACE_TRACE): Kind as u8
     pub kinds: Vec<u8>,
+    /// each wait for a guess's reads (seconds), until taken (NS_DS41_TRACE)
+    pub waits: Vec<f32>,
 }
 
 /// What `place` did with an expert
@@ -257,7 +265,7 @@ impl Store {
         let mut s = Store { gpu: gpu.clone(), layers, experts, files: Arc::new(Files { direct, plain }), vram, vslot, v, slabs: Vec::new(), bases: Vec::new(),
                             in_slab: Vec::new(), stage: [None, None], staging: hmax + 2 * experts <= (ram_bytes / hslot as u64) as usize, ahead: None, fetch: None,
                             guessed: (usize::MAX, Vec::new()), hslot, hmax,
-                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default(), kinds: Vec::new() };
+                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default(), kinds: Vec::new(), waits: Vec::new() };
         // the staging slabs now, before the RAM slots take what the driver will pin: without them a prompt's reads evict
         if s.staging && (s.stage_at(0, 0).is_err() || s.stage_at(1, 0).is_err()) {
             s.stage = [None, None];
@@ -302,7 +310,21 @@ impl Store {
     /// `scan`: a pass that takes most of the layer's experts (a prompt's), whose reads past a full
     /// cache go to staging slots instead of evicting what the next pass wants; the host multiplies those.
     pub fn place(&mut self, layer: usize, ids: &[usize], host: &[bool], upload: f32, scan: bool, ahead: bool) -> Result<(Vec<Where>, Option<i64>)> {
+        let class = match &self.fetch {
+            Some(f) if f.layer == layer => {
+                let n = f.slots.iter().filter(|(k, _)| ids.iter().any(|&x| self.key(layer, x) == *k)).count();
+                Some(if n == 0 { 0 } else if n == f.slots.len() { 2 } else { 1 })
+            }
+            _ => None,
+        };
+        let w0 = self.stats.fetch_wait_s;
         self.join_fetch()?;
+        if let Some(c) = class {
+            let w = self.stats.fetch_wait_s - w0;
+            self.stats.fetch_wait_by[c] += w;
+            self.stats.fetch_calls_by[c] += 1;
+            self.waits.push(w as f32);
+        }
         if self.guessed.0 == layer {
             let keys: std::collections::HashSet<u32> = ids.iter().map(|&x| self.key(layer, x)).collect();
             self.stats.fetch_used += self.guessed.1.iter().filter(|k| keys.contains(k)).count() as u64;
@@ -373,6 +395,8 @@ impl Store {
         if !reads.is_empty() {
             match read(&self.files, &moe, layer * self.experts, &reads) {
                 Ok(r) => {
+                    self.stats.demand_reads += r.offs.len() as u64;
+                    self.stats.sync_read_s += r.secs;
                     self.count(&moe, &r);
                     self.hoff.extend(r.offs);
                 }
