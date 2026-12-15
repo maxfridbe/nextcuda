@@ -28,6 +28,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "cpu-threads", env: "NS_DS41_CPU_THREADS", value: "N", help: "host threads of the experts the host multiplies, the drafter's too (default: every CPU the process may use)", at: At::Load },
     EngineOption { name: "cpu-experts", env: "NS_DS41_CPU_EXPERTS", value: "0|1", help: "1 (default): routed experts not in VRAM multiplied by the host where they lie in RAM; 0: every one copied to the card", at: At::Load },
     EngineOption { name: "cpu-rows", env: "NS_DS41_CPU_ROWS", value: "N", help: "an expert more rows of a pass take than this goes to the card (default 8)", at: At::Load },
+    EngineOption { name: "prefetch", env: "NS_DS41_PREFETCH", value: "0|1", help: "a decode step reads the experts it guesses the next layer takes (that layer's router on this one's input) while this one computes (default 1)", at: At::Load },
     EngineOption { name: "expert-math", env: "NS_DS41_EXPERT_MATH", value: "q8|f32", help: "q8 (default): the card's expert products the host's int8 ones bit for bit, so that where an expert is multiplied does not change the result; f32: float32 on the card", at: At::Load },
     EngineOption { name: "upload", env: "NS_DS41_UPLOAD", value: "SHARE", help: "of the experts the host would multiply, the share copied to the card all the same, so that VRAM follows what is used (default 0.15)", at: At::Load },
 ];
@@ -126,6 +127,7 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
         rows: var("NS_DS41_CPU_ROWS").unwrap_or(8),
         upload: var::<f32>("NS_DS41_UPLOAD").unwrap_or(0.15).clamp(0.0, 1.0),
         q8: std::env::var("NS_DS41_EXPERT_MATH").as_deref() != Ok("f32"),
+        prefetch: var::<u8>("NS_DS41_PREFETCH").unwrap_or(1) != 0,
     };
     let model = Model::load(f, g, o.expert_bytes.map(|b| b as u64), pin, w.reserve, w.ctx, w.chunk, dpath.as_deref(), hx, log)?;
     let block = model.draft.as_ref().map_or(0, |d| d.block);
@@ -456,11 +458,45 @@ fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
         println!("{label:<44} {:>8} {:>12} {rel:>12.1e} {:>10}{}{cpu}", ty.name(), format!("{rows} x {cols}"), if same { "same bits" } else { "DIFFER" }, if ok { "" } else { "  BAD" });
     }
     bad += q8_experts_check(&f, &g, k)?;
+    bad += attend_check(&f, &g, k)?;
     if bad > 0 {
         return Err(format!("{bad} matrices failed"));
     }
     println!("all matrices passed");
     Ok(())
+}
+
+/// Attention for many rows (8 heads a block) against the same rows one at a time (a head a block), bit for bit: a
+/// window of keys and picked compressed rows, as a decode step and a prompt pass see them
+fn attend_check(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api) -> std::result::Result<usize, String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let hp = Hp::of(f).map_err(er)?;
+    let (h, d, t, cap, nc, kk) = (hp.n_head, hp.head_dim, 24usize, 256usize, 300usize, 64usize);
+    let pos0 = 200usize;
+    let q = noise(t * h * d, 0x51);
+    let ring = noise(cap * d, 0x52);
+    let comp = noise(nc * d, 0x53);
+    let sinks = noise(h, 0x54);
+    let sel: Vec<i32> = (0..t * kk).map(|i| ((i * 7919) % nc) as i32).collect();
+    let (qd, rd, cd, sd) = (DevBuf::from_f32(g, &q).map_err(er)?, DevBuf::from_f32(g, &ring).map_err(er)?, DevBuf::from_f32(g, &comp).map_err(er)?, DevBuf::from_f32(g, &sinks).map_err(er)?);
+    let seld = DevBuf::new(g, sel.len() * 4).map_err(er)?;
+    seld.write(0, &sel.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(er)?;
+    let all = DevBuf::f32(g, t * h * d).map_err(er)?;
+    let one = DevBuf::f32(g, t * h * d).map_err(er)?;
+    let scale = 1.0 / (d as f32).sqrt();
+    // SAFETY: t rows of q, sel and the outputs; the ring and the rows as long as asked.
+    unsafe {
+        ffi::check((k.attend)(g.raw(), qd.fp(), rd.fp(), cap as i64, cd.fp(), d as i64, seld.ptr().cast(), kk as i64, sd.fp(), all.fp(), t as i64, h as i64, d as i64,
+                              pos0 as i64, hp.window.min(cap) as i64, 1, scale), "attend").map_err(er)?;
+        for r in 0..t {
+            ffi::check((k.attend)(g.raw(), qd.fp().add(r * h * d), rd.fp(), cap as i64, cd.fp(), d as i64, (seld.ptr() as *const i32).add(r * kk), kk as i64, sd.fp(),
+                                  one.fp().add(r * h * d), 1, h as i64, d as i64, (pos0 + r) as i64, hp.window.min(cap) as i64, 1, scale), "attend").map_err(er)?;
+        }
+    }
+    let (a, b) = (all.to_f32().map_err(er)?, one.to_f32().map_err(er)?);
+    let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    println!("{:<44} {:>8} {:>12} {:>12} {}", "attention, 24 rows at once vs one at a time", "f32", format!("{t} rows"), "", if diff == 0 { "same bits".to_string() } else { format!("{diff} values differ  BAD") });
+    Ok(usize::from(diff > 0))
 }
 
 /// The card's int8 expert products (NS_DS41_EXPERT_MATH q8) against the host's (cpu::expert_rows), bit for bit: an expert

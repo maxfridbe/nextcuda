@@ -433,7 +433,7 @@ __global__ void __launch_bounds__(32 * ATT_W) attend_k(const float* q, const flo
     }
 }
 
-// The same for HG heads of a row a block (the keys and values one row for all heads): each key read once for the group.
+// The same (the same bits) for HG heads of a row a block (the keys and values one row for all heads): each key read once for the group.
 // Scores a warp a key (lanes over D, each head's sum then its tree), the softmax a warp a head (lanes over the keys in
 // order, then the tree), the outputs a thread a few of the D (the keys in order). Dynamic shared memory: the queries
 // [HG][D], the scores [HG][nmax], the keys' rows [nmax]
@@ -488,13 +488,21 @@ __global__ void __launch_bounds__(32 * ATT_W) attend_g_k(const float* q, const f
         float m = sink;
         for (int k = lane; k < n; k += 32) m = fmaxf(m, sh[k]);
         m = warp_max(m);
-        float den = 0.f;
-        for (int k = lane; k < n; k += 32) {
-            const float e = expf(sh[k] - m);
-            sh[k] = e;
-            den += e;
+        // (the denominator summed as attend_k's block of ATT_W warps sums it: the same bits)
+        float part[ATT_W];
+#pragma unroll
+        for (int j = 0; j < ATT_W; ++j) {
+            part[j] = 0.f;
+            for (int k = 32 * j + lane; k < n; k += 32 * ATT_W) {
+                const float e = expf(sh[k] - m);
+                sh[k] = e;
+                part[j] += e;
+            }
         }
-        den = warp_sum(den) + expf(sink - m);
+        float den = 0.f;
+#pragma unroll
+        for (int j = 0; j < ATT_W; ++j) den += warp_sum(part[j]);
+        den += expf(sink - m);
         if (lane == 0) inv[h] = 1.f / den;
     }
     __syncthreads();
@@ -666,7 +674,8 @@ int ns_llm_deepseek41_attend(ns_gpu* g, const float* q, const float* ring, int64
     DS41_BEGIN(T <= 0);
     if (D > 512) return ns_fail("ns_llm_deepseek41_attend: heads past 512");
     if (window > cap || window + K > ATT_MAXK) return ns_fail("ns_llm_deepseek41_attend: more keys than a row takes");
-    if (H % 8 == 0) {
+    // (a few rows - a decode step, a draft's check - as attend_k: enough blocks for the card)
+    if (H % 8 == 0 && T >= 16) {
         // HG heads a block: the keys read once for them
         constexpr int HG = 8;
         const int nmax = (int) (window + K < ATT_MAXK ? window + K : ATT_MAXK);

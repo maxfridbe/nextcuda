@@ -37,6 +37,8 @@ pub struct HostExperts {
     pub rows: usize,
     /// the share of the others copied to the card all the same, so that VRAM follows what is used
     pub upload: f32,
+    /// a decode step reads the experts it guesses the next layer takes while this one computes
+    pub prefetch: bool,
     /// the card's expert products the host's int8 ones, bit for bit (else float32): where an expert is multiplied does not
     /// change the result
     pub q8: bool,
@@ -222,8 +224,8 @@ pub struct Times {
     pub layers_s: f64,
     pub ffn_s: f64,
     /// NS_DS41_STAGE_TIMES=1 only (the card waited for after each): the layers' stages: hyper-connection mixes,
-    /// attention's projections, its compressor and indexer, its core and output, the FFN
-    pub stage_s: [f64; 5],
+    /// attention's projections, its compressor and indexer, its core, its output, the FFN
+    pub stage_s: [f64; 6],
     pub draft_s: f64,
     pub draft_experts_s: f64,
     pub drafts: u64,
@@ -603,7 +605,8 @@ impl<'g> Model<'g> {
             self.tap(tap, "hc_attn_pre", Some(il), &a_in)?;
             st.lap(0)?;
             let y = self.attention(s, l, w, &a_in, t, pos0, &mut sel, &mut cand, tap)?;
-            st.lap(3)?;
+            // (attention's own laps timed it)
+            st.restart();
             self.tap(tap, "attn_out", Some(il), &y)?;
             // SAFETY: T rows of the streams.
             ffi::check(unsafe { (self.k.hc_post)(self.raw(), y.fp(), x.fp(), post_a.fp(), comb_a.fp(), x2.fp(), t as i64, c as i64) }, "hc_post")?;
@@ -618,7 +621,7 @@ impl<'g> Model<'g> {
             let tf = std::time::Instant::now();
             let z = self.ffn(l, w, &f_in, t, tap)?;
             self.times.lock().unwrap().ffn_s += tf.elapsed().as_secs_f64();
-            st.lap(4)?;
+            st.lap(5)?;
             self.tap(tap, "ffn_out", Some(il), &z)?;
             // SAFETY: as above.
             ffi::check(unsafe { (self.k.hc_post)(self.raw(), z.fp(), x2.fp(), post_f.fp(), comb_f.fp(), x.fp(), t as i64, c as i64) }, "hc_post")?;
@@ -855,6 +858,7 @@ impl<'g> Model<'g> {
         }, "attend")?;
         self.tap(tap, if l.ratio == 0 { "attn_raw" } else { "attn_comp" }, Some(il), &out)?;
         self.rope(&out, h * d, t, h, d, d - rd, pos0, 1, l.ratio, true)?;
+        st.lap(3)?;
         // the output in groups: heads 8g..8g+8 through rows g of o_a
         let (og, ol) = (hp.o_groups, hp.o_lora);
         let gw = h * d / og;
@@ -864,7 +868,9 @@ impl<'g> Model<'g> {
             self.mv(&w.o_a, gi * ol, ol, unsafe { out.fp().add(gi * gw) }, h * d, unsafe { oa.fp().add(gi * ol) }, og * ol, t)?;
         }
         self.tap(tap, "attn_wo_a", Some(il), &oa)?;
-        self.mm(&w.o_b, &oa, t)
+        let y = self.mm(&w.o_b, &oa, t)?;
+        st.lap(4)?;
+        Ok(y)
     }
 
     fn ffn(&self, l: &Layer, w: &Lw, f_in: &DevBuf, t: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<DevBuf> {
@@ -875,8 +881,21 @@ impl<'g> Model<'g> {
         self.tap(tap, "ffn_norm", Some(il), &fx)?;
         let lg = self.mm(&w.gate_inp, &fx, t)?;
         self.tap(tap, "ffn_moe_logits", Some(il), &lg)?;
+        // a decode step's guess of the next layer's experts: its router on this layer's input, read while this one computes
+        let guess = match self.w.get(il + 1) {
+            Some(wn) if self.hx.prefetch && t < SCAN_ROWS && il + 1 < hp.n_layer => {
+                let gx = ar.f32(t * c)?;
+                self.rms(f_in, Some(&wn.ffn_norm), &gx, t, c)?;
+                Some((wn, self.mm(&wn.gate_inp, &gx, t)?))
+            }
+            _ => None,
+        };
         let tw = std::time::Instant::now();
         let logits = lg.to_f32()?;
+        let guess = match guess {
+            Some((wn, gl)) => Some(route(&gl.to_f32()?, &wn.bias, hp.n_expert, kx, hp.expert_scale).0),
+            None => None,
+        };
         // (the host's input now, while the stream is idle: once the store has queued its copies, reading waits for them)
         let x = if self.hx.on { fx.to_f32()? } else { Vec::new() };
         self.times.lock().unwrap().card_s += tw.elapsed().as_secs_f64();
@@ -890,6 +909,12 @@ impl<'g> Model<'g> {
         let host: Vec<bool> = uses.iter().map(|&n| self.hx.on && n <= self.hx.rows).collect();
         let t1 = std::time::Instant::now();
         let (places, ticket) = self.store.lock().unwrap().place(il, &uniq, &host, self.hx.upload, t >= SCAN_ROWS)?;
+        if let Some(g) = guess {
+            let mut g = g;
+            g.sort_unstable();
+            g.dedup();
+            self.store.lock().unwrap().prefetch(il + 1, &g)?;
+        }
         self.times.lock().unwrap().place_s += t1.elapsed().as_secs_f64();
         let n = t * kx;
         // the card's entries first, then the host's: entry i's row of the experts' outputs
@@ -1000,6 +1025,10 @@ pub(crate) struct StageTimer<'a> {
 }
 
 impl StageTimer<'_> {
+    fn restart(&mut self) {
+        self.t = std::time::Instant::now();
+    }
+
     fn lap(&mut self, i: usize) -> Result<()> {
         if let Some(m) = self.m {
             m.g.sync()?;
