@@ -844,6 +844,37 @@ Tried, no gain:
 - the silo Q8_0 product, which is no faster than the engine's: the engine's is used for single matrices, the silo's
   only inside the batched launches.
 
+### IQ1_M without its codebook (tried 2026-12-15, not kept)
+
+IQ1_M re-laid out at read time ("IQ1_T", 76 bytes a block of 256):
+- 64 bytes of 2-bit codes (the codebook's -1 / 0 / 1, plus 1);
+- IQ1_M's 8 scale bytes as they are;
+- 4 bytes of delta signs.
+
+The host product decoded it with no lookups: a word permute, a multishift and a mask, then 8 c + 1 plus the sign. It
+filled the same weight vectors as `iq1m_rows`, so the products matched IQ1_M's to the bit (tested at 256 to 5120
+columns, 1 to 8 rows).
+
+`host_rate` on 14 threads, time for 6 experts:
+
+| experts | IQ1_M | IQ1_T |
+|---|---|---|
+| gate, up and down IQ1_M, 1 row | 1.78 ms | 1.83 ms |
+| gate, up and down IQ1_M, 4 rows | 3.30 ms | 2.94 ms |
+| IQ2_XXS gate/up, IQ1_M down, 1 row | 1.55 ms | 1.49 ms |
+
+The other types run at 35-39 GB/s, which is about RAM's speed on 14 threads. IQ1_M already reaches 26 GB/s, so
+36% more bytes cancel what the lookups cost.
+
+Decode is mostly 1 row an expert, and there it gains nothing. The 4-row gain is in prompt passes, whose host share is
+small. The costs:
+- every slot grows 2.7%, because the all-IQ1_M layers' experts become the largest (10.51 against 10.23 MB);
+- converting runs 1.1 GB/s a thread, about 7 ms of CPU an expert read from the file.
+
+A layout can only win below ~80 bytes a block at RAM's speed. Packing 5 trits a byte makes 64 bytes: at best ~14%
+on IQ1_M experts, about 3% of a token, with a costlier decode. The patch is in the work directory
+(`iq1t-relayout.patch`).
+
 Next, by expected gain:
 1. Host IQ1_M product (44 of the 120 expert matrices): its codebook lookups limit it, and gathers do not help. A
    re-layout at load (2-bit ternary codes in place of the 11-bit grid index) would make decoding pure SIMD for ~28%
