@@ -951,13 +951,27 @@ impl<'g> Model<'g> {
         self.rms(f_in, Some(&w.ffn_norm), &fx, t, c)?;
         self.tap(tap, "ffn_norm", Some(il), &fx)?;
         let lg = back.view(t * c * 4, t * ne * 4)?;
-        self.mv(&w.gate_inp, 0, ne, fx.fp(), c, lg.fp(), ne, t)?;
+        let gx = match wn {
+            Some(wn) => {
+                let gx = ar.f32(t * c)?;
+                self.rms(f_in, Some(&wn.ffn_norm), &gx, t, c)?;
+                Some(gx)
+            }
+            None => None,
+        };
+        // (a decode step: both routers in one launch of the silo's, the same bits)
+        // SAFETY: the last t rows of ne in `back`.
+        let gl = unsafe { back.fp().add(t * c + t * ne) };
+        let both = match (wn, &gx) {
+            (Some(wn), Some(gx)) if t == 1 => self.mv1_many(&w.gate_inp, &[(0, ne, fx.fp(), lg.fp())], &[(&wn.gate_inp, 0, ne, gx.fp(), gl)])?,
+            _ => false,
+        };
+        if !both {
+            self.mv(&w.gate_inp, 0, ne, fx.fp(), c, lg.fp(), ne, t)?;
+        }
         self.tap(tap, "ffn_moe_logits", Some(il), &lg)?;
-        if let Some(wn) = wn {
-            let gx = ar.f32(t * c)?;
-            self.rms(f_in, Some(&wn.ffn_norm), &gx, t, c)?;
-            // SAFETY: the last t rows of ne in `back`.
-            self.mv(&wn.gate_inp, 0, ne, gx.fp(), c, unsafe { back.fp().add(t * c + t * ne) }, ne, t)?;
+        if let (false, Some(wn), Some(gx)) = (both, wn, &gx) {
+            self.mv(&wn.gate_inp, 0, ne, gx.fp(), c, gl, ne, t)?;
         }
         let tw = std::time::Instant::now();
         let all = back.to_f32()?;

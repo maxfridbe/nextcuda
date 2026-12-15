@@ -51,6 +51,17 @@ template <> struct Raw<T_Q5_K> {
         }
     }
 };
+template <> struct Raw<T_F32> {
+    float4 a, b;
+    __device__ __forceinline__ void load(const uint8_t* r, int g) {
+        const float4* p = reinterpret_cast<const float4*>(r + 32 * g);
+        a = __ldg(p);
+        b = __ldg(p + 1);
+    }
+    __device__ __forceinline__ void make(int, float* w) const {
+        w[0] = a.x; w[1] = a.y; w[2] = a.z; w[3] = a.w; w[4] = b.x; w[5] = b.y; w[6] = b.z; w[7] = b.w;
+    }
+};
 template <> struct Raw<T_Q8_0> {
     uint32_t d, q[4];
     __device__ __forceinline__ void load(const uint8_t* r, int g) {
@@ -138,6 +149,7 @@ static int many(ns_gpu* g, int type, int n, const void* const* w, const int64_t*
     NS_CU(cudaSetDevice(g->dev));
     const dim3 blk(32, WARPS);
     if (type == T_Q8_0) mv1_k<T_Q8_0><<<blocks, blk, 0, g->q>>>(m);
+    else if (type == T_F32) mv1_k<T_F32><<<blocks, blk, 0, g->q>>>(m);
     else mv1_k<T_Q5_K><<<blocks, blk, 0, g->q>>>(m);
     NS_LAUNCH_CHECK();
     return 0;
@@ -151,7 +163,7 @@ extern "C" {
 int ns_ds41s_mv1_supported(int type, int64_t cols) {
     if (cols <= 0 || cols % 256) return 0;
     const int64_t rowb = cols / 256 * sb_bytes(type);
-    return (type == T_Q8_0 || type == T_Q5_K) && rowb % 16 == 0;
+    return (type == T_Q8_0 || type == T_Q5_K || type == T_F32) && rowb % 16 == 0;
 }
 
 int ns_ds41s_mv1(ns_gpu* g, int type, const void* w, int64_t rowb, const float* x, float* y, int64_t rows, int64_t cols) {

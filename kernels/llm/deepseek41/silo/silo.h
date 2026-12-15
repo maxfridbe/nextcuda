@@ -25,7 +25,7 @@ int ns_ds41s_mm_supported(int type, int64_t cols);
 int ns_ds41s_mm(ns_gpu* g, int type, const void* w, int64_t rowb, const float* x, int64_t xs, float* y, int64_t ys, int64_t rows, int64_t cols, int64_t T);
 
 /* dec.cu: a one-row pass's product, the same bits as the engine's (ds41.h ns_llm_deepseek41_mv with one column), the
- * weights' bytes read in words. Whether it takes a type (8 Q8_0, 13 Q5_K) of `cols` columns */
+ * weights' bytes read in words. Whether it takes a type (0 F32, 8 Q8_0, 13 Q5_K) of `cols` columns */
 int ns_ds41s_mv1_supported(int type, int64_t cols);
 /* y[r] = w[r] . x, r < rows (rows rowb bytes apart); w and x 16-byte aligned */
 int ns_ds41s_mv1(ns_gpu* g, int type, const void* w, int64_t rowb, const float* x, float* y, int64_t rows, int64_t cols);
