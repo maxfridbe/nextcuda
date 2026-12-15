@@ -83,3 +83,44 @@ pub fn check(r: c_int, what: &str) -> nextcuda_core::Result<()> {
     let msg = nextcuda_core::api().map(|a| a.error()).unwrap_or_default();
     Err(nextcuda_core::Error(format!("{what}: {msg}")))
 }
+
+/// The silo's kernels (kernels/llm/deepseek41/silo/silo.h, dist/silo/libnextcuda-deepseek41.so), when it is there
+pub struct Silo {
+    pub path: std::path::PathBuf,
+    pub mm_supported: unsafe extern "C" fn(c_int, i64) -> c_int,
+    pub mm: unsafe extern "C" fn(G, c_int, P, i64, F, i64, FM, i64, i64, i64, i64) -> c_int,
+}
+
+// SAFETY: function pointers into the library, which stays loaded for the process.
+unsafe impl Send for Silo {}
+unsafe impl Sync for Silo {}
+
+/// The silo's library (named after the engine's directory)
+pub const SILO: &str = "deepseek41";
+
+/// GPU `gpu`'s silo (None: NS_SILO=0, or not built - this engine's own kernels for everything)
+pub fn silo_on(gpu: usize) -> nextcuda_core::Result<Option<&'static Silo>> {
+    static BOUND: std::sync::Mutex<Vec<(usize, &'static Silo)>> = std::sync::Mutex::new(Vec::new());
+    let Some(lib) = nextcuda_core::silo_for(SILO, gpu)? else { return Ok(None) };
+    let key = lib as *const _ as usize;
+    let mut m = BOUND.lock().unwrap();
+    if let Some((_, s)) = m.iter().find(|(k, _)| *k == key) {
+        return Ok(Some(*s));
+    }
+    let sym = |name: &str| {
+        let p = lib.symbol(name);
+        if p.is_null() { Err(nextcuda_core::Error(format!("{}: no {name} (rebuild it: kernels/build.sh)", lib.path.display()))) } else { Ok(p) }
+    };
+    // SAFETY: each symbol is declared in silo.h with its field's signature.
+    #[allow(clippy::missing_transmute_annotations)]
+    let s = unsafe {
+        Silo {
+            path: lib.path.clone(),
+            mm_supported: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_mm_supported")?),
+            mm: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_mm")?),
+        }
+    };
+    let s: &'static Silo = Box::leak(Box::new(s));
+    m.push((key, s));
+    Ok(Some(s))
+}

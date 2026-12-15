@@ -368,6 +368,10 @@ fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
     let g = Gpu::open(gpu).map_err(er)?;
     let k = ffi::api().map_err(er)?;
     println!("gpu: {}", g.name);
+    let silo = ffi::silo_on(gpu).map_err(er)?;
+    if let Some(sl) = silo {
+        println!("silo: {}", sl.path.display());
+    }
     // one matrix of each type and form (an expert stack's middle expert too) whose sample is not all zeros: a file being
     // fetched (or a sparse stand-in of one) has holes, and a sample of zeros tests nothing
     let mut done = std::collections::BTreeSet::new();
@@ -456,6 +460,28 @@ fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
         bad += usize::from(!ok);
         let label = if ex > 0 { format!("{name}[{ex}]") } else { name.clone() };
         println!("{label:<44} {:>8} {:>12} {rel:>12.1e} {:>10}{}{cpu}", ty.name(), format!("{rows} x {cols}"), if same { "same bits" } else { "DIFFER" }, if ok { "" } else { "  BAD" });
+        // the silo's prompt product (tensor cores; not the same bits as the products above): 80 rows of x, against the sums
+        // in double
+        if let Some(sl) = silo.filter(|sl| unsafe { (sl.mm_supported)(ty.code() as c_int, cols as i64) } != 0) {
+            let tn = 80usize;
+            let x = noise(tn * cols, 0x9E3779B97F4A7C15 ^ ty.code() as u64);
+            let xd = DevBuf::from_f32(&g, &x).map_err(er)?;
+            let y = DevBuf::f32(&g, tn * rows).map_err(er)?;
+            // SAFETY: x holds tn rows of cols, y tn of rows.
+            ffi::check(unsafe { (sl.mm)(g.raw(), ty.code() as c_int, src.ptr(), rb as i64, xd.fp(), cols as i64, y.fp(), rows as i64, rows as i64, cols as i64, tn as i64) }, "silo mm").map_err(er)?;
+            let y = y.to_f32().map_err(er)?;
+            let mut rel = 0f64;
+            for col in 0..tn {
+                for r in 0..rows {
+                    let want: f64 = (0..cols).map(|i| w[r * cols + i] as f64 * x[col * cols + i] as f64).sum();
+                    let scale: f64 = (0..cols).map(|i| (w[r * cols + i] as f64 * x[col * cols + i] as f64).abs()).sum::<f64>().max(1e-30);
+                    rel = rel.max((y[col * rows + r] as f64 - want).abs() / scale);
+                }
+            }
+            let ok = rel < 4e-6;
+            bad += usize::from(!ok);
+            println!("{:<44} {:>8} {:>12} {rel:>12.1e} {:>10}{}", format!("{label}, silo, {tn} rows"), ty.name(), format!("{rows} x {cols}"), "", if ok { "" } else { "  BAD" });
+        }
     }
     bad += q8_experts_check(&f, &g, k)?;
     bad += attend_check(&f, &g, k)?;

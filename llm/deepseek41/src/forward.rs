@@ -195,6 +195,9 @@ pub struct Model<'g> {
     out_norm: DevBuf,
     output: Mat,
     table: Option<Table<'g>>,
+    /// the silo's prompt products (passes of at least `silo_rows` rows), when it is there
+    silo: Option<&'static ffi::Silo>,
+    silo_rows: usize,
     pub store: Mutex<Store>,
     arena: Arena,
     ropes: [Rope; 2],
@@ -334,6 +337,11 @@ impl<'g> Model<'g> {
             None => None,
         };
         let chunk = chunk.clamp(16, 2048);
+        let silo = ffi::silo_on(g.index)?;
+        if let Some(s) = silo {
+            log(format!("silo: {}", s.path.display()));
+        }
+        let silo_rows = std::env::var("NS_DS41_SILO_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(64usize).max(16);
         let arena = Arena::new(g, work_bytes(&hp, chunk, ctx))?;
         // the drafter before the experts: they take what VRAM it leaves
         let pool = Arc::new(cpu::Pool::new(hx.threads.max(1)));
@@ -352,7 +360,7 @@ impl<'g> Model<'g> {
                     t0.elapsed().as_secs_f64(), dense_bytes as f64 / (1u64 << 30) as f64, pin_bytes as f64 / (1u64 << 30) as f64,
                     if hx.on { format!("the host's ({} threads, {}; to the card past {} rows, and {:.0}% of the others)", hx.threads, cpu::path(), hx.rows, hx.upload * 100.0) }
                     else { "copied to the card".into() }));
-        Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, store: Mutex::new(store), arena, ropes,
+        Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, silo, silo_rows, store: Mutex::new(store), arena, ropes,
                    dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, chunk })
     }
 
@@ -484,6 +492,14 @@ impl<'g> Model<'g> {
     fn mv(&self, m: &Mat, row0: usize, rows: usize, x: *const f32, xs: usize, y: *mut f32, ys: usize, n: usize) -> Result<()> {
         // SAFETY: rows [row0, row0 + rows) of the matrix; x n rows of xs floats (cols read), y n rows of ys (rows written).
         let w = unsafe { (m.buf.ptr() as *const u8).add(row0 * m.rb) };
+        // a pass of many rows on the silo's tensor-core product (not the same bits: never a decode step or a draft's check)
+        if let Some(s) = self.silo.filter(|_| n >= self.silo_rows && xs.is_multiple_of(4) && (x as usize).is_multiple_of(16)) {
+            let ty = m.ty.code() as c_int;
+            // SAFETY: as above; the silo takes the type at this many columns.
+            if unsafe { (s.mm_supported)(ty, m.cols as i64) } != 0 {
+                return ffi::check(unsafe { (s.mm)(self.raw(), ty, w.cast(), m.rb as i64, x, xs as i64, y, ys as i64, rows as i64, m.cols as i64, n as i64) }, "silo mm");
+            }
+        }
         ffi::check(unsafe { (self.k.mv)(self.raw(), m.ty.code() as c_int, w.cast(), x, xs as i64, y, ys as i64, rows as i64, m.cols as i64, n as i64) }, "mv")
     }
 

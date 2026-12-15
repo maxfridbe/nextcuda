@@ -20,6 +20,9 @@ tools: false
 tasks: false
 env:
   NS_DS41_DRAFTER: '{drafter}'
+silo:                            # its tuned kernels: kernels/llm/deepseek41/silo (dist/silo/libnextcuda-deepseek41.so)
+  name: deepseek41
+  required: false                # its own kernels run it too (prompts slower)
 files:
   model:
     key: dsv41-1214-iq2xxs-1
