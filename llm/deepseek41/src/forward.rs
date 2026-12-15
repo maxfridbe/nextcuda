@@ -21,7 +21,7 @@ pub mod draft;
 use draft::{Drafter, DRING};
 
 /// Rows a pass takes at most, by default (NS_DS41_CHUNK)
-pub const CHUNK: usize = 128;
+pub const CHUNK: usize = 512;
 
 /// A pass of this many rows takes most of a layer's experts: the store's reads past a full cache do not evict (`Store::place`)
 const SCAN_ROWS: usize = 32;
@@ -993,7 +993,7 @@ impl<'g> Model<'g> {
             let lay = cpu::Layout { d: c, n_ff: ff, gu: l.gate_ty.code() as i32, down: l.down_ty.code() as i32, clamp: hp.clamp[il] };
             let mut y = vec![0f32; js.len() * c];
             // SAFETY: whole experts in page-locked RAM slots the store keeps until its next call.
-            unsafe { cpu::expert_rows(&self.pool, &js, &lay, &x, &mut y) };
+            unsafe { cpu::expert_rows(&self.pool, &js, &lay, x, &mut y) };
             // into db's rows after the card's, in the order of on_host
             let mut ordered = vec![0f32; on_host.len() * c];
             let slot: HashMap<usize, usize> = on_host.iter().enumerate().map(|(r, &i)| (i, r)).collect();

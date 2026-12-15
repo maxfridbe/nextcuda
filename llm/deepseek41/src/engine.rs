@@ -17,7 +17,7 @@ use crate::{e, ffi};
 
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "ctx", env: "NS_DS41_CTX", value: "TOKENS", help: "the context `nextcuda info` plans the compressed rows for (default 65536)", at: At::Load },
-    EngineOption { name: "chunk", env: "NS_DS41_CHUNK", value: "ROWS", help: "rows a prompt pass takes at most, and the plan sets work buffers aside for (default 128; 16 to 2048)", at: At::Load },
+    EngineOption { name: "chunk", env: "NS_DS41_CHUNK", value: "ROWS", help: "rows a prompt pass takes at most, and the plan sets work buffers aside for (default 512; 16 to 2048)", at: At::Load },
     EngineOption { name: "reserve-mib", env: "NS_DS41_RESERVE_MIB", value: "MIB", help: "VRAM kept free beside the weights, the caches and the experts (default 300)", at: At::Load },
     EngineOption { name: "keep-free-gib", env: "NS_DS41_KEEP_FREE_GIB", value: "GIB", help: "RAM left to the machine and its page cache beside the page-locked experts (default 12)", at: At::Load },
     EngineOption { name: "pin-gib", env: "NS_DS41_PIN_GIB", value: "GIB", help: "page-locked RAM for experts at most (default: what the machine can give)", at: At::Load },

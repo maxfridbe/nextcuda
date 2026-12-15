@@ -190,7 +190,7 @@ load takes them.
 | `DS41_RE` | none | Ds41-ref: a pattern of graph tensor names to write for the text's rows | reference/deepseek41 |
 | `DS41_REF` | ~/models/nextcuda/dsv41-iq2/work/ref | Where ds41-ref is built (beside the llama.cpp image's libraries) | reference/deepseek41 |
 | `DS41_STRINGS` | none | Ds41-ref: a JSON list of strings to tokenize | reference/deepseek41 |
-| `NS_DS41_CHUNK` | 128 | Rows of a prompt the plan sets work buffers aside for; a pass takes 128 at most for now (--opt-chunk) | llm deepseek41 |
+| `NS_DS41_CHUNK` | 512 | Rows a prompt pass takes at most (16 to 2048), and the plan sets work buffers aside for: a pass reads every expert a layer routes to once, so bigger passes read the experts not in VRAM fewer times, at the cost of VRAM expert slots (on a 16 GB card 512 rows leave 855 slots, 1024 rows 777) (--opt-chunk) | llm deepseek41 |
 | `NS_DS41_CPU` | the vector products where the CPU has them | `plain`: the CPU expert products one value at a time (their reference) | llm deepseek41 |
 | `NS_DS41_CPU_THREADS` | every CPU the process may use | Host threads of the experts the host multiplies, the drafter's too (--opt-cpu-threads) | llm deepseek41 |
 | `NS_DS41_CPU_EXPERTS` | 1 | Routed experts not in VRAM multiplied by the host where they lie in page-locked RAM (8-bit activations, as llama.cpp's CPU products); 0: every one copied to the card and multiplied there in float32 (--opt-cpu-experts) | llm deepseek41 |
