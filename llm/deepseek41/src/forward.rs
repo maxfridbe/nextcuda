@@ -193,6 +193,82 @@ pub struct Times {
     pub total_s: f64,
 }
 
+/// A session's state in host memory (`Model::save`): its tokens (the Engram reads them) and `parts`' bytes
+pub struct Saved {
+    pub pos: usize,
+    pub toks: Vec<u32>,
+    pub bufs: Vec<Vec<u8>>,
+}
+
+const MAGIC: &[u8; 6] = b"NSDS41";
+
+impl Saved {
+    pub fn bytes(&self) -> usize {
+        self.bufs.iter().map(Vec::len).sum::<usize>() + self.toks.len() * 4
+    }
+
+    pub fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        w.write_all(MAGIC)?;
+        for x in [self.pos, self.toks.len(), self.bufs.len()] {
+            w.write_all(&(x as u64).to_le_bytes())?;
+        }
+        for t in &self.toks {
+            w.write_all(&t.to_le_bytes())?;
+        }
+        for b in &self.bufs {
+            w.write_all(&(b.len() as u64).to_le_bytes())?;
+            w.write_all(b)?;
+        }
+        Ok(())
+    }
+
+    pub fn read_from(r: &mut dyn std::io::Read) -> std::io::Result<Saved> {
+        let bad = |s: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, s.to_string());
+        let u = |r: &mut dyn std::io::Read| -> std::io::Result<usize> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b) as usize)
+        };
+        let mut magic = [0u8; 6];
+        r.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(bad("not a deepseek41 checkpoint"));
+        }
+        let (pos, nt, nb) = (u(r)?, u(r)?, u(r)?);
+        if nt > 1 << 24 || nb > 4096 {
+            return Err(bad("a deepseek41 checkpoint of too many parts"));
+        }
+        let mut t = vec![0u8; nt * 4];
+        r.read_exact(&mut t)?;
+        let toks = t.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let mut bufs = Vec::with_capacity(nb);
+        for _ in 0..nb {
+            let n = u(r)?;
+            if n > 1 << 34 {
+                return Err(bad("a deepseek41 checkpoint's buffer is too large"));
+            }
+            let mut v = vec![0u8; n];
+            r.read_exact(&mut v)?;
+            bufs.push(v);
+        }
+        Ok(Saved { pos, toks, bufs })
+    }
+}
+
+#[cfg(test)]
+mod saved_tests {
+    #[test]
+    fn a_checkpoint_reads_back_as_written() {
+        let k = super::Saved { pos: 3, toks: vec![7, 8, 9], bufs: vec![vec![1, 2, 3], Vec::new(), vec![255; 1000]] };
+        let mut b = Vec::new();
+        k.write_to(&mut b).unwrap();
+        let r = super::Saved::read_from(&mut b.as_slice()).unwrap();
+        assert_eq!((r.pos, r.toks, r.bufs), (k.pos, k.toks, k.bufs));
+        b[0] = b'X';
+        assert!(super::Saved::read_from(&mut b.as_slice()).is_err());
+    }
+}
+
 /// The ring of a raw window: the window and a pass's rows
 pub const RING: usize = 128 + CHUNK;
 
@@ -273,6 +349,66 @@ impl<'g> Model<'g> {
         s.pos = 0;
         s.toks.clear();
         s.last = None;
+    }
+
+    /// The buffers that make up a session's state at `pos`, and the bytes of each that count: every layer's window, each
+    /// compressor's finished rows and unfinished block, the drafter's windows. (The rollback history is not state: a
+    /// restored or copied session has no last pass to roll back into.)
+    fn parts<'a>(&self, s: &'a Sess, pos: usize) -> Vec<(&'a DevBuf, usize)> {
+        let rowsz = (self.hp.head_dim + self.hp.idx_dim) * 4;
+        let mut v: Vec<(&DevBuf, usize)> = s.ring.iter().map(|b| (b, b.len)).collect();
+        for l in self.layers.iter().filter(|l| l.compressor) {
+            if let (Some(c), Some((pk, ps))) = (s.comp.get(&l.il), s.pend.get(&l.il)) {
+                v.extend([(c, (pos / l.ratio * rowsz).min(c.len)), (pk, pk.len), (ps, ps.len)]);
+            }
+        }
+        v.extend(s.dring.iter().map(|b| (b, b.len)));
+        v
+    }
+
+    /// The session's state in host memory
+    pub fn save(&self, s: &Sess) -> Result<Saved> {
+        let bufs = self.parts(s, s.pos).into_iter().map(|(b, n)| {
+            let mut v = vec![0u8; n];
+            if n > 0 {
+                b.read(0, &mut v)?;
+            }
+            Ok(v)
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(Saved { pos: s.pos, toks: s.toks.clone(), bufs })
+    }
+
+    pub fn restore(&self, s: &mut Sess, k: &Saved) -> Result<()> {
+        if k.pos > s.max_ctx || k.toks.len() != k.pos {
+            return Err(e(format!("a checkpoint of {} tokens into a session of {}", k.pos, s.max_ctx)));
+        }
+        let p = self.parts(s, k.pos);
+        if p.len() != k.bufs.len() || p.iter().zip(&k.bufs).any(|(p, b)| p.1 != b.len()) {
+            return Err(e("a checkpoint of another shape (another context, or with the drafter where this has none)"));
+        }
+        for ((d, n), b) in p.iter().zip(&k.bufs) {
+            if *n > 0 {
+                d.write(0, b)?;
+            }
+        }
+        (s.pos, s.last) = (k.pos, None);
+        s.toks.clone_from(&k.toks);
+        Ok(())
+    }
+
+    /// dst = src (dst at least as long)
+    pub fn copy_session(&self, d: &mut Sess, src: &Sess) -> Result<()> {
+        if src.pos > d.max_ctx || d.dring.len() != src.dring.len() {
+            return Err(e(format!("a session of {} tokens into one of {}", src.pos, d.max_ctx)));
+        }
+        for ((to, n), (from, _)) in self.parts(d, src.pos).into_iter().zip(self.parts(src, src.pos)) {
+            if n > 0 {
+                to.copy_within(0, from, 0, n)?;
+            }
+        }
+        (d.pos, d.last) = (src.pos, None);
+        d.toks.clone_from(&src.toks);
+        Ok(())
     }
 
     /// The first `keep` rows of the last pass kept (`Engine::rollback`; a verify pass is one chunk)

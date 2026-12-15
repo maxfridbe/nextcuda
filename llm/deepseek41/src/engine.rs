@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use nextcuda_core::{At, DevBuf, EngineOption, Gpu, Result};
 use nextcuda_gguf::{GType, Gguf};
-use nextcuda_llm::{Checkpoint, Decoder, DecoderState, Engine, EngineKind, ExpertStats, GpuInfo, LoadOptions, Sampler, Session, SessionState, Tap};
+use nextcuda_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, EngineKind, ExpertStats, GpuInfo, LoadOptions, Sampler, Session, SessionState, Tap};
 
-use crate::forward::{Model, Sess, CHUNK};
+use crate::forward::{Model, Saved, Sess, CHUNK};
 use crate::model::{self, Drafter, Hp, ARCH};
 use crate::plan::{self, Machine, Want};
 use crate::{e, ffi};
@@ -122,6 +122,24 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     Ok(Box::new(Served { m: model, pol, work: Mutex::new(()) }))
 }
 
+/// A session's state in host memory (`Engine::save`)
+pub struct Ck(Saved);
+
+impl CheckpointState for Ck {
+    fn pos(&self) -> usize {
+        self.0.pos
+    }
+    fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+    fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        self.0.write_to(w)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 pub struct Served<'g> {
     m: Model<'g>,
     pol: Policy,
@@ -198,7 +216,11 @@ impl Engine for Served<'_> {
         8
     }
     fn cache_fingerprint(&self) -> String {
-        "deepseek41 f32 nsds41-0".into()
+        // (the drafter's windows are part of a session: a checkpoint with them fits only an engine with the same drafter)
+        match &self.m.draft {
+            Some(d) => format!("deepseek41 f32 nsds41-1 drafter {}", d.path.file_name().and_then(|n| n.to_str()).unwrap_or("?")),
+            None => "deepseek41 f32 nsds41-1".into(),
+        }
     }
     fn session(&self, max_ctx: usize) -> Result<Session> {
         Ok(Session::new(self.m.session(max_ctx)?))
@@ -207,8 +229,10 @@ impl Engine for Served<'_> {
         self.m.reset(sess_mut(s)?);
         Ok(())
     }
-    fn copy_session(&self, _dst: &mut Session, _src: &Session) -> Result<()> {
-        Err(e("deepseek41: copying a session is not ported yet"))
+    fn copy_session(&self, dst: &mut Session, src: &Session) -> Result<()> {
+        let _w = self.work.lock().unwrap();
+        let src: &Sess = src.get().ok_or_else(|| e("a session of another engine"))?;
+        self.m.copy_session(sess_mut(dst)?, src)
     }
     fn feed(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> Result<Vec<f32>> {
         Ok(self.forward_rows(s, tokens, 1, tap)?.pop().unwrap_or_default())
@@ -278,14 +302,18 @@ impl Engine for Served<'_> {
         d.next = Some(y);
         Ok(vec![y])
     }
-    fn save(&self, _s: &Session) -> Result<Checkpoint> {
-        Err(e("deepseek41: checkpoints are not ported yet"))
+    fn save(&self, s: &Session) -> Result<Checkpoint> {
+        let _w = self.work.lock().unwrap();
+        let s: &Sess = s.get().ok_or_else(|| e("a session of another engine"))?;
+        Ok(Checkpoint::new(Ck(self.m.save(s)?)))
     }
-    fn restore(&self, _s: &mut Session, _ck: &Checkpoint) -> Result<()> {
-        Err(e("deepseek41: checkpoints are not ported yet"))
+    fn restore(&self, s: &mut Session, ck: &Checkpoint) -> Result<()> {
+        let _w = self.work.lock().unwrap();
+        let k = ck.get::<Ck>().ok_or_else(|| e("a checkpoint of another engine"))?;
+        self.m.restore(sess_mut(s)?, &k.0)
     }
-    fn read_checkpoint(&self, _r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
-        Err(std::io::Error::other("deepseek41: checkpoints are not ported yet"))
+    fn read_checkpoint(&self, r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
+        Ok(Checkpoint::new(Ck(Saved::read_from(r)?)))
     }
     fn gpu_info(&self) -> Vec<GpuInfo> {
         let g = &self.m.g;
