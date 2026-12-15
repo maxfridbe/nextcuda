@@ -179,16 +179,22 @@ The llm kind's common options (`nextsycl_llm::COMMON_OPTIONS`); what each engine
 
 ### deepseek41
 
-DeepSeek-V4.1-Flash (`llm/deepseek41`, `kernels/llm/deepseek41`; docs/ports/deepseek41.md). Phase 1: `nextcuda info` prints
-the memory plan with these; the forward pass that will load with them is phase 2.
+DeepSeek-V4.1-Flash (`llm/deepseek41`, `kernels/llm/deepseek41`; docs/ports/deepseek41.md). `nextcuda info` plans with these and a
+load takes them.
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
-| `NS_DS41_CHUNK` | 512 | Rows of a prompt a pass takes at most: the work buffers the plan sets aside (--opt-chunk) | llm deepseek41 |
+| `DS41_GEN_RE` | none | Ds41-ref: the same for the generated rows | reference/deepseek41 |
+| `DS41_LIST` | none | Ds41-ref: the texts, name<TAB>file<TAB>tokens to generate<TAB>logits | reference/deepseek41 |
+| `DS41_OUT` | none | Ds41-ref: the directory it writes to | reference/deepseek41 |
+| `DS41_RE` | none | Ds41-ref: a pattern of graph tensor names to write for the text's rows | reference/deepseek41 |
+| `DS41_REF` | ~/models/nextcuda/dsv41-iq2/work/ref | Where ds41-ref is built (beside the llama.cpp image's libraries) | reference/deepseek41 |
+| `DS41_STRINGS` | none | Ds41-ref: a JSON list of strings to tokenize | reference/deepseek41 |
+| `NS_DS41_CHUNK` | 128 | Rows of a prompt the plan sets work buffers aside for; a pass takes 128 at most for now (--opt-chunk) | llm deepseek41 |
 | `NS_DS41_CTX` | 65536 | The context `nextcuda info` plans the compressed rows for (--opt-ctx) | llm deepseek41 |
 | `NS_DS41_DRAFTER` | the `*DSpark*.gguf` beside the model | The DSpark drafter file (--opt-drafter) | llm deepseek41 |
 | `NS_DS41_KEEP_FREE_GIB` | 12 | RAM (GiB) left to the machine and its page cache beside the page-locked experts (--opt-keep-free-gib) | llm deepseek41 |
-| `NS_DS41_PIN_GIB` | what the machine can give | Page-locked RAM (GiB) for experts at most (--opt-pin-gib) | llm deepseek41 |
+| `NS_DS41_PIN_GIB` | the plan's share of the machine's | Page-locked RAM (GiB) for experts at most: the RAM cache over the file, got as it is wanted (--opt-pin-gib) | llm deepseek41 |
 | `NS_DS41_PLAN_GPU` | 0 | The GPU whose memory `nextcuda info` plans for (--opt-plan-gpu) | llm deepseek41 |
 | `NS_DS41_RESERVE_MIB` | 300 | VRAM (MiB) kept free beside the weights, the caches and the experts (--opt-reserve-mib) | llm deepseek41 |
 

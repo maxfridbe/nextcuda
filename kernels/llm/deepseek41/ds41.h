@@ -38,6 +38,8 @@ int ns_llm_deepseek41_rms_norm(ns_gpu* g, const float* x, int64_t xs, const floa
 int ns_llm_deepseek41_add(ns_gpu* g, float* y, const float* x, int64_t n);
 /* y [T][C] = sum over k < K of w[t K + k] d[t K + k] (d [T K][C]), k in order */
 int ns_llm_deepseek41_combine(ns_gpu* g, const float* d, const float* w, float* y, int64_t T, int64_t K, int64_t C);
+/* x [n] *= s */
+int ns_llm_deepseek41_scale(ns_gpu* g, float* x, int64_t n, float s);
 /* out [n] = silu(min(gate, c)) * clamp(up, -c, c) */
 int ns_llm_deepseek41_swiglu(ns_gpu* g, const float* gate, const float* up, float* out, int64_t n, float c);
 

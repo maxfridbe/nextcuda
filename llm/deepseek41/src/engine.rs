@@ -1,21 +1,23 @@
 //! The registry entry: `nextcuda info` reads and checks the file and prints the memory plan for the device and the machine;
 //! `nextcuda kernels` runs the decoders and products on the file's own matrices; `load` is phase 2's.
 
+use std::any::Any;
 use std::ffi::c_int;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nextcuda_core::{At, DevBuf, EngineOption, Gpu, Result};
 use nextcuda_gguf::{GType, Gguf};
-use nextcuda_llm::{Engine, EngineKind, LoadOptions};
+use nextcuda_llm::{Checkpoint, Decoder, DecoderState, Engine, EngineKind, ExpertStats, GpuInfo, LoadOptions, Sampler, Session, SessionState, Tap};
 
+use crate::forward::{Model, Sess, CHUNK};
 use crate::model::{self, Drafter, Hp, ARCH};
 use crate::plan::{self, Machine, Want};
 use crate::{e, ffi};
 
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "ctx", env: "NS_DS41_CTX", value: "TOKENS", help: "the context `nextcuda info` plans the compressed rows for (default 65536)", at: At::Load },
-    EngineOption { name: "chunk", env: "NS_DS41_CHUNK", value: "ROWS", help: "rows of a prompt a pass takes at most: its work buffers (default 512)", at: At::Load },
+    EngineOption { name: "chunk", env: "NS_DS41_CHUNK", value: "ROWS", help: "rows of a prompt the plan sets work buffers aside for (default and, for now, the most a pass takes: 128)", at: At::Load },
     EngineOption { name: "reserve-mib", env: "NS_DS41_RESERVE_MIB", value: "MIB", help: "VRAM kept free beside the weights, the caches and the experts (default 300)", at: At::Load },
     EngineOption { name: "keep-free-gib", env: "NS_DS41_KEEP_FREE_GIB", value: "GIB", help: "RAM left to the machine and its page cache beside the page-locked experts (default 12)", at: At::Load },
     EngineOption { name: "pin-gib", env: "NS_DS41_PIN_GIB", value: "GIB", help: "page-locked RAM for experts at most (default: what the machine can give)", at: At::Load },
@@ -24,7 +26,7 @@ pub const OPTIONS: &[EngineOption] = &[
 ];
 
 pub fn kind() -> EngineKind {
-    EngineKind { archs: &[ARCH], name: "DeepSeek-V4.1-Flash (compressed sparse attention, hyper-connections, 384 experts a layer, Engram): plan and kernels; the forward pass is phase 2",
+    EngineKind { archs: &[ARCH], name: "DeepSeek-V4.1-Flash (compressed sparse attention, hyper-connections, 384 experts a layer, Engram), one card, the host and the drive",
                  load, info, kernels: Some(kernels), chat: nextcuda_tok::deepseek4_chat, options: OPTIONS, prepare: None }
 }
 
@@ -37,7 +39,7 @@ impl Want {
         Want {
             ctx: var("NS_DS41_CTX").unwrap_or(65536),
             sessions: 1,
-            chunk: var("NS_DS41_CHUNK").unwrap_or(512),
+            chunk: var("NS_DS41_CHUNK").unwrap_or(CHUNK),
             reserve: var::<u64>("NS_DS41_RESERVE_MIB").unwrap_or(300) << 20,
             keep_free: var::<u64>("NS_DS41_KEEP_FREE_GIB").unwrap_or(12) << 30,
             pin_cap: var::<u64>("NS_DS41_PIN_GIB").map(|g| g << 30),
@@ -91,9 +93,168 @@ fn info(f: &Gguf) -> std::result::Result<String, String> {
     Ok(s)
 }
 
-fn load<'g>(f: &'g Gguf, _gpus: &[Arc<Gpu>], _o: &LoadOptions, _log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>> {
+fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>> {
+    let g = gpus.first().ok_or_else(|| e("no GPU"))?;
     let hp = Hp::of(f)?;
-    Err(e(format!("{ARCH}: {} layers read; the forward pass is not ported yet (phase 2 of docs/ports/deepseek41.md): `nextcuda info` and `nextcuda kernels` work", hp.n_layer)))
+    let layers = hp.layers(f)?;
+    let mut w = Want::of_env();
+    w.ctx = if o.kv.0 == usize::MAX { 16384 } else { o.kv.0.max(256) };
+    // page-locked RAM for experts: the option, else the plan's share of what the machine has
+    let (ram_available, ram_total) = Machine::host();
+    let m = Machine { vram: None, ram_available, ram_total };
+    let pin = match (o.mirror_bytes, w.pin_cap) {
+        (Some(b), _) => b as u64,
+        (None, Some(c)) => c,
+        (None, None) => plan::plan(f, &hp, &layers, None, &w, &m).pinned_experts,
+    };
+    let model = Model::load(f, g, o.expert_bytes.map(|b| b as u64), pin, w.reserve, w.ctx, log)?;
+    Ok(Box::new(Served { m: model, work: Mutex::new(()) }))
+}
+
+pub struct Served<'g> {
+    m: Model<'g>,
+    work: Mutex<()>,
+}
+
+impl SessionState for Sess {
+    fn pos(&self) -> usize {
+        self.pos
+    }
+    fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Generation from a fed prompt: the logits to draw the next token from, or the drawn token not fed yet
+pub struct Ds41Decoder {
+    logits: Option<Vec<f32>>,
+    next: Option<u32>,
+}
+
+impl DecoderState for Ds41Decoder {
+    fn drafts(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    fn pending(&mut self) -> Option<u32> {
+        self.next.take()
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn sess(s: &Session) -> Result<&Sess> {
+    s.get().ok_or_else(|| e("a session of another engine"))
+}
+
+fn sess_mut(s: &mut Session) -> Result<&mut Sess> {
+    s.get_mut().ok_or_else(|| e("a session of another engine"))
+}
+
+impl Engine for Served<'_> {
+    fn arch(&self) -> &'static str {
+        ARCH
+    }
+    fn load_seconds(&self) -> f64 {
+        0.0
+    }
+    fn has_draft(&self) -> bool {
+        false
+    }
+    fn prefill_chunk(&self) -> usize {
+        CHUNK
+    }
+    fn max_verify(&self) -> usize {
+        1
+    }
+    fn cache_fingerprint(&self) -> String {
+        "deepseek41 f32 nsds41-0".into()
+    }
+    fn session(&self, max_ctx: usize) -> Result<Session> {
+        Ok(Session::new(self.m.session(max_ctx)?))
+    }
+    fn reset_session(&self, s: &mut Session) -> Result<()> {
+        self.m.reset(sess_mut(s)?);
+        Ok(())
+    }
+    fn copy_session(&self, _dst: &mut Session, _src: &Session) -> Result<()> {
+        Err(e("deepseek41: copying a session is not ported yet"))
+    }
+    fn feed(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> Result<Vec<f32>> {
+        Ok(self.forward_rows(s, tokens, 1, tap)?.pop().unwrap_or_default())
+    }
+    fn feed_until(&self, s: &mut Session, tokens: &[u32], _stop: &(dyn Fn(usize) -> bool + Sync), tap: Tap) -> Result<(usize, Vec<f32>)> {
+        Ok((tokens.len(), self.feed(s, tokens, tap)?))
+    }
+    fn forward(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> Result<Vec<f32>> {
+        self.feed(s, tokens, tap)
+    }
+    fn forward_rows(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        let _w = self.work.lock().unwrap();
+        self.m.pass(sess_mut(s)?, tokens, n_out, tap)
+    }
+    fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
+        if keep == sess(s)?.pos {
+            return Ok(());
+        }
+        Err(e("deepseek41: rollback is not ported yet"))
+    }
+    fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for (s, t) in sessions.iter_mut().zip(tokens) {
+            out.push(self.feed(s, &[*t], &mut *tap)?);
+        }
+        Ok(out)
+    }
+    fn batches(&self) -> bool {
+        false
+    }
+    fn decoder(&self, logits: Vec<f32>, _draft: bool) -> Decoder {
+        Decoder::new(Ds41Decoder { logits: Some(logits), next: None })
+    }
+    fn decoder_after(&self, next: u32, _draft: bool) -> Decoder {
+        Decoder::new(Ds41Decoder { logits: None, next: Some(next) })
+    }
+    fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
+        let d = d.get_mut::<Ds41Decoder>().ok_or_else(|| e("a decoder of another engine"))?;
+        let l = match (d.logits.take(), d.next.take()) {
+            (Some(l), _) => l,
+            (None, Some(x)) => self.feed(s, &[x], tap)?,
+            (None, None) => return Err(e("a decoder with nothing to draw from")),
+        };
+        let y = smp.sample(&l);
+        d.next = Some(y);
+        Ok(vec![y])
+    }
+    fn save(&self, _s: &Session) -> Result<Checkpoint> {
+        Err(e("deepseek41: checkpoints are not ported yet"))
+    }
+    fn restore(&self, _s: &mut Session, _ck: &Checkpoint) -> Result<()> {
+        Err(e("deepseek41: checkpoints are not ported yet"))
+    }
+    fn read_checkpoint(&self, _r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
+        Err(std::io::Error::other("deepseek41: checkpoints are not ported yet"))
+    }
+    fn gpu_info(&self) -> Vec<GpuInfo> {
+        let g = &self.m.g;
+        let (total, free) = g.memory().unwrap_or((0, None));
+        let (v, h) = self.m.store.lock().unwrap().slots();
+        vec![GpuInfo { index: g.index, name: g.name.clone(), pci: g.pci.clone(), total, free, layers: (0, self.m.hp.n_layer as u64), expert_slots: v, host_slots: h }]
+    }
+    fn expert_stats(&self) -> ExpertStats {
+        let s = self.m.store.lock().unwrap().stats;
+        ExpertStats { vram_hits: s.vram_hits, from_host: s.ram_hits, read_direct: s.reads, ..Default::default() }
+    }
+    fn report(&self, _tokens: usize) -> Vec<String> {
+        let s = self.m.store.lock().unwrap().stats;
+        vec![format!("deepseek41: {:?}; experts {:?}", self.m.times.lock().unwrap(), s)]
+    }
 }
 
 /// A fixed pseudo-random input in [-1, 1)

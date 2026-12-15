@@ -75,6 +75,11 @@ __global__ void combine_k(const float* d, const float* w, float* y, int64_t T, i
     y[i] = v;
 }
 
+__global__ void scale_k(float* x, int64_t n, float s) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = __fmul_rn(x[i], s);
+}
+
 __global__ void swiglu_k(const float* gate, const float* up, float* out, int64_t n, float c) {
     const int64_t i = tid();
     if (i >= n) return;
@@ -474,6 +479,12 @@ int ns_llm_deepseek41_combine(ns_gpu* g, const float* d, const float* w, float* 
 int ns_llm_deepseek41_swiglu(ns_gpu* g, const float* gate, const float* up, float* out, int64_t n, float c) {
     DS41_BEGIN(n <= 0);
     swiglu_k<<<blocks_for(n, 256), 256, 0, g->q>>>(gate, up, out, n, c);
+    DS41_END
+}
+
+int ns_llm_deepseek41_scale(ns_gpu* g, float* x, int64_t n, float s) {
+    DS41_BEGIN(n <= 0);
+    scale_k<<<blocks_for(n, 256), 256, 0, g->q>>>(x, n, s);
     DS41_END
 }
 

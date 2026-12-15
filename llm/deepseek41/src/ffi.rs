@@ -51,6 +51,7 @@ api! {
     add = "ns_llm_deepseek41_add"(FM, F, i64);
     combine = "ns_llm_deepseek41_combine"(F, F, FM, i64, i64, i64);
     swiglu = "ns_llm_deepseek41_swiglu"(F, F, FM, i64, f32);
+    scale = "ns_llm_deepseek41_scale"(FM, i64, f32);
     hc_mix = "ns_llm_deepseek41_hc_mix"(F, F, F, F, FM, FM, FM, FM, i64, i64, f32, f32, c_int);
     hc_pre = "ns_llm_deepseek41_hc_pre"(F, F, FM, i64, i64);
     hc_post = "ns_llm_deepseek41_hc_post"(F, F, F, F, FM, i64, i64);

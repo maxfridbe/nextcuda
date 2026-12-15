@@ -1,0 +1,678 @@
+//! The forward pass (docs/ports/deepseek41.md, section 1) on this engine's kernels: the dense weights on the card as the
+//! file has them, the experts from the store, the Engram's rows from the file. A pass takes up to CHUNK rows; longer
+//! prompts go in chunks. Every row of a pass gets its own causal window, visible compressed rows, top-k and candidate
+//! blocks, as llama.cpp's prompt pass does.
+
+use std::collections::HashMap;
+use std::ffi::{c_int, c_void};
+use std::sync::{Arc, Mutex};
+
+use nextcuda_core::{Arena, DevBuf, Gpu, Result};
+use nextcuda_gguf::{GType, Gguf};
+
+use crate::engram::{self, Table};
+use crate::ffi::{self, Api};
+use crate::model::{Hp, Layer, Rope};
+use crate::store::Store;
+use crate::{e, ModelResult};
+
+/// Rows a pass takes at most
+pub const CHUNK: usize = 128;
+
+/// A matrix on the card, in the file's type
+pub struct Mat {
+    pub buf: DevBuf,
+    pub ty: GType,
+    pub rows: usize,
+    pub cols: usize,
+    pub rb: usize,
+}
+
+fn mat(f: &Gguf, g: &Arc<Gpu>, name: &str, stage: &mut Vec<u8>) -> Result<Mat> {
+    let t = f.tensor(name).ok_or_else(|| e(format!("{name} is missing")))?;
+    if t.shape.len() != 2 {
+        return Err(e(format!("{name}: {} dimensions, want 2", t.shape.len())));
+    }
+    let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
+    let rb = t.ty.bytes(cols as u64).ok_or_else(|| e(format!("{name}: rows of {cols} are not whole blocks")))? as usize;
+    stage.resize(t.bytes as usize, 0);
+    f.read_into(t, 0, stage).map_err(|x| e(x.0))?;
+    let buf = DevBuf::new(g, stage.len())?;
+    buf.write(0, stage)?;
+    Ok(Mat { buf, ty: t.ty, rows, cols, rb })
+}
+
+fn host_f32(f: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = f.tensor(name).ok_or_else(|| e(format!("{name} is missing")))?;
+    if t.ty != GType::F32 {
+        return Err(e(format!("{name}: {}, want F32", t.ty.name())));
+    }
+    let b = f.read(t).map_err(|x| e(x.0))?;
+    Ok(b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+}
+
+fn vecf(f: &Gguf, g: &Arc<Gpu>, name: &str) -> Result<DevBuf> {
+    DevBuf::from_f32(g, &host_f32(f, name)?)
+}
+
+struct Hc {
+    func: DevBuf,
+    scale: DevBuf,
+    base: DevBuf,
+}
+
+struct Comp {
+    kv: Mat,
+    gate: Option<Mat>,
+    norm: DevBuf,
+    ik: Mat,
+    ik_norm: DevBuf,
+}
+
+struct Idx {
+    q_b: Mat,
+    proj: Mat,
+}
+
+struct Eng {
+    kv: Mat,
+    gate: DevBuf,
+}
+
+struct Lw {
+    attn_norm: DevBuf,
+    q_a: Mat,
+    q_a_norm: DevBuf,
+    q_b: Mat,
+    kv: Mat,
+    kv_norm: DevBuf,
+    sinks: DevBuf,
+    o_a: Mat,
+    o_b: Mat,
+    ffn_norm: DevBuf,
+    gate_inp: Mat,
+    bias: Vec<f32>,
+    sh_gate: Mat,
+    sh_up: Mat,
+    sh_down: Mat,
+    hc_attn: Hc,
+    hc_ffn: Hc,
+    comp: Option<Comp>,
+    idx: Option<Idx>,
+    eng: Option<Eng>,
+}
+
+/// A conversation's state on the card: every layer's raw window, the source layers' compressed rows and their
+/// compressor's unfinished block; the tokens so far (the Engram reads the last three)
+pub struct Sess {
+    pub pos: usize,
+    pub max_ctx: usize,
+    pub toks: Vec<u32>,
+    ring: Vec<DevBuf>,
+    comp: HashMap<usize, DevBuf>,
+    pend: HashMap<usize, (DevBuf, DevBuf)>,
+}
+
+pub struct Model<'g> {
+    pub f: &'g Gguf,
+    pub hp: Hp,
+    pub layers: Vec<Layer>,
+    pub g: Arc<Gpu>,
+    k: &'static Api,
+    w: Vec<Lw>,
+    embed: Vec<u8>,
+    embed_rb: usize,
+    embed_ty: GType,
+    out_norm: DevBuf,
+    output: Mat,
+    table: Option<Table<'g>>,
+    pub store: Mutex<Store>,
+    arena: Arena,
+    ropes: [Rope; 2],
+    pub dense_bytes: u64,
+    pub times: Mutex<Times>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Times {
+    pub tokens: u64,
+    pub passes: u64,
+    pub experts_s: f64,
+    pub engram_s: f64,
+    pub total_s: f64,
+}
+
+/// The ring of a raw window: the window and a pass's rows
+pub const RING: usize = 128 + CHUNK;
+
+impl<'g> Model<'g> {
+    pub fn load(f: &'g Gguf, g: &Arc<Gpu>, expert_vram: Option<u64>, pin_bytes: u64, reserve: u64, ctx: usize, log: &mut dyn FnMut(String)) -> Result<Model<'g>> {
+        let t0 = std::time::Instant::now();
+        let hp = Hp::of(f)?;
+        let layers = hp.layers(f)?;
+        let k = ffi::api()?;
+        let mut stage = Vec::new();
+        let mut w = Vec::with_capacity(hp.n_layer);
+        let mut dense_bytes = 0u64;
+        for l in &layers {
+            let il = l.il;
+            let b = |n: &str| format!("blk.{il}.{n}.weight");
+            let mut m = |n: &str| mat(f, g, &b(n), &mut stage);
+            let q_a = m("attn_q_a")?;
+            let q_b = m("attn_q_b")?;
+            let kv = m("attn_kv")?;
+            let o_a = m("attn_output_a")?;
+            let o_b = m("attn_output_b")?;
+            let gate_inp = m("ffn_gate_inp")?;
+            let sh_gate = m("ffn_gate_shexp")?;
+            let sh_up = m("ffn_up_shexp")?;
+            let sh_down = m("ffn_down_shexp")?;
+            let comp = if l.compressor {
+                Some(Comp { kv: m("attn_compressor_kv")?, gate: if l.ratio > 1 { Some(m("attn_compressor_gate")?) } else { None },
+                            norm: vecf(f, g, &b("attn_compressor_norm"))?, ik: m("indexer.attn_k")?, ik_norm: vecf(f, g, &b("indexer.k_norm"))? })
+            } else {
+                None
+            };
+            let idx = if l.indexer { Some(Idx { q_b: m("indexer.attn_q_b")?, proj: m("indexer.proj")? }) } else { None };
+            let eng = if l.engram.is_some() { Some(Eng { kv: m("engram_kv")?, gate: vecf(f, g, &b("engram_gate"))? }) } else { None };
+            let hc = |p: &str| -> Result<Hc> { Ok(Hc { func: vecf(f, g, &b(&format!("hc_{p}_fn")))?, scale: vecf(f, g, &b(&format!("hc_{p}_scale")))?, base: vecf(f, g, &b(&format!("hc_{p}_base")))? }) };
+            let lw = Lw {
+                attn_norm: vecf(f, g, &b("attn_norm"))?,
+                q_a_norm: vecf(f, g, &b("attn_q_a_norm"))?,
+                kv_norm: vecf(f, g, &b("attn_kv_a_norm"))?,
+                sinks: vecf(f, g, &b("attn_sinks"))?,
+                ffn_norm: vecf(f, g, &b("ffn_norm"))?,
+                bias: host_f32(f, &format!("blk.{il}.exp_probs_b.bias"))?,
+                hc_attn: hc("attn")?,
+                hc_ffn: hc("ffn")?,
+                q_a, q_b, kv, o_a, o_b, gate_inp, sh_gate, sh_up, sh_down, comp, idx, eng,
+            };
+            w.push(lw);
+            if il % 8 == 7 {
+                log(format!("dense weights: {} of {} layers on the card", il + 1, hp.n_layer));
+            }
+        }
+        for t in &f.tensors {
+            if crate::model::class(t) == crate::model::Class::Dense {
+                dense_bytes += t.bytes;
+            }
+        }
+        let output = mat(f, g, "output.weight", &mut stage)?;
+        let out_norm = vecf(f, g, "output_norm.weight")?;
+        drop(stage);
+        let te = f.tensor("token_embd.weight").ok_or_else(|| e("token_embd.weight is missing"))?;
+        let embed = f.read(te).map_err(|x| e(x.0))?;
+        let embed_rb = te.ty.bytes(hp.n_embd as u64).unwrap_or(0) as usize;
+        let table = match &hp.engram {
+            Some(gm) => Some(Table::open(f, gm)?),
+            None => None,
+        };
+        let arena = Arena::new(g, work_bytes(&hp, ctx))?;
+        let ropes = [hp.rope(0), hp.rope(1)];
+        // the experts: what VRAM is left, less the sessions' share (`ctx`) and the reserve
+        let sess = session_bytes(&hp, &layers, ctx) as u64;
+        let free = g.memory()?.1.ok_or_else(|| e("the card's free memory is not known"))?;
+        let vram = expert_vram.unwrap_or_else(|| free.saturating_sub(sess + reserve));
+        let store = Store::open(f, g, hp.n_layer, vram, pin_bytes)?;
+        let (nv, _) = store.slots();
+        log(format!("loaded in {:.1} s: dense {:.2} GiB on the card, {nv} expert slots in VRAM, RAM slots up to {:.1} GiB as wanted",
+                    t0.elapsed().as_secs_f64(), dense_bytes as f64 / (1u64 << 30) as f64, pin_bytes as f64 / (1u64 << 30) as f64));
+        Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, store: Mutex::new(store), arena, ropes,
+                   dense_bytes, times: Mutex::new(Times::default()) })
+    }
+
+    pub fn session(&self, max_ctx: usize) -> Result<Sess> {
+        let d = self.hp.head_dim;
+        let ring = (0..self.hp.n_layer).map(|_| DevBuf::f32(&self.g, RING * d)).collect::<Result<_>>()?;
+        let mut comp = HashMap::new();
+        let mut pend = HashMap::new();
+        for l in self.layers.iter().filter(|l| l.compressor) {
+            comp.insert(l.il, DevBuf::f32(&self.g, (max_ctx / l.ratio + 1) * (d + self.hp.idx_dim))?);
+            pend.insert(l.il, (DevBuf::f32(&self.g, l.ratio * d)?, DevBuf::f32(&self.g, l.ratio * d)?));
+        }
+        Ok(Sess { pos: 0, max_ctx, toks: Vec::new(), ring, comp, pend })
+    }
+
+    pub fn reset(&self, s: &mut Sess) {
+        s.pos = 0;
+        s.toks.clear();
+    }
+
+    fn raw(&self) -> *mut c_void {
+        self.g.raw()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mv(&self, m: &Mat, row0: usize, rows: usize, x: *const f32, xs: usize, y: *mut f32, ys: usize, n: usize) -> Result<()> {
+        // SAFETY: rows [row0, row0 + rows) of the matrix; x n rows of xs floats (cols read), y n rows of ys (rows written).
+        let w = unsafe { (m.buf.ptr() as *const u8).add(row0 * m.rb) };
+        ffi::check(unsafe { (self.k.mv)(self.raw(), m.ty.code() as c_int, w.cast(), x, xs as i64, y, ys as i64, rows as i64, m.cols as i64, n as i64) }, "mv")
+    }
+
+    /// y [T][rows] = m . x [T][cols]
+    fn mm(&self, m: &Mat, x: &DevBuf, t: usize) -> Result<DevBuf> {
+        let y = self.arena.f32(t * m.rows)?;
+        self.mv(m, 0, m.rows, x.fp(), m.cols, y.fp(), m.rows, t)?;
+        Ok(y)
+    }
+
+    fn rms(&self, x: &DevBuf, w: Option<&DevBuf>, y: &DevBuf, t: usize, c: usize) -> Result<()> {
+        let wp = w.map_or(std::ptr::null(), |w| w.fp() as *const f32);
+        // SAFETY: T rows of C floats each.
+        ffi::check(unsafe { (self.k.rms_norm)(self.raw(), x.fp(), c as i64, wp, y.fp(), c as i64, t as i64, c as i64, self.hp.eps) }, "rms_norm")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rope(&self, x: &DevBuf, rs: usize, t: usize, h: usize, hs: usize, off: usize, pos0: usize, pstep: usize, ratio: usize, inverse: bool) -> Result<()> {
+        let r = &self.ropes[usize::from(ratio != 0)];
+        // SAFETY: T rows of H heads, dims [off, off + n_dims) of each, inside the buffer.
+        ffi::check(unsafe {
+            (self.k.rope)(self.raw(), x.fp(), rs as i64, t as i64, h as i64, hs as i64, off as i64, r.n_dims as i64, pos0 as i64, pstep as i64, r.theta_scale, r.freq_scale,
+                          r.ext_factor, r.corr[0], r.corr[1], r.mscale, c_int::from(inverse))
+        }, "rope")
+    }
+
+    fn tap(&self, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>, name: &str, il: Option<usize>, b: &DevBuf) -> Result<()> {
+        match il {
+            Some(i) => tap(&format!("{name}-{i}"), b),
+            None => tap(name, b),
+        }
+    }
+
+    /// Rows `toks` after the session's; the logits of the last `n_out`
+    pub fn pass(&self, s: &mut Sess, toks: &[u32], n_out: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<Vec<Vec<f32>>> {
+        if s.pos + toks.len() > s.max_ctx {
+            return Err(e(format!("{} tokens past a session of {}", s.pos + toks.len(), s.max_ctx)));
+        }
+        let t0 = std::time::Instant::now();
+        let mut out = Vec::new();
+        let first_out = toks.len().saturating_sub(n_out);
+        let mut at = 0;
+        while at < toks.len() {
+            let end = (at + CHUNK).min(toks.len());
+            let want = first_out.max(at)..end;
+            out.extend(self.chunk(s, &toks[at..end], want.start - at..want.end - at, tap)?);
+            at = end;
+        }
+        let mut tm = self.times.lock().unwrap();
+        tm.tokens += toks.len() as u64;
+        tm.passes += 1;
+        tm.total_s += t0.elapsed().as_secs_f64();
+        Ok(out)
+    }
+
+    fn chunk(&self, s: &mut Sess, toks: &[u32], outs: std::ops::Range<usize>, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<Vec<Vec<f32>>> {
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (t, c, pos0) = (toks.len(), hp.n_embd, s.pos);
+        ar.reset();
+        // the streams: every one a copy of the token's embedding row
+        let mut raw = Vec::with_capacity(t * self.embed_rb);
+        for &x in toks {
+            let x = x as usize;
+            if x >= hp.n_vocab {
+                return Err(e(format!("token {x} past the vocabulary of {}", hp.n_vocab)));
+            }
+            raw.extend_from_slice(&self.embed[x * self.embed_rb..(x + 1) * self.embed_rb]);
+        }
+        let rb = ar.bytes(raw.len())?;
+        rb.write(0, &raw)?;
+        let emb = ar.f32(t * c)?;
+        // SAFETY: T rows of the embedding's type into T rows of C floats.
+        ffi::check(unsafe { (self.k.dequant)(self.raw(), self.embed_ty.code() as c_int, rb.ptr(), t as i64, c as i64, emb.ptr(), 0) }, "dequant")?;
+        let x = ar.f32(t * 4 * c)?;
+        let x2 = ar.f32(t * 4 * c)?;
+        for h in 0..4 {
+            x.copy_2d(h * c * 4, 4 * c * 4, &emb, 0, c * 4, c * 4, t)?;
+        }
+        self.tap(tap, "hc_init", None, &x)?;
+        let small = |n: usize| ar.f32(t * n);
+        let (pre_a, post_a, comb_a) = (small(4)?, small(4)?, small(16)?);
+        let (pre_f, post_f, comb_f) = (small(4)?, small(4)?, small(16)?);
+        // SAFETY: a constant.
+        let part = ar.f32(t * unsafe { (self.k.hc_part)() } as usize)?;
+        // the top-k of each index source and the candidate blocks, for the layers after it
+        let mut sel: HashMap<usize, (DevBuf, usize)> = HashMap::new();
+        let mut cand: Option<(DevBuf, usize)> = None;
+        for l in &self.layers {
+            if l.indexer {
+                sel.insert(l.il, (ar.bytes(t * hp.idx_top_k * 4)?, 0));
+            }
+            if l.cand_source {
+                cand = Some((ar.bytes(t * hp.cand_blocks * 4)?, 0));
+            }
+        }
+        let mut have_pre = false;
+        for l in &self.layers {
+            let il = l.il;
+            let w = &self.w[il];
+            let mark = ar.mark();
+            if let (Some(m), Some(eg)) = (l.engram, &w.eng) {
+                self.engram(s, toks, m, eg, &x)?;
+                self.tap(tap, "engram_out", Some(il), &x)?;
+            }
+            self.mix(&x, &w.hc_attn, &pre_a, &post_a, &comb_a, &part, t)?;
+            let a_in = ar.f32(t * c)?;
+            let wp = if have_pre { pre_f.fp() as *const f32 } else { std::ptr::null() };
+            // SAFETY: T rows of 4 streams of C.
+            ffi::check(unsafe { (self.k.hc_pre)(self.raw(), x.fp(), wp, a_in.fp(), t as i64, c as i64) }, "hc_pre")?;
+            self.tap(tap, "hc_attn_pre", Some(il), &a_in)?;
+            let y = self.attention(s, l, w, &a_in, t, pos0, &mut sel, &mut cand, tap)?;
+            self.tap(tap, "attn_out", Some(il), &y)?;
+            // SAFETY: T rows of the streams.
+            ffi::check(unsafe { (self.k.hc_post)(self.raw(), y.fp(), x.fp(), post_a.fp(), comb_a.fp(), x2.fp(), t as i64, c as i64) }, "hc_post")?;
+            self.tap(tap, "hc_attn_post", Some(il), &x2)?;
+            self.mix(&x2, &w.hc_ffn, &pre_f, &post_f, &comb_f, &part, t)?;
+            have_pre = true;
+            let f_in = ar.f32(t * c)?;
+            // SAFETY: as above.
+            ffi::check(unsafe { (self.k.hc_pre)(self.raw(), x2.fp(), pre_a.fp(), f_in.fp(), t as i64, c as i64) }, "hc_pre")?;
+            self.tap(tap, "hc_ffn_pre", Some(il), &f_in)?;
+            let z = self.ffn(l, w, &f_in, t, tap)?;
+            self.tap(tap, "ffn_out", Some(il), &z)?;
+            // SAFETY: as above.
+            ffi::check(unsafe { (self.k.hc_post)(self.raw(), z.fp(), x2.fp(), post_f.fp(), comb_f.fp(), x.fp(), t as i64, c as i64) }, "hc_post")?;
+            self.tap(tap, "l_out", Some(il), &x)?;
+            ar.rewind(mark);
+        }
+        // the head: the last layer's FFN pre-mix
+        let h = ar.f32(t * c)?;
+        // SAFETY: as above.
+        ffi::check(unsafe { (self.k.hc_pre)(self.raw(), x.fp(), pre_f.fp(), h.fp(), t as i64, c as i64) }, "hc_pre")?;
+        self.tap(tap, "hc_out", None, &h)?;
+        self.rms(&h, Some(&self.out_norm), &h, t, c)?;
+        self.tap(tap, "result_norm", None, &h)?;
+        let mut rows = Vec::new();
+        if !outs.is_empty() {
+            let n = outs.len();
+            let lg = ar.f32(n * hp.n_vocab)?;
+            // SAFETY: rows outs of h, in bounds.
+            self.mv(&self.output, 0, hp.n_vocab, unsafe { h.fp().add(outs.start * c) }, c, lg.fp(), hp.n_vocab, n)?;
+            self.tap(tap, "result_output", None, &lg)?;
+            let v = lg.to_f32()?;
+            rows = v.chunks_exact(hp.n_vocab).map(<[f32]>::to_vec).collect();
+        }
+        s.toks.extend_from_slice(toks);
+        s.pos += t;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mix(&self, x: &DevBuf, hc: &Hc, pre: &DevBuf, post: &DevBuf, comb: &DevBuf, part: &DevBuf, t: usize) -> Result<()> {
+        // SAFETY: T rows of the streams; the mixes' outputs T rows each.
+        ffi::check(unsafe {
+            (self.k.hc_mix)(self.raw(), x.fp(), hc.func.fp(), hc.scale.fp(), hc.base.fp(), pre.fp(), post.fp(), comb.fp(), part.fp(), t as i64, self.hp.n_embd as i64,
+                            self.hp.eps, self.hp.hc_eps, self.hp.hc_iters as c_int)
+        }, "hc_mix")
+    }
+
+    /// The Engram module `m` on the streams x (section 1.1)
+    fn engram(&self, s: &Sess, toks: &[u32], m: usize, eg: &Eng, x: &DevBuf) -> Result<()> {
+        let t1 = std::time::Instant::now();
+        let (gm, table) = (self.hp.engram.as_ref().ok_or_else(|| e("no Engram constants"))?, self.table.as_ref().ok_or_else(|| e("no Engram table"))?);
+        let (t, cols, c) = (toks.len(), gm.cols(), self.hp.n_embd);
+        let mut ids = vec![0i32; t * cols];
+        let mut hist: Vec<u32> = s.toks[s.toks.len().saturating_sub(gm.ngram)..].to_vec();
+        for (i, &tok) in toks.iter().enumerate() {
+            let prev = &hist[hist.len().saturating_sub(gm.ngram - 1)..];
+            engram::hash(gm, m, Some(tok), s.pos + i, prev, &mut ids[i * cols..(i + 1) * cols]);
+            hist.push(tok);
+        }
+        let mut raw = vec![0u8; ids.len() * table.row_bytes];
+        table.read(&ids, &mut raw)?;
+        let ar = &self.arena;
+        let rb = ar.bytes(raw.len())?;
+        rb.write(0, &raw)?;
+        let rows = ar.f32(t * cols * gm.dim)?;
+        // SAFETY: T cols rows of the table's type, gm.dim each.
+        ffi::check(unsafe { (self.k.dequant)(self.raw(), table.ty as c_int, rb.ptr(), (t * cols) as i64, gm.dim as i64, rows.ptr(), 0) }, "dequant")?;
+        let kv = self.mm(&eg.kv, &rows, t)?;
+        // SAFETY: T rows of the streams and of (4 + 1) C.
+        ffi::check(unsafe { (self.k.engram)(self.raw(), x.fp(), kv.fp(), eg.gate.fp(), t as i64, c as i64, self.hp.eps) }, "engram")?;
+        self.times.lock().unwrap().engram_s += t1.elapsed().as_secs_f64();
+        Ok(())
+    }
+
+    /// The compressor of a source layer: the pass's rows behind the unfinished block, its closed blocks into the rows
+    fn compress(&self, s: &Sess, l: &Layer, cp: &Comp, a: &DevBuf, t: usize, pos0: usize) -> Result<()> {
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (r, d, id) = (l.ratio, hp.head_dim, hp.idx_dim);
+        let skv = self.mm(&cp.kv, a, t)?;
+        let ssc = match &cp.gate {
+            Some(gm) => Some(self.mm(gm, a, t)?),
+            None => None,
+        };
+        let np = pos0 % r;
+        let (pk, ps) = s.pend.get(&l.il).ok_or_else(|| e("a compressor without its state"))?;
+        let (kv, sc) = if np > 0 {
+            let kv = ar.f32((np + t) * d)?;
+            kv.copy_within(0, pk, 0, np * d * 4)?;
+            kv.copy_within(np * d * 4, &skv, 0, t * d * 4)?;
+            let sc = match &ssc {
+                Some(x) => {
+                    let sc = ar.f32((np + t) * d)?;
+                    sc.copy_within(0, ps, 0, np * d * 4)?;
+                    sc.copy_within(np * d * 4, x, 0, t * d * 4)?;
+                    Some(sc)
+                }
+                None => None,
+            };
+            (kv, sc)
+        } else {
+            (skv, ssc)
+        };
+        let nb = (np + t) / r;
+        let b0 = (pos0 - np) / r;
+        if nb > 0 {
+            let pooled = ar.f32(nb * d)?;
+            let scp = sc.as_ref().map_or(std::ptr::null(), |x| x.fp() as *const f32);
+            // SAFETY: nb blocks of r rows of d.
+            ffi::check(unsafe { (self.k.comp_pool)(self.raw(), kv.fp(), scp, pooled.fp(), nb as i64, r as i64, d as i64) }, "comp_pool")?;
+            self.rms(&pooled, Some(&cp.norm), &pooled, nb, d)?;
+            let ik = self.mm(&cp.ik, &pooled, nb)?;
+            self.rms(&ik, Some(&cp.ik_norm), &ik, nb, id)?;
+            let rd = hp.rope_dims;
+            self.rope(&ik, id, nb, 1, id, id - rd, b0 * r, r, r, false)?;
+            self.rope(&pooled, d, nb, 1, d, d - rd, b0 * r, r, r, false)?;
+            let rows = s.comp.get(&l.il).ok_or_else(|| e("a compressor without its rows"))?;
+            let w = (d + id) * 4;
+            rows.copy_2d(b0 * w, w, &pooled, 0, d * 4, d * 4, nb)?;
+            rows.copy_2d(b0 * w + d * 4, w, &ik, 0, id * 4, id * 4, nb)?;
+        }
+        let rem = np + t - nb * r;
+        if rem > 0 {
+            let (pk, ps) = s.pend.get(&l.il).ok_or_else(|| e("a compressor without its state"))?;
+            pk.copy_within(0, &kv, nb * r * d * 4, rem * d * 4)?;
+            if let Some(x) = &sc {
+                ps.copy_within(0, x, nb * r * d * 4, rem * d * 4)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention(&self, s: &Sess, l: &Layer, w: &Lw, a_in: &DevBuf, t: usize, pos0: usize, sel: &mut HashMap<usize, (DevBuf, usize)>,
+                 cand: &mut Option<(DevBuf, usize)>, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<DevBuf> {
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (c, h, d, rd, il) = (hp.n_embd, hp.n_head, hp.head_dim, hp.rope_dims, l.il);
+        let a = ar.f32(t * c)?;
+        self.rms(a_in, Some(&w.attn_norm), &a, t, c)?;
+        self.tap(tap, "attn_norm", Some(il), &a)?;
+        let qr = self.mm(&w.q_a, &a, t)?;
+        self.rms(&qr, Some(&w.q_a_norm), &qr, t, hp.q_lora)?;
+        self.tap(tap, "qr_norm", Some(il), &qr)?;
+        let q = self.mm(&w.q_b, &qr, t)?;
+        self.rope(&q, h * d, t, h, d, d - rd, pos0, 1, l.ratio, false)?;
+        self.tap(tap, "q", Some(il), &q)?;
+        let kv = self.mm(&w.kv, &a, t)?;
+        self.rms(&kv, Some(&w.kv_norm), &kv, t, d)?;
+        self.rope(&kv, d, t, 1, d, d - rd, pos0, 1, l.ratio, false)?;
+        self.tap(tap, "kv", Some(il), &kv)?;
+        let ring = &s.ring[il];
+        // SAFETY: T rows of d into the ring of RING rows.
+        ffi::check(unsafe { (self.k.window_put)(self.raw(), kv.fp(), ring.fp(), RING as i64, pos0 as i64, t as i64, d as i64) }, "window_put")?;
+        if let (true, Some(cp)) = (l.compressor, &w.comp) {
+            self.compress(s, l, cp, &a, t, pos0)?;
+        }
+        let n = (pos0 + t).checked_div(l.ratio).unwrap_or(0);
+        let rowsz = d + hp.idx_dim;
+        if let (true, true, Some(ix), Some(src)) = (l.indexer, n > 0, &w.idx, l.kv_src) {
+            let iq = self.mm(&ix.q_b, &qr, t)?;
+            let (ih, id) = (hp.idx_heads, hp.idx_dim);
+            self.rope(&iq, ih * id, t, ih, id, id - rd, pos0, 1, l.ratio, false)?;
+            let iw = self.mm(&ix.proj, &a, t)?;
+            // SAFETY: T rows of ih.
+            ffi::check(unsafe { (self.k.scale)(self.raw(), iw.fp(), (t * ih) as i64, 1.0 / ((id * ih) as f32).sqrt()) }, "scale")?;
+            let ld = n.next_multiple_of(8);
+            let score = ar.f32(t * ld)?;
+            let keys = s.comp.get(&src).ok_or_else(|| e("no compressed rows"))?;
+            let (cp, nc) = match (l.use_cand, cand.as_ref()) {
+                (true, Some((cb, nc))) => (cb.ptr() as *const i32, *nc),
+                _ => (std::ptr::null(), 0),
+            };
+            // SAFETY: T rows of ih heads of id; n keys of rows rowsz; the score [T][ld]; cand [T][nc] or null.
+            ffi::check(unsafe {
+                (self.k.idx_score)(self.raw(), iq.fp(), iw.fp(), keys.fp(), rowsz as i64, d as i64, score.fp(), t as i64, ih as i64, id as i64, n as i64, ld as i64,
+                                   pos0 as i64, l.ratio as i64, cp, nc as i64, hp.cand_block as i64)
+            }, "idx_score")?;
+            self.tap(tap, "idx_score", Some(il), &score)?;
+            let kk = n.min(hp.idx_top_k);
+            let sb = sel.get_mut(&il).ok_or_else(|| e("no top-k buffer"))?;
+            // SAFETY: T rows of n scores ld apart, kk places each.
+            ffi::check(unsafe { (self.k.topk)(self.raw(), score.fp(), sb.0.ptr().cast(), t as i64, n as i64, ld as i64, kk as i64) }, "topk")?;
+            sb.1 = kk;
+            if l.cand_source {
+                let blk = hp.cand_block;
+                let nbld = n.div_ceil(blk);
+                let bs = ar.f32(t * nbld)?;
+                // SAFETY: T rows of nbld blocks.
+                ffi::check(unsafe { (self.k.block_max)(self.raw(), score.fp(), bs.fp(), t as i64, n as i64, ld as i64, blk as i64, nbld as i64, pos0 as i64, l.ratio as i64) },
+                           "block_max")?;
+                let nc = nbld.min(hp.cand_blocks);
+                let cb = cand.as_mut().ok_or_else(|| e("no candidate buffer"))?;
+                // SAFETY: T rows of nbld, nc places each.
+                ffi::check(unsafe { (self.k.topk)(self.raw(), bs.fp(), cb.0.ptr().cast(), t as i64, nbld as i64, nbld as i64, nc as i64) }, "topk")?;
+                cb.1 = nc;
+            }
+        }
+        let out = ar.f32(t * h * d)?;
+        let scale = 1.0 / (d as f32).sqrt();
+        let (comp, cs, sp, kk, ratio) = match (n > 0, l.kv_src, l.topk_src) {
+            (true, Some(src), Some(ts)) => {
+                let (sb, kk) = sel.get(&ts).ok_or_else(|| e(format!("layer {il}: no top-k of layer {ts}")))?;
+                let rows = s.comp.get(&src).ok_or_else(|| e("no compressed rows"))?;
+                (rows.fp() as *const f32, rowsz, sb.ptr() as *const i32, *kk, l.ratio)
+            }
+            _ => (std::ptr::null(), 0, std::ptr::null(), 0, l.ratio.max(1)),
+        };
+        // SAFETY: q [T][h][d], the ring, the rows and their top-k as checked above.
+        ffi::check(unsafe {
+            (self.k.attend)(self.raw(), q.fp(), ring.fp(), RING as i64, comp, cs as i64, sp, kk as i64, w.sinks.fp(), out.fp(), t as i64, h as i64, d as i64, pos0 as i64,
+                            hp.window as i64, ratio as i64, scale)
+        }, "attend")?;
+        self.tap(tap, if l.ratio == 0 { "attn_raw" } else { "attn_comp" }, Some(il), &out)?;
+        self.rope(&out, h * d, t, h, d, d - rd, pos0, 1, l.ratio, true)?;
+        // the output in groups: heads 8g..8g+8 through rows g of o_a
+        let (og, ol) = (hp.o_groups, hp.o_lora);
+        let gw = h * d / og;
+        let oa = ar.f32(t * og * ol)?;
+        for gi in 0..og {
+            // SAFETY: group gi's columns of out, its rows of oa.
+            self.mv(&w.o_a, gi * ol, ol, unsafe { out.fp().add(gi * gw) }, h * d, unsafe { oa.fp().add(gi * ol) }, og * ol, t)?;
+        }
+        self.tap(tap, "attn_wo_a", Some(il), &oa)?;
+        self.mm(&w.o_b, &oa, t)
+    }
+
+    fn ffn(&self, l: &Layer, w: &Lw, f_in: &DevBuf, t: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<DevBuf> {
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (c, ff, kx, il) = (hp.n_embd, hp.ffn_expert, hp.n_used, l.il);
+        let fx = ar.f32(t * c)?;
+        self.rms(f_in, Some(&w.ffn_norm), &fx, t, c)?;
+        self.tap(tap, "ffn_norm", Some(il), &fx)?;
+        let lg = self.mm(&w.gate_inp, &fx, t)?;
+        self.tap(tap, "ffn_moe_logits", Some(il), &lg)?;
+        let logits = lg.to_f32()?;
+        let (ids, wts) = route(&logits, &w.bias, hp.n_expert, kx, hp.expert_scale);
+        let mut uniq: Vec<usize> = ids.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let t1 = std::time::Instant::now();
+        let places = self.store.lock().unwrap().ensure(il, &uniq)?;
+        self.times.lock().unwrap().experts_s += t1.elapsed().as_secs_f64();
+        let at: HashMap<usize, usize> = uniq.iter().enumerate().map(|(i, &x)| (x, i)).collect();
+        let n = t * kx;
+        let mut ptrs = vec![0u64; 3 * n];
+        for (i, x) in ids.iter().enumerate() {
+            let p = places[at[x]];
+            ptrs[i] = p.gate;
+            ptrs[n + i] = p.up;
+            ptrs[2 * n + i] = p.down;
+        }
+        let pb = ar.bytes(3 * n * 8)?;
+        // SAFETY: plain integers as bytes.
+        pb.write(0, unsafe { std::slice::from_raw_parts(ptrs.as_ptr().cast::<u8>(), ptrs.len() * 8) })?;
+        let xrow: Vec<i32> = (0..n).map(|i| (i / kx) as i32).collect();
+        let xb = ar.bytes(n * 4)?;
+        // SAFETY: as above.
+        xb.write(0, unsafe { std::slice::from_raw_parts(xrow.as_ptr().cast::<u8>(), n * 4) })?;
+        let (gb, ub, hb, db) = (ar.f32(n * ff)?, ar.f32(n * ff)?, ar.f32(n * ff)?, ar.f32(n * c)?);
+        let pp = |k: usize| unsafe { (pb.ptr() as *const u8).add(k * n * 8) as *const c_void };
+        // SAFETY: n entries: the pointers on the card, x rows of fx, outputs n rows.
+        unsafe {
+            ffi::check((self.k.mv_ptrs)(self.raw(), l.gate_ty.code() as c_int, pp(0), xb.ptr().cast(), fx.fp(), gb.fp(), ff as i64, c as i64, n as i64), "mv_ptrs")?;
+            ffi::check((self.k.mv_ptrs)(self.raw(), l.gate_ty.code() as c_int, pp(1), xb.ptr().cast(), fx.fp(), ub.fp(), ff as i64, c as i64, n as i64), "mv_ptrs")?;
+            ffi::check((self.k.swiglu)(self.raw(), gb.fp(), ub.fp(), hb.fp(), (n * ff) as i64, hp.clamp[il]), "swiglu")?;
+            ffi::check((self.k.mv_ptrs)(self.raw(), l.down_ty.code() as c_int, pp(2), std::ptr::null(), hb.fp(), db.fp(), c as i64, ff as i64, n as i64), "mv_ptrs")?;
+        }
+        let wb = DevBuf::from_f32(&self.g, &wts)?;
+        let moe = ar.f32(t * c)?;
+        // SAFETY: T rows of kx entries.
+        ffi::check(unsafe { (self.k.combine)(self.raw(), db.fp(), wb.fp(), moe.fp(), t as i64, kx as i64, c as i64) }, "combine")?;
+        self.tap(tap, "ffn_moe_out", Some(il), &moe)?;
+        let sg = self.mm(&w.sh_gate, &fx, t)?;
+        let su = self.mm(&w.sh_up, &fx, t)?;
+        // SAFETY: T rows of ff.
+        ffi::check(unsafe { (self.k.swiglu)(self.raw(), sg.fp(), su.fp(), sg.fp(), (t * ff) as i64, hp.clamp_shared[il]) }, "swiglu")?;
+        let sh = self.mm(&w.sh_down, &sg, t)?;
+        self.tap(tap, "ffn_shexp", Some(il), &sh)?;
+        // SAFETY: T rows of C.
+        ffi::check(unsafe { (self.k.add)(self.raw(), moe.fp(), sh.fp(), (t * c) as i64) }, "add")?;
+        Ok(moe)
+    }
+}
+
+/// The router on the host (section 1.5): p = sqrt(softplus(logit)), the top `k` of p + bias (in that order, ties to the
+/// lower expert), weights p / (their sum + 1e-20) x scale; ggml's float operations in its order
+pub fn route(logits: &[f32], bias: &[f32], n_expert: usize, k: usize, scale: f32) -> (Vec<usize>, Vec<f32>) {
+    let mut ids = Vec::with_capacity(logits.len() / n_expert * k);
+    let mut wts = Vec::with_capacity(ids.capacity());
+    for row in logits.chunks_exact(n_expert) {
+        let p: Vec<f32> = row.iter().map(|&x| if x > 20.0 { x } else { x.exp().ln_1p() }.sqrt()).collect();
+        let mut order: Vec<usize> = (0..n_expert).collect();
+        order.sort_by(|&a, &b| (p[b] + bias[b]).total_cmp(&(p[a] + bias[a])).then(a.cmp(&b)));
+        let top = &order[..k];
+        let sum = top.iter().fold(0f32, |s, &i| s + p[i]) + 1e-20;
+        for &i in top {
+            ids.push(i);
+            wts.push(p[i] / sum * scale);
+        }
+    }
+    (ids, wts)
+}
+
+/// Bytes of VRAM a session of `ctx` tokens takes
+pub fn session_bytes(hp: &Hp, layers: &[Layer], ctx: usize) -> usize {
+    let d = hp.head_dim;
+    let mut b = hp.n_layer * RING * d * 4;
+    for l in layers.iter().filter(|l| l.compressor) {
+        b += (ctx / l.ratio + 1) * (d + hp.idx_dim) * 4 + 2 * l.ratio * d * 4;
+    }
+    b
+}
+
+/// The arena: a pass of CHUNK rows, its largest layer (the indexer's scores over the context)
+pub fn work_bytes(hp: &Hp, ctx: usize) -> usize {
+    crate::plan::work_bytes(hp, CHUNK, ctx) as usize * 3 / 2 + (64 << 20)
+}
+
+pub type R<T> = ModelResult<T>;
