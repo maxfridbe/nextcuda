@@ -700,6 +700,10 @@ impl<'g> Model<'g> {
         self.tap(tap, "ffn_moe_logits", Some(il), &lg)?;
         let logits = lg.to_f32()?;
         let (ids, wts) = route(&logits, &w.bias, hp.n_expert, kx, hp.expert_scale);
+        // (llama.cpp's ffn_moe_topk, its int32 ids, as floats: reference/deepseek41/to_check.py converts the reference's)
+        let ti = ar.f32(ids.len())?;
+        ti.write(0, &ids.iter().flat_map(|&x| (x as f32).to_le_bytes()).collect::<Vec<u8>>())?;
+        self.tap(tap, "ffn_moe_topk", Some(il), &ti)?;
         let mut uniq: Vec<usize> = ids.clone();
         uniq.sort_unstable();
         uniq.dedup();

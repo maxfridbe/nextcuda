@@ -109,7 +109,8 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     let dmax: usize = var("NS_DS41_DRAFT_MAX").unwrap_or(3);
     let dpath = model::drafter_path(f).filter(|p| o.draft && dmax > 0 && p.as_os_str() != "none");
     let dmeta = dpath.as_deref().map(Drafter::open).transpose()?;
-    let pin = match (o.mirror_bytes, w.pin_cap) {
+    // (a mirror of 0 - `llm check` on one card - is no answer: the store needs RAM slots under the file's reads)
+    let pin = match (o.mirror_bytes.filter(|&b| b > 0), w.pin_cap) {
         (Some(b), _) => b as u64,
         (None, Some(c)) => c,
         (None, None) => plan::plan(f, &hp, &layers, dmeta.as_ref(), &w, &m).pinned_experts,
