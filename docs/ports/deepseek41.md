@@ -745,6 +745,67 @@ measured yet.
 | Q1 | The qwen4 silo layout (silo.h: `_ok` predicate, scratch size, one entry a pass) | yes, as the template for `kernels/llm/deepseek41/silo` (`ns_ds41s_*`, `_supported`, `NS_SILO=0` fallback) | silo | - | - |
 | Q2 | decmoe.cu: a decode pass's routed experts by entry (an expert's rows), weights read once for its rows, gate+up+SwiGLU in a warp, down eight lanes a row, dp4a on int8 activations with a scale a 32 | yes, as the starting copy for card-resident experts at T = 1..5. IQ2_XXS/IQ2_XS/IQ1_M grids → int8 lanes in place of E2M1. ~1e-2 relative (int8 activations), so silo; it competes with `mv_ptrs_k` + `swiglu_k` (3 launches a layer) | silo | - | - |
 
+### Measured (2026-12-15)
+
+The real file on this machine, the build of this branch. Benches: `~/llm/ab_bench.py` through chatwatch against
+`nextcuda llm serve` (one session, ctx 16K, no drafter), the same prompts as llama.cpp's rows. tok/s.
+
+| run | pp ~660 / 2.6K / 9.6K | tg | chat x3 |
+|---|---|---|---|
+| llama.cpp decode-best | 34 / 53 / 58 | 12.1 / 12.6 / 13.0 | 12.9 |
+| llama.cpp balanced | 57 / 98 / 118 | 10.8 / 11.0 / 11.3 | 11.5 |
+| port before host experts and async copies (a8269e5) | 11.7 / 13.3 / 10.8 | 6.7 / 6.7 / 6.5 | 7.4 |
+| + host experts, async copies, staging, q8 card experts (chunk 1024, pin 88) | 35.1 / 44.3 / 41.8 | 8.7 / 8.9 / 8.8 | 10.1 |
+| + prefetch, attention / dense prompt kernels, silo prompt products (chunk 1024, pin 100) | 42.9 / 46.5 / 37.5 | 10.7 / 10.7 / 10.5 | 11.5 |
+| the same, `NS_WARM_PREFILL=0` | 43.7 / 57.2 / 57.6 | 10.6 / 10.9 / 10.6 | 11.5 |
+
+The port's rows ran with the server's warm prefill on (`NS_WARM_PREFILL`, the default) and no prompt cache
+(`--prompt-cache-mib 0`), so each reply's warm prefill is wasted work that a following request waits for, to the end of
+its 1024-row pass. The server's own prompt rates in the last row: 9056 / 8900 / 9630 tokens at 53.6 / 58.6 / 56.4 tok/s,
+2319 / 2710 / 2581 at 54.1 / 59.2 / 57.9 tok/s.
+
+What each step gave (CLI runs, `chunks.sh` / `dec.sh` in the work directory):
+- Host experts (plan 1) and asynchronous copies (plan 2, P8/S2): the table's second row.
+  - The card's experts reproduce the host's int8 arithmetic bit for bit (`NS_DS41_EXPERT_MATH=q8`), so where an expert
+    runs never changes a result; spec-check stays exact.
+  - Upload share `NS_DS41_UPLOAD` 0.15 is best: 1000 tokens took 101.8 s, 105.6 s at 0.3 and 116.7 s at 0.5.
+- Pinned RAM 88 -> 100 GiB: tg 8.8 -> 10.8. 106 GiB: no change over 600 tokens.
+- Decode prefetch of the next layer's guessed experts (P9's neighbour): about half the guesses used.
+- Prompt kernels, on a cold 2137-token prompt: 17.6 -> 23.7 (q8 tiles of up to 8 rows an expert) -> 24.8 (attention, 8
+  heads a block, the same bits) -> 27.2 tok/s (dense mv, 4 rows a warp x 16 columns, the same bits).
+- The silo (P3 in its prompt form): `ns_ds41s_mm`, Q8_0 / Q5_K on mma.sync with exact half quants and the activations as
+  two halves. 10K prompt: 43.1 -> 48.1 tok/s. Against llama.cpp: KL 0.0175 -> 0.0158, top-1 95.7 -> 97.0%, perplexity
+  2.5878 (reference 2.6009). Only passes of `NS_DS41_SILO_ROWS` (64) rows or more take it.
+- Chunk 1024 against 512 (with the silo): 10K prompt 48.1 against 39.1 tok/s; decode 9.78 against 9.85 tok/s.
+
+Tried, no gain (reverted):
+- The DSpark drafter: 6.24 against 7.63 tok/s over 300 tokens, 157 of 426 drafts accepted. The verify rows' extra
+  experts run on the host.
+- Copying the next layer's RAM experts to the card during a prompt pass (`L3`): 10K prompt 37.9 against 43.1 tok/s.
+  The copies take the slots and the copy lane that the current layer needs.
+- The FFN's small arrays through a pinned ring instead of a synchronous write: no change in decode or prompt.
+- A staged 16-byte-word dense mv: no change.
+- AVX-512 gathers for IQ1_M's codebook (`host_rate`, 7 threads): 12.7 against 22.8 GB/s a row. Tiger Lake's gathers
+  are slower than the scalar loads.
+- Each decode layer's part before its FFN as a kept CUDA graph (captured each step, updated in place; P5): 8.78 against
+  8.80 tok/s over 600 tokens. The host spends only ~3.5 ms a token launching that part, so the ~27 ms is the
+  kernels' own time.
+- `mv_k`'s piece loop unrolled by 4 (the same sums): the same stage times.
+- A larger upload share for the IQ1_M layers (0.3 against 0.15): 9.56 against 9.81 tok/s over 1000 tokens.
+
+Where a decode token goes now (pin 100, steady state, ~92 ms): dense and attention on the card ~27 ms (launch- and
+latency-bound, not bandwidth); host experts ~32 ms (IQ1_M is the slow type: 24 GB/s a row against ~39 GB/s for IQ2_XXS
+and IQ2_XS, in `host_rate`); placing experts ~11 ms; the rest ~20 ms. 7 and 14 host threads give the same speed.
+
+Next, by expected gain:
+1. Host IQ1_M product (44 of the 120 expert matrices): its codebook lookups limit it, and gathers do not help. A
+   re-layout at load (2-bit ternary codes in place of the 11-bit grid index) would make decoding pure SIMD for ~28%
+   more bytes; the card's q8 product would need the same layout to stay bit-exact.
+2. The dense decode products' own time (proj ~7 ms, output ~10 ms a token: ~240-300 GB/s against ~450): not launch
+   overhead (graphs measured).
+3. A grouped tensor-core expert product for prompt passes (L4). Of a 10K prompt's 142 s of FFN, the place, host and
+   tail timers account for ~92 s; the card's own share is not timed yet.
+
 Order once builds are allowed again:
 1. P0 timers.
 2. Plan 1-3 (CPU experts, async copies with P8/S2, read-ahead and profile with L2) and P9.
