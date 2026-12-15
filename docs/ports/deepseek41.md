@@ -857,6 +857,17 @@ The bench's 51.6 came from that run's input: ab_bench reads the live docs tree. 
 A 10K prompt is disk-bound: 507 GB read from the drive. Each 1024-row chunk reaches nearly every expert, and RAM holds
 9290 of 15360.
 
+### VRAM residency through prompt scans (2026-12-15)
+
+A traced run (`NS_DS41_PLACE_TRACE`) was replayed offline (`work/port/sim.py`, store.rs's LRU and upload credit) at 773
+slots. The model matches the real run within 1.3%. Findings:
+- 99.4% of a prompt's copies are never hit again.
+- A protected hot set from earlier requests (10-50% of slots) and reuse-ranked uploads both lose. They gain 1-2 points in
+  the first 32 decode tokens and lose 2-4 points later: decode reuse is within the request.
+- Scan-cold insertion (`NS_DS41_SCAN_COLD=1`, off by default) holds a prompt's copies through their call, then evicts
+  them first. Measured in 3 alternating pairs: prompts 1.6% faster (10K 175.4 against 178.3 s, ranges apart), decode
+  the same, token IDs identical.
+
 ### IQ1_M without its codebook (tried 2026-12-15, not kept)
 
 IQ1_M re-laid out at read time ("IQ1_T", 76 bytes a block of 256):

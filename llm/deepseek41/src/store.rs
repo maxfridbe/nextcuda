@@ -298,9 +298,10 @@ impl Store {
     /// What is in VRAM stays there; of the others, `upload` (0 to 1) of them are copied to the card all the same, so that
     /// VRAM keeps up with what is used, and the rest the host multiplies. The copies go on the copy lane after the work
     /// queued so far: the ticket returned is the last one's (the stream awaits it before reading them). The places hold
-    /// until the next call. `scan`: a pass that takes most of the layer's experts (a prompt's), whose reads past a full
+    /// until the next call. `ahead`: a scan that also reads the next layer's uncached experts meanwhile (all of them).
+    /// `scan`: a pass that takes most of the layer's experts (a prompt's), whose reads past a full
     /// cache go to staging slots instead of evicting what the next pass wants; the host multiplies those.
-    pub fn place(&mut self, layer: usize, ids: &[usize], host: &[bool], upload: f32, scan: bool) -> Result<(Vec<Where>, Option<i64>)> {
+    pub fn place(&mut self, layer: usize, ids: &[usize], host: &[bool], upload: f32, scan: bool, ahead: bool) -> Result<(Vec<Where>, Option<i64>)> {
         self.join_fetch()?;
         if self.guessed.0 == layer {
             let keys: std::collections::HashSet<u32> = ids.iter().map(|&x| self.key(layer, x)).collect();
@@ -386,6 +387,7 @@ impl Store {
         }
         let mut out = Vec::with_capacity(ids.len());
         let (mut after, mut last) = (None, None);
+        let mut cold = Vec::new();
         self.kinds.clear();
         for (&x, &h) in ids.iter().zip(host) {
             let k = self.key(layer, x);
@@ -422,6 +424,9 @@ impl Store {
                 }
                 let s = self.v.victim(now).ok_or_else(|| e("no VRAM slot free for an expert"))?;
                 self.v.take(s, k, now);
+                if scan && scan_cold() {
+                    cold.push(s);
+                }
                 if !read_now {
                     self.stats.ram_hits += 1;
                 }
@@ -449,7 +454,7 @@ impl Store {
             out.push(Where::Card(Place { gate: base, up: base + g, down: base + g + moe.up.stride.next_multiple_of(256) as u64 }));
         }
         // a prompt pass past a full cache: the next layer's experts not in either cache read meanwhile
-        if scan && self.staging && layer + 1 < self.layers.len() && self.h.owner.len() >= self.hmax && !self.h.owner.iter().any(Option::is_none) {
+        if scan && ahead && self.staging && layer + 1 < self.layers.len() && self.h.owner.len() >= self.hmax && !self.h.owner.iter().any(Option::is_none) {
             let (nl, nb) = (layer + 1, 1 - cur);
             let mut keys = HashMap::new();
             let mut reads = Vec::new();
@@ -467,6 +472,12 @@ impl Store {
                     .map_err(|x| e(format!("a reader thread: {x}")))?;
                 self.ahead = Some(Ahead { layer: nl, buf: nb, keys, job });
             }
+        }
+        // NS_DS41_SCAN_COLD: a prompt pass's copies held through this call only, then the first ones evicted (the
+        // oldest), so that a scan does not push out what decode steps keep using (a later call's copy into one of these
+        // slots waits for the work queued so far, as any eviction's does)
+        for s in cold {
+            self.v.used[s] = 0;
         }
         Ok((out, last.filter(|&t| t != 0)))
     }
@@ -623,3 +634,9 @@ fn read(files: &Files, moe: &Moe, first: usize, reads: &[(u32, usize)]) -> std::
     Ok(Read { offs: out, cached: cached.into_inner(), secs: t0.elapsed().as_secs_f64() })
 }
 
+
+/// NS_DS41_SCAN_COLD=1: Store::place's copies in a prompt pass (a scan) evicted first after their call
+fn scan_cold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_SCAN_COLD").as_deref() == Ok("1"))
+}

@@ -247,13 +247,20 @@ pub struct Times {
     pub fed_hash: u64,
 }
 
+/// NS_DS41_AHEAD_ROWS: the fewest rows of a prompt pass whose layers read the next layer's uncached experts ahead
+/// (default SCAN_ROWS: every scan)
+fn ahead_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_AHEAD_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(SCAN_ROWS))
+}
+
 /// NS_DS41_SILO_DECODE=0: the silo's one-row products and few-row attention off (its prompt products stay)
 fn silo_decode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_SILO_DECODE").as_deref() != Ok("0"))
 }
 
-/// NS_DS41_PLACE_TRACE=FILE: every expert `place` is asked for, 12 bytes each (little-endian): u32 the pass (Times::passes
+/// NS_DS41_PLACE_TRACE=FILE: every expert `place` is asked for, 14 bytes each (little-endian): u32 the pass (Times::passes
 /// before it ends: its index from 0), u16 its rows, u8 the layer, u8 store::Kind, u8 whether a scan, u8 whether the host
 /// may take it, u16 the expert, u16 the rows that take it. A request's start: a record with layer 255 (engine.rs)
 pub(crate) fn place_trace() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
@@ -1046,7 +1053,7 @@ impl<'g> Model<'g> {
         let t1 = std::time::Instant::now();
         let (places, ticket) = {
             let mut st = self.store.lock().unwrap();
-            let r = st.place(il, &uniq, &host, self.hx.upload, t >= SCAN_ROWS)?;
+            let r = st.place(il, &uniq, &host, self.hx.upload, t >= SCAN_ROWS, t >= SCAN_ROWS.max(ahead_rows()))?;
             if let Some(tr) = place_trace() {
                 let pass = self.times.lock().unwrap().passes;
                 let mut b = Vec::with_capacity(uniq.len() * 12);
