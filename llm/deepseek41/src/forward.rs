@@ -876,30 +876,30 @@ impl<'g> Model<'g> {
     fn ffn(&self, l: &Layer, w: &Lw, f_in: &DevBuf, t: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<DevBuf> {
         let (hp, ar) = (&self.hp, &self.arena);
         let (c, ff, kx, il) = (hp.n_embd, hp.ffn_expert, hp.n_used, l.il);
-        let fx = ar.f32(t * c)?;
+        // what the host reads in one copy: the FFN's input (the host's experts take it), the router's logits, and in a
+        // decode step the next layer's router's on this input (its guess of that layer's experts, read meanwhile)
+        let ne = hp.n_expert;
+        let wn = self.w.get(il + 1).filter(|_| self.hx.prefetch && t < SCAN_ROWS && il + 1 < hp.n_layer);
+        let back = ar.f32(t * c + t * ne * (1 + usize::from(wn.is_some())))?;
+        let fx = back.view(0, t * c * 4)?;
         self.rms(f_in, Some(&w.ffn_norm), &fx, t, c)?;
         self.tap(tap, "ffn_norm", Some(il), &fx)?;
-        let lg = self.mm(&w.gate_inp, &fx, t)?;
+        let lg = back.view(t * c * 4, t * ne * 4)?;
+        self.mv(&w.gate_inp, 0, ne, fx.fp(), c, lg.fp(), ne, t)?;
         self.tap(tap, "ffn_moe_logits", Some(il), &lg)?;
-        // a decode step's guess of the next layer's experts: its router on this layer's input, read while this one computes
-        let guess = match self.w.get(il + 1) {
-            Some(wn) if self.hx.prefetch && t < SCAN_ROWS && il + 1 < hp.n_layer => {
-                let gx = ar.f32(t * c)?;
-                self.rms(f_in, Some(&wn.ffn_norm), &gx, t, c)?;
-                Some((wn, self.mm(&wn.gate_inp, &gx, t)?))
-            }
-            _ => None,
-        };
+        if let Some(wn) = wn {
+            let gx = ar.f32(t * c)?;
+            self.rms(f_in, Some(&wn.ffn_norm), &gx, t, c)?;
+            // SAFETY: the last t rows of ne in `back`.
+            self.mv(&wn.gate_inp, 0, ne, gx.fp(), c, unsafe { back.fp().add(t * c + t * ne) }, ne, t)?;
+        }
         let tw = std::time::Instant::now();
-        let logits = lg.to_f32()?;
-        let guess = match guess {
-            Some((wn, gl)) => Some(route(&gl.to_f32()?, &wn.bias, hp.n_expert, kx, hp.expert_scale).0),
-            None => None,
-        };
-        // (the host's input now, while the stream is idle: once the store has queued its copies, reading waits for them)
-        let x = if self.hx.on { fx.to_f32()? } else { Vec::new() };
+        let all = back.to_f32()?;
+        let (x, rest) = all.split_at(t * c);
+        let (logits, gl) = rest.split_at(t * ne);
+        let guess = wn.map(|wn| route(gl, &wn.bias, ne, kx, hp.expert_scale).0);
         self.times.lock().unwrap().card_s += tw.elapsed().as_secs_f64();
-        let (ids, wts) = route(&logits, &w.bias, hp.n_expert, kx, hp.expert_scale);
+        let (ids, wts) = route(logits, &w.bias, ne, kx, hp.expert_scale);
         let mut uniq: Vec<usize> = ids.clone();
         uniq.sort_unstable();
         uniq.dedup();
