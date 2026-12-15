@@ -758,6 +758,7 @@ The real file on this machine, the build of this branch. Benches: `~/llm/ab_benc
 | + host experts, async copies, staging, q8 card experts (chunk 1024, pin 88) | 35.1 / 44.3 / 41.8 | 8.7 / 8.9 / 8.8 | 10.1 |
 | + prefetch, attention / dense prompt kernels, silo prompt products (chunk 1024, pin 100) | 42.9 / 46.5 / 37.5 | 10.7 / 10.7 / 10.5 | 11.5 |
 | the same, `NS_WARM_PREFILL=0` | 43.7 / 57.2 / 57.6 | 10.6 / 10.9 / 10.6 | 11.5 |
+| + the silo's decode products and attention (ab69889), `NS_WARM_PREFILL=0` | 42.1 / 55.4 / 51.6 | 11.9 / 12.0 / 11.9 | 12.4 |
 
 The port's rows ran with the server's warm prefill on (`NS_WARM_PREFILL`, the default) and no prompt cache
 (`--prompt-cache-mib 0`), so each reply's warm prefill is wasted work that a following request waits for, to the end of
