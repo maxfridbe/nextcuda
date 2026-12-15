@@ -600,6 +600,93 @@ Results on a stand-in file (the real shards 1, 2 and 6, zeros elsewhere) with th
 To do:
 - Greedy tokens, `llm check` and KL against llama.cpp on the real file.
 - Drafter acceptance against llama.cpp's `--spec-type draft-dspark`.
-- Checkpoints and session copies.
 - The gate baseline.
 - A silo, only once phase 2 runs and is measured.
+
+## 9. Performance plan (2026-12-15)
+
+### Where a decode token's time goes now
+
+Measured on the real file: RTX A5000 Laptop (16 GB), 124 GB RAM with 80 GiB of experts pinned, greedy, 15-token prompt,
+103 tokens. The numbers come from the engine's own timers (`report`), not a kernel trace.
+
+| | ms a token | from |
+|---|---:|---|
+| whole token (4.3 tok/s) | 232 | 23.9 s / 103 |
+| `store.ensure`: experts brought to VRAM | ~200 | experts_s 25.6 s over all 104 passes |
+| - of it, file reads (O_DIRECT, 16 threads) | ~60 | 5,007 reads, 43 GB, read_s 7.9 s (prompt included) |
+| - of it, pinned RAM -> VRAM copies, one synchronous `DevBuf::write` an expert | ~140 | 6,461 host hits of ~5.6 MB, plus VRAM hits' bookkeeping |
+| everything else: dense products, attention, indexer, compressor, mHC, head | ~55 | total_s - experts_s |
+| Engram rows | ~4 | engram_s 0.43 s |
+
+- A token routes 6 experts in each of 40 layers, about 2 GB.
+  - VRAM holds 926 expert slots (~5 GB, 12% of the experts).
+  - So most routed experts cross PCIe from pinned RAM, one at a time, with the GPU idle while each copy runs.
+  - The rest come from the drive.
+- The dense part reads 5.46 GiB a token. At this card's ~400 GB/s that is ~14 ms at best; it takes about 55 ms.
+
+**Why the drafted verify is slower (3.4 against 4.3 tok/s, 45% of drafts accepted).**
+- A 4-row verify pass routes up to 24 experts a layer instead of 6. Here it took 11,726 host copies for 103 tokens, against
+  6,461 without drafts.
+- Expert traffic is the bottleneck, so a pass costs ~2.3x a one-token pass while yielding ~1.6 tokens on average.
+- The drafter itself is cheap: ~17 ms a block, 9 ms of it the host's MXFP4 products.
+- nextsycl found the same: 55% accepted, no gain while experts are cold ("Tried, no gain" in deepseek41-unsloth.md).
+- Drafts pay only once a verify pass's extra experts are cheap: resident in VRAM, or multiplied where they lie.
+
+### What nextsycl did (docs/ports/deepseek41-unsloth.md, the `-fast` cards)
+
+Exact, and kept:
+- Read-ahead on 16 reader threads, guessing only on guesses whose measured hit rate clears `NS_DS41_FILE_AHEAD_P` 0.2.
+  - Q3_K_XL tg 2.7 -> 4.4, IQ2_XXS 8.7 -> 14 tok/s.
+- An expert profile (`NS_EXPERT_PROFILE`): VRAM filled with the most-used experts at load.
+- The pinned tier as an LRU fed by VRAM's victims, plus decode reads with O_DIRECT (tg 8.0 -> 11.2).
+  - Our store already works this way.
+- A replica of part of the file on a second drive (+10%).
+- Prompt chunks of 8-16K: each chunk re-reads every non-resident expert, so big chunks pay on long prompts.
+  - Big chunks cost decode VRAM, though.
+- Fewer launches, a device trace to find them, and register and occupancy tuning of the expert kernels.
+- The dense Q8_0 products were found at the memory bound.
+
+Approximations, only in the `-fast` cards and off by default (+2-5% perplexity, tg 12.7 -> 21):
+- `COLD_SKIP` 0.2: decode leaves out a cold expert whose share of the routing weight is under 0.2.
+- `DENSE_Q4K`: attention and shared-expert weights requantized to q4_K at load.
+- `COLD_SKIP_PROMPT`: the same skip for prompt passes.
+
+### The plan, and where each part belongs
+
+Engine (exact; same text, only placement and overlap change):
+1. **Route pinned-RAM experts to the CPU instead of copying them.**
+   - `cpu/` already has IQ2_XXS and IQ2_XS products, and IQ1_M plain (the vector IQ1_M product is ergo's other layout,
+     still to port).
+   - The host multiplies the experts where they lie while the card does the shared expert and the next layer's dense
+     products. ergo and glm5next work this way.
+   - A layer's 6 RAM experts are ~34 MB. At ~20 GB/s of host bandwidth that is ~1.7 ms; copying them over PCIe takes about
+     the same or more, and also evicts VRAM experts.
+   - Exactness: the host's 8-bit activations differ from the card's f32 products (glm5next measured ~1e-2 relative an
+     expert). It needs the spec-check and KL gates, and an option, like ergo's.
+2. **Asynchronous copies for what still goes to VRAM.**
+   - Use a copy stream with `cudaMemcpyAsync` from the pinned slots, so a layer's copies overlap its attention.
+   - Drop the per-expert sync.
+3. **Read-ahead** of the next layer's likely experts from the drive, gated by measured hit rates (nextsycl's
+   `FILE_AHEAD_P`); and an **expert profile** to fill VRAM at load.
+4. **Drafts only where they pay.**
+   - Cut blocks by `draft-p-min`, or by how many of a block's extra experts are resident.
+   - Measure draft-max 1-2 after 1-3, since 1-3 decide the verify cost.
+   - With CPU experts the verify's extra rows share each expert read across rows (`cpu::experts` groups jobs by expert).
+
+Silo (`kernels/llm/deepseek41/silo`, `NS_SILO=0` falls back; tuned, same math within each op's tolerance):
+5. Dense products at the memory bound: ~55 ms now against ~14 ms of bytes.
+   - Fused q_a/kv and gate/up products.
+   - The grouped `o_a` in one launch.
+   - mHC mix+pre fused.
+   - Fewer launches a layer.
+6. The routed-expert products from VRAM (mv_ptrs) and attend's split over the window plus top-512.
+
+Variant `a16g48` (this card's thresholds only): VRAM reserve, prompt chunk, pinned GiB, CPU threads, the read-ahead and
+draft defaults that this machine's measurements pick.
+
+A `-fast` card (approximations, off in the exact card): cold-expert skip and dense q4_K. Both measured by perplexity and
+KL against the exact card before they are offered.
+
+**Order:** 1, 2, 3 first; they decide whether 4 pays. Then 5-6 once a per-section trace (synced timers, no
+CUPTI/nsys/ncu on this machine) shows where the remaining ~55 ms goes.
