@@ -221,6 +221,9 @@ pub struct Times {
     /// the layers' wall time: in all, in the FFN (route, experts, combine)
     pub layers_s: f64,
     pub ffn_s: f64,
+    /// NS_DS41_STAGE_TIMES=1 only (the card waited for after each): the layers' stages: hyper-connection mixes,
+    /// attention's projections, its compressor and indexer, its core and output, the FFN
+    pub stage_s: [f64; 5],
     pub draft_s: f64,
     pub draft_experts_s: f64,
     pub drafts: u64,
@@ -591,13 +594,16 @@ impl<'g> Model<'g> {
                     fb.copy_2d(j * c * 4, nt * c * 4, &mean, 0, c * 4, c * 4, t)?;
                 }
             }
+            let mut st = self.stage_timer();
             self.mix(&x, &w.hc_attn, &pre_a, &post_a, &comb_a, &part, t)?;
             let a_in = ar.f32(t * c)?;
             let wp = if have_pre { pre_f.fp() as *const f32 } else { std::ptr::null() };
             // SAFETY: T rows of 4 streams of C.
             ffi::check(unsafe { (self.k.hc_pre)(self.raw(), x.fp(), wp, a_in.fp(), t as i64, c as i64) }, "hc_pre")?;
             self.tap(tap, "hc_attn_pre", Some(il), &a_in)?;
+            st.lap(0)?;
             let y = self.attention(s, l, w, &a_in, t, pos0, &mut sel, &mut cand, tap)?;
+            st.lap(3)?;
             self.tap(tap, "attn_out", Some(il), &y)?;
             // SAFETY: T rows of the streams.
             ffi::check(unsafe { (self.k.hc_post)(self.raw(), y.fp(), x.fp(), post_a.fp(), comb_a.fp(), x2.fp(), t as i64, c as i64) }, "hc_post")?;
@@ -608,9 +614,11 @@ impl<'g> Model<'g> {
             // SAFETY: as above.
             ffi::check(unsafe { (self.k.hc_pre)(self.raw(), x2.fp(), pre_a.fp(), f_in.fp(), t as i64, c as i64) }, "hc_pre")?;
             self.tap(tap, "hc_ffn_pre", Some(il), &f_in)?;
+            st.lap(0)?;
             let tf = std::time::Instant::now();
             let z = self.ffn(l, w, &f_in, t, tap)?;
             self.times.lock().unwrap().ffn_s += tf.elapsed().as_secs_f64();
+            st.lap(4)?;
             self.tap(tap, "ffn_out", Some(il), &z)?;
             // SAFETY: as above.
             ffi::check(unsafe { (self.k.hc_post)(self.raw(), z.fp(), x2.fp(), post_f.fp(), comb_f.fp(), x.fp(), t as i64, c as i64) }, "hc_post")?;
@@ -768,6 +776,7 @@ impl<'g> Model<'g> {
         let (hp, ar) = (&self.hp, &self.arena);
         let (c, h, d, rd, il) = (hp.n_embd, hp.n_head, hp.head_dim, hp.rope_dims, l.il);
         let a = ar.f32(t * c)?;
+        let mut st = self.stage_timer();
         self.rms(a_in, Some(&w.attn_norm), &a, t, c)?;
         self.tap(tap, "attn_norm", Some(il), &a)?;
         let qr = self.mm(&w.q_a, &a, t)?;
@@ -783,6 +792,7 @@ impl<'g> Model<'g> {
         let ring = &s.ring[il];
         // SAFETY: T rows of d into the ring of ring_rows rows.
         ffi::check(unsafe { (self.k.window_put)(self.raw(), kv.fp(), ring.fp(), ring_rows(self.chunk) as i64, pos0 as i64, t as i64, d as i64) }, "window_put")?;
+        st.lap(1)?;
         if let (true, Some(cp)) = (l.compressor, &w.comp) {
             self.compress(s, l, cp, &a, t, pos0)?;
         }
@@ -827,6 +837,7 @@ impl<'g> Model<'g> {
                 cb.1 = nc;
             }
         }
+        st.lap(2)?;
         let out = ar.f32(t * h * d)?;
         let scale = 1.0 / (d as f32).sqrt();
         let (comp, cs, sp, kk, ratio) = match (n > 0, l.kv_src, l.topk_src) {
@@ -979,6 +990,31 @@ impl<'g> Model<'g> {
         // SAFETY: T rows of C.
         ffi::check(unsafe { (self.k.add)(self.raw(), moe.fp(), sh.fp(), (t * c) as i64) }, "add")?;
         Ok(moe)
+    }
+}
+
+/// NS_DS41_STAGE_TIMES: the wall time between laps, the card waited for at each, into Times::stage_s
+pub(crate) struct StageTimer<'a> {
+    m: Option<&'a Model<'a>>,
+    t: std::time::Instant,
+}
+
+impl StageTimer<'_> {
+    fn lap(&mut self, i: usize) -> Result<()> {
+        if let Some(m) = self.m {
+            m.g.sync()?;
+            m.times.lock().unwrap().stage_s[i] += self.t.elapsed().as_secs_f64();
+            self.t = std::time::Instant::now();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Model<'a> {
+    fn stage_timer(&'a self) -> StageTimer<'a> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var("NS_DS41_STAGE_TIMES").as_deref() == Ok("1"));
+        StageTimer { m: on.then_some(self), t: std::time::Instant::now() }
     }
 }
 

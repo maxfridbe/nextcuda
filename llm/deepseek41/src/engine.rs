@@ -414,11 +414,12 @@ fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
         } else {
             String::new()
         };
-        let nc = 8usize;
+        let nc = 20usize;
         let x = noise(nc * cols, 0x2545F4914F6CDD1D ^ ty.code() as u64);
         let xd = DevBuf::from_f32(&g, &x).map_err(er)?;
         let mut outs = Vec::new();
-        for c in [1usize, 3, 8] {
+        // (20: a prompt's 16 columns a launch, then 4)
+        for c in [1usize, 3, 8, 20] {
             let y = DevBuf::f32(&g, nc * rows).map_err(er)?;
             // SAFETY: x holds c columns of cols, y c of rows.
             ffi::check(unsafe { (k.mv)(g.raw(), ty.code() as c_int, src.ptr(), xd.fp(), cols as i64, y.fp(), rows as i64, rows as i64, cols as i64, c as i64) }, "mv").map_err(er)?;
@@ -445,7 +446,8 @@ fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
             }
         }
         let first = &outs[0].1[..rows];
-        let same = outs.iter().all(|(c, y)| (0..*c).all(|col| y[col * rows..(col + 1) * rows].iter().zip(&outs[2].1[col * rows..]).all(|(a, b)| a.to_bits() == b.to_bits())))
+        let same = outs.iter().filter(|(c, _)| *c <= 8).all(|(c, y)| (0..*c).all(|col| y[col * rows..(col + 1) * rows].iter().zip(&outs[2].1[col * rows..]).all(|(a, b)| a.to_bits() == b.to_bits())))
+            && (0..8).all(|col| outs[2].1[col * rows..(col + 1) * rows].iter().zip(&outs[3].1[col * rows..]).all(|(a, b)| a.to_bits() == b.to_bits()))
             && first.iter().zip(&yp[..rows]).all(|(a, b)| a.to_bits() == b.to_bits())
             && outs[2].1[rows..2 * rows].iter().zip(&yp[rows..]).all(|(a, b)| a.to_bits() == b.to_bits());
         let ok = rel < 2e-6 && same;

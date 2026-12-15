@@ -315,6 +315,50 @@ __global__ void __launch_bounds__(32 * WARPS) mv_k(const uint8_t* __restrict__ w
     }
 }
 
+// The prompt's products: RW rows a warp and NCW columns a launch, each weight decoded once for all of them and each
+// activation value read once for the RW rows; every (row, column) summed exactly as mv_k sums it (the same bits)
+constexpr int NCW = 16, RW = 4;
+template <int T>
+__global__ void __launch_bounds__(32 * WARPS) mv_rows_k(const uint8_t* __restrict__ w, int64_t rowb, const float* __restrict__ x, int64_t xs, float* __restrict__ y,
+                                                      int64_t ys, int64_t rows, int64_t nb) {
+    constexpr int SB = sb_bytes(T);
+    const int64_t r0 = ((int64_t) blockIdx.x * WARPS + threadIdx.y) * RW;
+    if (r0 >= rows) return;
+    const int lane = threadIdx.x;
+    float acc[RW][NCW];
+#pragma unroll
+    for (int i = 0; i < RW; ++i)
+#pragma unroll
+        for (int c = 0; c < NCW; ++c) acc[i][c] = 0.f;
+    for (int64_t k = 0; k < nb; ++k) {
+        float wv[RW][8];
+#pragma unroll
+        for (int i = 0; i < RW; ++i) {
+            const int64_t r = r0 + i < rows ? r0 + i : r0;
+            Deq<T>::group(w + r * rowb + k * SB, lane, wv[i]);
+        }
+#pragma unroll
+        for (int c = 0; c < NCW; ++c) {
+            const float4* xv = reinterpret_cast<const float4*>(x + (int64_t) c * xs + k * 256 + lane * 8);
+            const float4 a = xv[0], b = xv[1];
+#pragma unroll
+            for (int i = 0; i < RW; ++i) {
+                float s = acc[i][c];
+                s = fmaf(wv[i][0], a.x, s); s = fmaf(wv[i][1], a.y, s); s = fmaf(wv[i][2], a.z, s); s = fmaf(wv[i][3], a.w, s);
+                s = fmaf(wv[i][4], b.x, s); s = fmaf(wv[i][5], b.y, s); s = fmaf(wv[i][6], b.z, s); s = fmaf(wv[i][7], b.w, s);
+                acc[i][c] = s;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < RW; ++i)
+#pragma unroll
+        for (int c = 0; c < NCW; ++c) {
+            const float s = warp_sum(acc[i][c]);
+            if (lane == 0 && r0 + i < rows) y[(int64_t) c * ys + r0 + i] = s;
+        }
+}
+
 // the experts' products: entry e multiplies the matrix at wptrs[e] by x row xrow[e] (xrow null: row e) into y row e
 template <int T>
 __global__ void __launch_bounds__(32 * WARPS) mv_ptrs_k(const uint64_t* __restrict__ wptrs, const int32_t* __restrict__ xrow, const float* __restrict__ x,
@@ -366,6 +410,16 @@ template <int T>
 int mv_launch(ns_gpu* g, const uint8_t* w, const float* x, int64_t xs, float* y, int64_t ys, int64_t rows, int64_t cols, int64_t ncols) {
     const int64_t nb = cols / 256, rowb = nb * sb_bytes(T);
     const dim3 blk(32, WARPS), grid((unsigned) ((rows + WARPS - 1) / WARPS));
+    // a prompt's columns NCW at a time, RW rows a warp; the rest as below
+    const int64_t wide = ncols / NCW * NCW;
+    const dim3 gw((unsigned) ((rows + WARPS * RW - 1) / (WARPS * RW)));
+    for (int64_t c0 = 0; c0 < wide; c0 += NCW) {
+        mv_rows_k<T><<<gw, blk, 0, g->q>>>(w, rowb, x + c0 * xs, xs, y + c0 * ys, ys, rows, nb);
+        NS_LAUNCH_CHECK();
+    }
+    x += wide * xs;
+    y += wide * ys;
+    ncols -= wide;
     for (int64_t c0 = 0; c0 < ncols; c0 += NCMAX) {
         const int nc = (int) (ncols - c0 < NCMAX ? ncols - c0 : NCMAX);
         const float* xc = x + c0 * xs;

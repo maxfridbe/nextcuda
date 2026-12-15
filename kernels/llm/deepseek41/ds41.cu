@@ -433,6 +433,85 @@ __global__ void __launch_bounds__(32 * ATT_W) attend_k(const float* q, const flo
     }
 }
 
+// The same for HG heads of a row a block (the keys and values one row for all heads): each key read once for the group.
+// Scores a warp a key (lanes over D, each head's sum then its tree), the softmax a warp a head (lanes over the keys in
+// order, then the tree), the outputs a thread a few of the D (the keys in order). Dynamic shared memory: the queries
+// [HG][D], the scores [HG][nmax], the keys' rows [nmax]
+template <int HG>
+__global__ void __launch_bounds__(32 * ATT_W) attend_g_k(const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel,
+                                                         int64_t K, const float* sinks, float* out, int64_t H, int64_t D, int64_t pos0, int64_t window,
+                                                         int64_t ratio, float scale, int nmax) {
+    extern __shared__ __align__(16) unsigned char att_sm[];
+    const float** kp = reinterpret_cast<const float**>(att_sm);
+    float* qs = reinterpret_cast<float*>(att_sm + (size_t) nmax * sizeof(float*));
+    float* sc = qs + HG * D;
+    __shared__ int nk;
+    __shared__ float inv[HG];
+    const int64_t ng = H / HG, t = blockIdx.x / ng, h0 = (blockIdx.x % ng) * HG, p = pos0 + t;
+    const int id = threadIdx.x, lane = id & 31, wp = id >> 5;
+    for (int i = id; i < HG * D; i += 32 * ATT_W) qs[i] = q[(t * H + h0) * D + i];
+    if (id == 0) {
+        int n = 0;
+        const int64_t first = p - window + 1 > 0 ? p - window + 1 : 0;
+        for (int64_t pp = first; pp <= p; ++pp) kp[n++] = ring + (pp % cap) * D;
+        if (comp && sel) {
+            const int64_t nv = (p + 1) / ratio;
+            for (int64_t k = 0; k < K && n < nmax; ++k) {
+                const int32_t j = sel[t * K + k];
+                if (j >= 0 && j < nv) kp[n++] = comp + (int64_t) j * cs;
+            }
+        }
+        nk = n;
+    }
+    __syncthreads();
+    const int n = nk;
+    for (int k = wp; k < n; k += ATT_W) {
+        const float* kr = kp[k];
+        float s[HG];
+#pragma unroll
+        for (int h = 0; h < HG; ++h) s[h] = 0.f;
+        for (int64_t d = lane; d < D; d += 32) {
+            const float kv = kr[d];
+#pragma unroll
+            for (int h = 0; h < HG; ++h) s[h] = fmaf(qs[h * D + d], kv, s[h]);
+        }
+#pragma unroll
+        for (int h = 0; h < HG; ++h) {
+            const float v = warp_sum(s[h]);
+            if (lane == 0) sc[h * nmax + k] = v * scale;
+        }
+    }
+    __syncthreads();
+    for (int h = wp; h < HG; h += ATT_W) {
+        float* sh = sc + h * nmax;
+        const float sink = sinks[h0 + h];
+        float m = sink;
+        for (int k = lane; k < n; k += 32) m = fmaxf(m, sh[k]);
+        m = warp_max(m);
+        float den = 0.f;
+        for (int k = lane; k < n; k += 32) {
+            const float e = expf(sh[k] - m);
+            sh[k] = e;
+            den += e;
+        }
+        den = warp_sum(den) + expf(sink - m);
+        if (lane == 0) inv[h] = 1.f / den;
+    }
+    __syncthreads();
+    for (int64_t d = id; d < D; d += 32 * ATT_W) {
+        float v[HG];
+#pragma unroll
+        for (int h = 0; h < HG; ++h) v[h] = 0.f;
+        for (int k = 0; k < n; ++k) {
+            const float kv = kp[k][d];
+#pragma unroll
+            for (int h = 0; h < HG; ++h) v[h] = fmaf(sc[h * nmax + k], kv, v[h]);
+        }
+#pragma unroll
+        for (int h = 0; h < HG; ++h) out[(t * H + h0 + h) * D + d] = v[h] * inv[h];
+    }
+}
+
 // ---- Engram
 
 __global__ void __launch_bounds__(256) engram_k(float* x, const float* kv, const float* gate, int64_t C, float eps) {
@@ -587,7 +666,22 @@ int ns_llm_deepseek41_attend(ns_gpu* g, const float* q, const float* ring, int64
     DS41_BEGIN(T <= 0);
     if (D > 512) return ns_fail("ns_llm_deepseek41_attend: heads past 512");
     if (window > cap || window + K > ATT_MAXK) return ns_fail("ns_llm_deepseek41_attend: more keys than a row takes");
-    attend_k<<<(unsigned) (T * H), 32 * ATT_W, 0, g->q>>>(q, ring, cap, comp, cs, sel, K, sinks, out, H, D, pos0, window, ratio > 0 ? ratio : 1, scale);
+    if (H % 8 == 0) {
+        // HG heads a block: the keys read once for them
+        constexpr int HG = 8;
+        const int nmax = (int) (window + K < ATT_MAXK ? window + K : ATT_MAXK);
+        const size_t sm = (size_t) nmax * sizeof(float*) + (size_t) HG * D * sizeof(float) + (size_t) HG * nmax * sizeof(float);
+        static bool raised[64] = {};
+        if (sm > 48 * 1024 && !raised[g->dev & 63]) {
+            NS_CU(cudaFuncSetAttribute(attend_g_k<HG>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024));
+            raised[g->dev & 63] = true;
+        }
+        if (sm > 99 * 1024) return ns_fail("ns_llm_deepseek41_attend: more keys than shared memory takes");
+        attend_g_k<HG><<<(unsigned) (T * (H / HG)), 32 * ATT_W, sm, g->q>>>(q, ring, cap, comp, cs, sel, K, sinks, out, H, D, pos0, window, ratio > 0 ? ratio : 1,
+                                                                           scale, nmax);
+    } else {
+        attend_k<<<(unsigned) (T * H), 32 * ATT_W, 0, g->q>>>(q, ring, cap, comp, cs, sel, K, sinks, out, H, D, pos0, window, ratio > 0 ? ratio : 1, scale);
+    }
     DS41_END
 }
 
