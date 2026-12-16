@@ -210,6 +210,8 @@ pub struct Model<'g> {
     small: Mutex<(usize, Vec<(HostBuf, Option<i64>)>)>,
     /// NS_DS41_GPU_TIMES: stamps not yet read, (which of gpu_s, from, to)
     gstamps: Mutex<Vec<(usize, i64, i64)>>,
+    /// NS_DS41_GROUP_CHUNKS: the lasting buffers of a group's chunks after the first (kept, made when first wanted)
+    gbufs: Mutex<Vec<DevBuf>>,
     /// rows a pass takes at most
     pub chunk: usize,
 }
@@ -288,6 +290,35 @@ fn gpu_times() -> bool {
 fn group_size() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("NS_DS41_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// NS_DS41_GROUP_CHUNKS=K: a prompt's full chunks K at a time, layer by layer (1, the default: one at a time)
+fn group_chunks() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_GROUP_CHUNKS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1))
+}
+
+/// A group's lasting buffers of one chunk of `t` rows (NS_DS41_GROUP_CHUNKS): the hidden streams (two), the
+/// hyper-connection mixes, each indexer's selections and the candidates
+fn group_sizes(hp: &Hp, layers: &[Layer], t: usize) -> Vec<usize> {
+    let c = hp.n_embd;
+    let mut v = vec![t * 4 * c * 4, t * 4 * c * 4, t * 4 * 4, t * 4 * 4, t * 16 * 4, t * 4 * 4, t * 4 * 4, t * 16 * 4];
+    for l in layers {
+        if l.indexer {
+            v.push(t * hp.idx_top_k * 4);
+        }
+        if l.cand_source {
+            v.push(t * hp.cand_blocks * 4);
+        }
+    }
+    v
+}
+
+/// The VRAM NS_DS41_GROUP_CHUNKS=K takes beside the arena: K - 1 chunks' lasting buffers (each its own allocation, a
+/// 2 MiB margin for the driver's rounding); the load adds it to the reserve, the experts' VRAM less by it
+pub fn group_bytes(hp: &Hp, layers: &[Layer], chunk: usize) -> u64 {
+    let per: usize = group_sizes(hp, layers, chunk).iter().map(|n| n.next_multiple_of(256)).sum();
+    (group_chunks() - 1) as u64 * (per as u64 + (2 << 20))
 }
 
 /// NS_DS41_SHARED_FIRST=1: the shared expert queued before the card's experts wait for their copies
@@ -451,7 +482,7 @@ impl<'g> Model<'g> {
                     if hx.on { format!("the host's ({} threads, {}; to the card past {} rows, and {:.0}% of the others)", hx.threads, cpu::path(), hx.rows, hx.upload * 100.0) }
                     else { "copied to the card".into() }));
         Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, silo, silo_rows, store: Mutex::new(store), arena, ropes,
-                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), chunk })
+                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), gbufs: Mutex::new(Vec::new()), chunk })
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Sess> {
@@ -685,7 +716,16 @@ impl<'g> Model<'g> {
         let mut out = Vec::new();
         let first_out = toks.len().saturating_sub(n_out);
         let mut at = 0;
+        let k = group_chunks();
         while at < toks.len() {
+            // NS_DS41_GROUP_CHUNKS: full chunks with no outputs, not the pass's last, k at a time layer by layer
+            let full = (toks.len() - at) / self.chunk;
+            let kk = if at + full * self.chunk >= toks.len() { full.saturating_sub(1) } else { full }.min(k);
+            if kk >= 2 && self.draft.is_none() && first_out >= at + kk * self.chunk {
+                self.group(s, &toks[at..at + kk * self.chunk], kk, tap)?;
+                at += kk * self.chunk;
+                continue;
+            }
             let end = (at + self.chunk).min(toks.len());
             let want = first_out.max(at)..end;
             out.extend(self.chunk(s, &toks[at..end], want.start - at..want.end - at, tap)?);
@@ -705,6 +745,113 @@ impl<'g> Model<'g> {
         }
         tm.total_s += t0.elapsed().as_secs_f64();
         Ok(out)
+    }
+
+    /// `k` full chunks of `toks`, layer by layer: each layer's chunks in turn before the next layer, so that a layer's
+    /// experts come to the card once for them all (NS_DS41_GROUP_CHUNKS). No outputs, no drafter. Each chunk's attention
+    /// sees what it would alone: a layer's own state holds the chunks before it only; a source layer's compressed rows
+    /// past its positions are there, but its count of rows stops at its own end
+    fn group(&self, s: &mut Sess, toks: &[u32], k: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<()> {
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (t, c, pos0) = (self.chunk, hp.n_embd, s.pos);
+        ar.reset();
+        // each chunk's lasting buffers: the first in the arena, the others in buffers kept for this
+        // SAFETY: a constant.
+        let npart = unsafe { (self.k.hc_part)() } as usize;
+        let sizes = group_sizes(hp, &self.layers, t);
+        let per: usize = sizes.iter().map(|n| n.next_multiple_of(256)).sum();
+        let mut gb = self.gbufs.lock().unwrap();
+        while gb.len() < k - 1 {
+            gb.push(DevBuf::new(&self.g, per)?);
+        }
+        let part = ar.f32(t * npart)?;
+        struct Cb {
+            x: DevBuf,
+            x2: DevBuf,
+            hc: [DevBuf; 6],
+            sel: HashMap<usize, (DevBuf, usize)>,
+            cand: Option<(DevBuf, usize)>,
+            have_pre: bool,
+        }
+        let mut cbs: Vec<Cb> = Vec::with_capacity(k);
+        for i in 0..k {
+            let mut at = 0;
+            let mut take = |n: usize| -> Result<DevBuf> {
+                if i == 0 {
+                    return ar.bytes(n);
+                }
+                let v = gb[i - 1].view(at, n)?;
+                at += n.next_multiple_of(256);
+                Ok(v)
+            };
+            let (x, x2) = (take(sizes[0])?, take(sizes[1])?);
+            let hc = [take(sizes[2])?, take(sizes[3])?, take(sizes[4])?, take(sizes[5])?, take(sizes[6])?, take(sizes[7])?];
+            let mut sel = HashMap::new();
+            let mut cand = None;
+            for l in &self.layers {
+                if l.indexer {
+                    sel.insert(l.il, (take(t * hp.idx_top_k * 4)?, 0));
+                }
+                if l.cand_source {
+                    cand = Some((take(t * hp.cand_blocks * 4)?, 0));
+                }
+            }
+            let mark = ar.mark();
+            let emb = self.embed_rows(&toks[i * t..(i + 1) * t])?;
+            for h in 0..4 {
+                x.copy_2d(h * c * 4, 4 * c * 4, &emb, 0, c * 4, c * 4, t)?;
+            }
+            ar.rewind(mark);
+            cbs.push(Cb { x, x2, hc, sel, cand, have_pre: false });
+        }
+        // the tokens before each chunk, for Engram's n-grams
+        let ng = hp.engram.as_ref().map_or(0, |g| g.ngram);
+        let mut all: Vec<u32> = s.toks[s.toks.len().saturating_sub(ng)..].to_vec();
+        let base = all.len();
+        all.extend_from_slice(toks);
+        let tl = std::time::Instant::now();
+        for l in &self.layers {
+            let il = l.il;
+            let w = &self.w[il];
+            for (i, cb) in cbs.iter_mut().enumerate() {
+                let (p0, ct) = (pos0 + i * t, &toks[i * t..(i + 1) * t]);
+                let mark = ar.mark();
+                let [pre_a, post_a, comb_a, pre_f, post_f, comb_f] = &cb.hc;
+                if let (Some(m), Some(eg)) = (l.engram, &w.eng) {
+                    self.engram(&all[..base + i * t], p0, ct, m, eg, &cb.x)?;
+                }
+                self.mix(&cb.x, &w.hc_attn, pre_a, post_a, comb_a, &part, t)?;
+                let a_in = ar.f32(t * c)?;
+                let wp = if cb.have_pre { pre_f.fp() as *const f32 } else { std::ptr::null() };
+                // SAFETY: T rows of 4 streams of C.
+                ffi::check(unsafe { (self.k.hc_pre)(self.raw(), cb.x.fp(), wp, a_in.fp(), t as i64, c as i64) }, "hc_pre")?;
+                let y = self.attention(s, l, w, &a_in, t, p0, &mut cb.sel, &mut cb.cand, tap)?;
+                // SAFETY: T rows of the streams.
+                ffi::check(unsafe { (self.k.hc_post)(self.raw(), y.fp(), cb.x.fp(), post_a.fp(), comb_a.fp(), cb.x2.fp(), t as i64, c as i64) }, "hc_post")?;
+                self.mix(&cb.x2, &w.hc_ffn, pre_f, post_f, comb_f, &part, t)?;
+                cb.have_pre = true;
+                let f_in = ar.f32(t * c)?;
+                // SAFETY: as above.
+                ffi::check(unsafe { (self.k.hc_pre)(self.raw(), cb.x2.fp(), pre_a.fp(), f_in.fp(), t as i64, c as i64) }, "hc_pre")?;
+                // (the layer's next call is this layer's again, but for the last chunk)
+                self.store.lock().unwrap().hold = i + 1 < k;
+                let tf = std::time::Instant::now();
+                let z = self.ffn(l, w, &f_in, t, tap);
+                self.store.lock().unwrap().hold = false;
+                let z = z?;
+                self.times.lock().unwrap().ffn_s += tf.elapsed().as_secs_f64();
+                // SAFETY: as above.
+                ffi::check(unsafe { (self.k.hc_post)(self.raw(), z.fp(), cb.x2.fp(), post_f.fp(), comb_f.fp(), cb.x.fp(), t as i64, c as i64) }, "hc_post")?;
+                ar.rewind(mark);
+            }
+        }
+        self.times.lock().unwrap().layers_s += tl.elapsed().as_secs_f64();
+        // the chunks' kernels done before the buffers kept for them are written again
+        self.g.sync()?;
+        s.toks.extend_from_slice(toks);
+        s.last = Some(pos0 + (k - 1) * t);
+        s.pos += k * t;
+        Ok(())
     }
 
     fn chunk(&self, s: &mut Sess, toks: &[u32], outs: std::ops::Range<usize>, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<Vec<Vec<f32>>> {
@@ -747,7 +894,7 @@ impl<'g> Model<'g> {
             let w = &self.w[il];
             let mark = ar.mark();
             if let (Some(m), Some(eg)) = (l.engram, &w.eng) {
-                self.engram(s, toks, m, eg, &x)?;
+                self.engram(&s.toks, s.pos, toks, m, eg, &x)?;
                 self.tap(tap, "engram_out", Some(il), &x)?;
             }
             if let (Some(dr), Some(fb)) = (&self.draft, &feats) {
@@ -848,15 +995,16 @@ impl<'g> Model<'g> {
     }
 
     /// The Engram module `m` on the streams x (section 1.1)
-    fn engram(&self, s: &Sess, toks: &[u32], m: usize, eg: &Eng, x: &DevBuf) -> Result<()> {
+    /// (`before`: the tokens before `toks`, at least the n-gram's; `pos`: the first of `toks`' positions)
+    fn engram(&self, before: &[u32], pos: usize, toks: &[u32], m: usize, eg: &Eng, x: &DevBuf) -> Result<()> {
         let t1 = std::time::Instant::now();
         let (gm, table) = (self.hp.engram.as_ref().ok_or_else(|| e("no Engram constants"))?, self.table.as_ref().ok_or_else(|| e("no Engram table"))?);
         let (t, cols, c) = (toks.len(), gm.cols(), self.hp.n_embd);
         let mut ids = vec![0i32; t * cols];
-        let mut hist: Vec<u32> = s.toks[s.toks.len().saturating_sub(gm.ngram)..].to_vec();
+        let mut hist: Vec<u32> = before[before.len().saturating_sub(gm.ngram)..].to_vec();
         for (i, &tok) in toks.iter().enumerate() {
             let prev = &hist[hist.len().saturating_sub(gm.ngram - 1)..];
-            engram::hash(gm, m, Some(tok), s.pos + i, prev, &mut ids[i * cols..(i + 1) * cols]);
+            engram::hash(gm, m, Some(tok), pos + i, prev, &mut ids[i * cols..(i + 1) * cols]);
             hist.push(tok);
         }
         let mut raw = vec![0u8; ids.len() * table.row_bytes];
