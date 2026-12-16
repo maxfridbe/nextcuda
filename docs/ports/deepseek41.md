@@ -893,6 +893,21 @@ Results at 96 GiB with 3 classes:
   - 750 prompt 34.9 against 34.2 s;
   - 23% fewer file reads.
 
+### The three together, with the service's settings (2026-12-15)
+
+Setup:
+- ctx 32768, prompt cache 4096 MiB, warm prefill on, VRAM by the plan (751 slots), pin 96 GiB;
+- 3 alternating pairs.
+
+Comparison: RAM classes 3 + scan-cold + read-ahead from 128 rows, against 1 class, no scan-cold, read-ahead from 32 rows. Results:
+- decode 12.2–13.6 against 11.5–12.5 tok/s (+4–9%);
+- 10K prompt 170.9 against 178.5 s;
+- 25% fewer file reads;
+- identical token IDs;
+- spec-check bit-identical; KL 0.01579 and top-1 97.0%, unchanged.
+
+The model card sets `NS_DS41_RAM_CLASSES=3` and `NS_DS41_SCAN_COLD=1`.
+
 ### IQ1_M without its codebook (tried 2026-12-15, not kept)
 
 IQ1_M re-laid out at read time ("IQ1_T", 76 bytes a block of 256):

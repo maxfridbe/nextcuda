@@ -23,6 +23,9 @@ env:
   NS_DS41_CHUNK: '1024'          # prompt passes of 1024 rows: the experts not in VRAM read fewer times
   NS_DS41_PIN_GIB: '96'          # page-locked RAM for experts: a service beside Open WebUI and the desktop (the plan's own
                                  # default, 12 GiB left free, would take ~103 of 124 GiB); 100 benched ~5% faster
+  NS_DS41_RAM_CLASSES: '3'       # RAM slots in 3 sizes, not all the largest layer's: 10,657 experts in 96 GiB, not 9,290
+                                 # (decode +4-9%, 10K prompt -4%, 25% fewer reads)
+  NS_DS41_SCAN_COLD: '1'         # a prompt's copies to the card evicted first: they are almost never used again
 silo:                            # its tuned kernels: kernels/llm/deepseek41/silo (dist/silo/libnextcuda-deepseek41.so)
   name: deepseek41
   required: false                # its own kernels run it too (prompts and decode slower; NS_SILO=0)
