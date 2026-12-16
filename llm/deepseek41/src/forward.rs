@@ -1340,11 +1340,15 @@ impl<'g> Model<'g> {
             let mut y = vec![0f32; js.len() * c];
             // SAFETY: whole experts in page-locked RAM slots the store keeps until its next call.
             unsafe { cpu::expert_rows(&self.pool, &js, &lay, x, &mut y) };
+            let tr = std::time::Instant::now();
             // into db's rows after the card's, in the order of on_host
             let mut ordered = vec![0f32; on_host.len() * c];
             let slot: HashMap<usize, usize> = on_host.iter().enumerate().map(|(r, &i)| (i, r)).collect();
             for (k, (i, _)) in jobs.iter().enumerate() {
                 ordered[slot[i] * c..][..c].copy_from_slice(&y[k * c..][..c]);
+            }
+            if t == 1 && cpu::piece_times() {
+                cpu::piece(4, tr);
             }
             let tt = std::time::Instant::now();
             db.write(nc * c * 4, draft::bytes_of(&ordered))?;

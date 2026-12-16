@@ -21,6 +21,22 @@ mod x86;
 
 pub use pool::{Lead, Pool};
 
+/// NS_DS41_HOST_TIMES=1: one-row calls' host experts in pieces (ns): the activations' int8, gate and up, the middle,
+/// down; and (the caller's) their outputs put back in entry order
+pub static PIECES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+pub fn piece_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_HOST_TIMES").as_deref() == Ok("1"))
+}
+
+/// adds the time since `t` to piece k, and returns now
+pub fn piece(k: usize, t: std::time::Instant) -> std::time::Instant {
+    let n = std::time::Instant::now();
+    PIECES[k].fetch_add(n.duration_since(t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    n
+}
+
 /// Rows of a matrix a part of the work takes
 const ROWS: usize = 256;
 /// Activation rows one read of a matrix serves at most
@@ -374,12 +390,17 @@ pub unsafe fn expert_rows(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &
     if jobs.is_empty() {
         return;
     }
+    let timed = piece_times() && x.len() == d;
+    let mut tp = std::time::Instant::now();
     let mut used = vec![false; x.len() / d];
     jobs.iter().for_each(|j| used[j.row] = true);
     let mut xq: Vec<Option<Act>> = used.iter().map(|_| None).collect();
     let xo = Out(xq.as_mut_ptr());
     // SAFETY: entry r is part r's alone
     pool.run(used.len(), &|r| if used[r] { unsafe { *xo.at(r) = Some(Act::new(l.gu, &x[r * d..(r + 1) * d], LOSS)) } });
+    if timed {
+        tp = piece(0, tp);
+    }
     // the uses of one expert that share a read of it
     let mut groups: Vec<&[Job]> = Vec::new();
     for g in jobs.chunk_by(|a, b| a.gate == b.gate) {
@@ -410,6 +431,9 @@ pub unsafe fn expert_rows(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &
         let (g, c) = (i / (2 * uc), i % (2 * uc));
         if c < uc { product(l.gu, 0, d, g, c, &of_x, go, n_ff) } else { product(l.gu, 1, d, g, c - uc, &of_x, uo, n_ff) }
     });
+    if timed {
+        tp = piece(1, tp);
+    }
     let mut h: Vec<Option<Act>> = jobs.iter().map(|_| None).collect();
     let ho = Out(h.as_mut_ptr());
     pool.run(jobs.len(), &|j| {
@@ -419,9 +443,15 @@ pub unsafe fn expert_rows(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &
         // SAFETY: as above
         unsafe { *ho.at(j) = Some(Act::new(l.down, g, LOSS_MIDDLE)) };
     });
+    if timed {
+        tp = piece(2, tp);
+    }
     let (yo, dc, hr) = (Out(y.as_mut_ptr()), d / ROWS, &h);
     let of_h = |j: usize| hr[j].as_ref().expect("made above") as *const Act;
     pool.run(groups.len() * dc, &|i| product(l.down, 2, n_ff, i / dc, i % dc, &of_h, yo, d));
+    if timed {
+        piece(3, tp);
+    }
 }
 
 #[cfg(test)]
