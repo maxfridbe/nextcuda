@@ -241,10 +241,20 @@ impl Served<'_> {
         let mut tm = self.m.times.lock().unwrap();
         let mut last = self.last.lock().unwrap();
         let (t0, s0) = *last;
+        // NS_DS41_ENGRAM_TIMES: the Engram reads since the last line, one-row calls then prompt passes
+        let eng = if std::env::var("NS_DS41_ENGRAM_TIMES").as_deref() == Ok("1") {
+            let f = |k: usize| -> String {
+                let x: Vec<f64> = (0..7).map(|i| tm.engram_x[k][i] - t0.engram_x[k][i]).collect();
+                format!("calls {} rows {} distinct {} read {:.3} slow {} in {:.3} rest {:.3}", x[0], x[1], x[2], x[3], x[4], x[5], x[6])
+            };
+            format!(" | engram one-row ({}) prompt ({})", f(0), f(1))
+        } else {
+            String::new()
+        };
         let d = |a: f64, b: f64| format!("{:.3}", a - b);
         eprintln!("[ds41 trace: tokens {} passes {} multi {} chunks {} one-row {} last-chunk {} prompt-hash {:016x} fed-hash {:016x} | mv1 {} mv1-many {} attend1 {} | \
                    total {} layers {} ffn {} experts {} host {} card {} place {} tail {} (tiles {} small-copy {} queue {}) gpu (upload-wait {} experts {} shared {}) | vram-hits {} ram-hits {} host-experts {} uploads {} reads {} read-MB {} read {} \
-                   cached {} ahead {} ahead-wait {} fetched {} fetch-used {} fetch-wait {} (none {} in {}, part {} in {}, all {} in {}, p95 {:.4}) demand {} in {} | slots vram {} ram {}{}]",
+                   cached {} ahead {} ahead-wait {} fetched {} fetch-used {} fetch-wait {} (none {} in {}, part {} in {}, all {} in {}, p95 {:.4}) demand {} in {} | slots vram {} ram {}{}{}]",
                   tm.tokens - t0.tokens, tm.passes - t0.passes, tm.multi_passes - t0.multi_passes, tm.multi_chunks - t0.multi_chunks, tm.one_row_chunks - t0.one_row_chunks,
                   tm.last_chunk, tm.prompt_hash, tm.fed_hash, tm.mv1 - t0.mv1, tm.mv1_many - t0.mv1_many, tm.attend1 - t0.attend1, d(tm.total_s, t0.total_s),
                   d(tm.layers_s, t0.layers_s), d(tm.ffn_s, t0.ffn_s), d(tm.experts_s, t0.experts_s), d(tm.host_s, t0.host_s), d(tm.card_s, t0.card_s), d(tm.place_s, t0.place_s),
@@ -253,7 +263,7 @@ impl Served<'_> {
                   st.fetched - s0.fetched, st.fetch_used - s0.fetch_used, d(st.fetch_wait_s, s0.fetch_wait_s),
                   d(st.fetch_wait_by[0], s0.fetch_wait_by[0]), st.fetch_calls_by[0] - s0.fetch_calls_by[0], d(st.fetch_wait_by[1], s0.fetch_wait_by[1]),
                   st.fetch_calls_by[1] - s0.fetch_calls_by[1], d(st.fetch_wait_by[2], s0.fetch_wait_by[2]), st.fetch_calls_by[2] - s0.fetch_calls_by[2], p95,
-                  st.demand_reads - s0.demand_reads, d(st.sync_read_s, s0.sync_read_s), slots.0, slots.1, pieces);
+                  st.demand_reads - s0.demand_reads, d(st.sync_read_s, s0.sync_read_s), slots.0, slots.1, pieces, eng);
         tm.prompt_hash = 0;
         tm.fed_hash = 0;
         *last = (*tm, st);

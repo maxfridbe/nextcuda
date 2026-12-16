@@ -238,6 +238,9 @@ pub struct Times {
     /// (from the small arrays' copy to the ticket's wait passed), the card's expert products, the shared expert
     pub gpu_s: [f64; 3],
     pub engram_s: f64,
+    /// NS_DS41_ENGRAM_TIMES=1, for one-row calls [0] and prompt passes [1]: calls, rows read, distinct rows in a call
+    /// (summed), seconds reading, rows slower than 30 us (the page cache missed), their seconds, the rest of engram_s
+    pub engram_x: [[f64; 7]; 2],
     /// the layers' wall time: in all, in the FFN (route, experts, combine)
     pub layers_s: f64,
     pub ffn_s: f64,
@@ -344,6 +347,12 @@ pub fn group_k_env(ctx: usize, chunk: usize, drafter: bool) -> usize {
 pub fn expert_room(want: Option<u64>, free: u64, sess: u64, reserve: u64) -> u64 {
     let room = free.saturating_sub(sess + reserve);
     want.map_or(room, |w| w.min(room))
+}
+
+/// NS_DS41_ENGRAM_TIMES=1: the Engram table's reads counted and timed (Times::engram_x)
+fn engram_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_ENGRAM_TIMES").as_deref() == Ok("1"))
 }
 
 /// NS_DS41_SHARED_FIRST=1: the shared expert queued before the card's experts wait for their copies
@@ -1040,7 +1049,10 @@ impl<'g> Model<'g> {
             hist.push(tok);
         }
         let mut raw = vec![0u8; ids.len() * table.row_bytes];
-        table.read(&ids, &mut raw)?;
+        let timed = engram_times();
+        let tr = std::time::Instant::now();
+        let slow = if timed { table.read_timed(&ids, &mut raw, std::time::Duration::from_micros(30))? } else { table.read(&ids, &mut raw).map(|_| (0, 0.0))? };
+        let read_s = tr.elapsed().as_secs_f64();
         let ar = &self.arena;
         let rb = ar.bytes(raw.len())?;
         rb.write(0, &raw)?;
@@ -1050,7 +1062,18 @@ impl<'g> Model<'g> {
         let kv = self.mm(&eg.kv, &rows, t)?;
         // SAFETY: T rows of the streams and of (4 + 1) C.
         ffi::check(unsafe { (self.k.engram)(self.raw(), x.fp(), kv.fp(), eg.gate.fp(), t as i64, c as i64, self.hp.eps) }, "engram")?;
-        self.times.lock().unwrap().engram_s += t1.elapsed().as_secs_f64();
+        let all = t1.elapsed().as_secs_f64();
+        let mut tm = self.times.lock().unwrap();
+        tm.engram_s += all;
+        if timed {
+            let mut u = ids.clone();
+            u.sort_unstable();
+            u.dedup();
+            let x = &mut tm.engram_x[usize::from(t > 1)];
+            for (k, v) in [1.0, ids.len() as f64, u.len() as f64, read_s, slow.0 as f64, slow.1, all - read_s].into_iter().enumerate() {
+                x[k] += v;
+            }
+        }
         Ok(())
     }
 
