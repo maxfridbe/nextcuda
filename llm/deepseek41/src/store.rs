@@ -223,6 +223,13 @@ pub struct Store {
     pub stats: Stats,
     /// what the last `place` did with each id (NS_DS41_PLACE_TRACE): Kind as u8
     pub kinds: Vec<u8>,
+    /// the last `place`'s copies: each id's own last copy's ticket (None: none made for it)
+    pub tickets: Vec<Option<i64>>,
+    /// NS_DS41_GROUP_CHUNKS: a call for a layer the next call takes again (another chunk of a group): it reads nothing
+    /// ahead and marks no copy cold; its staged experts are kept for that call (`held`)
+    pub hold: bool,
+    /// the last call's staged experts, its layer, its staging slab and their places there
+    held: Option<(usize, usize, HashMap<u32, usize>)>,
     /// each wait for a guess's reads (seconds), until taken (NS_DS41_TRACE)
     pub waits: Vec<f32>,
 }
@@ -278,7 +285,7 @@ impl Store {
         let mut s = Store { gpu: gpu.clone(), layers, experts, files: Arc::new(Files { direct, plain }), vram, vslot, v, slabs: Vec::new(), bases: Vec::new(),
                             in_slab: Vec::new(), stage: [None, None], staging: hmax + 2 * experts <= (ram_bytes / hslot as u64) as usize, ahead: None, fetch: None,
                             guessed: (usize::MAX, Vec::new()), hslot, hcls: Vec::new(), chave: vec![0; csz.len()], lcls, csz, ccap,
-                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default(), kinds: Vec::new(), waits: Vec::new() };
+                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default(), kinds: Vec::new(), tickets: Vec::new(), hold: false, held: None, waits: Vec::new() };
         // the staging slabs now, before the RAM slots take what the driver will pin: without them a prompt's reads evict
         if s.staging && (s.stage_at(0, 0).is_err() || s.stage_at(1, 0).is_err()) {
             s.stage = [None, None];
@@ -395,6 +402,13 @@ impl Store {
                 staged = a.keys;
             }
         }
+        // another chunk of a group at the same layer: the experts the last call staged are there still
+        if let Some((hl, hb, hk)) = self.held.take() {
+            if hl == layer && staged.is_empty() {
+                cur = hb;
+                staged = hk;
+            }
+        }
         // what must come from the file first: into a free or a least recently used RAM slot; in a prompt pass, once
         // RAM is full, into the staging slots
         let mut reads: Vec<(u32, usize)> = Vec::new();
@@ -443,7 +457,9 @@ impl Store {
         let (mut after, mut last) = (None, None);
         let mut cold = Vec::new();
         self.kinds.clear();
+        self.tickets.clear();
         for (&x, &h) in ids.iter().zip(host) {
+            self.tickets.push(None);
             let k = self.key(layer, x);
             let read_now = reads.iter().any(|r| r.0 == k);
             if let Some(&s) = self.v.at.get(&k) {
@@ -478,7 +494,7 @@ impl Store {
                 }
                 let s = self.v.victim(now).ok_or_else(|| e("no VRAM slot free for an expert"))?;
                 self.v.take(s, k, now);
-                if scan && scan_cold() {
+                if scan && scan_cold() && !self.hold {
                     cold.push(s);
                 }
                 if !read_now {
@@ -501,6 +517,7 @@ impl Store {
                     last = Some(self.vram.copy_from_host_async(at, src, base + off, m.stride, after.as_deref().unwrap_or(&[]))?);
                     at += m.stride.next_multiple_of(256);
                 }
+                *self.tickets.last_mut().expect("this id's") = last.filter(|&t| t != 0);
             }
             let s = self.v.at[&k];
             let base = self.vram.ptr() as u64 + (s * self.vslot) as u64;
@@ -508,7 +525,7 @@ impl Store {
             out.push(Where::Card(Place { gate: base, up: base + g, down: base + g + moe.up.stride.next_multiple_of(256) as u64 }));
         }
         // a prompt pass past a full cache: the next layer's experts not in either cache read meanwhile
-        if scan && ahead && self.staging && layer + 1 < self.layers.len() && self.full(layer + 1) {
+        if scan && ahead && !self.hold && self.staging && layer + 1 < self.layers.len() && self.full(layer + 1) {
             let (nl, nb) = (layer + 1, 1 - cur);
             let mut keys = HashMap::new();
             let mut reads = Vec::new();
@@ -532,6 +549,9 @@ impl Store {
         // slots waits for the work queued so far, as any eviction's does)
         for s in cold {
             self.v.used[s] = 0;
+        }
+        if self.hold {
+            self.held = Some((layer, cur, staged));
         }
         Ok((out, last.filter(|&t| t != 0)))
     }

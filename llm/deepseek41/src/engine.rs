@@ -233,12 +233,12 @@ impl Served<'_> {
         let (t0, s0) = *last;
         let d = |a: f64, b: f64| format!("{:.3}", a - b);
         eprintln!("[ds41 trace: tokens {} passes {} multi {} chunks {} one-row {} last-chunk {} prompt-hash {:016x} fed-hash {:016x} | mv1 {} mv1-many {} attend1 {} | \
-                   total {} layers {} ffn {} experts {} host {} card {} place {} tail {} | vram-hits {} ram-hits {} host-experts {} uploads {} reads {} read-MB {} read {} \
+                   total {} layers {} ffn {} experts {} host {} card {} place {} tail {} (tiles {} small-copy {} queue {}) gpu (upload-wait {} experts {} shared {}) | vram-hits {} ram-hits {} host-experts {} uploads {} reads {} read-MB {} read {} \
                    cached {} ahead {} ahead-wait {} fetched {} fetch-used {} fetch-wait {} (none {} in {}, part {} in {}, all {} in {}, p95 {:.4}) demand {} in {} | slots vram {} ram {}]",
                   tm.tokens - t0.tokens, tm.passes - t0.passes, tm.multi_passes - t0.multi_passes, tm.multi_chunks - t0.multi_chunks, tm.one_row_chunks - t0.one_row_chunks,
                   tm.last_chunk, tm.prompt_hash, tm.fed_hash, tm.mv1 - t0.mv1, tm.mv1_many - t0.mv1_many, tm.attend1 - t0.attend1, d(tm.total_s, t0.total_s),
                   d(tm.layers_s, t0.layers_s), d(tm.ffn_s, t0.ffn_s), d(tm.experts_s, t0.experts_s), d(tm.host_s, t0.host_s), d(tm.card_s, t0.card_s), d(tm.place_s, t0.place_s),
-                  d(tm.tail_s, t0.tail_s), st.vram_hits - s0.vram_hits, st.ram_hits - s0.ram_hits, st.host - s0.host, st.uploads - s0.uploads, st.reads - s0.reads,
+                  d(tm.tail_s, t0.tail_s), d(tm.ex_s[0], t0.ex_s[0]), d(tm.ex_s[1], t0.ex_s[1]), d(tm.ex_s[2], t0.ex_s[2]), d(tm.gpu_s[0], t0.gpu_s[0]), d(tm.gpu_s[1], t0.gpu_s[1]), d(tm.gpu_s[2], t0.gpu_s[2]), st.vram_hits - s0.vram_hits, st.ram_hits - s0.ram_hits, st.host - s0.host, st.uploads - s0.uploads, st.reads - s0.reads,
                   (st.read_bytes - s0.read_bytes) >> 20, d(st.read_s, s0.read_s), st.cached_reads - s0.cached_reads, st.ahead - s0.ahead, d(st.ahead_wait_s, s0.ahead_wait_s),
                   st.fetched - s0.fetched, st.fetch_used - s0.fetch_used, d(st.fetch_wait_s, s0.fetch_wait_s),
                   d(st.fetch_wait_by[0], s0.fetch_wait_by[0]), st.fetch_calls_by[0] - s0.fetch_calls_by[0], d(st.fetch_wait_by[1], s0.fetch_wait_by[1]),

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::sync::{Arc, Mutex};
 
-use nextcuda_core::{Arena, DevBuf, Gpu, Result};
+use nextcuda_core::{Arena, DevBuf, Gpu, HostBuf, Result};
 use nextcuda_gguf::{GType, Gguf};
 
 use crate::engram::{self, Table};
@@ -206,6 +206,12 @@ pub struct Model<'g> {
     pub draft: Option<Drafter>,
     pool: Arc<cpu::Pool>,
     hx: HostExperts,
+    /// NS_DS41_SMALL_PINNED: pinned buffers for the FFN's small arrays, each with the ticket of its last copy, in turn
+    small: Mutex<(usize, Vec<(HostBuf, Option<i64>)>)>,
+    /// NS_DS41_GPU_TIMES: stamps not yet read, (which of gpu_s, from, to)
+    gstamps: Mutex<Vec<(usize, i64, i64)>>,
+    /// NS_DS41_GROUP_CHUNKS: the lasting buffers of a group's chunks after the first (kept, made when first wanted)
+    gbufs: Mutex<Vec<DevBuf>>,
     /// rows a pass takes at most
     pub chunk: usize,
 }
@@ -222,6 +228,13 @@ pub struct Times {
     pub card_s: f64,
     pub place_s: f64,
     pub tail_s: f64,
+    /// of experts_s, in turn after place_s (wall time, none overlapping): the tiles and the small arrays built, their
+    /// copy to the card (`write_async`: it waits for the card's queue), the card's products queued (the ticket's wait,
+    /// q8 experts, the shared expert)
+    pub ex_s: [f64; 3],
+    /// NS_DS41_GPU_TIMES=1 with NS_PROFILE=gpu, prompt passes only: the card's stream waiting for the store's uploads
+    /// (from the small arrays' copy to the ticket's wait passed), the card's expert products, the shared expert
+    pub gpu_s: [f64; 3],
     pub engram_s: f64,
     /// the layers' wall time: in all, in the FFN (route, experts, combine)
     pub layers_s: f64,
@@ -253,6 +266,42 @@ pub struct Times {
 fn ahead_rows() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("NS_DS41_AHEAD_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(128))
+}
+
+/// NS_DS41_SMALL_PINNED: how the FFN's small arrays reach the card. 0 (default): a pageable copy, which waits for the
+/// copy engine to get through the store's uploads, the host with it. 1: copied from a pinned ring on the stream, the host
+/// on at once (the stream still waits behind the uploads). 2: read by the card where they are, in the pinned ring
+fn small_mode() -> u8 {
+    static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_SMALL_PINNED").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// The pinned ring's buffers (NS_DS41_SMALL_PINNED)
+const RING: usize = 4;
+
+/// NS_DS41_GPU_TIMES=1 (with NS_PROFILE=gpu): the card's stream stamped around the experts' products, into Times::gpu_s
+fn gpu_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_GPU_TIMES").as_deref() == Ok("1") && std::env::var("NS_PROFILE").as_deref() == Ok("gpu"))
+}
+
+/// NS_DS41_GROUP=N: a prompt pass's card experts in groups of N copied ones, each group's products after its own copies
+/// (0, the default: all after the last copy)
+fn group_size() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// NS_DS41_GROUP_CHUNKS=K: a prompt's full chunks K at a time, layer by layer (1, the default: one at a time)
+fn group_chunks() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_GROUP_CHUNKS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1))
+}
+
+/// NS_DS41_SHARED_FIRST=1: the shared expert queued before the card's experts wait for their copies
+fn shared_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_SHARED_FIRST").as_deref() == Ok("1"))
 }
 
 /// NS_DS41_SILO_DECODE=0: the silo's one-row products and few-row attention off (its prompt products stay)
@@ -410,7 +459,7 @@ impl<'g> Model<'g> {
                     if hx.on { format!("the host's ({} threads, {}; to the card past {} rows, and {:.0}% of the others)", hx.threads, cpu::path(), hx.rows, hx.upload * 100.0) }
                     else { "copied to the card".into() }));
         Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, silo, silo_rows, store: Mutex::new(store), arena, ropes,
-                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, chunk })
+                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), gbufs: Mutex::new(Vec::new()), chunk })
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Sess> {
@@ -644,7 +693,16 @@ impl<'g> Model<'g> {
         let mut out = Vec::new();
         let first_out = toks.len().saturating_sub(n_out);
         let mut at = 0;
+        let k = group_chunks();
         while at < toks.len() {
+            // NS_DS41_GROUP_CHUNKS: full chunks with no outputs, not the pass's last, k at a time layer by layer
+            let full = (toks.len() - at) / self.chunk;
+            let kk = if at + full * self.chunk >= toks.len() { full.saturating_sub(1) } else { full }.min(k);
+            if kk >= 2 && self.draft.is_none() && first_out >= at + kk * self.chunk {
+                self.group(s, &toks[at..at + kk * self.chunk], kk, tap)?;
+                at += kk * self.chunk;
+                continue;
+            }
             let end = (at + self.chunk).min(toks.len());
             let want = first_out.max(at)..end;
             out.extend(self.chunk(s, &toks[at..end], want.start - at..want.end - at, tap)?);
@@ -664,6 +722,124 @@ impl<'g> Model<'g> {
         }
         tm.total_s += t0.elapsed().as_secs_f64();
         Ok(out)
+    }
+
+    /// `k` full chunks of `toks`, layer by layer: each layer's chunks in turn before the next layer, so that a layer's
+    /// experts come to the card once for them all (NS_DS41_GROUP_CHUNKS). No outputs, no drafter. Each chunk's attention
+    /// sees what it would alone: a layer's own state holds the chunks before it only; a source layer's compressed rows
+    /// past its positions are there, but its count of rows stops at its own end
+    fn group(&self, s: &mut Sess, toks: &[u32], k: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<()> {
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (t, c, pos0) = (self.chunk, hp.n_embd, s.pos);
+        ar.reset();
+        // each chunk's lasting buffers: the first in the arena, the others in buffers kept for this
+        // SAFETY: a constant.
+        let npart = unsafe { (self.k.hc_part)() } as usize;
+        let sizes: Vec<usize> = {
+            let mut v = vec![t * 4 * c * 4, t * 4 * c * 4, t * 4 * 4, t * 4 * 4, t * 16 * 4, t * 4 * 4, t * 4 * 4, t * 16 * 4];
+            for l in &self.layers {
+                if l.indexer {
+                    v.push(t * hp.idx_top_k * 4);
+                }
+                if l.cand_source {
+                    v.push(t * hp.cand_blocks * 4);
+                }
+            }
+            v
+        };
+        let per: usize = sizes.iter().map(|n| n.next_multiple_of(256)).sum();
+        let mut gb = self.gbufs.lock().unwrap();
+        while gb.len() < k - 1 {
+            gb.push(DevBuf::new(&self.g, per)?);
+        }
+        let part = ar.f32(t * npart)?;
+        struct Cb {
+            x: DevBuf,
+            x2: DevBuf,
+            hc: [DevBuf; 6],
+            sel: HashMap<usize, (DevBuf, usize)>,
+            cand: Option<(DevBuf, usize)>,
+            have_pre: bool,
+        }
+        let mut cbs: Vec<Cb> = Vec::with_capacity(k);
+        for i in 0..k {
+            let mut at = 0;
+            let mut take = |n: usize| -> Result<DevBuf> {
+                if i == 0 {
+                    return ar.bytes(n);
+                }
+                let v = gb[i - 1].view(at, n)?;
+                at += n.next_multiple_of(256);
+                Ok(v)
+            };
+            let (x, x2) = (take(sizes[0])?, take(sizes[1])?);
+            let hc = [take(sizes[2])?, take(sizes[3])?, take(sizes[4])?, take(sizes[5])?, take(sizes[6])?, take(sizes[7])?];
+            let mut sel = HashMap::new();
+            let mut cand = None;
+            for l in &self.layers {
+                if l.indexer {
+                    sel.insert(l.il, (take(t * hp.idx_top_k * 4)?, 0));
+                }
+                if l.cand_source {
+                    cand = Some((take(t * hp.cand_blocks * 4)?, 0));
+                }
+            }
+            let mark = ar.mark();
+            let emb = self.embed_rows(&toks[i * t..(i + 1) * t])?;
+            for h in 0..4 {
+                x.copy_2d(h * c * 4, 4 * c * 4, &emb, 0, c * 4, c * 4, t)?;
+            }
+            ar.rewind(mark);
+            cbs.push(Cb { x, x2, hc, sel, cand, have_pre: false });
+        }
+        // the tokens before each chunk, for Engram's n-grams
+        let ng = hp.engram.as_ref().map_or(0, |g| g.ngram);
+        let mut all: Vec<u32> = s.toks[s.toks.len().saturating_sub(ng)..].to_vec();
+        let base = all.len();
+        all.extend_from_slice(toks);
+        let tl = std::time::Instant::now();
+        for l in &self.layers {
+            let il = l.il;
+            let w = &self.w[il];
+            for (i, cb) in cbs.iter_mut().enumerate() {
+                let (p0, ct) = (pos0 + i * t, &toks[i * t..(i + 1) * t]);
+                let mark = ar.mark();
+                let [pre_a, post_a, comb_a, pre_f, post_f, comb_f] = &cb.hc;
+                if let (Some(m), Some(eg)) = (l.engram, &w.eng) {
+                    self.engram(&all[..base + i * t], p0, ct, m, eg, &cb.x)?;
+                }
+                self.mix(&cb.x, &w.hc_attn, pre_a, post_a, comb_a, &part, t)?;
+                let a_in = ar.f32(t * c)?;
+                let wp = if cb.have_pre { pre_f.fp() as *const f32 } else { std::ptr::null() };
+                // SAFETY: T rows of 4 streams of C.
+                ffi::check(unsafe { (self.k.hc_pre)(self.raw(), cb.x.fp(), wp, a_in.fp(), t as i64, c as i64) }, "hc_pre")?;
+                let y = self.attention(s, l, w, &a_in, t, p0, &mut cb.sel, &mut cb.cand, tap)?;
+                // SAFETY: T rows of the streams.
+                ffi::check(unsafe { (self.k.hc_post)(self.raw(), y.fp(), cb.x.fp(), post_a.fp(), comb_a.fp(), cb.x2.fp(), t as i64, c as i64) }, "hc_post")?;
+                self.mix(&cb.x2, &w.hc_ffn, pre_f, post_f, comb_f, &part, t)?;
+                cb.have_pre = true;
+                let f_in = ar.f32(t * c)?;
+                // SAFETY: as above.
+                ffi::check(unsafe { (self.k.hc_pre)(self.raw(), cb.x2.fp(), pre_a.fp(), f_in.fp(), t as i64, c as i64) }, "hc_pre")?;
+                // (the layer's next call is this layer's again, but for the last chunk)
+                self.store.lock().unwrap().hold = i + 1 < k;
+                let tf = std::time::Instant::now();
+                let z = self.ffn(l, w, &f_in, t, tap);
+                self.store.lock().unwrap().hold = false;
+                let z = z?;
+                self.times.lock().unwrap().ffn_s += tf.elapsed().as_secs_f64();
+                // SAFETY: as above.
+                ffi::check(unsafe { (self.k.hc_post)(self.raw(), z.fp(), cb.x2.fp(), post_f.fp(), comb_f.fp(), cb.x.fp(), t as i64, c as i64) }, "hc_post")?;
+                ar.rewind(mark);
+            }
+        }
+        self.times.lock().unwrap().layers_s += tl.elapsed().as_secs_f64();
+        // the chunks' kernels done before the buffers kept for them are written again
+        self.g.sync()?;
+        s.toks.extend_from_slice(toks);
+        s.last = Some(pos0 + (k - 1) * t);
+        s.pos += k * t;
+        Ok(())
     }
 
     fn chunk(&self, s: &mut Sess, toks: &[u32], outs: std::ops::Range<usize>, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<Vec<Vec<f32>>> {
@@ -706,7 +882,7 @@ impl<'g> Model<'g> {
             let w = &self.w[il];
             let mark = ar.mark();
             if let (Some(m), Some(eg)) = (l.engram, &w.eng) {
-                self.engram(s, toks, m, eg, &x)?;
+                self.engram(&s.toks, s.pos, toks, m, eg, &x)?;
                 self.tap(tap, "engram_out", Some(il), &x)?;
             }
             if let (Some(dr), Some(fb)) = (&self.draft, &feats) {
@@ -807,15 +983,16 @@ impl<'g> Model<'g> {
     }
 
     /// The Engram module `m` on the streams x (section 1.1)
-    fn engram(&self, s: &Sess, toks: &[u32], m: usize, eg: &Eng, x: &DevBuf) -> Result<()> {
+    /// (`before`: the tokens before `toks`, at least the n-gram's; `pos`: the first of `toks`' positions)
+    fn engram(&self, before: &[u32], pos: usize, toks: &[u32], m: usize, eg: &Eng, x: &DevBuf) -> Result<()> {
         let t1 = std::time::Instant::now();
         let (gm, table) = (self.hp.engram.as_ref().ok_or_else(|| e("no Engram constants"))?, self.table.as_ref().ok_or_else(|| e("no Engram table"))?);
         let (t, cols, c) = (toks.len(), gm.cols(), self.hp.n_embd);
         let mut ids = vec![0i32; t * cols];
-        let mut hist: Vec<u32> = s.toks[s.toks.len().saturating_sub(gm.ngram)..].to_vec();
+        let mut hist: Vec<u32> = before[before.len().saturating_sub(gm.ngram)..].to_vec();
         for (i, &tok) in toks.iter().enumerate() {
             let prev = &hist[hist.len().saturating_sub(gm.ngram - 1)..];
-            engram::hash(gm, m, Some(tok), s.pos + i, prev, &mut ids[i * cols..(i + 1) * cols]);
+            engram::hash(gm, m, Some(tok), pos + i, prev, &mut ids[i * cols..(i + 1) * cols]);
             hist.push(tok);
         }
         let mut raw = vec![0u8; ids.len() * table.row_bytes];
@@ -1003,6 +1180,69 @@ impl<'g> Model<'g> {
         Ok(y)
     }
 
+    /// `bytes` into `sb` through the next pinned buffer of the ring (its last copy waited for first: long done, four
+    /// calls back), the copy on the stream, the host going on
+    /// NS_DS41_SMALL_PINNED=2: `bytes` in the next pinned buffer of the ring, the card reading them there (no copy for the
+    /// copy engine to queue behind the store's uploads); the buffer's last reader's ticket is set after the FFN's add
+    fn small_view(&self, bytes: &[u8]) -> Result<DevBuf> {
+        let mut r = self.small.lock().unwrap();
+        let i = r.0 % RING;
+        r.0 += 1;
+        if r.1.len() <= i {
+            r.1.push((HostBuf::new(&self.g, bytes.len().max(1 << 16))?, None));
+        }
+        if let Some(t) = r.1[i].1.take() {
+            self.g.wait_ticket(t)?;
+        }
+        if r.1[i].0.len < bytes.len() {
+            r.1[i].0 = HostBuf::new(&self.g, bytes.len().next_power_of_two())?;
+        }
+        let hb = &mut r.1[i].0;
+        hb.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+        hb.device_view(0, bytes.len())
+    }
+
+    /// A stamp on the card's stream (NS_DS41_GPU_TIMES)
+    fn stamp(&self) -> Option<i64> {
+        let a = nextcuda_core::api().ok()?;
+        let mut t = 0i64;
+        // SAFETY: an event on this GPU's stream.
+        (unsafe { (a.stamp)(self.g.raw(), &mut t) } == 0).then_some(t)
+    }
+
+    /// The stamps queued so far into Times::gpu_s (after a sync: they are done)
+    fn settle_stamps(&self) {
+        let v = std::mem::take(&mut *self.gstamps.lock().unwrap());
+        let Ok(a) = nextcuda_core::api() else { return };
+        let mut tm = self.times.lock().unwrap();
+        for (k, t0, t1) in v {
+            let mut ns = 0f64;
+            // SAFETY: two tickets of this GPU's stream.
+            unsafe { (a.elapsed)(self.g.raw(), t0, t1, &mut ns) };
+            tm.gpu_s[k] += ns * 1e-9;
+        }
+    }
+
+    fn write_small(&self, sb: &DevBuf, bytes: &[u8]) -> Result<()> {
+        let mut r = self.small.lock().unwrap();
+        let i = r.0 % RING;
+        r.0 += 1;
+        if r.1.len() <= i {
+            r.1.push((HostBuf::new(&self.g, bytes.len().max(1 << 16))?, None));
+        }
+        if let Some(t) = r.1[i].1.take() {
+            self.g.wait_ticket(t)?;
+        }
+        if r.1[i].0.len < bytes.len() {
+            r.1[i].0 = HostBuf::new(&self.g, bytes.len().next_power_of_two())?;
+        }
+        let (hb, tk) = &mut r.1[i];
+        hb.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+        sb.write_pinned(0, hb, bytes.len())?;
+        *tk = self.g.ticket()?;
+        Ok(())
+    }
+
     fn ffn(&self, l: &Layer, w: &Lw, f_in: &DevBuf, t: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<DevBuf> {
         let (hp, ar) = (&self.hp, &self.arena);
         let (c, ff, kx, il) = (hp.n_embd, hp.ffn_expert, hp.n_used, l.il);
@@ -1039,6 +1279,9 @@ impl<'g> Model<'g> {
         }
         let tw = std::time::Instant::now();
         let all = back.to_f32()?;
+        if gpu_times() {
+            self.settle_stamps();
+        }
         let (x, rest) = all.split_at(t * c);
         let (logits, gl) = rest.split_at(t * ne);
         let guess = wn.map(|wn| route(gl, &wn.bias, ne, kx, hp.expert_scale).0);
@@ -1052,9 +1295,10 @@ impl<'g> Model<'g> {
         ids.iter().for_each(|x| uses[at[x]] += 1);
         let host: Vec<bool> = uses.iter().map(|&n| self.hx.on && n <= self.hx.rows).collect();
         let t1 = std::time::Instant::now();
-        let (places, ticket) = {
+        let (places, ticket, tks) = {
             let mut st = self.store.lock().unwrap();
             let r = st.place(il, &uniq, &host, self.hx.upload, t >= SCAN_ROWS, t >= SCAN_ROWS.max(ahead_rows()))?;
+            let tks = st.tickets.clone();
             if let Some(tr) = place_trace() {
                 let pass = self.times.lock().unwrap().passes;
                 let mut b = Vec::with_capacity(uniq.len() * 12);
@@ -1068,7 +1312,7 @@ impl<'g> Model<'g> {
                 use std::io::Write;
                 let _ = tr.lock().unwrap().write_all(&b);
             }
-            r
+            (r.0, r.1, tks)
         };
         if let Some(g) = guess {
             let mut g = g;
@@ -1076,12 +1320,16 @@ impl<'g> Model<'g> {
             g.dedup();
             self.store.lock().unwrap().prefetch(il + 1, &g)?;
         }
-        self.times.lock().unwrap().place_s += t1.elapsed().as_secs_f64();
+        let tp = std::time::Instant::now();
+        self.times.lock().unwrap().place_s += tp.duration_since(t1).as_secs_f64();
         let n = t * kx;
         // the card's entries first, then the host's: entry i's row of the experts' outputs
         let (mut card, on_host): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| matches!(places[at[&ids[i]]], Where::Card(_)));
-        // the card's entries of an expert together, in tiles of up to 8 that read its weights once
-        card.sort_by_key(|&i| ids[i]);
+        // the card's entries of an expert together, in tiles of up to 8 that read its weights once (NS_DS41_GROUP: those
+        // on the card already first, then the ones copied now, in their copies' order)
+        let gsize = if self.hx.q8 && t >= SCAN_ROWS { group_size() } else { 0 };
+        let copied = |i: usize| gsize > 0 && tks[at[&ids[i]]].is_some();
+        card.sort_by_key(|&i| (copied(i), ids[i]));
         let mut tiles: Vec<[i32; 2]> = Vec::new();
         for (j, &i) in card.iter().enumerate() {
             match tiles.last_mut() {
@@ -1090,6 +1338,40 @@ impl<'g> Model<'g> {
             }
         }
         let tmax = tiles.iter().map(|tl| tl[1]).max().unwrap_or(1) as i64;
+        // NS_DS41_GROUP=N: the tiles in groups, each its tiles, its entries and the ticket its products wait for: those on
+        // the card first (no wait), then every N experts copied (their last copy's ticket); each tile's first entry then
+        // counted from its group's
+        let mut groups: Vec<(usize, usize, usize, usize, Option<i64>)> = Vec::new();
+        if gsize > 0 {
+            let mut experts = 0;
+            for (k, tl) in tiles.iter().enumerate() {
+                let i = card[tl[0] as usize];
+                let tk = tks[at[&ids[i]]];
+                let new_expert = k == 0 || ids[card[tiles[k - 1][0] as usize]] != ids[i];
+                let start = match groups.last() {
+                    None => true,
+                    Some(g) => g.4.is_none() != tk.is_none() || (tk.is_some() && new_expert && experts == gsize),
+                };
+                if start {
+                    groups.push((k, k, tl[0] as usize, tl[0] as usize, tk));
+                    experts = 0;
+                }
+                if new_expert && tk.is_some() {
+                    experts += 1;
+                }
+                let g = groups.last_mut().expect("a group");
+                g.1 = k + 1;
+                g.3 = (tl[0] + tl[1]) as usize;
+                if tk.is_some() {
+                    g.4 = tk;
+                }
+            }
+            for g in &groups {
+                for tl in &mut tiles[g.0..g.1] {
+                    tl[0] -= g.2 as i32;
+                }
+            }
+        }
         let mut row_of = vec![0i32; n];
         for (r, &i) in card.iter().chain(&on_host).enumerate() {
             row_of[i] = r as i32;
@@ -1109,22 +1391,44 @@ impl<'g> Model<'g> {
         row_of.iter().for_each(|r| small.extend(r.to_le_bytes()));
         wts.iter().for_each(|w| small.extend(w.to_le_bytes()));
         ids.iter().for_each(|&x| small.extend((x as f32).to_le_bytes()));
-        let sb = ar.bytes(small.len())?;
-        // (async: a sync would wait for the store's copies before the host starts)
-        sb.write_async(0, &small)?;
+        // (prompt passes only, as the other modes: a decode step's small reads across the bus cost its products more
+        // than the copy's wait, which is short there; decode steps keep the plain copy)
+        let zc = small_mode() == 2 && t >= SCAN_ROWS;
+        let ts = std::time::Instant::now();
+        let sb = if zc { self.small_view(&small)? } else { ar.bytes(small.len())? };
+        if zc {
+            // (nothing to copy)
+        } else if small_mode() == 1 && t >= SCAN_ROWS {
+            self.write_small(&sb, &small)?;
+        } else {
+            // (the driver stages a pageable source and the call waits for the card's queue: for a prompt pass, behind
+            // the store's copies to the card, before the host starts its experts)
+            sb.write_async(0, &small)?;
+        }
+        let tq = std::time::Instant::now();
         let (o_x, o_t) = (3 * nc * 8, 3 * nc * 8 + nc * 4);
         let o_r = o_t + tiles.len() * 8;
         let (rb, wb, ti) = (sb.view(o_r, n * 4)?, sb.view(o_r + n * 4, n * 4)?, sb.view(o_r + 2 * n * 4, n * 4)?);
         self.tap(tap, "ffn_moe_topk", Some(il), &ti)?;
         let db = ar.f32(n * c)?;
+        // NS_DS41_SHARED_FIRST: the shared expert queued before the card's experts (it needs no copy: it runs while they come)
+        let early = if shared_first() && t >= SCAN_ROWS { Some(self.shared(w, &fx, t, il)?) } else { None };
         if nc > 0 {
             let (pb, xb, tb) = (sb.view(0, o_x)?, sb.view(o_x, nc * 4)?, sb.view(o_t, tiles.len() * 8)?);
             let (gb, ub, hb) = (ar.f32(nc * ff)?, ar.f32(nc * ff)?, ar.f32(nc * ff)?);
             let pp = |k: usize| unsafe { (pb.ptr() as *const u8).add(k * nc * 8) as *const c_void };
-            if let Some(tk) = ticket {
+            let gt = gpu_times() && t >= SCAN_ROWS;
+            let s0 = if gt { self.stamp() } else { None };
+            if let (Some(tk), true) = (ticket, groups.is_empty()) {
                 self.g.await_ticket(tk)?;
             }
-            if self.hx.q8 {
+            let s1 = if gt { self.stamp() } else { None };
+            if let (Some(a), Some(b)) = (s0, s1) {
+                self.gstamps.lock().unwrap().push((0, a, b));
+            }
+            if !groups.is_empty() {
+                self.q8_groups(l, &fx, t, &pp, &xb, (&tb, tmax), nc, &db, &groups)?;
+            } else if self.hx.q8 {
                 self.q8_experts(l, &fx, t, &pp, &xb, (&tb, tiles.len(), tmax), nc, &db)?;
             } else {
             // SAFETY: nc entries: the pointers on the card, x rows of fx, outputs nc rows (the first of db).
@@ -1136,11 +1440,29 @@ impl<'g> Model<'g> {
             }
             }
         }
+        let s2 = if gpu_times() && t >= SCAN_ROWS { self.stamp() } else { None };
         // the shared expert queued behind them
-        let (sg, su) = self.mm_pair(&w.sh_gate, &fx, &w.sh_up, &fx, t)?;
-        // SAFETY: T rows of ff.
-        ffi::check(unsafe { (self.k.swiglu)(self.raw(), sg.fp(), su.fp(), sg.fp(), (t * ff) as i64, hp.clamp_shared[il]) }, "swiglu")?;
-        let sh = self.mm(&w.sh_down, &sg, t)?;
+        let sh = match early {
+            Some(sh) => sh,
+            None => self.shared(w, &fx, t, il)?,
+        };
+        if let Some(a) = s2 {
+            if let Some(b) = self.stamp() {
+                let mut g = self.gstamps.lock().unwrap();
+                // (the products' interval from the ticket's wait passed: the last stamp queued before s2)
+                if let Some(&(0, _, s1)) = g.last() {
+                    g.push((1, s1, a));
+                }
+                g.push((2, a, b));
+            }
+        }
+        {
+            let te = std::time::Instant::now();
+            let mut tm = self.times.lock().unwrap();
+            tm.ex_s[0] += ts.duration_since(tp).as_secs_f64();
+            tm.ex_s[1] += tq.duration_since(ts).as_secs_f64();
+            tm.ex_s[2] += te.duration_since(tq).as_secs_f64();
+        }
         // the host's entries while the card works: one read of an expert for every row that takes it
         if !on_host.is_empty() {
             let th = std::time::Instant::now();
@@ -1174,6 +1496,12 @@ impl<'g> Model<'g> {
         self.tap(tap, "ffn_shexp", Some(il), &sh)?;
         // SAFETY: T rows of C.
         ffi::check(unsafe { (self.k.add)(self.raw(), moe.fp(), sh.fp(), (t * c) as i64) }, "add")?;
+        if zc {
+            // (the small arrays' last reader queued: the ring's buffer is free again after this)
+            let mut r = self.small.lock().unwrap();
+            let i = (r.0 + RING - 1) % RING;
+            r.1[i].1 = self.g.ticket()?;
+        }
         Ok(moe)
     }
 }
@@ -1211,6 +1539,53 @@ impl Model<'_> {
     /// The card's nc routed entries as the host multiplies them (cpu::expert_rows): fx's rows as int8 (`xb` the row of
     /// each entry), gate and up, the middle, its int8, down into db's first nc rows
     #[allow(clippy::too_many_arguments)]
+    /// The shared expert on `fx`'s `t` rows
+    fn shared(&self, w: &Lw, fx: &DevBuf, t: usize, il: usize) -> Result<DevBuf> {
+        let ff = self.hp.ffn_expert;
+        let (sg, su) = self.mm_pair(&w.sh_gate, fx, &w.sh_up, fx, t)?;
+        // SAFETY: T rows of ff.
+        ffi::check(unsafe { (self.k.swiglu)(self.raw(), sg.fp(), su.fp(), sg.fp(), (t * ff) as i64, self.hp.clamp_shared[il]) }, "swiglu")?;
+        self.mm(&w.sh_down, &sg, t)
+    }
+
+    /// As q8_experts, a group of tiles at a time, each after its copies' ticket (NS_DS41_GROUP): the groups' tiles count
+    /// their entries from the group's first, so each group's products see their own pointers, rows and outputs
+    #[allow(clippy::too_many_arguments)]
+    fn q8_groups(&self, l: &Layer, fx: &DevBuf, t: usize, pp: &dyn Fn(usize) -> *const c_void, xb: &DevBuf, tiles: (&DevBuf, i64), nc: usize, db: &DevBuf,
+                 groups: &[(usize, usize, usize, usize, Option<i64>)]) -> Result<()> {
+        let (tb, tmax) = (tiles.0.ptr() as *const i32, tiles.1);
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (c, ff) = (hp.n_embd, hp.ffn_expert);
+        let (nq, nf) = (c.next_multiple_of(512), ff.next_multiple_of(512));
+        let (qx, dx) = (ar.bytes(2 * t * nq)?, ar.f32(2 * t * nq / 256)?);
+        let (gb, ub, hb) = (ar.f32(nc * ff)?, ar.f32(nc * ff)?, ar.f32(nc * ff)?);
+        let (qh, dh) = (ar.bytes(2 * nc * nf)?, ar.f32(2 * nc * nf / 256)?);
+        let raw = self.raw();
+        let (gu, dn) = (l.gate_ty.code() as c_int, l.down_ty.code() as c_int);
+        // SAFETY: the buffers above, of the sizes the kernels take; each group's entries e0..e1 within nc, its tiles
+        // within the tile array; the entries' matrices on the card once the group's ticket is passed.
+        unsafe {
+            ffi::check((self.k.q8_act)(raw, fx.fp(), c as i64, t as i64, c as i64, cpu::LOSS, qx.ptr(), dx.fp()), "q8_act")?;
+            for &(t0, t1, e0, e1, tk) in groups {
+                if let Some(tk) = tk {
+                    self.g.await_ticket(tk)?;
+                }
+                let (ng, nt) = (e1 - e0, (t1 - t0) as i64);
+                let p = |k: usize| (pp(k) as *const u64).add(e0) as *const c_void;
+                let tg = tb.add(2 * t0);
+                let xg = (xb.ptr() as *const i32).add(e0);
+                let (g, u, h) = (gb.fp().add(e0 * ff), ub.fp().add(e0 * ff), hb.fp().add(e0 * ff));
+                let (q, d) = ((qh.ptr() as *mut i8).add(2 * e0 * nf), dh.fp().add(2 * e0 * nf / 256));
+                ffi::check((self.k.q8_mv)(raw, gu, p(0), tg, nt, tmax, xg, qx.ptr(), dx.fp(), t as i64, g, ff as i64, c as i64), "q8_mv")?;
+                ffi::check((self.k.q8_mv)(raw, gu, p(1), tg, nt, tmax, xg, qx.ptr(), dx.fp(), t as i64, u, ff as i64, c as i64), "q8_mv")?;
+                ffi::check((self.k.q8_middle)(raw, g, u, h, (ng * ff) as i64, hp.clamp[l.il]), "q8_middle")?;
+                ffi::check((self.k.q8_act)(raw, h, ff as i64, ng as i64, ff as i64, cpu::LOSS_MIDDLE, q.cast(), d), "q8_act")?;
+                ffi::check((self.k.q8_mv)(raw, dn, p(2), tg, nt, tmax, std::ptr::null(), q.cast(), d, ng as i64, db.fp().add(e0 * c), c as i64, ff as i64), "q8_mv")?;
+            }
+        }
+        Ok(())
+    }
+
     fn q8_experts(&self, l: &Layer, fx: &DevBuf, t: usize, pp: &dyn Fn(usize) -> *const c_void, xb: &DevBuf, tiles: (&DevBuf, usize, i64), nc: usize, db: &DevBuf)
                   -> Result<()> {
         let (tb, nt, tmax) = (tiles.0.ptr() as *const i32, tiles.1 as i64, tiles.2);
