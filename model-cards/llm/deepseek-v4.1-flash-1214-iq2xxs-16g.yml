@@ -26,6 +26,16 @@ env:
   NS_DS41_RAM_CLASSES: '3'       # RAM slots in 3 sizes, not all the largest layer's: 10,657 experts in 96 GiB, not 9,290
                                  # (decode +4-9%, 10K prompt -4%, 25% fewer reads)
   NS_DS41_SCAN_COLD: '1'         # a prompt's copies to the card evicted first: they are almost never used again
+  NS_DS41_RECENT8: '1'           # decode uploads only for experts a decode step used within the last 8 sweeps, with
+                                 # at least 2 misses in the call (CPU experts a token -9 to -12%, decode +2 to +8%)
+  NS_DS41_SMALL_PINNED: '2'      # prompt passes: the experts' small arrays read in place from pinned memory, so the
+                                 # products no longer queue behind the expert uploads on the copy engine
+  NS_DS41_GROUP: '32'            # prompt passes: the card's expert products in groups of 32 copied experts, each group
+                                 # starting once its own copies land (with the two above and below: 10K prompt -18%)
+  NS_DS41_SHARED_FIRST: '1'      # prompt passes: the shared expert queued before the routed experts wait for copies
+  NS_DS41_GROUP_CHUNKS: '5'      # prompts: 5 full 1024-row chunks at a time, layer by layer, so a layer's experts come
+                                 # to the card once for all 5 (10K prompt 137.8 s against 141.5; uploads -58%). Costs
+                                 # ~750 MiB of VRAM (675 expert slots, not 751): CPU experts a decode token +4-5%
 silo:                            # its tuned kernels: kernels/llm/deepseek41/silo (dist/silo/libnextcuda-deepseek41.so)
   name: deepseek41
   required: false                # its own kernels run it too (prompts and decode slower; NS_SILO=0)
