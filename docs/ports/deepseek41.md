@@ -908,6 +908,39 @@ Comparison: RAM classes 3 + scan-cold + read-ahead from 128 rows, against 1 clas
 
 The model card sets `NS_DS41_RAM_CLASSES=3` and `NS_DS41_SCAN_COLD=1`.
 
+### Prompt passes: the expert uploads and the card's products overlapped (2026-12-15, opt-in)
+
+The 44 s of a 10K prompt that no timer accounted for was the copy of each MoE layer's small arrays: expert pointers, tiles, rows and weights.
+- `write_async` is a pageable `cudaMemcpyAsync` on the stream followed by `cudaStreamSynchronize`.
+- The copy engine runs it only after that layer's ~140 expert uploads on the copy lane.
+- So the host waited for every upload before starting its own experts: 41.4 of 171 s.
+- The trace's new `tiles / small-copy / queue` stretches show this. They run one after another and never overlap. `NS_DS41_GPU_TIMES` with `NS_PROFILE=gpu` stamps the card's side.
+
+What worked: three opt-in switches, all prompt passes only, same results:
+- `NS_DS41_SMALL_PINNED=2`: the card reads the small arrays in place from a pinned ring, with no copy to queue behind the uploads;
+- `NS_DS41_GROUP=32`: the card's experts multiplied in groups, those already resident first, then each 32 copied ones after their own copies;
+- `NS_DS41_SHARED_FIRST=1`: the shared expert queued before the waits.
+
+| Service settings, 3 alternating pairs | With the three | Without |
+|---|---|---|
+| 10K prompt, s | 141.9 | 173.5 |
+| 2.8K prompt, s | 37.3 | 45.0 |
+| Mixed 10K prompt after decodes, s | 132.7 | 156.9 |
+
+Ablations, one run each:
+
+| Variant | 10K prompt, s |
+|---|---|
+| Groups of 16 | 140.7 |
+| Groups of 32 | 141.9 |
+| Groups of 64 | 150.5 |
+| Groups of 32 without shared-first | 146.2 |
+| Zero-copy + shared-first without groups | 176.0 |
+
+What did not work:
+- A pinned copy without the host sync (`=1`) lost (177.9 s): the stream's copy still waits behind the uploads, so the products start no later than before but the host waits at the end instead.
+- Decode after these faster prompts ran slower in later runs (CPU clocks lower, GPU drawing more power). The decode code is the same in both arms, so this looks like the laptop's shared power budget, not the code.
+
 ### IQ1_M without its codebook (tried 2026-12-15, not kept)
 
 IQ1_M re-laid out at read time ("IQ1_T", 76 bytes a block of 256):

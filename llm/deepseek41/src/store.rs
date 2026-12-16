@@ -223,6 +223,8 @@ pub struct Store {
     pub stats: Stats,
     /// what the last `place` did with each id (NS_DS41_PLACE_TRACE): Kind as u8
     pub kinds: Vec<u8>,
+    /// the last `place`'s copies: each id's own last copy's ticket (None: none made for it)
+    pub tickets: Vec<Option<i64>>,
     /// each wait for a guess's reads (seconds), until taken (NS_DS41_TRACE)
     pub waits: Vec<f32>,
 }
@@ -278,7 +280,7 @@ impl Store {
         let mut s = Store { gpu: gpu.clone(), layers, experts, files: Arc::new(Files { direct, plain }), vram, vslot, v, slabs: Vec::new(), bases: Vec::new(),
                             in_slab: Vec::new(), stage: [None, None], staging: hmax + 2 * experts <= (ram_bytes / hslot as u64) as usize, ahead: None, fetch: None,
                             guessed: (usize::MAX, Vec::new()), hslot, hcls: Vec::new(), chave: vec![0; csz.len()], lcls, csz, ccap,
-                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default(), kinds: Vec::new(), waits: Vec::new() };
+                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default(), kinds: Vec::new(), tickets: Vec::new(), waits: Vec::new() };
         // the staging slabs now, before the RAM slots take what the driver will pin: without them a prompt's reads evict
         if s.staging && (s.stage_at(0, 0).is_err() || s.stage_at(1, 0).is_err()) {
             s.stage = [None, None];
@@ -443,7 +445,9 @@ impl Store {
         let (mut after, mut last) = (None, None);
         let mut cold = Vec::new();
         self.kinds.clear();
+        self.tickets.clear();
         for (&x, &h) in ids.iter().zip(host) {
+            self.tickets.push(None);
             let k = self.key(layer, x);
             let read_now = reads.iter().any(|r| r.0 == k);
             if let Some(&s) = self.v.at.get(&k) {
@@ -501,6 +505,7 @@ impl Store {
                     last = Some(self.vram.copy_from_host_async(at, src, base + off, m.stride, after.as_deref().unwrap_or(&[]))?);
                     at += m.stride.next_multiple_of(256);
                 }
+                *self.tickets.last_mut().expect("this id's") = last.filter(|&t| t != 0);
             }
             let s = self.v.at[&k];
             let base = self.vram.ptr() as u64 + (s * self.vslot) as u64;
