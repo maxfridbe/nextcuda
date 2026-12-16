@@ -214,6 +214,8 @@ pub struct Model<'g> {
     gbufs: Mutex<Vec<DevBuf>>,
     /// rows a pass takes at most
     pub chunk: usize,
+    /// NS_DS41_GROUP_CHUNKS as this model can use it (`group_k`): 1 for none
+    group_k: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -316,9 +318,32 @@ fn group_sizes(hp: &Hp, layers: &[Layer], t: usize) -> Vec<usize> {
 
 /// The VRAM NS_DS41_GROUP_CHUNKS=K takes beside the arena: K - 1 chunks' lasting buffers (each its own allocation, a
 /// 2 MiB margin for the driver's rounding); the load adds it to the reserve, the experts' VRAM less by it
-pub fn group_bytes(hp: &Hp, layers: &[Layer], chunk: usize) -> u64 {
+pub fn group_bytes(hp: &Hp, layers: &[Layer], chunk: usize, k: usize) -> u64 {
     let per: usize = group_sizes(hp, layers, chunk).iter().map(|n| n.next_multiple_of(256)).sum();
-    (group_chunks() - 1) as u64 * (per as u64 + (2 << 20))
+    k.saturating_sub(1) as u64 * (per as u64 + (2 << 20))
+}
+
+/// The chunks a group takes as a model of `ctx` rows can use them (NS_DS41_GROUP_CHUNKS asks for `k`): 1 (no groups)
+/// with a drafter, whose passes are not grouped; else no more full chunks than a pass within `ctx` holds before its last
+/// row, and 1 when that is fewer than 2
+pub fn group_k(k: usize, ctx: usize, chunk: usize, drafter: bool) -> usize {
+    if drafter || chunk == 0 {
+        return 1;
+    }
+    let k = k.min(ctx.saturating_sub(1) / chunk);
+    if k >= 2 { k } else { 1 }
+}
+
+/// NS_DS41_GROUP_CHUNKS for a model of `ctx` rows (`group_k`)
+pub fn group_k_env(ctx: usize, chunk: usize, drafter: bool) -> usize {
+    group_k(group_chunks(), ctx, chunk, drafter)
+}
+
+/// The experts' VRAM: what the card has free less the sessions' share and the reserve; an amount asked for (`want`)
+/// no more than that
+pub fn expert_room(want: Option<u64>, free: u64, sess: u64, reserve: u64) -> u64 {
+    let room = free.saturating_sub(sess + reserve);
+    want.map_or(room, |w| w.min(room))
 }
 
 /// NS_DS41_SHARED_FIRST=1: the shared expert queued before the card's experts wait for their copies
@@ -474,7 +499,14 @@ impl<'g> Model<'g> {
         // the experts: what VRAM is left, less the sessions' share (`ctx`) and the reserve
         let sess = session_bytes(&hp, &layers, chunk, ctx) as u64;
         let free = g.memory()?.1.ok_or_else(|| e("the card's free memory is not known"))?;
-        let vram = expert_vram.unwrap_or_else(|| free.saturating_sub(sess + reserve));
+        // (NS_DS41_GROUP_CHUNKS: its extra chunks' buffers in the reserve, also under an amount asked for)
+        let gk = group_k_env(ctx, chunk, draft.is_some());
+        let reserve = reserve + group_bytes(&hp, &layers, chunk, gk);
+        let vram = expert_room(expert_vram, free, sess, reserve);
+        if expert_vram.is_some_and(|v| v > vram) {
+            log(format!("experts' VRAM: {:.2} GiB asked for, {:.2} GiB left beside the sessions and the reserve", expert_vram.unwrap_or(0) as f64 / (1u64 << 30) as f64,
+                        vram as f64 / (1u64 << 30) as f64));
+        }
         let store = Store::open(f, g, hp.n_layer, vram, pin_bytes)?;
         let (nv, _) = store.slots();
         log(format!("loaded in {:.1} s: dense {:.2} GiB on the card, {nv} expert slots in VRAM, RAM slots up to {:.1} GiB as wanted; experts not in VRAM: {}",
@@ -482,7 +514,7 @@ impl<'g> Model<'g> {
                     if hx.on { format!("the host's ({} threads, {}; to the card past {} rows, and {:.0}% of the others)", hx.threads, cpu::path(), hx.rows, hx.upload * 100.0) }
                     else { "copied to the card".into() }));
         Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, silo, silo_rows, store: Mutex::new(store), arena, ropes,
-                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), gbufs: Mutex::new(Vec::new()), chunk })
+                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), gbufs: Mutex::new(Vec::new()), chunk, group_k: gk })
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Sess> {
@@ -716,12 +748,12 @@ impl<'g> Model<'g> {
         let mut out = Vec::new();
         let first_out = toks.len().saturating_sub(n_out);
         let mut at = 0;
-        let k = group_chunks();
+        let k = self.group_k;
         while at < toks.len() {
             // NS_DS41_GROUP_CHUNKS: full chunks with no outputs, not the pass's last, k at a time layer by layer
             let full = (toks.len() - at) / self.chunk;
             let kk = if at + full * self.chunk >= toks.len() { full.saturating_sub(1) } else { full }.min(k);
-            if kk >= 2 && self.draft.is_none() && first_out >= at + kk * self.chunk {
+            if kk >= 2 && first_out >= at + kk * self.chunk {
                 self.group(s, &toks[at..at + kk * self.chunk], kk, tap)?;
                 at += kk * self.chunk;
                 continue;
@@ -1662,6 +1694,32 @@ pub fn work_bytes(hp: &Hp, chunk: usize, ctx: usize) -> usize {
 }
 
 pub type R<T> = ModelResult<T>;
+
+#[cfg(test)]
+mod group_tests {
+    use super::{expert_room, group_k};
+
+    #[test]
+    fn groups_fit_the_context_and_not_a_drafter() {
+        assert_eq!(group_k(5, 32768, 1024, false), 5);
+        assert_eq!(group_k(5, 32768, 1024, true), 1, "a drafter's passes are not grouped");
+        assert_eq!(group_k(5, 4096, 1024, false), 3, "4095 rows before the last: 3 full chunks");
+        assert_eq!(group_k(5, 3073, 1024, false), 3);
+        assert_eq!(group_k(5, 3072, 1024, false), 2);
+        assert_eq!(group_k(5, 2048, 1024, false), 1, "one full chunk: no group");
+        assert_eq!(group_k(1, 32768, 1024, false), 1);
+        assert_eq!(group_k(9, 32768, 1024, false), 9);
+    }
+
+    #[test]
+    fn the_experts_vram_keeps_the_reserve() {
+        let gib = 1u64 << 30;
+        assert_eq!(expert_room(None, 10 * gib, 2 * gib, gib), 7 * gib);
+        assert_eq!(expert_room(Some(5 * gib), 10 * gib, 2 * gib, gib), 5 * gib);
+        assert_eq!(expert_room(Some(9 * gib), 10 * gib, 2 * gib, gib), 7 * gib, "an amount asked for past the room");
+        assert_eq!(expert_room(Some(gib), gib, 2 * gib, gib), 0);
+    }
+}
 
 #[cfg(test)]
 mod saved_tests {

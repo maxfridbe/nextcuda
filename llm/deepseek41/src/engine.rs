@@ -95,7 +95,8 @@ fn info(f: &Gguf) -> std::result::Result<String, String> {
     let gpu: usize = var("NS_DS41_PLAN_GPU").unwrap_or(0);
     let m = Machine { vram: device_mib(gpu).map(|mb| mb << 20), ram_available, ram_total };
     let mut w = Want::of_env();
-    w.reserve += crate::forward::group_bytes(&hp, &layers, w.chunk);
+    let chunk = w.chunk.clamp(16, 2048);
+    w.reserve += crate::forward::group_bytes(&hp, &layers, chunk, crate::forward::group_k_env(w.ctx, chunk, matches!(drafter, Some(Ok(_)))));
     let p = plan::plan(f, &hp, &layers, drafter.as_ref().and_then(|d| d.as_ref().ok()), &w, &m);
     s += &format!("for a context of {} on GPU {gpu}, with {:.1} of {:.1} GiB of RAM available:\n{p}", w.ctx, ram_available as f64 / (1u64 << 30) as f64,
                   ram_total as f64 / (1u64 << 30) as f64);
@@ -108,7 +109,7 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     let layers = hp.layers(f)?;
     let mut w = Want::of_env();
     w.ctx = if o.kv.0 == usize::MAX { 16384 } else { o.kv.0.max(256) };
-    w.reserve += crate::forward::group_bytes(&hp, &layers, w.chunk);
+    // (NS_DS41_GROUP_CHUNKS' buffers: Model::load adds them to the reserve, knowing the drafter)
     // page-locked RAM for experts: the option, else the plan's share of what the machine has
     let (ram_available, ram_total) = Machine::host();
     let m = Machine { vram: None, ram_available, ram_total };
