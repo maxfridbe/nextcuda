@@ -868,6 +868,31 @@ slots. The model matches the real run within 1.3%. Findings:
   them first. Measured in 3 alternating pairs: prompts 1.6% faster (10K 175.4 against 178.3 s, ranges apart), decode
   the same, token IDs identical.
 
+### Prefetch waits, and probation (2026-12-15)
+
+- Decode prefetch (`NS_DS41_PREFETCH`) waits come to 1.5–2.6 ms a token. About 1 ms of that is on guesses the layer did not take, and the p95 of a single wait is 2 ms: an async redesign would win little.
+- 33–44% of the guesses are used.
+- Probationary slots (`NS_DS41_PROBATION=1`, off) reclaim an unused guess first. They lost 2–4% of decode speed and read 5% more from the file: a wrong guess is often right a few tokens later.
+
+### RAM slot size classes (2026-12-15)
+
+Every RAM slot was the largest layer's expert size (10.25 MB, layer 39 all IQ2_XS) against an average of 8.61 MB: 16% of the pin was padding.
+
+`NS_DS41_RAM_CLASSES` (1 to 4, default 1) works as follows:
+- It cuts the layers into size classes, choosing the cut with the least padding.
+- Each class gets its own slabs and LRU.
+- The bytes are split in proportion to (layers in the class × slot size).
+
+Results at 96 GiB with 3 classes:
+- RAM holds 10,657 experts instead of 9,290.
+- The trace replay predicted 33–43% fewer decode reads; splitting by layer at the old size alone changes nothing.
+- Measured over 3 alternating pairs, identical token IDs:
+  - decode +4–7% (chat1 13.21 against 12.49 tok/s);
+  - 10K prompt 173.2 against 179.2 s;
+  - 2.8K prompt 44.0 against 47.0 s;
+  - 750 prompt 34.9 against 34.2 s;
+  - 23% fewer file reads.
+
 ### IQ1_M without its codebook (tried 2026-12-15, not kept)
 
 IQ1_M re-laid out at read time ("IQ1_T", 76 bytes a block of 256):

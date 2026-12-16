@@ -133,10 +133,14 @@ impl Lru {
     }
     /// the least recently used slot not used at `now` (a free one first)
     fn victim(&self, now: u64) -> Option<usize> {
-        if let Some(i) = self.owner.iter().position(Option::is_none) {
+        self.victim_of(now, |_| true)
+    }
+    /// the same among the slots `ok` takes
+    fn victim_of(&self, now: u64, ok: impl Fn(usize) -> bool) -> Option<usize> {
+        if let Some(i) = (0..self.owner.len()).find(|&i| ok(i) && self.owner[i].is_none()) {
             return Some(i);
         }
-        (0..self.owner.len()).filter(|&i| self.used[i] < now).min_by_key(|&i| self.used[i])
+        (0..self.owner.len()).filter(|&i| ok(i) && self.used[i] < now).min_by_key(|&i| self.used[i])
     }
     fn take(&mut self, slot: usize, key: u32, now: u64) {
         if let Some(old) = self.owner[slot] {
@@ -187,8 +191,14 @@ pub struct Store {
     vram: DevBuf,
     vslot: usize,
     v: Lru,
-    /// RAM: slabs of slots of `hslot` bytes, page-aligned; up to `hmax` slots
+    /// RAM: slabs of page-aligned slots; each slab's slots of one size class (NS_DS41_RAM_CLASSES): `csz[c]` bytes, up
+    /// to `ccap[c]` of them, for the layers `lcls` puts in class c
     slabs: Vec<HostBuf>,
+    hcls: Vec<u8>,
+    lcls: Vec<u8>,
+    csz: Vec<usize>,
+    ccap: Vec<usize>,
+    chave: Vec<usize>,
     bases: Vec<usize>,
     /// each RAM slot's slab and its offset there
     in_slab: Vec<(usize, usize)>,
@@ -200,8 +210,8 @@ pub struct Store {
     fetch: Option<Fetch>,
     /// the last guesses read, until the layer they were for asks
     guessed: (usize, Vec<u32>),
+    /// the largest slot (a staging slot's size)
     hslot: usize,
-    hmax: usize,
     /// prompt passes past a full cache read into the staging slabs (made at open, when the budget and the driver allow)
     staging: bool,
     h: Lru,
@@ -249,9 +259,12 @@ impl Store {
         // (two layers' staging slots for prompt passes out of the same budget, when that leaves the cache two layers)
         let hmax = (ram_bytes / hslot as u64) as usize;
         let hmax = if hmax >= 4 * experts { hmax - 2 * experts } else { hmax };
+        let rooms: Vec<usize> = layers.iter().map(|l| l.mats().iter().map(|m| m.room()).sum()).collect();
+        let (lcls, csz) = classes(&rooms, ram_classes());
+        let ccap = caps(&lcls, &csz, hmax * hslot);
         // a prompt's layer may route to every expert: both caches hold at least a layer's
-        if nv < experts || hmax < experts {
-            return Err(e(format!("room for {nv} experts in VRAM and {hmax} in RAM: a layer's {experts} need to fit both")));
+        if nv < experts || ccap.iter().any(|&c| c < experts) {
+            return Err(e(format!("room for {nv} experts in VRAM and {ccap:?} in RAM: a layer's {experts} need to fit both")));
         }
         let vram = DevBuf::new(gpu, nv * vslot)?;
         let mut v = Lru::new();
@@ -264,13 +277,13 @@ impl Store {
         }
         let mut s = Store { gpu: gpu.clone(), layers, experts, files: Arc::new(Files { direct, plain }), vram, vslot, v, slabs: Vec::new(), bases: Vec::new(),
                             in_slab: Vec::new(), stage: [None, None], staging: hmax + 2 * experts <= (ram_bytes / hslot as u64) as usize, ahead: None, fetch: None,
-                            guessed: (usize::MAX, Vec::new()), hslot, hmax,
+                            guessed: (usize::MAX, Vec::new()), hslot, hcls: Vec::new(), chave: vec![0; csz.len()], lcls, csz, ccap,
                             h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default(), kinds: Vec::new(), waits: Vec::new() };
         // the staging slabs now, before the RAM slots take what the driver will pin: without them a prompt's reads evict
         if s.staging && (s.stage_at(0, 0).is_err() || s.stage_at(1, 0).is_err()) {
             s.stage = [None, None];
             s.staging = false;
-            s.hmax += 2 * experts;
+            s.ccap = caps(&s.lcls, &s.csz, (hmax + 2 * experts) * hslot);
         }
         Ok(s)
     }
@@ -283,23 +296,38 @@ impl Store {
         (layer * self.experts + x) as u32
     }
 
-    /// One more slab of RAM slots, if the cap allows and the driver gives it
-    fn grow(&mut self) -> bool {
-        let have = self.h.owner.len();
-        if have >= self.hmax {
+    /// One more slab of RAM slots of class `c`, if its cap allows and the driver gives it
+    fn grow(&mut self, c: usize) -> bool {
+        let (have, cap, sz) = (self.chave[c], self.ccap[c], self.csz[c]);
+        if have >= cap {
             return false;
         }
-        let n = (SLAB / self.hslot).max(1).min(self.hmax - have);
-        let Ok(mut b) = HostBuf::new(&self.gpu, n * self.hslot + PAGE) else { return false };
+        let n = (SLAB / sz).max(1).min(cap - have);
+        let Ok(mut b) = HostBuf::new(&self.gpu, n * sz + PAGE) else { return false };
         let start = b.as_mut_slice().as_mut_ptr() as usize;
         let base = start.next_multiple_of(PAGE);
         self.slabs.push(b);
         for i in 0..n {
-            self.bases.push(base + i * self.hslot);
-            self.in_slab.push((self.slabs.len() - 1, base - start + i * self.hslot));
+            self.bases.push(base + i * sz);
+            self.in_slab.push((self.slabs.len() - 1, base - start + i * sz));
         }
+        self.hcls.extend(std::iter::repeat_n(c as u8, n));
+        self.chave[c] += n;
         self.h.add_slots(n);
         true
+    }
+
+    /// A free RAM slot for layer `layer`'s experts (growing its class if it may), or none
+    fn free_slot(&mut self, layer: usize) -> Option<usize> {
+        let c = self.lcls[layer] as usize;
+        loop {
+            if let Some(s) = (0..self.h.owner.len()).find(|&i| self.hcls[i] as usize == c && self.h.owner[i].is_none()) {
+                return Some(s);
+            }
+            if !self.grow(c) {
+                return None;
+            }
+        }
     }
 
     /// Layer `layer`'s experts `ids`, in that order: each on the card, or where it lies in RAM when `host[i]` allows that.
@@ -376,16 +404,7 @@ impl Store {
             if self.v.at.contains_key(&k) || self.h.at.contains_key(&k) || staged.contains_key(&k) || reads.iter().any(|r| r.0 == k) {
                 continue;
             }
-            let free = loop {
-                if let Some(s) = self.h.owner.iter().position(Option::is_none) {
-                    break Some(s);
-                }
-                if self.grow() {
-                    continue;
-                }
-                break None;
-            };
-            let slot = match free {
+            let slot = match self.free_slot(layer) {
                 Some(s) => s,
                 None if scan && self.staging => {
                     let j = staged.len();
@@ -394,7 +413,10 @@ impl Store {
                     reads.push((k, base));
                     continue;
                 }
-                None => self.h.victim(now).ok_or_else(|| e("no RAM slot free for an expert"))?,
+                None => {
+                    let (c, hcls) = (self.lcls[layer], &self.hcls);
+                    self.h.victim_of(now, |i| hcls[i] == c).ok_or_else(|| e("no RAM slot free for an expert"))?
+                }
             };
             self.h.take(slot, k, now);
             slots.push((k, slot));
@@ -486,7 +508,7 @@ impl Store {
             out.push(Where::Card(Place { gate: base, up: base + g, down: base + g + moe.up.stride.next_multiple_of(256) as u64 }));
         }
         // a prompt pass past a full cache: the next layer's experts not in either cache read meanwhile
-        if scan && ahead && self.staging && layer + 1 < self.layers.len() && self.h.owner.len() >= self.hmax && !self.h.owner.iter().any(Option::is_none) {
+        if scan && ahead && self.staging && layer + 1 < self.layers.len() && self.full(layer + 1) {
             let (nl, nb) = (layer + 1, 1 - cur);
             let mut keys = HashMap::new();
             let mut reads = Vec::new();
@@ -527,18 +549,10 @@ impl Store {
             if self.v.at.contains_key(&k) || self.h.at.contains_key(&k) || slots.iter().any(|r| r.0 == k) {
                 continue;
             }
-            let free = loop {
-                if let Some(s) = self.h.owner.iter().position(Option::is_none) {
-                    break Some(s);
-                }
-                if self.grow() {
-                    continue;
-                }
-                break None;
-            };
-            let slot = match free {
+            let c = self.lcls[layer];
+            let slot = match self.free_slot(layer) {
                 Some(s) => s,
-                None => match (0..self.h.owner.len()).filter(|&i| self.h.used[i] + 1 < now).min_by_key(|&i| self.h.used[i]) {
+                None => match (0..self.h.owner.len()).filter(|&i| self.hcls[i] == c && self.h.used[i] + 1 < now).min_by_key(|&i| self.h.used[i]) {
                     Some(s) => s,
                     None => break,
                 },
@@ -579,6 +593,12 @@ impl Store {
                 Err(e(format!("reading layer {}'s experts ahead: {x}", f.layer)))
             }
         }
+    }
+
+    /// Whether layer `layer`'s RAM class has all its slots, none free
+    fn full(&self, layer: usize) -> bool {
+        let c = self.lcls[layer] as usize;
+        self.chave[c] >= self.ccap[c] && !(0..self.h.owner.len()).any(|i| self.hcls[i] as usize == c && self.h.owner[i].is_none())
     }
 
     /// Slot j of staging slab b, the slab made when first wanted
@@ -677,4 +697,47 @@ fn scan_cold() -> bool {
 fn probation() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_PROBATION").as_deref() == Ok("1"))
+}
+
+/// NS_DS41_RAM_CLASSES: how many RAM slot sizes (1 to 4; default 1, every slot the largest layer's size)
+fn ram_classes() -> usize {
+    std::env::var("NS_DS41_RAM_CLASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 4)
+}
+
+/// Each layer's class and the classes' slot sizes: `n` sizes from the layers' own (the largest always one), cut where
+/// the layers' slots sum least
+fn classes(rooms: &[usize], n: usize) -> (Vec<u8>, Vec<usize>) {
+    let mut vals: Vec<usize> = rooms.to_vec();
+    vals.sort_unstable();
+    vals.dedup();
+    let top = *vals.last().unwrap_or(&0);
+    let pick = |cl: &[usize]| rooms.iter().map(|&r| cl.iter().position(|&c| c >= r).unwrap_or(cl.len() - 1)).collect::<Vec<usize>>();
+    let mut best: Option<(usize, Vec<usize>)> = None;
+    let lower = &vals[..vals.len().saturating_sub(1)];
+    // every choice of n - 1 sizes below the largest (a few layer sizes: few choices)
+    let k = (n - 1).min(lower.len());
+    let mut idx: Vec<usize> = (0..k).collect();
+    loop {
+        let mut cl: Vec<usize> = idx.iter().map(|&i| lower[i]).collect();
+        cl.push(top);
+        let sum: usize = pick(&cl).iter().map(|&c| cl[c]).sum();
+        if best.as_ref().is_none_or(|b| sum < b.0) {
+            best = Some((sum, cl));
+        }
+        // the next combination
+        let Some(i) = (0..k).rev().find(|&i| idx[i] < lower.len() - k + i) else { break };
+        idx[i] += 1;
+        for j in i + 1..k {
+            idx[j] = idx[j - 1] + 1;
+        }
+    }
+    let cl = best.map_or(vec![top], |b| b.1);
+    (pick(&cl).into_iter().map(|c| c as u8).collect(), cl)
+}
+
+/// The classes' slot counts for `bytes` of RAM: each class its layers' share (layers times slot size)
+fn caps(lcls: &[u8], csz: &[usize], bytes: usize) -> Vec<usize> {
+    let w: Vec<usize> = (0..csz.len()).map(|c| lcls.iter().filter(|&&l| l as usize == c).count() * csz[c]).collect();
+    let all: usize = w.iter().sum::<usize>().max(1);
+    (0..csz.len()).map(|c| (bytes as f64 * w[c] as f64 / all as f64 / csz[c] as f64) as usize).collect()
 }
