@@ -220,6 +220,7 @@ pub struct Store {
     tick: u64,
     /// the share of host experts sent to the card instead, summed (`place`)
     credit: f32,
+    recent: Option<Vec<u64>>,
     pub stats: Stats,
     /// what the last `place` did with each id (NS_DS41_PLACE_TRACE): Kind as u8
     pub kinds: Vec<u8>,
@@ -280,7 +281,7 @@ impl Store {
         let mut s = Store { gpu: gpu.clone(), layers, experts, files: Arc::new(Files { direct, plain }), vram, vslot, v, slabs: Vec::new(), bases: Vec::new(),
                             in_slab: Vec::new(), stage: [None, None], staging: hmax + 2 * experts <= (ram_bytes / hslot as u64) as usize, ahead: None, fetch: None,
                             guessed: (usize::MAX, Vec::new()), hslot, hcls: Vec::new(), chave: vec![0; csz.len()], lcls, csz, ccap,
-                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default(), kinds: Vec::new(), tickets: Vec::new(), waits: Vec::new() };
+                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, recent: recent_slots(n_layer, experts), stats: Stats::default(), kinds: Vec::new(), tickets: Vec::new(), waits: Vec::new() };
         // the staging slabs now, before the RAM slots take what the driver will pin: without them a prompt's reads evict
         if s.staging && (s.stage_at(0, 0).is_err() || s.stage_at(1, 0).is_err()) {
             s.stage = [None, None];
@@ -339,7 +340,7 @@ impl Store {
     /// until the next call. `ahead`: a scan that also reads the next layer's uncached experts meanwhile (all of them).
     /// `scan`: a pass that takes most of the layer's experts (a prompt's), whose reads past a full
     /// cache go to staging slots instead of evicting what the next pass wants; the host multiplies those.
-    pub fn place(&mut self, layer: usize, ids: &[usize], host: &[bool], upload: f32, scan: bool, ahead: bool) -> Result<(Vec<Where>, Option<i64>)> {
+    pub fn place(&mut self, layer: usize, ids: &[usize], host: &[bool], upload: f32, single: bool, scan: bool, ahead: bool) -> Result<(Vec<Where>, Option<i64>)> {
         let class = match &self.fetch {
             Some(f) if f.layer == layer => {
                 let n = f.slots.iter().filter(|(k, _)| ids.iter().any(|&x| self.key(layer, x) == *k)).count();
@@ -441,6 +442,10 @@ impl Store {
                 }
             }
         }
+        // Count misses before allocating any VRAM slots. Keep the router and result order unchanged.
+        let adaptive = single && self.recent.is_some();
+        let enough = adaptive && ids.iter().filter(|&&x| !self.v.at.contains_key(&self.key(layer, x))).take(2).count() == 2;
+        let mut admitted = false;
         let mut out = Vec::with_capacity(ids.len());
         let (mut after, mut last) = (None, None);
         let mut cold = Vec::new();
@@ -449,6 +454,14 @@ impl Store {
         for (&x, &h) in ids.iter().zip(host) {
             self.tickets.push(None);
             let k = self.key(layer, x);
+            let eligible = if adaptive {
+                let window = 8 * self.layers.len() as u64;
+                let last = &mut self.recent.as_mut().unwrap()[k as usize];
+                let old = std::mem::replace(last, now);
+                enough && !admitted && old != 0 && now - old <= window
+            } else {
+                true
+            };
             let read_now = reads.iter().any(|r| r.0 == k);
             if let Some(&s) = self.v.at.get(&k) {
                 self.v.used[s] = now;
@@ -470,8 +483,9 @@ impl Store {
                     }
                 };
                 if h {
-                    self.credit += upload;
-                    if self.credit < 1.0 || staged.contains_key(&k) {
+                    // Twice the usual credit only for one-row passes. Unspent credit is capped below.
+                    self.credit += if adaptive { (2.0 * upload).min(1.0) } else { upload };
+                    if self.credit < 1.0 || !eligible || staged.contains_key(&k) {
                         self.credit = self.credit.min(1.0);
                         self.stats.host += 1;
                         self.kinds.push(if staged.contains_key(&k) { Kind::HostStaged } else if read_now { Kind::HostRead } else { Kind::HostRam } as u8);
@@ -479,6 +493,7 @@ impl Store {
                         continue;
                     }
                     self.credit -= 1.0;
+                    admitted = true;
                 }
                 let s = self.v.victim(now).ok_or_else(|| e("no VRAM slot free for an expert"))?;
                 self.v.take(s, k, now);
@@ -745,4 +760,9 @@ fn caps(lcls: &[u8], csz: &[usize], bytes: usize) -> Vec<usize> {
     let w: Vec<usize> = (0..csz.len()).map(|c| lcls.iter().filter(|&&l| l as usize == c).count() * csz[c]).collect();
     let all: usize = w.iter().sum::<usize>().max(1);
     (0..csz.len()).map(|c| (bytes as f64 * w[c] as f64 / all as f64 / csz[c] as f64) as usize).collect()
+}
+
+/// Opt-in experiment. Only actual one-row demand updates the per-expert timestamp.
+fn recent_slots(layers: usize, experts: usize) -> Option<Vec<u64>> {
+    (std::env::var("NS_DS41_RECENT8").as_deref() == Ok("1")).then(|| vec![0; layers * experts])
 }

@@ -1161,7 +1161,7 @@ impl<'g> Model<'g> {
         let t1 = std::time::Instant::now();
         let (places, ticket, tks) = {
             let mut st = self.store.lock().unwrap();
-            let r = st.place(il, &uniq, &host, self.hx.upload, t >= SCAN_ROWS, t >= SCAN_ROWS.max(ahead_rows()))?;
+            let r = st.place(il, &uniq, &host, self.hx.upload, t == 1, t >= SCAN_ROWS, t >= SCAN_ROWS.max(ahead_rows()))?;
             let tks = st.tickets.clone();
             if let Some(tr) = place_trace() {
                 let pass = self.times.lock().unwrap().passes;
