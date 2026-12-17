@@ -42,6 +42,8 @@ env:
                                  # decode +0.5-0.8% (r4q)
   NS_DS41_HOST_INLINE: '1'       # decode: the host's activation made inline while the CPU pool wakes, no reorder: same
                                  # products, decode +0.1-0.3% (r4w)
+  NS_DS41_IDX_SILO: '1'          # decode: the indexer's scores on the silo (a warp a key, a lane a head): same bits,
+                                 # decode +1.6% short, +3.2% at 10K (r6i)
 silo:                            # its tuned kernels: kernels/llm/deepseek41/silo (dist/silo/libnextcuda-deepseek41.so)
   name: deepseek41
   required: false                # its own kernels run it too (prompts and decode slower; NS_SILO=0)
