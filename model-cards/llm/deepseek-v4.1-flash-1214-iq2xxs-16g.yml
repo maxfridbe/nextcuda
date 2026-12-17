@@ -36,6 +36,8 @@ env:
   NS_DS41_GROUP_CHUNKS: '5'      # prompts: 5 full 1024-row chunks at a time, layer by layer, so a layer's experts come
                                  # to the card once for all 5 (10K prompt 137.8 s against 141.5; uploads -58%). Costs
                                  # ~750 MiB of VRAM (675 expert slots, not 751): CPU experts a decode token +4-5%
+  NS_DS41_GROUP_LEND: '1'        # that VRAM lent back to the experts' cache between prompts (751 slots for decode): CPU
+                                 # experts a decode token back to K=1's, decode +1.0-1.8%; identical token IDs
 silo:                            # its tuned kernels: kernels/llm/deepseek41/silo (dist/silo/libnextcuda-deepseek41.so)
   name: deepseek41
   required: false                # its own kernels run it too (prompts and decode slower; NS_SILO=0)
