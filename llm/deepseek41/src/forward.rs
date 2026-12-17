@@ -1725,6 +1725,9 @@ impl<'g> Model<'g> {
         self.gmark(7, l);
         let tw = std::time::Instant::now();
         let all = back.to_f32()?;
+        if t == 1 && cpu::early_wake() {
+            cpu::wake_early(&self.pool);
+        }
         self.gsettle(l);
         let dt = decode_times() && t == 1;
         if dt {

@@ -57,6 +57,31 @@ pub fn host_inline() -> bool {
     *ON.get_or_init(|| std::env::var("NS_DS41_HOST_INLINE").as_deref() == Ok("1"))
 }
 
+/// NS_DS41_EARLY_WAKE=1: a one-row pass wakes the host's workers as soon as the router readback is back (before the
+/// routing, the placement, the prefetch and the card's launches), so that they are up when the host call comes
+pub fn early_wake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_EARLY_WAKE").as_deref() == Ok("1"))
+}
+
+static WOKE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn since_start() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
+}
+
+/// The early wake: the workers woken now (they spin for NS_DS41_POOL_SPIN after it)
+pub fn wake_early(pool: &Pool) {
+    pool.wake();
+    WOKE_AT.store(since_start(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether an early wake was recent enough that the workers still spin (within 3/4 of their spin)
+fn woken_recently() -> bool {
+    let at = WOKE_AT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    at != 0 && since_start().saturating_sub(at) < pool::spin_us() * 750
+}
+
 /// adds the time since `t` to piece k, and returns now
 pub fn piece(k: usize, t: std::time::Instant) -> std::time::Instant {
     let n = std::time::Instant::now();
@@ -452,8 +477,11 @@ pub(crate) unsafe fn expert_rows_tiled(pool: &Pool, jobs: &[Job], l: &Layout, x:
     let xo = Out(xq.as_mut_ptr());
     // SAFETY: entry r is part r's alone
     if used.len() == 1 && host_inline() {
-        // (one row: made here, the workers woken first so that they are up for the products)
-        pool.wake();
+        // (one row: made here, the workers woken first so that they are up for the products - unless an early wake
+        // (NS_DS41_EARLY_WAKE) has them spinning still)
+        if !woken_recently() {
+            pool.wake();
+        }
         xq[0] = Some(Act::new(l.gu, &x[..d], LOSS));
     } else {
         pool.run(used.len(), &|r| if used[r] { unsafe { *xo.at(r) = Some(Act::new(l.gu, &x[r * d..(r + 1) * d], LOSS)) } });

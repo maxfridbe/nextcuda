@@ -171,11 +171,20 @@ fn work(sh: &Shared, run: Run) {
     }
 }
 
+/// NS_DS41_POOL_SPIN=US: how long a worker spins after a run before it sleeps (default 200, at most 5000): a decode
+/// layer's host call comes a router readback (~0.5 ms) after the last one, and a worker asleep by then costs the call
+/// its wake-up. Bounded: between requests the workers sleep after this long
+pub(crate) fn spin_us() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_POOL_SPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(200).min(5000))
+}
+
 fn worker(sh: &Shared) {
     let mut seen = 0;
+    let spin = Duration::from_micros(spin_us());
     loop {
         let t = Instant::now();
-        while sh.gen.load(Acquire) == seen && t.elapsed() < Duration::from_micros(200) {
+        while sh.gen.load(Acquire) == seen && t.elapsed() < spin {
             for _ in 0..32 {
                 std::hint::spin_loop();
             }

@@ -775,3 +775,40 @@ fn warm_rate() {
     stop.store(true, Relaxed);
     sampler.join().unwrap();
 }
+
+/// One-row calls of 1 and 2 cold experts after gaps of 300 to 1200 us (the router readback between two layers' host
+/// calls), with this process's NS_DS41_POOL_SPIN: us a call. Run once per spin value:
+/// `NS_DS41_POOL_SPIN=1000 cargo test --release -p nextcuda-llm-deepseek41 -- --ignored --nocapture spin_rate`
+#[test]
+#[ignore]
+fn spin_rate() {
+    let threads = std::env::var("NS_DS41_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let spin = std::env::var("NS_DS41_POOL_SPIN").unwrap_or_else(|_| "200".into());
+    let pool = Pool::new(threads);
+    let mut next = rng(41);
+    let (d, n_ff) = (5120, 2304);
+    let l = Layout { d, n_ff, gu: IQ2_XXS, down: IQ1_M, clamp: 10.0 };
+    let es: Vec<[Vec<u8>; 3]> = (0..96).map(|_| [matrix(IQ2_XXS, n_ff, d, &mut next), matrix(IQ2_XXS, n_ff, d, &mut next), matrix(IQ1_M, d, n_ff, &mut next)]).collect();
+    let x = floats(d, &mut next);
+    let mut k = 0usize;
+    for experts in [1usize, 2] {
+        for gap in [300u64, 500, 800, 1200] {
+            let n = 300;
+            let mut took = 0f64;
+            let mut y = vec![0f32; experts * d];
+            for _ in 0..n {
+                let jobs: Vec<Job> = (0..experts).map(|j| {
+                    let e = &es[(k + j) % es.len()];
+                    Job { gate: e[0].as_ptr(), up: e[1].as_ptr(), down: e[2].as_ptr(), weight: 1.0, row: 0 }
+                }).collect();
+                k += experts;
+                std::thread::sleep(std::time::Duration::from_micros(gap));
+                let t0 = std::time::Instant::now();
+                // SAFETY: the experts above
+                unsafe { expert_rows(&pool, &jobs, &l, &x, &mut y) };
+                took += t0.elapsed().as_secs_f64();
+            }
+            println!("spin {spin} us, {experts} expert(s), gap {gap:>4} us: {:6.1} us a call", took / n as f64 * 1e6);
+        }
+    }
+}
