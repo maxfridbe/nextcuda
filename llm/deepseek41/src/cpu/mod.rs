@@ -66,6 +66,13 @@ pub fn piece(k: usize, t: std::time::Instant) -> std::time::Instant {
 
 /// Rows of a matrix a part of the work takes
 const ROWS: usize = 256;
+
+/// NS_DS41_CPU_TILE=R: rows of a matrix a part of a one-row call's work takes (default ROWS; a divisor of both widths,
+/// else ROWS): more, smaller parts for the workers when a call has only one or two experts. The same products
+pub fn cpu_tile() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_CPU_TILE").ok().and_then(|v| v.parse().ok()).filter(|r: &usize| *r >= 16 && r.is_multiple_of(16)).unwrap_or(ROWS))
+}
 /// Activation rows one read of a matrix serves at most
 pub const MAX_ROWS: usize = 8;
 
@@ -411,18 +418,29 @@ pub unsafe fn experts(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], out: &mu
 /// # Safety
 /// Every job's pointers hold whole matrices of this layout for the length of the call.
 pub unsafe fn expert_rows(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &mut [f32]) {
+    let tile = if x.len() == l.d { cpu_tile() } else { ROWS };
     // SAFETY: the caller's word
-    unsafe { expert_rows_with(pool, jobs, l, x, y, host_mid()) }
+    unsafe { expert_rows_tiled(pool, jobs, l, x, y, host_mid(), tile) }
+}
+
+/// expert_rows_tiled with ROWS-row parts
+///
+/// # Safety
+/// As expert_rows.
+pub(crate) unsafe fn expert_rows_with(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &mut [f32], how: Mid) {
+    // SAFETY: the caller's word
+    unsafe { expert_rows_tiled(pool, jobs, l, x, y, how, ROWS) }
 }
 
 /// expert_rows with the one-row calls' middle made as `how` says (others' always as Mid::Run)
 ///
 /// # Safety
 /// As expert_rows.
-pub(crate) unsafe fn expert_rows_with(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &mut [f32], how: Mid) {
+pub(crate) unsafe fn expert_rows_tiled(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &mut [f32], how: Mid, tile: usize) {
     let (d, n_ff) = (l.d, l.n_ff);
     assert!(x.len().is_multiple_of(d) && jobs.iter().all(|j| (j.row + 1) * d <= x.len()) && y.len() == jobs.len() * d);
     assert!(n_ff.is_multiple_of(ROWS) && d.is_multiple_of(ROWS));
+    let tr = if n_ff.is_multiple_of(tile) && d.is_multiple_of(tile) { tile } else { ROWS };
     if jobs.is_empty() {
         return;
     }
@@ -458,15 +476,15 @@ pub(crate) unsafe fn expert_rows_with(pool: &Pool, jobs: &[Job], l: &Layout, x: 
         for i in 0..js.len() {
             // SAFETY: as above
             a[i] = unsafe { &*acts(first[g] + i) };
-            o[i] = y.at((first[g] + i) * n + c * ROWS);
+            o[i] = y.at((first[g] + i) * n + c * tr);
         }
         // SAFETY: chunk c of the group's matrix; the outputs [job][chunk] are this part's
         let w = [js[0].gate, js[0].up, js[0].down][m];
         // SAFETY: as above
-        unsafe { rows(ty, w.add(c * ROWS * rb), ROWS, cols, &a[..js.len()], &o[..js.len()]) };
+        unsafe { rows(ty, w.add(c * tr * rb), tr, cols, &a[..js.len()], &o[..js.len()]) };
     };
     let (mut gate, mut up) = (vec![0f32; jobs.len() * n_ff], vec![0f32; jobs.len() * n_ff]);
-    let (go, uo, uc) = (Out(gate.as_mut_ptr()), Out(up.as_mut_ptr()), n_ff / ROWS);
+    let (go, uo, uc) = (Out(gate.as_mut_ptr()), Out(up.as_mut_ptr()), n_ff / tr);
     let xr = &xq;
     let of_x = |j: usize| xr[jobs[j].row].as_ref().expect("a row some job takes") as *const Act;
     let mut h: Vec<Option<Act>> = jobs.iter().map(|_| None).collect();
@@ -500,7 +518,7 @@ pub(crate) unsafe fn expert_rows_with(pool: &Pool, jobs: &[Job], l: &Layout, x: 
     if timed {
         tp = piece(2, tp);
     }
-    let (yo, dc, hr) = (Out(y.as_mut_ptr()), d / ROWS, &h);
+    let (yo, dc, hr) = (Out(y.as_mut_ptr()), d / tr, &h);
     let of_h = |j: usize| hr[j].as_ref().expect("made above") as *const Act;
     pool.run(groups.len() * dc, &|i| product(l.down, 2, n_ff, i / dc, i % dc, &of_h, yo, d));
     if timed {

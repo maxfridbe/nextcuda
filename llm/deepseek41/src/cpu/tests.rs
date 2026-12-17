@@ -538,3 +538,240 @@ fn middle_rate() {
         }
     }
 }
+
+/// One-row calls of 1, 2 and 6 cold experts (IQ2_XXS / IQ1_M) with parts of 32 to 256 rows (NS_DS41_CPU_TILE's
+/// choices): us a call and whether the outputs are the 256-row parts' bits; then the gate/up run alone, part by part
+/// (which threads took parts, the wait for the first worker, the spread of the threads' last ends):
+/// `cargo test --release -p nextcuda-llm-deepseek41 -- --ignored --nocapture tile_rate` (NS_DS41_CPU_THREADS, 7)
+#[test]
+#[ignore]
+fn tile_rate() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let threads = std::env::var("NS_DS41_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let pool = Pool::new(threads);
+    let mut next = rng(23);
+    let (d, n_ff) = (5120, 2304);
+    let l = Layout { d, n_ff, gu: IQ2_XXS, down: IQ1_M, clamp: 10.0 };
+    let es: Vec<[Vec<u8>; 3]> = (0..96).map(|_| [matrix(IQ2_XXS, n_ff, d, &mut next), matrix(IQ2_XXS, n_ff, d, &mut next), matrix(IQ1_M, d, n_ff, &mut next)]).collect();
+    let bytes: usize = es[0].iter().map(Vec::len).sum();
+    let x = floats(d, &mut next);
+    let jobs_of = |k: usize, n: usize| -> Vec<Job> {
+        (0..n).map(|j| {
+            let e = &es[(k * n + j) % es.len()];
+            Job { gate: e[0].as_ptr(), up: e[1].as_ptr(), down: e[2].as_ptr(), weight: 1.0, row: 0 }
+        }).collect()
+    };
+    for experts in [1usize, 2, 6] {
+        let mut want = vec![0f32; experts * d];
+        // SAFETY: the experts above
+        unsafe { expert_rows_tiled(&pool, &jobs_of(0, experts), &l, &x, &mut want, Mid::Run, 256) };
+        for round in 0..2 {
+            for tile in [32usize, 64, 128, 256] {
+                let mut y = vec![0f32; experts * d];
+                // SAFETY: as above
+                unsafe { expert_rows_tiled(&pool, &jobs_of(0, experts), &l, &x, &mut y, Mid::Run, tile) };
+                let same = y.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
+                let n = 300;
+                let mut took = 0f64;
+                for k in 1..=n {
+                    let js = jobs_of(k, experts);
+                    std::thread::sleep(std::time::Duration::from_micros(300));
+                    let t0 = std::time::Instant::now();
+                    // SAFETY: as above
+                    unsafe { expert_rows_tiled(&pool, &js, &l, &x, &mut y, Mid::Run, tile) };
+                    took += t0.elapsed().as_secs_f64();
+                }
+                let s = took / n as f64;
+                println!("round {round}, {experts} expert(s), {threads} threads, parts of {tile:>3} rows: {:6.1} us a call, {:5.1} GB/s, bits {}",
+                         s * 1e6, experts as f64 * bytes as f64 / s / 1e9, if same { "same" } else { "DIFF" });
+            }
+        }
+    }
+    // the gate/up run alone, part by part
+    let act = Act::new(IQ2_XXS, &x, LOSS);
+    let rb = blocks::row_bytes(IQ2_XXS, d);
+    let t_ref = std::time::Instant::now();
+    let ns = || t_ref.elapsed().as_nanos() as u64;
+    thread_local!(static ID: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) });
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let tid = || ID.with(|c| { if c.get() == u64::MAX { c.set(NEXT_ID.fetch_add(1, Relaxed)); } c.get() });
+    let caller = tid();
+    for experts in [1usize, 2] {
+        for tile in [64usize, 128, 256] {
+            let uc = n_ff / tile;
+            let parts = experts * 2 * uc;
+            let (mut disp, mut spread, mut total, mut who) = (0f64, 0f64, 0f64, 0f64);
+            let n = 200;
+            for k in 1..=n {
+                let js = jobs_of(k, experts);
+                let mut out = vec![0f32; experts * 2 * n_ff];
+                let o = Out(out.as_mut_ptr());
+                let rec: Vec<[AtomicU64; 3]> = (0..parts).map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]).collect();
+                std::thread::sleep(std::time::Duration::from_micros(300));
+                let t0 = ns();
+                pool.run(parts, &|i| {
+                    let s = ns();
+                    let (g, c) = (i / (2 * uc), i % (2 * uc));
+                    let (m, c) = if c < uc { (js[g].gate, c) } else { (js[g].up, c - uc) };
+                    // SAFETY: chunk c of the matrix; this part's outputs
+                    unsafe { rows(IQ2_XXS, m.add(c * tile * rb), tile, d, &[&act], &[o.at(i * tile)]) };
+                    rec[i][0].store(s, Relaxed);
+                    rec[i][1].store(ns(), Relaxed);
+                    rec[i][2].store(tid(), Relaxed);
+                });
+                let t1 = ns();
+                let mut last: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+                let mut first_worker = u64::MAX;
+                for r in &rec {
+                    let (s, e, t) = (r[0].load(Relaxed), r[1].load(Relaxed), r[2].load(Relaxed));
+                    let v = last.entry(t).or_insert(0);
+                    *v = (*v).max(e);
+                    if t != caller {
+                        first_worker = first_worker.min(s);
+                    }
+                }
+                let (lo, hi) = (last.values().min().copied().unwrap_or(0), last.values().max().copied().unwrap_or(0));
+                disp += first_worker.saturating_sub(t0) as f64;
+                spread += (hi - lo) as f64;
+                total += (t1 - t0) as f64;
+                who += last.len() as f64;
+            }
+            let f = n as f64 * 1e3;
+            println!("gate/up alone, {experts} expert(s), parts of {tile:>3} rows ({parts} parts): {:.1} us; first worker after {:.1} us; {:.1} threads took parts; last ends spread {:.1} us",
+                     total / f, disp / f, who / n as f64, spread / f);
+        }
+    }
+}
+
+/// Warming the next layer's guessed host experts into the caches while the caller waits (idea: the router readback):
+/// one-row calls of 1 and 2 cold experts (IQ2_XXS / IQ1_M, each expert one contiguous slot as the store's) after a
+/// 500 us gap, the gap spent on nothing, on reading the call's own expert (a right guess), another one (a wrong guess),
+/// with the main pool's workers or a pool of 1 or 2 warming threads; and the cores' clocks (scaling_cur_freq, cores
+/// 0-6) meanwhile: `cargo test --release -p nextcuda-llm-deepseek41 -- --ignored --nocapture warm_rate`
+#[test]
+#[ignore]
+fn warm_rate() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    let threads = std::env::var("NS_DS41_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let pool = Pool::new(threads);
+    let mut next = rng(31);
+    let (d, n_ff) = (5120, 2304);
+    let l = Layout { d, n_ff, gu: IQ2_XXS, down: IQ1_M, clamp: 10.0 };
+    let (gb, db) = (n_ff * blocks::row_bytes(IQ2_XXS, d), d * blocks::row_bytes(IQ1_M, n_ff));
+    let slot = 2 * gb + db;
+    // 128 experts (about 1.1 GB): far past the 24 MB L3
+    let es: Vec<Vec<u8>> = (0..128).map(|_| {
+        let mut v = matrix(IQ2_XXS, n_ff, d, &mut next);
+        v.extend(matrix(IQ2_XXS, n_ff, d, &mut next));
+        v.extend(matrix(IQ1_M, d, n_ff, &mut next));
+        v
+    }).collect();
+    let x = floats(d, &mut next);
+    let job = |e: usize| Job { gate: es[e].as_ptr(), up: es[e][gb..].as_ptr(), down: es[e][2 * gb..].as_ptr(), weight: 1.0, row: 0 };
+    // the warm: 32 KB parts of the listed ranges, a line each read (cpu::warm's loop over several ranges)
+    fn warm_list(p: &Pool, of: Vec<(usize, usize)>) {
+        const PART: usize = 32 << 10;
+        let idx: Vec<(usize, usize)> = of.iter().flat_map(|&(a, n)| (0..n.div_ceil(PART)).map(move |i| (a + i * PART, PART.min(n - i * PART)))).collect();
+        p.start(idx.len(), Box::new(move |i| {
+            let (a, n) = idx[i];
+            let mut v = 0u8;
+            for o in (0..n).step_by(64) {
+                // SAFETY: inside the expert
+                v ^= unsafe { ((a + o) as *const u8).read_volatile() };
+            }
+            std::hint::black_box(v);
+        }));
+    }
+    // clocks: a sampler of cores 0-6
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let (sum, cnt) = (std::sync::Arc::new(AtomicU64::new(0)), std::sync::Arc::new(AtomicU64::new(0)));
+    let sampler = {
+        let (stop, sum, cnt) = (stop.clone(), sum.clone(), cnt.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Relaxed) {
+                for c in 0..7 {
+                    if let Some(k) = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/scaling_cur_freq")).ok().and_then(|s| s.trim().parse::<u64>().ok()) {
+                        sum.fetch_add(k, Relaxed);
+                        cnt.fetch_add(1, Relaxed);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+    };
+    let (w1, w2) = (Pool::new(2), Pool::new(3));
+    let mut want = vec![0f32; 2 * d];
+    let mut e = 0usize;
+    for experts in [1usize, 2] {
+        // (name, pool: 0 main / 1 one thread / 2 two threads, what: 0 nothing, 1 the call's experts in full, 2 another
+        // expert in full, 3 gate/up of the call's experts, 4 the first of the call's experts in full)
+        let cases: Vec<(&str, usize, usize)> = if experts == 1 {
+            vec![("nothing", 0, 0), ("spin only, main pool", 0, 5), ("right, main pool", 0, 1), ("right gate/up, main pool", 0, 3), ("wrong, main pool", 0, 2),
+                 ("right, 1 thread", 1, 1), ("right, 2 threads", 2, 1), ("right gate/up, 2 threads", 2, 3), ("wrong, 2 threads", 2, 2)]
+        } else {
+            vec![("nothing", 0, 0), ("spin only, main pool", 0, 5), ("both right, main pool", 0, 1), ("first right, main pool", 0, 4), ("gate/up of both, main pool", 0, 3),
+                 ("wrong, main pool", 0, 2), ("both right, 2 threads", 2, 1), ("wrong, 2 threads", 2, 2)]
+        };
+        for round in 0..2 {
+            for &(name, wp, what) in &cases {
+                let n = 200;
+                let (mut took, mut gap_hz) = (0f64, 0f64);
+                for _ in 0..n {
+                    let js: Vec<Job> = (0..experts).map(|j| job((e + j) % es.len())).collect();
+                    let other = (e + 64) % es.len();
+                    e += experts;
+                    let p: &Pool = [&pool, &w1, &w2][wp];
+                    let all = |k: usize| (es[k].as_ptr() as usize, slot);
+                    let gu = |k: usize| (es[k].as_ptr() as usize, 2 * gb);
+                    let first = (e - experts) % es.len();
+                    let of: Vec<(usize, usize)> = match what {
+                        1 => (0..experts).map(|j| all((first + j) % es.len())).collect(),
+                        2 => vec![all(other)],
+                        3 => (0..experts).map(|j| gu((first + j) % es.len())).collect(),
+                        4 => vec![all(first)],
+                        _ => vec![],
+                    };
+                    let (s0, c0) = (sum.load(Relaxed), cnt.load(Relaxed));
+                    if what == 5 {
+                        // the workers kept busy without reading anything, until the products stop them
+                        let stopped = std::sync::Arc::new(AtomicBool::new(false));
+                        let st = stopped.clone();
+                        p.start(64, Box::new(move |_| {
+                            let t = std::time::Instant::now();
+                            while t.elapsed() < std::time::Duration::from_micros(600) && !st.load(Relaxed) {
+                                std::hint::spin_loop();
+                            }
+                        }));
+                        std::thread::sleep(std::time::Duration::from_micros(500));
+                        stopped.store(true, Relaxed);
+                    } else if !of.is_empty() {
+                        warm_list(p, of);
+                    }
+                    if what != 5 {
+                        std::thread::sleep(std::time::Duration::from_micros(500));
+                    }
+                    // the warm stopped and joined before the products (Pool::wake stops a start)
+                    if wp != 0 && what != 0 {
+                        p.wake();
+                    }
+                    let (s1, c1) = (sum.load(Relaxed), cnt.load(Relaxed));
+                    if c1 > c0 {
+                        gap_hz += (s1 - s0) as f64 / (c1 - c0) as f64;
+                    }
+                    let mut y = vec![0f32; experts * d];
+                    let t0 = std::time::Instant::now();
+                    // SAFETY: the experts above
+                    unsafe { expert_rows_tiled(&pool, &js, &l, &x, &mut y, Mid::Run, 256) };
+                    took += t0.elapsed().as_secs_f64();
+                    std::hint::black_box(&y);
+                    want[..experts * d].copy_from_slice(&y);
+                }
+                let s = took / n as f64;
+                println!("round {round}, {experts} expert(s): {name:<28} {:6.1} us a call ({:5.1} GB/s); clocks in the gap {:.2} GHz",
+                         s * 1e6, experts as f64 * slot as f64 / s / 1e9, gap_hz / n as f64 / 1e6);
+            }
+        }
+    }
+    stop.store(true, Relaxed);
+    sampler.join().unwrap();
+}
