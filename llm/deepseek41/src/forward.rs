@@ -213,6 +213,9 @@ pub struct Model<'g> {
     /// NS_DS41_DECODE_TIMES: stamps not yet read (bucket, which, from, to); the last one-row call's bucket
     dstamps: Mutex<Vec<(usize, usize, i64, i64)>>,
     dlast: Mutex<Option<usize>>,
+    /// NS_DS41_GPU_TIMES: a sampled one-row pass's marks not yet read (`GMarks`), and what they added up to (`gdec_at`)
+    gm: Mutex<GMarks>,
+    pub gdec: Mutex<Vec<[f64; 6]>>,
     /// NS_DS41_GROUP_CHUNKS: the lasting buffers of a group's chunks after the first (kept, made when first wanted)
     gbufs: Mutex<Vec<DevBuf>>,
     /// rows a pass takes at most
@@ -301,14 +304,48 @@ pub fn decode_times() -> bool {
     *ON.get_or_init(|| std::env::var("NS_DS41_DECODE_TIMES").as_deref() == Ok("1") && std::env::var("NS_PROFILE").as_deref() == Ok("gpu"))
 }
 
+/// NS_DS41_GPU_TIMES's pieces of a sampled one-row pass's layer, each a mark (a stamp on the card's stream and the CPU's
+/// time) queued after it: the Engram add, the attention's hyper-connection mix, its projections (q, kv, norms, rope),
+/// the compressor and indexer's selection, the attention, its output projection, the FFN's mix, the routers (both, and
+/// the norms), the router logits' readback (the CPU's wait: no stamp), the card's experts (with the small arrays' copy),
+/// the shared expert, the host's experts' output on the card, the experts' sum and the shared expert's add
+pub const GPIECES: [&str; 13] =
+    ["engram", "hc-attn", "attn-proj", "comp-index", "attend", "out-proj", "hc-ffn", "routers", "readback", "card-experts", "shared", "host-ready", "moe-reduce"];
+/// layer classes: no compression (ratio 0), compressed without an indexer, with one; contexts: under 4096 rows, past
+pub const GCLASSES: [&str; 3] = ["window", "comp", "index"];
+pub const GDEC: usize = GPIECES.len() * 3 * 2;
+/// Model::gdec's entry: [samples, the card's seconds since the mark before, the CPU's (its submits), seconds of that
+/// interval inside a readback's wait (exposed), the card's lag behind the CPU at the mark (summed), marks the card met
+/// within 30 us of the CPU's queueing them (starved)]
+pub fn gdec_at(piece: usize, class: usize, long: usize) -> usize {
+    (piece * 3 + class) * 2 + long
+}
+
+fn gclass(l: &Layer) -> usize {
+    if l.ratio == 0 { 0 } else if l.indexer { 2 } else { 1 }
+}
+
+/// A sampled pass's marks: (piece, class, ticket, the CPU's seconds since `base`), the last one read (the card done, the
+/// CPU queued: seconds since base)
+#[derive(Default)]
+struct GMarks {
+    passes: u64,
+    on: bool,
+    long: usize,
+    base: Option<std::time::Instant>,
+    marks: Vec<(usize, usize, i64, f64)>,
+    prev: Option<(f64, f64)>,
+}
+
 /// Times::dec's bucket of a one-row call: its host experts (0, 1-2, 3-4, 5+) x its uploads (0, 1, 2+)
 pub fn dec_bucket(host: usize, uploads: usize) -> usize {
     let h = match host { 0 => 0, 1..=2 => 1, 3..=4 => 2, _ => 3 };
     h * 3 + uploads.min(2)
 }
 
-/// NS_DS41_GPU_TIMES=1 (with NS_PROFILE=gpu): the card's stream stamped around the experts' products, into Times::gpu_s
-fn gpu_times() -> bool {
+/// NS_DS41_GPU_TIMES=1 (with NS_PROFILE=gpu): the card's stream stamped around the experts' products, into Times::gpu_s;
+/// and every 16th one-row pass's layers in pieces (`GPIECES`), into Model::gdec
+pub fn gpu_times() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_GPU_TIMES").as_deref() == Ok("1") && std::env::var("NS_PROFILE").as_deref() == Ok("gpu"))
 }
@@ -601,7 +638,7 @@ impl<'g> Model<'g> {
                     if hx.on { format!("the host's ({} threads, {}; to the card past {} rows, and {:.0}% of the others)", hx.threads, cpu::path(), hx.rows, hx.upload * 100.0) }
                     else { "copied to the card".into() }));
         Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, silo, silo_rows, store: Mutex::new(store), arena, ropes,
-                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), dstamps: Mutex::new(Vec::new()), dlast: Mutex::new(None), gbufs: Mutex::new(gbufs), chunk, group_k: gk, lend })
+                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), dstamps: Mutex::new(Vec::new()), dlast: Mutex::new(None), gm: Mutex::new(GMarks::default()), gdec: Mutex::new(vec![[0.0; 6]; GDEC]), gbufs: Mutex::new(gbufs), chunk, group_k: gk, lend })
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Sess> {
@@ -957,6 +994,7 @@ impl<'g> Model<'g> {
         let mut all: Vec<u32> = s.toks[s.toks.len().saturating_sub(ng)..].to_vec();
         let base = all.len();
         all.extend_from_slice(toks);
+        self.gpass(t, 0);
         let tl = std::time::Instant::now();
         for l in &self.layers {
             let il = l.il;
@@ -1040,6 +1078,7 @@ impl<'g> Model<'g> {
             None => None,
         };
         let mut have_pre = false;
+        self.gpass(t, pos0);
         let tl = std::time::Instant::now();
         for l in &self.layers {
             let il = l.il;
@@ -1048,6 +1087,7 @@ impl<'g> Model<'g> {
             if let (Some(m), Some(eg)) = (l.engram, &w.eng) {
                 self.engram(&s.toks, s.pos, toks, m, eg, &x)?;
                 self.tap(tap, "engram_out", Some(il), &x)?;
+                self.gmark(0, l);
             }
             if let (Some(dr), Some(fb)) = (&self.draft, &feats) {
                 if let Some(j) = dr.taps.iter().position(|&x| x == il) {
@@ -1067,6 +1107,7 @@ impl<'g> Model<'g> {
             ffi::check(unsafe { (self.k.hc_pre)(self.raw(), x.fp(), wp, a_in.fp(), t as i64, c as i64) }, "hc_pre")?;
             self.tap(tap, "hc_attn_pre", Some(il), &a_in)?;
             st.lap(0)?;
+            self.gmark(1, l);
             let y = self.attention(s, l, w, &a_in, t, pos0, &mut sel, &mut cand, tap)?;
             // (attention's own laps timed it)
             st.restart();
@@ -1081,6 +1122,7 @@ impl<'g> Model<'g> {
             ffi::check(unsafe { (self.k.hc_pre)(self.raw(), x2.fp(), pre_a.fp(), f_in.fp(), t as i64, c as i64) }, "hc_pre")?;
             self.tap(tap, "hc_ffn_pre", Some(il), &f_in)?;
             st.lap(0)?;
+            self.gmark(6, l);
             let tf = std::time::Instant::now();
             let z = self.ffn(l, w, &f_in, t, tap)?;
             self.times.lock().unwrap().ffn_s += tf.elapsed().as_secs_f64();
@@ -1273,6 +1315,7 @@ impl<'g> Model<'g> {
         // SAFETY: T rows of d into the ring of ring_rows rows.
         ffi::check(unsafe { (self.k.window_put)(self.raw(), kv.fp(), ring.fp(), ring_rows(self.chunk) as i64, pos0 as i64, t as i64, d as i64) }, "window_put")?;
         st.lap(1)?;
+        self.gmark(2, l);
         if let (true, Some(cp)) = (l.compressor, &w.comp) {
             self.compress(s, l, cp, &a, t, pos0)?;
         }
@@ -1318,6 +1361,7 @@ impl<'g> Model<'g> {
             }
         }
         st.lap(2)?;
+        self.gmark(3, l);
         let out = ar.f32(t * h * d)?;
         let scale = 1.0 / (d as f32).sqrt();
         let (comp, cs, sp, kk, ratio) = match (n > 0, l.kv_src, l.topk_src) {
@@ -1341,6 +1385,7 @@ impl<'g> Model<'g> {
         self.tap(tap, if l.ratio == 0 { "attn_raw" } else { "attn_comp" }, Some(il), &out)?;
         self.rope(&out, h * d, t, h, d, d - rd, pos0, 1, l.ratio, true)?;
         st.lap(3)?;
+        self.gmark(4, l);
         // the output in groups: heads 8g..8g+8 through rows g of o_a
         let (og, ol) = (hp.o_groups, hp.o_lora);
         let gw = h * d / og;
@@ -1355,6 +1400,7 @@ impl<'g> Model<'g> {
         self.tap(tap, "attn_wo_a", Some(il), &oa)?;
         let y = self.mm(&w.o_b, &oa, t)?;
         st.lap(4)?;
+        self.gmark(5, l);
         Ok(y)
     }
 
@@ -1386,6 +1432,72 @@ impl<'g> Model<'g> {
         let mut t = 0i64;
         // SAFETY: an event on this GPU's stream.
         (unsafe { (a.stamp)(self.g.raw(), &mut t) } == 0).then_some(t)
+    }
+
+    /// NS_DS41_GPU_TIMES: a pass begins; every 16th one-row pass is sampled
+    fn gpass(&self, t: usize, pos0: usize) {
+        if !gpu_times() {
+            return;
+        }
+        let mut g = self.gm.lock().unwrap();
+        g.marks.clear();
+        g.prev = None;
+        g.on = t == 1 && {
+            g.passes += 1;
+            (g.passes - 1).is_multiple_of(16)
+        };
+        g.long = usize::from(pos0 >= 4096);
+        g.base = Some(std::time::Instant::now());
+    }
+
+    /// NS_DS41_GPU_TIMES: piece `p` of layer l queued (a sampled pass only)
+    fn gmark(&self, p: usize, l: &Layer) {
+        if !gpu_times() {
+            return;
+        }
+        let mut g = self.gm.lock().unwrap();
+        let Some(base) = g.base.filter(|_| g.on) else { return };
+        if let Some(tk) = self.stamp() {
+            g.marks.push((p, gclass(l), tk, base.elapsed().as_secs_f64()));
+        }
+    }
+
+    /// NS_DS41_GPU_TIMES: the readback (after the routers' mark) just returned: the card is done with every mark. Its
+    /// time on the CPU's clock is now (the readback's copy and wake-up counted in the routers'): each mark's, now less the
+    /// card's time from it to the routers' mark
+    fn gsettle(&self, l: &Layer) {
+        if !gpu_times() {
+            return;
+        }
+        let mut g = self.gm.lock().unwrap();
+        let Some(base) = g.base.filter(|_| g.on) else { return };
+        let now = base.elapsed().as_secs_f64();
+        let marks = std::mem::take(&mut g.marks);
+        let Some(&(7, _, anchor, wait0)) = marks.last() else { return };
+        let Ok(a) = nextcuda_core::api() else { return };
+        let long = g.long;
+        let mut acc = self.gdec.lock().unwrap();
+        for &(p, cl, tk, cpu) in &marks {
+            let mut ns = 0f64;
+            if tk != anchor {
+                // SAFETY: two stamps of this GPU's stream, both done.
+                unsafe { (a.elapsed)(self.g.raw(), tk, anchor, &mut ns) };
+            }
+            let gd = now - ns * 1e-9;
+            if let Some((pg, pc)) = g.prev {
+                let lag = gd - cpu;
+                let exposed = (gd.min(now) - pg.max(wait0)).max(0.0);
+                let e = &mut acc[gdec_at(p, cl, long)];
+                for (k, v) in [1.0, gd - pg, cpu - pc, exposed, lag, f64::from(u8::from(lag < 30e-6))].into_iter().enumerate() {
+                    e[k] += v;
+                }
+            }
+            g.prev = Some((gd, cpu));
+        }
+        let e = &mut acc[gdec_at(8, gclass(l), long)];
+        e[0] += 1.0;
+        e[2] += now - wait0;
+        e[3] += now - wait0;
     }
 
     /// The stamps queued so far into Times::gpu_s (after a sync: they are done)
@@ -1462,8 +1574,10 @@ impl<'g> Model<'g> {
         if let (false, Some(wn), Some(gx)) = (both, wn, &gx) {
             self.mv(&wn.gate_inp, 0, ne, gx.fp(), c, gl, ne, t)?;
         }
+        self.gmark(7, l);
         let tw = std::time::Instant::now();
         let all = back.to_f32()?;
+        self.gsettle(l);
         let dt = decode_times() && t == 1;
         if dt {
             // (the wait just now: the card's work since the last one-row call's experts were queued)
@@ -1637,6 +1751,7 @@ impl<'g> Model<'g> {
             }
             }
         }
+        self.gmark(9, l);
         let s2 = if gpu_times() && t >= SCAN_ROWS { self.stamp() } else { None };
         let d2 = if db_.is_some() && nc > 0 { self.stamp() } else { None };
         // the shared expert queued behind them
@@ -1644,6 +1759,7 @@ impl<'g> Model<'g> {
             Some(sh) => sh,
             None => self.shared(w, &fx, t, il)?,
         };
+        self.gmark(10, l);
         if let Some(b) = db_ {
             let d3 = self.stamp();
             let mut g = self.dstamps.lock().unwrap();
@@ -1716,6 +1832,7 @@ impl<'g> Model<'g> {
                 tm.dec[b][2] += tt.duration_since(th).as_secs_f64();
             }
         }
+        self.gmark(11, l);
         if let Some(b) = db_ {
             *self.dlast.lock().unwrap() = Some(b);
         }
@@ -1727,6 +1844,7 @@ impl<'g> Model<'g> {
         self.tap(tap, "ffn_shexp", Some(il), &sh)?;
         // SAFETY: T rows of C.
         ffi::check(unsafe { (self.k.add)(self.raw(), moe.fp(), sh.fp(), (t * c) as i64) }, "add")?;
+        self.gmark(12, l);
         if zc {
             // (the small arrays' last reader queued: the ring's buffer is free again after this)
             let mut r = self.small.lock().unwrap();

@@ -264,6 +264,27 @@ impl Served<'_> {
         } else {
             eng
         };
+        // NS_DS41_GPU_TIMES: the sampled one-row passes' pieces since the last line (reset), a layer class and context each
+        let eng = if crate::forward::gpu_times() {
+            use crate::forward::{gdec_at, GCLASSES, GPIECES};
+            let mut g = self.m.gdec.lock().unwrap();
+            let mut out = String::from(" | gpu-dec (piece class ctx: samples, us a sample: card, cpu submits, exposed in the readback wait, card lag; starved %)");
+            for (p, name) in GPIECES.iter().enumerate() {
+                for (cl, cn) in GCLASSES.iter().enumerate() {
+                    for long in 0..2 {
+                        let x = g[gdec_at(p, cl, long)];
+                        if x[0] > 0.0 {
+                            let us = |v: f64| 1e6 * v / x[0];
+                            out += &format!(" {name} {cn} {}: {} {:.1} {:.1} {:.1} {:.1} {:.0}%;", ["short", "long"][long], x[0], us(x[1]), us(x[2]), us(x[3]), us(x[4]), 100.0 * x[5] / x[0]);
+                        }
+                    }
+                }
+            }
+            g.iter_mut().for_each(|v| *v = [0.0; 6]);
+            eng + &out
+        } else {
+            eng
+        };
         let d = |a: f64, b: f64| format!("{:.3}", a - b);
         eprintln!("[ds41 trace: tokens {} passes {} multi {} chunks {} one-row {} last-chunk {} prompt-hash {:016x} fed-hash {:016x} | mv1 {} mv1-many {} attend1 {} | \
                    total {} layers {} ffn {} experts {} host {} card {} place {} tail {} (tiles {} small-copy {} queue {}) gpu (upload-wait {} experts {} shared {}) | vram-hits {} ram-hits {} host-experts {} uploads {} reads {} read-MB {} read {} \
