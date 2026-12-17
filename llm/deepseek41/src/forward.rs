@@ -216,6 +216,9 @@ pub struct Model<'g> {
     pub chunk: usize,
     /// NS_DS41_GROUP_CHUNKS as this model can use it (`group_k`): 1 for none
     group_k: usize,
+    /// NS_DS41_GROUP_LEND: the group's buffers are the store's VRAM tail (gbufs its one view), lent to the experts
+    /// between groups
+    lend: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -347,6 +350,55 @@ pub fn group_k_env(ctx: usize, chunk: usize, drafter: bool) -> usize {
 pub fn expert_room(want: Option<u64>, free: u64, sess: u64, reserve: u64) -> u64 {
     let room = free.saturating_sub(sess + reserve);
     want.map_or(room, |w| w.min(room))
+}
+
+/// NS_DS41_GROUP_LEND=1: NS_DS41_GROUP_CHUNKS' buffers lent to the experts' VRAM cache between groups
+fn group_lend() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_GROUP_LEND").as_deref() == Ok("1"))
+}
+
+/// NS_DS41_TEST_FAULT=WHAT:N[,WHAT:N]: tests only. The Nth time (from 1, one count a point) the point WHAT is reached, it
+/// fails as an error there would: `group`, `take`, `lend`, `copy-group`, `copy-decode`, `copy-other`, `drain`, `spawn`
+/// (docs/environment.md)
+pub fn test_fault(what: &str) -> bool {
+    static PLAN: std::sync::OnceLock<FaultPlan> = std::sync::OnceLock::new();
+    PLAN.get_or_init(|| FaultPlan::new(&std::env::var("NS_DS41_TEST_FAULT").unwrap_or_default())).hit(what)
+}
+
+/// NS_DS41_TEST_FAULT's plan: one arrival counter per point, the arrivals (from 1) that fail
+struct FaultPlan(Vec<(String, Vec<usize>, std::sync::atomic::AtomicUsize)>);
+
+impl FaultPlan {
+    fn new(spec: &str) -> FaultPlan {
+        let mut v: Vec<(String, Vec<usize>, std::sync::atomic::AtomicUsize)> = Vec::new();
+        for (w, n) in spec.split(',').filter_map(|x| x.split_once(':')) {
+            let (w, Ok(n)) = (w.trim(), n.trim().parse()) else { continue };
+            match v.iter_mut().find(|p| p.0 == w) {
+                Some(p) => p.1.push(n),
+                None => v.push((w.to_string(), vec![n], Default::default())),
+            }
+        }
+        FaultPlan(v)
+    }
+
+    fn hit(&self, what: &str) -> bool {
+        self.0.iter().find(|p| p.0 == what).is_some_and(|p| p.1.contains(&(p.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)))
+    }
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::FaultPlan;
+
+    #[test]
+    fn one_counter_a_point() {
+        let p = FaultPlan::new("drain:1,drain:2,copy-decode:2");
+        assert_eq!([p.hit("drain"), p.hit("drain"), p.hit("drain")], [true, true, false]);
+        assert_eq!([p.hit("copy-decode"), p.hit("copy-decode"), p.hit("copy-decode")], [false, true, false]);
+        assert!(!p.hit("group"));
+        assert!(!FaultPlan::new("").hit("drain"));
+    }
 }
 
 /// NS_DS41_ENGRAM_TIMES=1: the Engram table's reads counted and timed (Times::engram_x)
@@ -510,20 +562,24 @@ impl<'g> Model<'g> {
         let free = g.memory()?.1.ok_or_else(|| e("the card's free memory is not known"))?;
         // (NS_DS41_GROUP_CHUNKS: its extra chunks' buffers in the reserve, also under an amount asked for)
         let gk = group_k_env(ctx, chunk, draft.is_some());
-        let reserve = reserve + group_bytes(&hp, &layers, chunk, gk);
+        let gbytes = group_bytes(&hp, &layers, chunk, gk);
+        let reserve = reserve + gbytes;
         let vram = expert_room(expert_vram, free, sess, reserve);
+        // NS_DS41_GROUP_LEND: the group's buffers the store's tail, its whole slots the experts' between groups
+        let lend = gk >= 2 && group_lend();
         if expert_vram.is_some_and(|v| v > vram) {
             log(format!("experts' VRAM: {:.2} GiB asked for, {:.2} GiB left beside the sessions and the reserve", expert_vram.unwrap_or(0) as f64 / (1u64 << 30) as f64,
                         vram as f64 / (1u64 << 30) as f64));
         }
-        let store = Store::open(f, g, hp.n_layer, vram, pin_bytes)?;
+        let store = Store::open(f, g, hp.n_layer, vram, pin_bytes, if lend { gbytes } else { 0 }, lend)?;
+        let gbufs: Vec<DevBuf> = if lend { store.tail_buf()?.into_iter().collect() } else { Vec::new() };
         let (nv, _) = store.slots();
         log(format!("loaded in {:.1} s: dense {:.2} GiB on the card, {nv} expert slots in VRAM, RAM slots up to {:.1} GiB as wanted; experts not in VRAM: {}",
                     t0.elapsed().as_secs_f64(), dense_bytes as f64 / (1u64 << 30) as f64, pin_bytes as f64 / (1u64 << 30) as f64,
                     if hx.on { format!("the host's ({} threads, {}; to the card past {} rows, and {:.0}% of the others)", hx.threads, cpu::path(), hx.rows, hx.upload * 100.0) }
                     else { "copied to the card".into() }));
         Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, silo, silo_rows, store: Mutex::new(store), arena, ropes,
-                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), gbufs: Mutex::new(Vec::new()), chunk, group_k: gk })
+                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), gbufs: Mutex::new(gbufs), chunk, group_k: gk, lend })
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Sess> {
@@ -793,6 +849,30 @@ impl<'g> Model<'g> {
     /// sees what it would alone: a layer's own state holds the chunks before it only; a source layer's compressed rows
     /// past its positions are there, but its count of rows stops at its own end
     fn group(&self, s: &mut Sess, toks: &[u32], k: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<()> {
+        if !self.lend {
+            return self.group_in(s, toks, k, tap);
+        }
+        // NS_DS41_GROUP_LEND: the tail out of the experts' cache before the group writes it (its copies and readers
+        // waited for), back after the group's work is done (also after an error, once the card is idle; while that wait
+        // fails the tail stays out of both)
+        self.store.lock().unwrap().take_tail()?;
+        let r = self.group_in(s, toks, k, tap);
+        // (done: group_in waited for its work; after an error the store waits, and keeps the tail out if that fails)
+        let back = self.store.lock().unwrap().lend_tail(r.is_ok());
+        match (r, back) {
+            (Ok(()), back) => back,
+            (Err(x), Ok(())) => {
+                eprintln!("deepseek41: a group failed ({x}); the card waited for, the tail lent again");
+                Err(x)
+            }
+            (Err(x), Err(b)) => {
+                eprintln!("deepseek41: a group failed ({x}), then waiting for the card failed too ({b}); the tail stays out");
+                Err(x)
+            }
+        }
+    }
+
+    fn group_in(&self, s: &mut Sess, toks: &[u32], k: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<()> {
         let (hp, ar) = (&self.hp, &self.arena);
         let (t, c, pos0) = (self.chunk, hp.n_embd, s.pos);
         ar.reset();
@@ -802,8 +882,13 @@ impl<'g> Model<'g> {
         let sizes = group_sizes(hp, &self.layers, t);
         let per: usize = sizes.iter().map(|n| n.next_multiple_of(256)).sum();
         let mut gb = self.gbufs.lock().unwrap();
-        while gb.len() < k - 1 {
+        // (lent: one buffer, the store's tail, each chunk's part as group_bytes sizes it)
+        let stride = per + (2 << 20);
+        while !self.lend && gb.len() < k - 1 {
             gb.push(DevBuf::new(&self.g, per)?);
+        }
+        if self.lend && gb.first().is_none_or(|b| b.len < (k - 1) * stride) {
+            return Err(e("the group's buffers: the VRAM tail is short"));
         }
         let part = ar.f32(t * npart)?;
         struct Cb {
@@ -821,7 +906,7 @@ impl<'g> Model<'g> {
                 if i == 0 {
                     return ar.bytes(n);
                 }
-                let v = gb[i - 1].view(at, n)?;
+                let v = if self.lend { gb[0].view((i - 1) * stride + at, n)? } else { gb[i - 1].view(at, n)? };
                 at += n.next_multiple_of(256);
                 Ok(v)
             };
@@ -853,6 +938,10 @@ impl<'g> Model<'g> {
         let tl = std::time::Instant::now();
         for l in &self.layers {
             let il = l.il;
+            // (NS_DS41_TEST_FAULT=group: a failure half-way, the first half's work queued)
+            if il == self.layers.len() / 2 && test_fault("group") {
+                return Err(e("test fault: a group failed half-way"));
+            }
             let w = &self.w[il];
             for (i, cb) in cbs.iter_mut().enumerate() {
                 let (p0, ct) = (pos0 + i * t, &toks[i * t..(i + 1) * t]);
