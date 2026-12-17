@@ -32,8 +32,6 @@ pub fn piece_times() -> bool {
     *ON.get_or_init(|| std::env::var("NS_DS41_HOST_TIMES").as_deref() == Ok("1"))
 }
 
-/// NS_DS41_HOST_INLINE=1: a one-row call's int8 activations made by the caller while the workers wake (no run of one part), and its
-/// jobs left in the caller's order (no sort, no reorder: each expert once in a row); the same products
 /// NS_DS41_HOST_MID on one-row calls: `1` a job's middle (and its int8 activation for down) made by the worker that
 /// finishes the job's last gate/up part (a countdown a group); `caller` made by the caller after gate/up, not as a pool
 /// run. The same values either way
@@ -52,6 +50,8 @@ pub fn host_mid() -> Mid {
     })
 }
 
+/// NS_DS41_HOST_INLINE=1: a one-row call's int8 activations made by the caller while the workers wake (no run of one part), and its
+/// jobs left in the caller's order (no sort, no reorder: each expert once in a row); the same products
 pub fn host_inline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_HOST_INLINE").as_deref() == Ok("1"))
@@ -480,7 +480,8 @@ pub(crate) unsafe fn expert_rows_with(pool: &Pool, jobs: &[Job], l: &Layout, x: 
     };
     let how = if x.len() == d { how } else { Mid::Run };
     // (Mid::Last: a group's gate/up parts left; the one that takes it to 0 sees every other part's writes)
-    let left: Vec<std::sync::atomic::AtomicUsize> = groups.iter().map(|_| std::sync::atomic::AtomicUsize::new(2 * uc)).collect();
+    let left: Vec<std::sync::atomic::AtomicUsize> =
+        if how == Mid::Last { groups.iter().map(|_| std::sync::atomic::AtomicUsize::new(2 * uc)).collect() } else { Vec::new() };
     pool.run(groups.len() * uc * 2, &|i| {
         let (g, c) = (i / (2 * uc), i % (2 * uc));
         if c < uc { product(l.gu, 0, d, g, c, &of_x, go, n_ff) } else { product(l.gu, 1, d, g, c - uc, &of_x, uo, n_ff) }
