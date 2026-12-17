@@ -21,7 +21,7 @@ constexpr int MAXH = 32, MAXD = 128, MAXBLK = 64;  // (bits for the candidate bl
 __global__ void __launch_bounds__(32 * WARPS) idx1_k(const float* iq, const float* w, const float* keys, int64_t ks, int64_t koff, float* score, int64_t H,
                                                      int64_t D, int64_t n, int64_t ld, int64_t pos0, int64_t ratio, const int32_t* cand, int64_t nc,
                                                      int64_t blk) {
-    __shared__ float4 qt[MAXD / 4][MAXH];       // the query transposed: [c][h]
+    __shared__ float4 qt[MAXD / 4][MAXH + 1];   // the query transposed: [c][h] (a row's pad: the stores of c, c + 1 in other banks)
     __shared__ float4 kr[WARPS][MAXD / 4];      // each warp's key
     __shared__ uint32_t bits[(MAXBLK + 31) / 32];
     const int64_t t = blockIdx.y, j0 = (int64_t) blockIdx.x * KEYS;
@@ -31,7 +31,7 @@ __global__ void __launch_bounds__(32 * WARPS) idx1_k(const float* iq, const floa
     for (int64_t i = tid; i < H * C; i += 32 * WARPS) qt[i % C][i / C] = qr[i];
     const int64_t b0 = j0 / blk, b1 = (j0 + KEYS - 1) / blk;
     if (cand) {
-        for (int64_t b = b0 + tid; b <= b1; b += 32 * WARPS) bits[(b - b0) >> 5] = 0;
+        for (int64_t i = tid; i <= (b1 - b0) >> 5; i += 32 * WARPS) bits[i] = 0;  // a thread a word
         __syncthreads();
         for (int64_t c = tid; c < nc; c += 32 * WARPS) {
             const int64_t b = cand[t * nc + c];
@@ -74,14 +74,14 @@ __global__ void __launch_bounds__(32 * WARPS) idx1_k(const float* iq, const floa
 extern "C" {
 
 int ns_ds41s_idx_score_supported(int64_t T, int64_t H, int64_t D, int64_t blk) {
-    return T >= 1 && T < 16 && H >= 1 && H <= MAXH && D % 4 == 0 && D <= MAXD && blk >= 1 && (KEYS - 1) / blk + 2 <= MAXBLK;
+    return T >= 1 && T < 16 && H >= 1 && H <= MAXH && D >= 4 && D % 4 == 0 && D <= MAXD && blk >= 1 && (KEYS - 1) / blk + 2 <= MAXBLK;
 }
 
 int ns_ds41s_idx_score(ns_gpu* g, const float* iq, const float* w, const float* keys, int64_t ks, int64_t koff, float* score, int64_t T, int64_t H, int64_t D,
                        int64_t n, int64_t ld, int64_t pos0, int64_t ratio, const int32_t* cand, int64_t nc, int64_t blk) {
     NS_TRY
     if (T <= 0 || n <= 0) return 0;
-    if (!ns_ds41s_idx_score_supported(T, H, D, cand ? blk : 1) || (ks & 3) || (koff & 3)) return ns_fail("ns_ds41s_idx_score: a shape it does not take");
+    if (!ns_ds41s_idx_score_supported(T, H, D, cand ? blk : 1) || ratio <= 0 || (ks & 3) || (koff & 3)) return ns_fail("ns_ds41s_idx_score: a shape it does not take");
     NS_CU(cudaSetDevice(g->dev));
     idx1_k<<<dim3((unsigned) ((n + KEYS - 1) / KEYS), (unsigned) T), dim3(32, WARPS), 0, g->q>>>(iq, w, keys, ks, koff, score, H, D, n, ld, pos0, ratio, cand, nc,
                                                                                                cand ? blk : 1);
