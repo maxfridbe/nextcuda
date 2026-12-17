@@ -44,6 +44,11 @@ int ns_ds41s_attend_supported(int64_t T, int64_t H, int64_t D, int64_t window, i
 int ns_ds41s_attend(ns_gpu* g, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K, const float* sinks,
                     float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale);
 
+/* ns_ds41s_attend in one of its variants, the same bits (for NS_DS41_MV_BENCH): cfg = HG | E << 4 | L << 8 - HG heads a
+ * block, E the exponentials by all the threads first, L the keys read as global loads; 0 the default */
+int ns_ds41s_attend_cfg(ns_gpu* g, int cfg, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K,
+                        const float* sinks, float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale);
+
 /* idx.cu: the indexer's scores of a pass of a few rows (1 to 15), the same bits as ds41.h's ns_llm_deepseek41_idx_score
  * (its idx_score_k) and its arguments; a warp a key, a lane a head (H <= 32, D <= 128) */
 int ns_ds41s_idx_score_supported(int64_t T, int64_t H, int64_t D, int64_t blk);

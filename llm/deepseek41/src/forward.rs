@@ -359,6 +359,12 @@ fn qkv_silo() -> bool {
     *ON.get_or_init(|| std::env::var("NS_DS41_QKV_SILO").as_deref() == Ok("1"))
 }
 
+/// NS_DS41_ATT_PAIR=1: a few-row pass's attention on the silo two heads a block (ns_ds41s_attend_cfg 2: the same bits)
+fn att_pair() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_ATT_PAIR").as_deref() == Ok("1"))
+}
+
 /// NS_DS41_IDX_SILO=1: a few-row pass's indexer scores on the silo's (ns_ds41s_idx_score: the same bits)
 fn idx_silo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1418,11 +1424,21 @@ impl<'g> Model<'g> {
         if fast.is_some() {
             self.times.lock().unwrap().attend1 += 1;
         }
-        // SAFETY: q [T][h][d], the ring, the rows and their top-k as checked above.
-        ffi::check(unsafe {
-            (fast.map_or(self.k.attend, |sl| sl.attend))(self.raw(), q.fp(), ring.fp(), ring_rows(self.chunk) as i64, comp, cs as i64, sp, kk as i64, w.sinks.fp(), out.fp(), t as i64, h as i64, d as i64, pos0 as i64,
-                            hp.window as i64, ratio as i64, scale)
-        }, "attend")?;
+        // NS_DS41_ATT_PAIR=1: the silo's attention two heads a block (attendx_k<2>: each key row read once for both)
+        let pair = fast.filter(|_| att_pair() && h % 2 == 0).and_then(|sl| sl.attend_cfg);
+        if let Some(acfg) = pair {
+            // SAFETY: as below.
+            ffi::check(unsafe {
+                acfg(self.raw(), 2, q.fp(), ring.fp(), ring_rows(self.chunk) as i64, comp, cs as i64, sp, kk as i64, w.sinks.fp(), out.fp(), t as i64, h as i64, d as i64,
+                     pos0 as i64, hp.window as i64, ratio as i64, scale)
+            }, "attend")?;
+        } else {
+            // SAFETY: q [T][h][d], the ring, the rows and their top-k as checked above.
+            ffi::check(unsafe {
+                (fast.map_or(self.k.attend, |sl| sl.attend))(self.raw(), q.fp(), ring.fp(), ring_rows(self.chunk) as i64, comp, cs as i64, sp, kk as i64, w.sinks.fp(), out.fp(), t as i64,
+                                                             h as i64, d as i64, pos0 as i64, hp.window as i64, ratio as i64, scale)
+            }, "attend")?;
+        }
         self.tap(tap, if l.ratio == 0 { "attn_raw" } else { "attn_comp" }, Some(il), &out)?;
         self.rope(&out, h * d, t, h, d, d - rd, pos0, 1, l.ratio, true)?;
         st.lap(3)?;
