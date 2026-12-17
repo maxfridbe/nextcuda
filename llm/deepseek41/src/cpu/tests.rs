@@ -446,3 +446,25 @@ fn iq1m_silo_rate() {
         }
     }
 }
+
+/// A wake (a run of no parts) leaves the pool as it was: the next runs do every part once, with and without a `start`
+#[test]
+fn a_wake_runs_nothing_and_the_next_run_everything() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let pool = Pool::new(4);
+    for k in 0..200 {
+        pool.wake();
+        if k % 3 == 0 {
+            pool.wake();
+        }
+        if k % 5 == 0 {
+            pool.start(7, Box::new(|_| {}));
+            pool.wake();
+        }
+        let hits: Vec<AtomicUsize> = (0..37).map(|_| AtomicUsize::new(0)).collect();
+        pool.run(hits.len(), &|i| {
+            hits[i].fetch_add(1, Relaxed);
+        });
+        assert!(hits.iter().all(|h| h.load(Relaxed) == 1), "round {k}");
+    }
+}

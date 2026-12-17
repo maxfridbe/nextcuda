@@ -32,6 +32,13 @@ pub fn piece_times() -> bool {
     *ON.get_or_init(|| std::env::var("NS_DS41_HOST_TIMES").as_deref() == Ok("1"))
 }
 
+/// NS_DS41_HOST_INLINE=1: a one-row call's int8 activations made by the caller while the workers wake (no run of one part), and its
+/// jobs left in the caller's order (no sort, no reorder: each expert once in a row); the same products
+pub fn host_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_HOST_INLINE").as_deref() == Ok("1"))
+}
+
 /// adds the time since `t` to piece k, and returns now
 pub fn piece(k: usize, t: std::time::Instant) -> std::time::Instant {
     let n = std::time::Instant::now();
@@ -399,7 +406,13 @@ pub unsafe fn expert_rows(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &
     let mut xq: Vec<Option<Act>> = used.iter().map(|_| None).collect();
     let xo = Out(xq.as_mut_ptr());
     // SAFETY: entry r is part r's alone
-    pool.run(used.len(), &|r| if used[r] { unsafe { *xo.at(r) = Some(Act::new(l.gu, &x[r * d..(r + 1) * d], LOSS)) } });
+    if used.len() == 1 && host_inline() {
+        // (one row: made here, the workers woken first so that they are up for the products)
+        pool.wake();
+        xq[0] = Some(Act::new(l.gu, &x[..d], LOSS));
+    } else {
+        pool.run(used.len(), &|r| if used[r] { unsafe { *xo.at(r) = Some(Act::new(l.gu, &x[r * d..(r + 1) * d], LOSS)) } });
+    }
     if timed {
         tp = piece(0, tp);
     }

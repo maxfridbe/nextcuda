@@ -118,6 +118,19 @@ impl Pool {
         *aside = None;
     }
 
+    /// Wakes the sleeping workers with a run of no parts, so that they spin (ready for the next `run`) while the caller does
+    /// something short first; returns at once
+    pub fn wake(&self) {
+        fn none(_: usize) {}
+        static NONE: fn(usize) = none;
+        let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop();
+        if !self.threads.is_empty() {
+            let f: &(dyn Fn(usize) + Sync) = &NONE;
+            self.publish(f, 0);
+        }
+    }
+
     /// f(0..parts) over the workers and this thread. Panics when a part did.
     pub fn run(&self, parts: usize, f: &(dyn Fn(usize) + Sync)) {
         if parts == 0 {
