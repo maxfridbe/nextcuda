@@ -178,6 +178,8 @@ pub struct Sess {
     hist: HashMap<usize, (DevBuf, DevBuf)>,
     /// the last chunk's first position
     last: Option<usize>,
+    /// whether the last pass was of one row (a rollback of it: compress1's layers have nothing to restore)
+    last_one: bool,
     /// the drafter's stages' windows [DRING][head_dim]: keys of the target's features, and a draft block's
     dring: Vec<DevBuf>,
 }
@@ -357,6 +359,12 @@ pub fn gpu_times() -> bool {
 fn qkv_silo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_QKV_SILO").as_deref() == Ok("1"))
+}
+
+/// NS_DS41_COMP1=1: a one-row pass's compressor products made in place in its pending rows (compress1)
+fn comp1() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_COMP1").as_deref() == Ok("1"))
 }
 
 /// NS_DS41_ATT_PAIR=1: a few-row pass's attention on the silo two heads a block (ns_ds41s_attend_cfg 2: the same bits)
@@ -679,7 +687,7 @@ impl<'g> Model<'g> {
             Some(dr) => (0..dr.stages()).map(|_| DevBuf::f32(&self.g, DRING * d)).collect::<Result<_>>()?,
             None => Vec::new(),
         };
-        Ok(Sess { pos: 0, max_ctx, toks: Vec::new(), ring, comp, pend, hist, last: None, dring })
+        Ok(Sess { pos: 0, max_ctx, toks: Vec::new(), ring, comp, pend, hist, last: None, last_one: false, dring })
     }
 
     pub fn reset(&self, s: &mut Sess) {
@@ -766,6 +774,11 @@ impl<'g> Model<'g> {
         }
         let d = self.hp.head_dim;
         for l in self.layers.iter().filter(|l| l.compressor && l.ratio > 1) {
+            // (a one-row pass on compress1 left the rows before its own untouched: nothing to restore - the pass's own
+            // width, not the rows left after an earlier rollback of a wider pass)
+            if s.last_one && self.comp1_on(l) {
+                continue;
+            }
             let (r, np) = (l.ratio, pos0 % l.ratio);
             let rem = keep % r;
             if rem > 0 {
@@ -1061,6 +1074,7 @@ impl<'g> Model<'g> {
         self.g.sync()?;
         s.toks.extend_from_slice(toks);
         s.last = Some(pos0 + (k - 1) * t);
+        s.last_one = t == 1;
         s.pos += k * t;
         Ok(())
     }
@@ -1177,6 +1191,7 @@ impl<'g> Model<'g> {
         }
         s.toks.extend_from_slice(toks);
         s.last = Some(pos0);
+        s.last_one = t == 1;
         s.pos += t;
         Ok(rows)
     }
@@ -1255,6 +1270,10 @@ impl<'g> Model<'g> {
     fn compress(&self, s: &Sess, l: &Layer, cp: &Comp, a: &DevBuf, t: usize, pos0: usize) -> Result<()> {
         let (hp, ar) = (&self.hp, &self.arena);
         let (r, d, id) = (l.ratio, hp.head_dim, hp.idx_dim);
+        // NS_DS41_COMP1=1: a one-row pass's products straight into the pending rows (no copies through a scratch block)
+        if t == 1 && self.comp1_on(l) {
+            return self.compress1(s, l, cp, a, pos0);
+        }
         let skv = self.mm(&cp.kv, a, t)?;
         let ssc = match &cp.gate {
             Some(gm) => Some(self.mm(gm, a, t)?),
@@ -1311,6 +1330,52 @@ impl<'g> Model<'g> {
                 ps.copy_within(0, x, nb * r * d * 4, rem * d * 4)?;
             }
         }
+        Ok(())
+    }
+
+    /// Whether a one-row pass's compressor of layer l runs as compress1 (NS_DS41_COMP1=1, a ratio past 1, products of d rows)
+    fn comp1_on(&self, l: &Layer) -> bool {
+        let d = self.hp.head_dim;
+        l.ratio > 1 && comp1() && self.w[l.il].comp.as_ref().is_some_and(|cp| cp.kv.rows == d && cp.gate.as_ref().is_none_or(|g| g.rows == d))
+    }
+
+    /// compress() for a one-row pass (ratio > 1): kv and the gate made in place as the pending block's row np (pend holds
+    /// r rows), and at the block's last row the block pooled from pend itself. The same values as compress()'s (the same
+    /// products, the same pool of the same rows). No history copy: pend's rows before np are not written, so a rollback of
+    /// this pass (to pos0: rows 0..np) finds them as they were (rollback_rows skips this layer's restore)
+    fn compress1(&self, s: &Sess, l: &Layer, cp: &Comp, a: &DevBuf, pos0: usize) -> Result<()> {
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (r, d, id) = (l.ratio, hp.head_dim, hp.idx_dim);
+        let np = pos0 % r;
+        let (pk, ps) = s.pend.get(&l.il).ok_or_else(|| e("a compressor without its state"))?;
+        // SAFETY: row np of the r rows of d of each.
+        let (ky, sy) = unsafe { (pk.fp().add(np * d), ps.fp().add(np * d)) };
+        let others: Vec<(&Mat, usize, usize, *const f32, *mut f32)> = cp.gate.iter().map(|g| (g, 0, d, a.fp() as *const f32, sy)).collect();
+        if !self.mv1_many(&cp.kv, &[(0, d, a.fp(), ky)], &others)? {
+            self.mv(&cp.kv, 0, d, a.fp(), cp.kv.cols, ky, d, 1)?;
+            if let Some(g) = &cp.gate {
+                self.mv(g, 0, d, a.fp(), g.cols, sy, d, 1)?;
+            }
+        }
+        // (no history: a rollback of this pass keeps pend's rows before np, which it did not write - rollback_rows)
+        if np + 1 < r {
+            return Ok(());
+        }
+        let b0 = (pos0 - np) / r;
+        let pooled = ar.f32(d)?;
+        let scp = if cp.gate.is_some() { ps.fp() as *const f32 } else { std::ptr::null() };
+        // SAFETY: one block of r rows of d.
+        ffi::check(unsafe { (self.k.comp_pool)(self.raw(), pk.fp(), scp, pooled.fp(), 1, r as i64, d as i64) }, "comp_pool")?;
+        self.rms(&pooled, Some(&cp.norm), &pooled, 1, d)?;
+        let ik = self.mm(&cp.ik, &pooled, 1)?;
+        self.rms(&ik, Some(&cp.ik_norm), &ik, 1, id)?;
+        let rd = hp.rope_dims;
+        self.rope(&ik, id, 1, 1, id, id - rd, b0 * r, r, r, false)?;
+        self.rope(&pooled, d, 1, 1, d, d - rd, b0 * r, r, r, false)?;
+        let rows = s.comp.get(&l.il).ok_or_else(|| e("a compressor without its rows"))?;
+        let w = (d + id) * 4;
+        rows.copy_2d(b0 * w, w, &pooled, 0, d * 4, d * 4, 1)?;
+        rows.copy_2d(b0 * w + d * 4, w, &ik, 0, id * 4, id * 4, 1)?;
         Ok(())
     }
 
