@@ -468,3 +468,73 @@ fn a_wake_runs_nothing_and_the_next_run_everything() {
         assert!(hits.iter().all(|h| h.load(Relaxed) == 1), "round {k}");
     }
 }
+
+/// One-row calls give the same bits with the middle as a pool run, on the worker ending a group's gate/up (a countdown)
+/// and on the caller: 1 to 6 unique experts, an expert used twice, and a multi-row call (always as a run)
+#[test]
+fn the_middle_anywhere_gives_the_same_bits() {
+    let pool = Pool::new(4);
+    let mut next = rng(21);
+    let (d, n_ff) = (1024, 512);
+    let l = Layout { d, n_ff, gu: IQ2_XXS, down: IQ1_M, clamp: 10.0 };
+    let es: Vec<[Vec<u8>; 3]> = (0..6).map(|_| [matrix(IQ2_XXS, n_ff, d, &mut next), matrix(IQ2_XXS, n_ff, d, &mut next), matrix(IQ1_M, d, n_ff, &mut next)]).collect();
+    let job = |e: usize, row: usize| Job { gate: es[e][0].as_ptr(), up: es[e][1].as_ptr(), down: es[e][2].as_ptr(), weight: 1.0, row };
+    let cases: Vec<(usize, Vec<Job>)> = vec![
+        (1, vec![job(0, 0)]),
+        (1, vec![job(0, 0), job(1, 0)]),
+        (1, (0..6).map(|e| job(e, 0)).collect()),
+        (1, vec![job(2, 0), job(2, 0), job(3, 0)]),
+        (3, vec![job(0, 0), job(0, 1), job(0, 2), job(4, 1)]),
+    ];
+    for (rows, jobs) in &cases {
+        let x = floats(rows * d, &mut next);
+        let mut want = vec![0f32; jobs.len() * d];
+        // SAFETY: the experts above
+        unsafe { expert_rows_with(&pool, jobs, &l, &x, &mut want, Mid::Run) };
+        for how in [Mid::Last, Mid::Caller] {
+            for _ in 0..20 {
+                let mut y = vec![0f32; jobs.len() * d];
+                // SAFETY: as above
+                unsafe { expert_rows_with(&pool, jobs, &l, &x, &mut y, how) };
+                assert!(y == want, "{} jobs, {rows} rows", jobs.len());
+            }
+        }
+    }
+}
+
+/// One-row calls' expert products with the middle in each place, 1, 2 and 6 cold experts (IQ2_XXS / IQ1_M):
+/// `cargo test --release -p nextcuda-llm-deepseek41 -- --ignored --nocapture middle_rate` (NS_DS41_CPU_THREADS, 7)
+#[test]
+#[ignore]
+fn middle_rate() {
+    let threads = std::env::var("NS_DS41_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let pool = Pool::new(threads);
+    let mut next = rng(22);
+    let (d, n_ff) = (5120, 2304);
+    let l = Layout { d, n_ff, gu: IQ2_XXS, down: IQ1_M, clamp: 10.0 };
+    let es: Vec<[Vec<u8>; 3]> = (0..96).map(|_| [matrix(IQ2_XXS, n_ff, d, &mut next), matrix(IQ2_XXS, n_ff, d, &mut next), matrix(IQ1_M, d, n_ff, &mut next)]).collect();
+    let x = floats(d, &mut next);
+    for experts in [1usize, 2, 6] {
+        for round in 0..2 {
+            for (name, how) in [("run", Mid::Run), ("last", Mid::Last), ("caller", Mid::Caller)] {
+                let mut y = vec![0f32; experts * d];
+                let n = 300;
+                let mut took = 0f64;
+                for k in 0..n {
+                    let jobs: Vec<Job> = (0..experts).map(|j| {
+                        let e = &es[(k * experts + j) % es.len()];
+                        Job { gate: e[0].as_ptr(), up: e[1].as_ptr(), down: e[2].as_ptr(), weight: 1.0, row: 0 }
+                    }).collect();
+                    let t0 = std::time::Instant::now();
+                    // SAFETY: the experts above
+                    unsafe { expert_rows_with(&pool, &jobs, &l, &x, &mut y, how) };
+                    took += t0.elapsed().as_secs_f64();
+                    // (the decode gap between calls: the workers go to sleep as they do between layers)
+                    std::thread::sleep(std::time::Duration::from_micros(300));
+                }
+                let s = took / n as f64;
+                println!("round {round}, {experts} expert(s), {threads} threads, middle {name}: {:.1} us a call", s * 1e6);
+            }
+        }
+    }
+}

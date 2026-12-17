@@ -34,6 +34,24 @@ pub fn piece_times() -> bool {
 
 /// NS_DS41_HOST_INLINE=1: a one-row call's int8 activations made by the caller while the workers wake (no run of one part), and its
 /// jobs left in the caller's order (no sort, no reorder: each expert once in a row); the same products
+/// NS_DS41_HOST_MID on one-row calls: `1` a job's middle (and its int8 activation for down) made by the worker that
+/// finishes the job's last gate/up part (a countdown a group); `caller` made by the caller after gate/up, not as a pool
+/// run. The same values either way
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mid {
+    Run,
+    Last,
+    Caller,
+}
+pub fn host_mid() -> Mid {
+    static ON: std::sync::OnceLock<Mid> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("NS_DS41_HOST_MID").as_deref() {
+        Ok("1") => Mid::Last,
+        Ok("caller") => Mid::Caller,
+        _ => Mid::Run,
+    })
+}
+
 pub fn host_inline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_HOST_INLINE").as_deref() == Ok("1"))
@@ -393,6 +411,15 @@ pub unsafe fn experts(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], out: &mu
 /// # Safety
 /// Every job's pointers hold whole matrices of this layout for the length of the call.
 pub unsafe fn expert_rows(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &mut [f32]) {
+    // SAFETY: the caller's word
+    unsafe { expert_rows_with(pool, jobs, l, x, y, host_mid()) }
+}
+
+/// expert_rows with the one-row calls' middle made as `how` says (others' always as Mid::Run)
+///
+/// # Safety
+/// As expert_rows.
+pub(crate) unsafe fn expert_rows_with(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &mut [f32], how: Mid) {
     let (d, n_ff) = (l.d, l.n_ff);
     assert!(x.len().is_multiple_of(d) && jobs.iter().all(|j| (j.row + 1) * d <= x.len()) && y.len() == jobs.len() * d);
     assert!(n_ff.is_multiple_of(ROWS) && d.is_multiple_of(ROWS));
@@ -442,22 +469,33 @@ pub unsafe fn expert_rows(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &
     let (go, uo, uc) = (Out(gate.as_mut_ptr()), Out(up.as_mut_ptr()), n_ff / ROWS);
     let xr = &xq;
     let of_x = |j: usize| xr[jobs[j].row].as_ref().expect("a row some job takes") as *const Act;
-    pool.run(groups.len() * uc * 2, &|i| {
-        let (g, c) = (i / (2 * uc), i % (2 * uc));
-        if c < uc { product(l.gu, 0, d, g, c, &of_x, go, n_ff) } else { product(l.gu, 1, d, g, c - uc, &of_x, uo, n_ff) }
-    });
-    if timed {
-        tp = piece(1, tp);
-    }
     let mut h: Vec<Option<Act>> = jobs.iter().map(|_| None).collect();
     let ho = Out(h.as_mut_ptr());
-    pool.run(jobs.len(), &|j| {
-        // SAFETY: job j's rows and entry
+    let mid = |j: usize| {
+        // SAFETY: job j's rows and entry, whose gate and up parts are all done
         let (g, u) = unsafe { (std::slice::from_raw_parts_mut(go.at(j * n_ff), n_ff), std::slice::from_raw_parts(uo.at(j * n_ff), n_ff)) };
         middle(g, u, l.clamp);
         // SAFETY: as above
         unsafe { *ho.at(j) = Some(Act::new(l.down, g, LOSS_MIDDLE)) };
+    };
+    let how = if x.len() == d { how } else { Mid::Run };
+    // (Mid::Last: a group's gate/up parts left; the one that takes it to 0 sees every other part's writes)
+    let left: Vec<std::sync::atomic::AtomicUsize> = groups.iter().map(|_| std::sync::atomic::AtomicUsize::new(2 * uc)).collect();
+    pool.run(groups.len() * uc * 2, &|i| {
+        let (g, c) = (i / (2 * uc), i % (2 * uc));
+        if c < uc { product(l.gu, 0, d, g, c, &of_x, go, n_ff) } else { product(l.gu, 1, d, g, c - uc, &of_x, uo, n_ff) }
+        if how == Mid::Last && left[g].fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            (first[g]..first[g] + groups[g].len()).for_each(mid);
+        }
     });
+    if timed {
+        tp = piece(1, tp);
+    }
+    match how {
+        Mid::Run => pool.run(jobs.len(), &mid),
+        Mid::Caller => (0..jobs.len()).for_each(mid),
+        Mid::Last => {}
+    }
     if timed {
         tp = piece(2, tp);
     }
