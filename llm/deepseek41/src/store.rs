@@ -601,8 +601,18 @@ impl Store {
             return Ok(());
         }
         let (files, moe, first) = (self.files.clone(), self.layers[layer], layer * self.experts);
-        let job = std::thread::Builder::new().name("ds41-fetch".into()).spawn(move || read(&files, &moe, first, &reads))
-            .map_err(|x| e(format!("a reader thread: {x}")))?;
+        let job = match std::thread::Builder::new().name("ds41-fetch".into()).spawn(move || read(&files, &moe, first, &reads)) {
+            Ok(j) => j,
+            Err(x) => {
+                // the slots taken above hold nothing yet: out of the cache again (as join_fetch does after a failed read)
+                for (k, slot) in slots {
+                    self.h.owner[slot] = None;
+                    self.h.at.remove(&k);
+                }
+                self.guessed = (layer, Vec::new());
+                return Err(e(format!("a reader thread: {x}")));
+            }
+        };
         self.fetch = Some(Fetch { layer, slots, job });
         Ok(())
     }
