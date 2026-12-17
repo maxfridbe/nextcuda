@@ -46,6 +46,8 @@ env:
                                  # decode +1.6% short, +3.2% at 10K (r6i)
   NS_DS41_QKV_SILO: '1'          # decode: the attention's norms, ropes and window copy in 2 silo launches, not 5: same
                                  # bits, decode +0.3-0.7% on every row (r6q)
+  NS_DS41_ATT_PAIR: '1'          # decode: the attention two heads a block (each key row read once for both): same bits,
+                                 # decode +0.8-2.2% on every row (r7p)
 silo:                            # its tuned kernels: kernels/llm/deepseek41/silo (dist/silo/libnextcuda-deepseek41.so)
   name: deepseek41
   required: false                # its own kernels run it too (prompts and decode slower; NS_SILO=0)
