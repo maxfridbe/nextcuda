@@ -361,6 +361,13 @@ fn qkv_silo() -> bool {
     *ON.get_or_init(|| std::env::var("NS_DS41_QKV_SILO").as_deref() == Ok("1"))
 }
 
+/// NS_DS41_ATT_ROPE=1: a few-row pass's attention output with its inverse rope in the same silo launch
+/// (ns_ds41s_attend_rope: the same bits; its output tapped as attn_raw_roped / attn_comp_roped, not attn_raw / attn_comp)
+fn att_rope() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_ATT_ROPE").as_deref() == Ok("1"))
+}
+
 /// NS_DS41_COMP1=1: a one-row pass's compressor products made in place in its pending rows (compress1)
 fn comp1() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1491,7 +1498,17 @@ impl<'g> Model<'g> {
         }
         // NS_DS41_ATT_PAIR=1: the silo's attention two heads a block (attendx_k<2>: each key row read once for both)
         let pair = fast.filter(|_| att_pair() && h % 2 == 0).and_then(|sl| sl.attend_cfg);
-        if let Some(acfg) = pair {
+        // NS_DS41_ATT_ROPE=1: the output's inverse rope in the attention's own launch
+        let rp = &self.ropes[usize::from(l.ratio != 0)];
+        let folded = fast.filter(|_| att_rope() && d == 512 && rp.n_dims == rd).and_then(|sl| sl.attend_rope);
+        if let Some(ar) = folded {
+            let hg = if pair.is_some() { 2 } else { 1 };
+            // SAFETY: as below.
+            ffi::check(unsafe {
+                ar(self.raw(), hg, q.fp(), ring.fp(), ring_rows(self.chunk) as i64, comp, cs as i64, sp, kk as i64, w.sinks.fp(), out.fp(), t as i64, h as i64, d as i64,
+                   pos0 as i64, hp.window as i64, ratio as i64, scale, rd as i64, rp.theta_scale, rp.freq_scale, rp.ext_factor, rp.corr[0], rp.corr[1], rp.mscale)
+            }, "attend")?;
+        } else if let Some(acfg) = pair {
             // SAFETY: as below.
             ffi::check(unsafe {
                 acfg(self.raw(), 2, q.fp(), ring.fp(), ring_rows(self.chunk) as i64, comp, cs as i64, sp, kk as i64, w.sinks.fp(), out.fp(), t as i64, h as i64, d as i64,
@@ -1504,8 +1521,17 @@ impl<'g> Model<'g> {
                                                              h as i64, d as i64, pos0 as i64, hp.window as i64, ratio as i64, scale)
             }, "attend")?;
         }
-        self.tap(tap, if l.ratio == 0 { "attn_raw" } else { "attn_comp" }, Some(il), &out)?;
-        self.rope(&out, h * d, t, h, d, d - rd, pos0, 1, l.ratio, true)?;
+        // (folded: the output already rotated - tapped under its own name, so attn_raw / attn_comp keep their meaning)
+        let tn = match (folded.is_some(), l.ratio == 0) {
+            (false, true) => "attn_raw",
+            (false, false) => "attn_comp",
+            (true, true) => "attn_raw_roped",
+            (true, false) => "attn_comp_roped",
+        };
+        self.tap(tap, tn, Some(il), &out)?;
+        if folded.is_none() {
+            self.rope(&out, h * d, t, h, d, d - rd, pos0, 1, l.ratio, true)?;
+        }
         st.lap(3)?;
         self.gmark(4, l);
         // the output in groups: heads 8g..8g+8 through rows g of o_a

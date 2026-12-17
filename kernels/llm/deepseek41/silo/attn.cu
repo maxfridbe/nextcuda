@@ -114,9 +114,34 @@ __device__ __forceinline__ float ldk(const float* p) {
     else return *p;
 }
 
-template <int HG, bool L, bool E>
+// ds41.cu rope_k's parameters (R: the output's inverse rope folded in, dims [D - n_dims, D) of each head)
+struct RopeQ {
+    int64_t n_dims;
+    float theta_scale, freq_scale, ext_factor, corr0, corr1, mscale;
+};
+
+// rope_k's rotation of pair p at position pos, inverse (sin_sign -1): the value this thread holds (`mine`, even: x0, odd:
+// x1) and its pair's (`other`), the same rounded operations
+__device__ __forceinline__ float rope_inv(float mine, float other, bool odd, int64_t p, int64_t pos, const RopeQ& r) {
+    float theta_extrap = (float) pos;
+    for (int64_t k = 0; k < p; ++k) theta_extrap = __fmul_rn(theta_extrap, r.theta_scale);
+    const float theta_interp = __fmul_rn(r.freq_scale, theta_extrap);
+    float theta = theta_interp, ms = r.mscale;
+    if (r.ext_factor != 0.0f) {
+        const float y = __fdiv_rn(__fsub_rn((float) p, r.corr0), fmaxf(0.001f, __fsub_rn(r.corr1, r.corr0)));
+        const float ramp_mix = __fmul_rn(__fsub_rn(1.f, fminf(1.f, fmaxf(0.f, y))), r.ext_factor);
+        theta = __fadd_rn(__fmul_rn(theta_interp, __fsub_rn(1.f, ramp_mix)), __fmul_rn(theta_extrap, ramp_mix));
+        ms = __fmul_rn(ms, __fadd_rn(1.0f, __fmul_rn(0.1f, logf(__fdiv_rn(1.0f, r.freq_scale)))));
+    }
+    const float c = __fmul_rn(cosf(theta), ms), s = __fmul_rn(__fmul_rn(sinf(theta), ms), -1.f);
+    const float x0 = odd ? other : mine, x1 = odd ? mine : other;
+    return odd ? __fadd_rn(__fmul_rn(x0, s), __fmul_rn(x1, c)) : __fsub_rn(__fmul_rn(x0, c), __fmul_rn(x1, s));
+}
+
+template <int HG, bool L, bool E, bool R = false>
 __global__ void __launch_bounds__(NT) attendx_k(const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K,
-                                                const float* sinks, float* out, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale) {
+                                                const float* sinks, float* out, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale,
+                                                RopeQ rq = {}) {
     constexpr int MK = HG <= 2 ? MAXK : MAXK / 2;
     static_assert(HG * OLD <= NT, "a head's 128 threads each");
     __shared__ float qs[HG][512];
@@ -224,7 +249,16 @@ __global__ void __launch_bounds__(NT) attendx_k(const float* q, const float* rin
             for (int h = 0; h < HG; ++h) v[h] = fmaf(sc[h][k], kv, v[h]);
         }
 #pragma unroll
-        for (int h = 0; h < HG; ++h) out[(t * H + h0 + h) * D + d] = v[h] * inv[h];
+        for (int h = 0; h < HG; ++h) {
+            float y = v[h] * inv[h];
+            if constexpr (R) {
+                // (D == NT: every lane here, pairs in adjacent lanes)
+                const float o = __shfl_xor_sync(0xffffffffu, y, 1);
+                const int64_t off = D - rq.n_dims;
+                if (d >= off) y = rope_inv(y, o, (d - off) & 1, (d - off) >> 1, p, rq);
+            }
+            out[(t * H + h0 + h) * D + d] = y;
+        }
     }
 }
 
@@ -240,6 +274,24 @@ int attendx_launch(ns_gpu* g, const float* q, const float* ring, int64_t cap, co
 }  // namespace
 
 extern "C" {
+
+int ns_ds41s_attend_rope(ns_gpu* g, int hg, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K,
+                         const float* sinks, float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale, int64_t n_dims,
+                         float theta_scale, float freq_scale, float ext_factor, float corr0, float corr1, float mscale) {
+    NS_TRY
+    if (!ns_ds41s_attend_supported(T, H, D, window, K) || window > cap || D != NT || (n_dims & 1) || n_dims <= 0 || n_dims > D || (hg != 1 && hg != 2) || H % hg)
+        return ns_fail("ns_ds41s_attend_rope: a shape it does not take");
+    NS_CU(cudaSetDevice(g->dev));
+    const RopeQ r{n_dims, theta_scale, freq_scale, ext_factor, corr0, corr1, mscale};
+    const int64_t rt = ratio > 0 ? ratio : 1;
+    if (hg == 2)
+        attendx_k<2, false, false, true><<<(unsigned) (T * H / 2), NT, 0, g->q>>>(q, ring, cap, comp, cs, sel, K, sinks, out, H, D, pos0, window, rt, scale, r);
+    else
+        attendx_k<1, false, false, true><<<(unsigned) (T * H), NT, 0, g->q>>>(q, ring, cap, comp, cs, sel, K, sinks, out, H, D, pos0, window, rt, scale, r);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
 
 int ns_ds41s_attend_cfg(ns_gpu* g, int cfg, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K,
                         const float* sinks, float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale) {

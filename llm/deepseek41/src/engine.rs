@@ -587,6 +587,50 @@ fn attend_bench(g: &Arc<Gpu>, k: &ffi::Api, s: &ffi::Silo) -> std::result::Resul
             ts.sort_by(f64::total_cmp);
             println!("{:<34} {:>6x} {:>10.1} {:>6}", name, cfg, ts[ts.len() / 2], if same { "same" } else { "DIFF" });
         }
+        // the inverse rope folded in (ns_ds41s_attend_rope, 1 and 2 heads a block) against the engine's attention and then
+        // its rope, both tables
+        if let Some(arf) = s.attend_rope {
+            for (ri, rp) in [model::Rope::new(64, 10000.0, 1.0, 0.0, 1.0, 65536, 32.0, 1.0),
+                             model::Rope::new(64, 160000.0, 1.0 / 16.0, 1.0, 1.0 / (1.0 + 0.1 * 16f32.ln()), 65536, 32.0, 1.0)].iter().enumerate() {
+                let yr = DevBuf::f32(g, t * h * d).map_err(er)?;
+                yr.copy_within(0, &y0, 0, t * h * d * 4).map_err(er)?;
+                // SAFETY: T rows of h heads of d.
+                ffi::check(unsafe { (k.rope)(g.raw(), yr.fp(), (h * d) as i64, t as i64, h as i64, d as i64, (d - 64) as i64, rp.n_dims as i64, pos0 as i64, 1, rp.theta_scale,
+                                             rp.freq_scale, rp.ext_factor, rp.corr[0], rp.corr[1], rp.mscale, 1) }, "rope").map_err(er)?;
+                g.sync().map_err(er)?;
+                let vr = yr.to_f32().map_err(er)?;
+                for hg in [1, 2] {
+                    let y = DevBuf::f32(g, t * h * d).map_err(er)?;
+                    // SAFETY: as above.
+                    let run = || unsafe { arf(g.raw(), hg, q.fp(), ring.fp(), cap as i64, cp, cs as i64, sp, kk as i64, sinks.fp(), y.fp(), t as i64, h as i64, d as i64, pos0 as i64,
+                                              win as i64, ratio as i64, scale, 64, rp.theta_scale, rp.freq_scale, rp.ext_factor, rp.corr[0], rp.corr[1], rp.mscale) };
+                    if run() != 0 {
+                        continue;
+                    }
+                    g.sync().map_err(er)?;
+                    let v = y.to_f32().map_err(er)?;
+                    let same = v.iter().zip(&vr).all(|(x, z)| x.to_bits() == z.to_bits());
+                    let mut ts = Vec::new();
+                    for _ in 0..15 {
+                        let (mut t0, mut t1) = (0i64, 0i64);
+                        // SAFETY: events on this GPU's stream.
+                        unsafe { (a.stamp)(g.raw(), &mut t0) };
+                        for _ in 0..20 {
+                            run();
+                        }
+                        // SAFETY: as above.
+                        unsafe { (a.stamp)(g.raw(), &mut t1) };
+                        let mut ns = 0f64;
+                        // SAFETY: two stamps of this stream.
+                        unsafe { (a.elapsed)(g.raw(), t0, t1, &mut ns) };
+                        ts.push(ns / 20e3);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    ts.sort_by(f64::total_cmp);
+                    println!("{:<34} {:>6} {:>10.1} {:>6}", name, format!("rope{ri}/{hg}"), ts[ts.len() / 2], if same { "same" } else { "DIFF" });
+                }
+            }
+        }
     }
     Ok(())
 }

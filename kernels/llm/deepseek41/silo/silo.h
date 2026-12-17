@@ -49,6 +49,12 @@ int ns_ds41s_attend(ns_gpu* g, const float* q, const float* ring, int64_t cap, c
 int ns_ds41s_attend_cfg(ns_gpu* g, int cfg, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K,
                         const float* sinks, float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale);
 
+/* ns_ds41s_attend_cfg's variant hg (1 or 2 heads a block) with the output's inverse rope folded in: the same bits as
+ * the attention and then ns_llm_deepseek41_rope (inverse, dims [D - n_dims, D) of each head, positions pos0 + t); D 512 */
+int ns_ds41s_attend_rope(ns_gpu* g, int hg, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K,
+                         const float* sinks, float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale, int64_t n_dims,
+                         float theta_scale, float freq_scale, float ext_factor, float corr0, float corr1, float mscale);
+
 /* idx.cu: the indexer's scores of a pass of a few rows (1 to 15), the same bits as ds41.h's ns_llm_deepseek41_idx_score
  * (its idx_score_k) and its arguments; a warp a key, a lane a head (H <= 32, D <= 128) */
 int ns_ds41s_idx_score_supported(int64_t T, int64_t H, int64_t D, int64_t blk);
