@@ -50,6 +50,14 @@ int ns_ds41s_idx_score_supported(int64_t T, int64_t H, int64_t D, int64_t blk);
 int ns_ds41s_idx_score(ns_gpu* g, const float* iq, const float* w, const float* keys, int64_t ks, int64_t koff, float* score, int64_t T, int64_t H, int64_t D,
                        int64_t n, int64_t ld, int64_t pos0, int64_t ratio, const int32_t* cand, int64_t nc, int64_t blk);
 
+/* prep.cu: the attention projections' small steps of a pass of a few rows (1 to 15), the same bits as the engine's
+ * launches they replace. qkv_norm: ns_llm_deepseek41_rms_norm in place on qr [T][cq] (weights wq) and on kv [T][d]
+ * (weights wkv), one launch. qkv_rope: ns_llm_deepseek41_rope on q [T][H][D] and kv [T][D] (dims [D - n_dims, D) of
+ * each head, positions pos0 + t, not inverse) and then ns_llm_deepseek41_window_put of kv into ring [cap][D], one launch */
+int ns_ds41s_qkv_norm(ns_gpu* g, float* qr, const float* wq, int64_t cq, float* kv, const float* wkv, int64_t d, int64_t T, float eps);
+int ns_ds41s_qkv_rope(ns_gpu* g, float* q, int64_t H, float* kv, float* ring, int64_t cap, int64_t T, int64_t D, int64_t n_dims, int64_t pos0, float theta_scale,
+                      float freq_scale, float ext_factor, float corr0, float corr1, float mscale);
+
 #ifdef __cplusplus
 }
 #endif

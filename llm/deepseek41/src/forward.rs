@@ -352,6 +352,13 @@ pub fn gpu_times() -> bool {
     *ON.get_or_init(|| std::env::var("NS_DS41_GPU_TIMES").as_deref() == Ok("1") && std::env::var("NS_PROFILE").as_deref() == Ok("gpu"))
 }
 
+/// NS_DS41_QKV_SILO=1: a few-row pass's attention norms, ropes and window copy in two silo launches in place of five
+/// (ns_ds41s_qkv_norm, ns_ds41s_qkv_rope: the same bits)
+fn qkv_silo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_QKV_SILO").as_deref() == Ok("1"))
+}
+
 /// NS_DS41_IDX_SILO=1: a few-row pass's indexer scores on the silo's (ns_ds41s_idx_score: the same bits)
 fn idx_silo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1311,17 +1318,36 @@ impl<'g> Model<'g> {
         self.rms(a_in, Some(&w.attn_norm), &a, t, c)?;
         self.tap(tap, "attn_norm", Some(il), &a)?;
         let (qr, kv) = self.mm_pair(&w.q_a, &a, &w.kv, &a, t)?;
-        self.rms(&qr, Some(&w.q_a_norm), &qr, t, hp.q_lora)?;
-        self.tap(tap, "qr_norm", Some(il), &qr)?;
-        let q = self.mm(&w.q_b, &qr, t)?;
-        self.rope(&q, h * d, t, h, d, d - rd, pos0, 1, l.ratio, false)?;
-        self.tap(tap, "q", Some(il), &q)?;
-        self.rms(&kv, Some(&w.kv_norm), &kv, t, d)?;
-        self.rope(&kv, d, t, 1, d, d - rd, pos0, 1, l.ratio, false)?;
-        self.tap(tap, "kv", Some(il), &kv)?;
         let ring = &s.ring[il];
-        // SAFETY: T rows of d into the ring of ring_rows rows.
-        ffi::check(unsafe { (self.k.window_put)(self.raw(), kv.fp(), ring.fp(), ring_rows(self.chunk) as i64, pos0 as i64, t as i64, d as i64) }, "window_put")?;
+        let rp = &self.ropes[usize::from(l.ratio != 0)];
+        // NS_DS41_QKV_SILO=1: the norms in one launch, the ropes and the window's copy in another (the same bits)
+        let fused = self.silo.filter(|_| silo_decode() && qkv_silo() && t < 16 && rp.n_dims == rd && t <= ring_rows(self.chunk)).and_then(|sl| sl.qkv);
+        let q = if let Some((norm, rope)) = fused {
+            // SAFETY: T rows of q_lora and of d, in place.
+            ffi::check(unsafe { norm(self.raw(), qr.fp(), w.q_a_norm.fp(), hp.q_lora as i64, kv.fp(), w.kv_norm.fp(), d as i64, t as i64, hp.eps) }, "qkv_norm")?;
+            self.tap(tap, "qr_norm", Some(il), &qr)?;
+            let q = self.mm(&w.q_b, &qr, t)?;
+            // SAFETY: T rows of h heads of d, T rows of d, the ring of ring_rows rows of d.
+            ffi::check(unsafe {
+                rope(self.raw(), q.fp(), h as i64, kv.fp(), ring.fp(), ring_rows(self.chunk) as i64, t as i64, d as i64, rd as i64, pos0 as i64, rp.theta_scale,
+                     rp.freq_scale, rp.ext_factor, rp.corr[0], rp.corr[1], rp.mscale)
+            }, "qkv_rope")?;
+            self.tap(tap, "q", Some(il), &q)?;
+            self.tap(tap, "kv", Some(il), &kv)?;
+            q
+        } else {
+            self.rms(&qr, Some(&w.q_a_norm), &qr, t, hp.q_lora)?;
+            self.tap(tap, "qr_norm", Some(il), &qr)?;
+            let q = self.mm(&w.q_b, &qr, t)?;
+            self.rope(&q, h * d, t, h, d, d - rd, pos0, 1, l.ratio, false)?;
+            self.tap(tap, "q", Some(il), &q)?;
+            self.rms(&kv, Some(&w.kv_norm), &kv, t, d)?;
+            self.rope(&kv, d, t, 1, d, d - rd, pos0, 1, l.ratio, false)?;
+            self.tap(tap, "kv", Some(il), &kv)?;
+            // SAFETY: T rows of d into the ring of ring_rows rows.
+            ffi::check(unsafe { (self.k.window_put)(self.raw(), kv.fp(), ring.fp(), ring_rows(self.chunk) as i64, pos0 as i64, t as i64, d as i64) }, "window_put")?;
+            q
+        };
         st.lap(1)?;
         self.gmark(2, l);
         if let (true, Some(cp)) = (l.compressor, &w.comp) {

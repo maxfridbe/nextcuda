@@ -515,6 +515,83 @@ fn mv_bench(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api, silo: Option<&ffi::Silo>) -> s
     if let Some(s) = silo {
         dec_bench(f, g, s)?;
         idx_bench(g, k, s)?;
+        qkv_bench(g, k, s)?;
+    }
+    Ok(())
+}
+
+/// NS_DS41_MV_BENCH: a decode layer's attention small steps (q_a's and kv's norms, q's and kv's ropes, kv into the
+/// window's ring) as the engine's five launches and as the silo's two (ns_ds41s_qkv_norm, ns_ds41s_qkv_rope): whether
+/// qr, q, kv and the whole ring are the same bits (1 and 3 rows, both ropes, a pass that wraps the ring too), and the time
+fn qkv_bench(g: &Arc<Gpu>, k: &ffi::Api, s: &ffi::Silo) -> std::result::Result<(), String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let Some((norm, rope)) = s.qkv else { return Ok(()) };
+    let Ok(a) = nextcuda_core::api() else { return Ok(()) };
+    let (cq, d, h, rd, cap, eps) = (1280usize, 512usize, 64usize, 64usize, 256usize, 1e-6f32);
+    let ropes = [model::Rope::new(64, 10000.0, 1.0, 0.0, 1.0, 65536, 32.0, 1.0),
+                 model::Rope::new(64, 160000.0, 1.0 / 16.0, 1.0, 1.0 / (1.0 + 0.1 * 16f32.ln()), 65536, 32.0, 1.0)];
+    println!("{:<30} {:>10} {:>10} {:>6}", "attention small steps", "engine us", "silo us", "bits");
+    let wq = DevBuf::from_f32(g, &noise(cq, 31)).map_err(er)?;
+    let wkv = DevBuf::from_f32(g, &noise(d, 32)).map_err(er)?;
+    for (ri, rp) in ropes.iter().enumerate() {
+        for (t, pos0) in [(1usize, 1000usize), (3, 4 * cap - 2), (3, 70000)] {
+            let src = [noise(t * cq, 33), noise(t * h * d, 34), noise(t * d, 35), noise(cap * d, 36)];
+            let bufs = |_: ()| -> std::result::Result<Vec<DevBuf>, String> { src.iter().map(|v| DevBuf::from_f32(g, v).map_err(er)).collect() };
+            let (b0, b1) = (bufs(())?, bufs(())?);
+            let eng = |b: &[DevBuf]| -> std::result::Result<(), String> {
+                let (qr, q, kv, ring) = (&b[0], &b[1], &b[2], &b[3]);
+                // SAFETY: T rows of cq, of h x d, of d; the ring of cap rows of d.
+                unsafe {
+                    ffi::check((k.rms_norm)(g.raw(), qr.fp(), cq as i64, wq.fp(), qr.fp(), cq as i64, t as i64, cq as i64, eps), "rms_norm").map_err(er)?;
+                    ffi::check((k.rms_norm)(g.raw(), kv.fp(), d as i64, wkv.fp(), kv.fp(), d as i64, t as i64, d as i64, eps), "rms_norm").map_err(er)?;
+                    ffi::check((k.rope)(g.raw(), q.fp(), (h * d) as i64, t as i64, h as i64, d as i64, (d - rd) as i64, rp.n_dims as i64, pos0 as i64, 1, rp.theta_scale,
+                                        rp.freq_scale, rp.ext_factor, rp.corr[0], rp.corr[1], rp.mscale, 0), "rope").map_err(er)?;
+                    ffi::check((k.rope)(g.raw(), kv.fp(), d as i64, t as i64, 1, d as i64, (d - rd) as i64, rp.n_dims as i64, pos0 as i64, 1, rp.theta_scale,
+                                        rp.freq_scale, rp.ext_factor, rp.corr[0], rp.corr[1], rp.mscale, 0), "rope").map_err(er)?;
+                    ffi::check((k.window_put)(g.raw(), kv.fp(), ring.fp(), cap as i64, pos0 as i64, t as i64, d as i64), "window_put").map_err(er)
+                }
+            };
+            let sl = |b: &[DevBuf]| -> std::result::Result<(), String> {
+                let (qr, q, kv, ring) = (&b[0], &b[1], &b[2], &b[3]);
+                // SAFETY: as above.
+                unsafe {
+                    ffi::check(norm(g.raw(), qr.fp(), wq.fp(), cq as i64, kv.fp(), wkv.fp(), d as i64, t as i64, eps), "qkv_norm").map_err(er)?;
+                    ffi::check(rope(g.raw(), q.fp(), h as i64, kv.fp(), ring.fp(), cap as i64, t as i64, d as i64, rd as i64, pos0 as i64, rp.theta_scale, rp.freq_scale,
+                                    rp.ext_factor, rp.corr[0], rp.corr[1], rp.mscale), "qkv_rope").map_err(er)
+                }
+            };
+            eng(&b0)?;
+            sl(&b1)?;
+            g.sync().map_err(er)?;
+            let mut same = true;
+            for (x, y) in b0.iter().zip(&b1) {
+                let (vx, vy) = (x.to_f32().map_err(er)?, y.to_f32().map_err(er)?);
+                same &= vx.iter().zip(&vy).all(|(p, q)| p.to_bits() == q.to_bits());
+            }
+            let time = |f: &dyn Fn(&[DevBuf]) -> std::result::Result<(), String>, b: &[DevBuf]| -> std::result::Result<f64, String> {
+                let mut v = Vec::new();
+                for _ in 0..15 {
+                    let (mut t0, mut t1) = (0i64, 0i64);
+                    // SAFETY: events on this GPU's stream.
+                    unsafe { (a.stamp)(g.raw(), &mut t0) };
+                    for _ in 0..20 {
+                        f(b)?;
+                    }
+                    // SAFETY: as above.
+                    unsafe { (a.stamp)(g.raw(), &mut t1) };
+                    let mut ns = 0f64;
+                    // SAFETY: two stamps of this stream.
+                    unsafe { (a.elapsed)(g.raw(), t0, t1, &mut ns) };
+                    v.push(ns / 20e3);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                v.sort_by(f64::total_cmp);
+                Ok(v[v.len() / 2])
+            };
+            let (te, ts) = (time(&eng, &b0)?, time(&sl, &b1)?);
+            println!("{:<30} {:>10.1} {:>10.1} {:>6}", format!("rope {ri}, {t} row(s) at {pos0}{}", if (pos0 % cap) + t > cap { " (wraps)" } else { "" }), te, ts,
+                     if same { "same" } else { "DIFF" });
+        }
     }
     Ok(())
 }
