@@ -572,6 +572,8 @@ impl<'g> Model<'g> {
                         vram as f64 / (1u64 << 30) as f64));
         }
         let store = Store::open(f, g, hp.n_layer, vram, pin_bytes, if lend { gbytes } else { 0 }, lend)?;
+        // (a tail under one slot: not made, the group's buffers its own as without lending)
+        let lend = lend && store.lends();
         let gbufs: Vec<DevBuf> = if lend { store.tail_buf()?.into_iter().collect() } else { Vec::new() };
         let (nv, _) = store.slots();
         log(format!("loaded in {:.1} s: dense {:.2} GiB on the card, {nv} expert slots in VRAM, RAM slots up to {:.1} GiB as wanted; experts not in VRAM: {}",

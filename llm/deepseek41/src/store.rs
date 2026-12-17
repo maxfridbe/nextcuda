@@ -298,8 +298,7 @@ impl Store {
         if nv < experts || ccap.iter().any(|&c| c < experts) {
             return Err(e(format!("room for {nv} experts in VRAM and {ccap:?} in RAM: a layer's {experts} need to fit both")));
         }
-        let tail = (tail_bytes as usize).next_multiple_of(256);
-        let ntail = if lend { tail / vslot } else { 0 };
+        let (tail, ntail) = tail_slots(tail_bytes, vslot, lend);
         let vram = DevBuf::new(gpu, nv * vslot + tail)?;
         let mut v = Lru::new();
         v.add_slots(nv + ntail);
@@ -323,6 +322,11 @@ impl Store {
     }
 
     /// The tail's bytes (None: no tail)
+    /// Whether the tail is lent (it holds a whole slot at least)
+    pub fn lends(&self) -> bool {
+        self.ntail > 0
+    }
+
     pub fn tail_buf(&self) -> Result<Option<DevBuf>> {
         if self.tail == 0 {
             return Ok(None);
@@ -964,4 +968,29 @@ fn caps(lcls: &[u8], csz: &[usize], bytes: usize) -> Vec<usize> {
 /// Opt-in experiment. Only actual one-row demand updates the per-expert timestamp.
 fn recent_slots(layers: usize, experts: usize) -> Option<Vec<u64>> {
     (std::env::var("NS_DS41_RECENT8").as_deref() == Ok("1")).then(|| vec![0; layers * experts])
+}
+
+/// NS_DS41_GROUP_LEND's tail: its bytes (256-aligned) and the whole slots lent. A tail under one slot is not made at
+/// all when lending (the group then has buffers of its own), so a lent tail always has slots to take and give back
+fn tail_slots(tail_bytes: u64, vslot: usize, lend: bool) -> (usize, usize) {
+    let tail = (tail_bytes as usize).next_multiple_of(256);
+    match (lend, tail / vslot.max(1)) {
+        (false, _) => (tail, 0),
+        (true, 0) => (0, 0),
+        (true, n) => (tail, n),
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::tail_slots;
+
+    #[test]
+    fn a_sub_slot_tail_is_not_lent() {
+        let vslot = 10_229_760;
+        assert_eq!(tail_slots(5_000_000, vslot, true), (0, 0));
+        assert_eq!(tail_slots(4 * 193 << 20, vslot, true).1, 4 * 193 * (1 << 20) / vslot);
+        assert_eq!(tail_slots(5_000_000, vslot, false), (5_000_192, 0));
+        assert_eq!(tail_slots(0, vslot, true), (0, 0));
+    }
 }
