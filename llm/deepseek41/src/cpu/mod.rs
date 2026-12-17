@@ -17,6 +17,8 @@ pub mod blocks;
 pub mod grids;
 mod pool;
 #[cfg(target_arch = "x86_64")]
+mod silo;
+#[cfg(target_arch = "x86_64")]
 mod x86;
 
 pub use pool::{Lead, Pool};
@@ -240,7 +242,7 @@ pub unsafe fn rows(ty: i32, w: *const u8, n: usize, cols: usize, x: &[&Act], out
     for (x, out) in x.chunks(MAX_ROWS).zip(out.chunks(MAX_ROWS)) {
         #[cfg(target_arch = "x86_64")]
         if vector() {
-            if let Some(k) = x86::kernel(ty, x.len()) {
+            if let Some(k) = silo::kernel(ty, x.len()).filter(|_| silo::on()).or_else(|| x86::kernel(ty, x.len())) {
                 // SAFETY: vector() found the features; the rows and outputs are the caller's.
                 k(w, rb, n, cols, x, out);
                 continue;

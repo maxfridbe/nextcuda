@@ -351,3 +351,98 @@ fn host_vs_stream() {
                  real * 1e3, mb / 1e3 / real, ctl * 1e3, mb / 1e3 / ctl, real / ctl);
     }
 }
+
+/// The silo's IQ1_M table: every one of its 4096 entries the plain codebook's bytes plus the delta's +-1
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_silos_iq1m_table_is_the_plain_one_plus_the_delta() {
+    for i in 0..4096usize {
+        let (e, d) = (super::x86::GRID8.0[i & 2047], if i & 2048 != 0 { -1i32 } else { 1 });
+        let f = super::silo::GRID8D.0[i];
+        for j in 0..8 {
+            assert_eq!(((f >> (8 * j)) & 0xff) as u8, ((((e >> (8 * j)) & 0xff) as i32 + d) & 0xff) as u8, "entry {i}, byte {j}");
+        }
+    }
+}
+
+/// The silo's kernels give the plain ones' bits (1 to 8 rows, rows with second parts, a tail block)
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_silos_kernels_give_the_plain_bits() {
+    if !super::x86::available() {
+        return;
+    }
+    let mut next = rng(7);
+    for ty in [IQ1_M] {
+        for cols in [5120, 2304, 768, 256] {
+            let n = 40;
+            let w = matrix(ty, n, cols, &mut next);
+            let acts: Vec<Act> = (0..8).map(|r| {
+                let mut x = floats(cols, &mut next);
+                if r % 3 == 1 {
+                    (0..cols).step_by(700).for_each(|i| x[i] *= 100.0);
+                }
+                Act::new(ty, &x, LOSS)
+            }).collect();
+            for r in 1..=8 {
+                let x: Vec<&Act> = acts[..r].iter().collect();
+                let (mut a, mut b) = (vec![vec![0f32; n]; r], vec![vec![0f32; n]; r]);
+                let (oa, ob): (Vec<*mut f32>, Vec<*mut f32>) = (a.iter_mut().map(|v| v.as_mut_ptr()).collect(), b.iter_mut().map(|v| v.as_mut_ptr()).collect());
+                let rb = blocks::row_bytes(ty, cols);
+                // SAFETY: n rows each side; the features checked above
+                unsafe {
+                    super::x86::kernel(ty, r).unwrap()(w.as_ptr(), rb, n, cols, &x, &oa);
+                    super::silo::kernel(ty, r).unwrap()(w.as_ptr(), rb, n, cols, &x, &ob);
+                }
+                assert_eq!(a, b, "type {ty}, {cols} columns, {r} rows");
+
+            }
+        }
+    }
+}
+
+/// One-row IQ1_M products, plain against the silo, on real call sizes (1 and 2 experts, gate+up then down, a cold set):
+/// `cargo test --release -p nextcuda-llm-deepseek41 -- --ignored --nocapture iq1m_silo_rate` (NS_DS41_CPU_THREADS, 7)
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore]
+fn iq1m_silo_rate() {
+    let threads = std::env::var("NS_DS41_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let pool = Pool::new(threads);
+    let mut next = rng(13);
+    let (d, n_ff) = (5120, 2304);
+    let es: Vec<[Vec<u8>; 3]> = (0..96).map(|_| [matrix(IQ1_M, n_ff, d, &mut next), matrix(IQ1_M, n_ff, d, &mut next), matrix(IQ1_M, d, n_ff, &mut next)]).collect();
+    let x = floats(d, &mut next);
+    let xa = Act::new(IQ1_M, &x, LOSS);
+    let h = Act::new(IQ1_M, &floats(n_ff, &mut next), LOSS);
+    let (rbg, rbd) = (blocks::row_bytes(IQ1_M, d), blocks::row_bytes(IQ1_M, n_ff));
+    for experts in [1usize, 2, 6] {
+        for (name, k) in [("plain", super::x86::kernel(IQ1_M, 1).unwrap()), ("silo", super::silo::kernel(IQ1_M, 1).unwrap()), ("plain", super::x86::kernel(IQ1_M, 1).unwrap()), ("silo", super::silo::kernel(IQ1_M, 1).unwrap())] {
+            let mut y = vec![0f32; experts * n_ff.max(d) * 3];
+            let yo = Out(y.as_mut_ptr());
+            let n = 200;
+            let t0 = std::time::Instant::now();
+            for it in 0..n {
+                let js: Vec<&[Vec<u8>; 3]> = (0..experts).map(|e| &es[(it * experts + e) % es.len()]).collect();
+                let jr = &js;
+                let (uc, dc) = (n_ff / 256, d / 256);
+                let (xr, hr) = (&xa, &h);
+                // as expert_rows: gate and up in 256-row chunks, then down
+                pool.run(experts * uc * 2, &|i| {
+                    let (g, c) = (i / (2 * uc), i % (2 * uc));
+                    let (m, c, o) = if c < uc { (&jr[g][0], c, 0) } else { (&jr[g][1], c - uc, 1) };
+                    // SAFETY: chunk c of the matrix, its own outputs
+                    unsafe { k(m.as_ptr().add(c * 256 * rbg), rbg, 256, d, &[xr], &[yo.at((g * 3 + o) * n_ff.max(d) + c * 256)]) };
+                });
+                pool.run(experts * dc, &|i| {
+                    let (g, c) = (i / dc, i % dc);
+                    // SAFETY: as above
+                    unsafe { k(jr[g][2].as_ptr().add(c * 256 * rbd), rbd, 256, n_ff, &[hr], &[yo.at((g * 3 + 2) * n_ff.max(d) + c * 256)]) };
+                });
+            }
+            let s = t0.elapsed().as_secs_f64() / n as f64;
+            let mb = experts as f64 * es[0].iter().map(Vec::len).sum::<usize>() as f64 / 1e6;
+            println!("IQ1_M, {experts} expert(s), {threads} threads, {name}: {:.3} ms ({:.1} GB/s)", s * 1e3, mb / 1e3 / s);
+        }
+    }
+}
