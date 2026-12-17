@@ -289,3 +289,65 @@ fn host_rate() {
         }
     }
 }
+
+/// The host's one-row expert products against a read-only control of the same bytes: the same pool, the same parts
+/// (gate and up in ROWS-row chunks, then down), the same addresses, a cold set (every token's 6 experts new to the
+/// caches). `cargo test --release -p nextcuda-llm-deepseek41 -- --ignored --nocapture host_vs_stream`
+/// (NS_DS41_CPU_THREADS threads, default 7)
+#[test]
+#[ignore]
+fn host_vs_stream() {
+    let threads = std::env::var("NS_DS41_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let pool = Pool::new(threads);
+    let mut next = rng(12);
+    // a read of every byte of a part: 8-byte words summed (the compiler's vector loads), nothing written
+    fn stream(p: *const u8, n: usize) -> u64 {
+        // SAFETY: n bytes at p (the caller's), read as u64 where aligned
+        let w = unsafe { std::slice::from_raw_parts(p as *const u64, n / 8) };
+        w.iter().fold(0u64, |a, &v| a.wrapping_add(v))
+    }
+    for (gu, down) in [(IQ2_XXS, IQ1_M), (IQ1_M, IQ1_M), (IQ2_XS, IQ2_XS), (IQ2_XXS, IQ2_XXS)] {
+        let (d, n_ff) = (5120, 2304);
+        let l = Layout { d, n_ff, gu, down, clamp: 10.0 };
+        let es: Vec<[Vec<u8>; 3]> = (0..96).map(|_| [matrix(gu, n_ff, d, &mut next), matrix(gu, n_ff, d, &mut next), matrix(down, d, n_ff, &mut next)]).collect();
+        let bytes: usize = es[0].iter().map(Vec::len).sum();
+        let x = floats(d, &mut next);
+        let mut y = vec![0f32; 6 * d];
+        let n = 64;
+        let jobs_of = |k: usize| -> Vec<Job> {
+            (0..6).map(|j| {
+                let e = &es[(k * 6 + j) % es.len()];
+                Job { gate: e[0].as_ptr(), up: e[1].as_ptr(), down: e[2].as_ptr(), weight: 1.0, row: 0 }
+            }).collect()
+        };
+        let t0 = std::time::Instant::now();
+        for k in 0..n {
+            // SAFETY: the experts above
+            unsafe { expert_rows(&pool, &jobs_of(k), &l, &x, &mut y) };
+        }
+        let real = t0.elapsed().as_secs_f64() / n as f64;
+        let (rbg, rbd, uc, dc) = (blocks::row_bytes(gu, d), blocks::row_bytes(down, n_ff), n_ff / ROWS, d / ROWS);
+        let sink = std::sync::atomic::AtomicU64::new(0);
+        let t1 = std::time::Instant::now();
+        for k in 0..n {
+            let js = jobs_of(k);
+            let jr = &js;
+            let s = &sink;
+            pool.run(6 * uc * 2, &|i| {
+                let (g, c) = (i / (2 * uc), i % (2 * uc));
+                let (m, c) = if c < uc { (jr[g].gate, c) } else { (jr[g].up, c - uc) };
+                // SAFETY: chunk c of the matrix
+                s.fetch_add(stream(unsafe { m.add(c * ROWS * rbg) }, ROWS * rbg), std::sync::atomic::Ordering::Relaxed);
+            });
+            pool.run(6 * dc, &|i| {
+                // SAFETY: as above
+                s.fetch_add(stream(unsafe { jr[i / dc].down.add(i % dc * ROWS * rbd) }, ROWS * rbd), std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+        let ctl = t1.elapsed().as_secs_f64() / n as f64;
+        std::hint::black_box(sink.load(std::sync::atomic::Ordering::Relaxed));
+        let mb = 6.0 * bytes as f64 / 1e6;
+        println!("{gu}/{down}, {threads} threads, 6 experts ({mb:.1} MB): products {:.3} ms ({:.1} GB/s), read-only control {:.3} ms ({:.1} GB/s), products / control {:.2}",
+                 real * 1e3, mb / 1e3 / real, ctl * 1e3, mb / 1e3 / ctl, real / ctl);
+    }
+}

@@ -210,6 +210,9 @@ pub struct Model<'g> {
     small: Mutex<(usize, Vec<(HostBuf, Option<i64>)>)>,
     /// NS_DS41_GPU_TIMES: stamps not yet read, (which of gpu_s, from, to)
     gstamps: Mutex<Vec<(usize, i64, i64)>>,
+    /// NS_DS41_DECODE_TIMES: stamps not yet read (bucket, which, from, to); the last one-row call's bucket
+    dstamps: Mutex<Vec<(usize, usize, i64, i64)>>,
+    dlast: Mutex<Option<usize>>,
     /// NS_DS41_GROUP_CHUNKS: the lasting buffers of a group's chunks after the first (kept, made when first wanted)
     gbufs: Mutex<Vec<DevBuf>>,
     /// rows a pass takes at most
@@ -241,6 +244,11 @@ pub struct Times {
     /// (from the small arrays' copy to the ticket's wait passed), the card's expert products, the shared expert
     pub gpu_s: [f64; 3],
     pub engram_s: f64,
+    /// NS_DS41_DECODE_TIMES=1 with NS_PROFILE=gpu, one-row calls by bucket (host experts 0 / 1-2 / 3-4 / 5+ x uploads
+    /// 0 / 1 / 2+, `dec_bucket`): calls, the CPU's wait at the next layer's router readback (the card's work after the
+    /// experts were queued, this layer's attention of the next: same token only), the host experts' wall time, and on
+    /// the card's stream: the wait for the uploads, the routed products, the shared expert
+    pub dec: [[f64; 6]; 12],
     /// NS_DS41_ENGRAM_TIMES=1, for one-row calls [0] and prompt passes [1]: calls, rows read, distinct rows in a call
     /// (summed), seconds reading, rows slower than 30 us (the page cache missed), their seconds, the rest of engram_s
     pub engram_x: [[f64; 7]; 2],
@@ -286,6 +294,18 @@ fn small_mode() -> u8 {
 
 /// The pinned ring's buffers (NS_DS41_SMALL_PINNED)
 const RING: usize = 4;
+
+/// NS_DS41_DECODE_TIMES=1 (with NS_PROFILE=gpu): one-row calls' times by bucket, into Times::dec
+pub fn decode_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_DECODE_TIMES").as_deref() == Ok("1") && std::env::var("NS_PROFILE").as_deref() == Ok("gpu"))
+}
+
+/// Times::dec's bucket of a one-row call: its host experts (0, 1-2, 3-4, 5+) x its uploads (0, 1, 2+)
+pub fn dec_bucket(host: usize, uploads: usize) -> usize {
+    let h = match host { 0 => 0, 1..=2 => 1, 3..=4 => 2, _ => 3 };
+    h * 3 + uploads.min(2)
+}
 
 /// NS_DS41_GPU_TIMES=1 (with NS_PROFILE=gpu): the card's stream stamped around the experts' products, into Times::gpu_s
 fn gpu_times() -> bool {
@@ -581,7 +601,7 @@ impl<'g> Model<'g> {
                     if hx.on { format!("the host's ({} threads, {}; to the card past {} rows, and {:.0}% of the others)", hx.threads, cpu::path(), hx.rows, hx.upload * 100.0) }
                     else { "copied to the card".into() }));
         Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, silo, silo_rows, store: Mutex::new(store), arena, ropes,
-                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), gbufs: Mutex::new(gbufs), chunk, group_k: gk, lend })
+                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), dstamps: Mutex::new(Vec::new()), dlast: Mutex::new(None), gbufs: Mutex::new(gbufs), chunk, group_k: gk, lend })
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Sess> {
@@ -1371,8 +1391,15 @@ impl<'g> Model<'g> {
     /// The stamps queued so far into Times::gpu_s (after a sync: they are done)
     fn settle_stamps(&self) {
         let v = std::mem::take(&mut *self.gstamps.lock().unwrap());
+        let dv = std::mem::take(&mut *self.dstamps.lock().unwrap());
         let Ok(a) = nextcuda_core::api() else { return };
         let mut tm = self.times.lock().unwrap();
+        for (b, k, t0, t1) in dv {
+            let mut ns = 0f64;
+            // SAFETY: two tickets of this GPU's stream.
+            unsafe { (a.elapsed)(self.g.raw(), t0, t1, &mut ns) };
+            tm.dec[b][3 + k] += ns * 1e-9;
+        }
         for (k, t0, t1) in v {
             let mut ns = 0f64;
             // SAFETY: two tickets of this GPU's stream.
@@ -1437,7 +1464,15 @@ impl<'g> Model<'g> {
         }
         let tw = std::time::Instant::now();
         let all = back.to_f32()?;
-        if gpu_times() {
+        let dt = decode_times() && t == 1;
+        if dt {
+            // (the wait just now: the card's work since the last one-row call's experts were queued)
+            let prev = self.dlast.lock().unwrap().take();
+            if let (Some(b), true) = (prev, il > 0) {
+                self.times.lock().unwrap().dec[b][1] += tw.elapsed().as_secs_f64();
+            }
+        }
+        if gpu_times() || dt {
             self.settle_stamps();
         }
         let (x, rest) = all.split_at(t * c);
@@ -1535,6 +1570,7 @@ impl<'g> Model<'g> {
             row_of[i] = r as i32;
         }
         let nc = card.len();
+        let db_ = if dt { Some(dec_bucket(on_host.len(), tks.iter().zip(&places).filter(|(t, p)| t.is_some() && matches!(p, Where::Card(_))).count())) } else { None };
         // the small arrays in one copy: the card's entries' matrices, their rows of x; every entry's row of the outputs
         // and its weight; the ids as floats (llama.cpp's ffn_moe_topk, its int32 ids: to_check.py converts the reference's)
         let mut small: Vec<u8> = Vec::with_capacity(3 * nc * 8 + nc * 4 + 3 * n * 4);
@@ -1576,11 +1612,14 @@ impl<'g> Model<'g> {
             let (gb, ub, hb) = (ar.f32(nc * ff)?, ar.f32(nc * ff)?, ar.f32(nc * ff)?);
             let pp = |k: usize| unsafe { (pb.ptr() as *const u8).add(k * nc * 8) as *const c_void };
             let gt = gpu_times() && t >= SCAN_ROWS;
-            let s0 = if gt { self.stamp() } else { None };
+            let s0 = if gt || db_.is_some() { self.stamp() } else { None };
             if let (Some(tk), true) = (ticket, groups.is_empty()) {
                 self.g.await_ticket(tk)?;
             }
-            let s1 = if gt { self.stamp() } else { None };
+            let s1 = if gt || db_.is_some() { self.stamp() } else { None };
+            if let (Some(b), Some(a), Some(c)) = (db_, s0, s1) {
+                self.dstamps.lock().unwrap().push((b, 0, a, c));
+            }
             if let (Some(a), Some(b)) = (s0, s1) {
                 self.gstamps.lock().unwrap().push((0, a, b));
             }
@@ -1599,11 +1638,26 @@ impl<'g> Model<'g> {
             }
         }
         let s2 = if gpu_times() && t >= SCAN_ROWS { self.stamp() } else { None };
+        let d2 = if db_.is_some() && nc > 0 { self.stamp() } else { None };
         // the shared expert queued behind them
         let sh = match early {
             Some(sh) => sh,
             None => self.shared(w, &fx, t, il)?,
         };
+        if let Some(b) = db_ {
+            let d3 = self.stamp();
+            let mut g = self.dstamps.lock().unwrap();
+            // (the products: from the uploads' wait passed, the last stamp before d2, to d2)
+            if let (Some(d2), Some(&(gb, 0, _, d1))) = (d2, g.last()) {
+                if gb == b {
+                    g.push((b, 1, d1, d2));
+                }
+            }
+            if let (Some(a), Some(c)) = (d2, d3) {
+                g.push((b, 2, a, c));
+            }
+            self.times.lock().unwrap().dec[b][0] += 1.0;
+        }
         if let Some(a) = s2 {
             if let Some(b) = self.stamp() {
                 let mut g = self.gstamps.lock().unwrap();
@@ -1649,6 +1703,12 @@ impl<'g> Model<'g> {
             let mut tm = self.times.lock().unwrap();
             tm.tail_s += tt.elapsed().as_secs_f64();
             tm.host_s += tt.duration_since(th).as_secs_f64();
+            if let Some(b) = db_ {
+                tm.dec[b][2] += tt.duration_since(th).as_secs_f64();
+            }
+        }
+        if let Some(b) = db_ {
+            *self.dlast.lock().unwrap() = Some(b);
         }
         self.times.lock().unwrap().experts_s += t1.elapsed().as_secs_f64();
         let moe = ar.f32(t * c)?;

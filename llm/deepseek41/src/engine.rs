@@ -251,6 +251,19 @@ impl Served<'_> {
         } else {
             String::new()
         };
+        let eng = if crate::forward::decode_times() {
+            let mut out = String::from(" | decode-times (bucket: calls, ms a call: next sync wait, host, card upload-wait, products, shared)");
+            for b in 0..12 {
+                let x: Vec<f64> = (0..6).map(|i| tm.dec[b][i] - t0.dec[b][i]).collect();
+                if x[0] > 0.0 {
+                    let ms = |v: f64| 1e3 * v / x[0];
+                    out += &format!(" c{}u{}: {} {:.3} {:.3} {:.3} {:.3} {:.3};", b / 3, b % 3, x[0], ms(x[1]), ms(x[2]), ms(x[3]), ms(x[4]), ms(x[5]));
+                }
+            }
+            eng + &out
+        } else {
+            eng
+        };
         let d = |a: f64, b: f64| format!("{:.3}", a - b);
         eprintln!("[ds41 trace: tokens {} passes {} multi {} chunks {} one-row {} last-chunk {} prompt-hash {:016x} fed-hash {:016x} | mv1 {} mv1-many {} attend1 {} | \
                    total {} layers {} ffn {} experts {} host {} card {} place {} tail {} (tiles {} small-copy {} queue {}) gpu (upload-wait {} experts {} shared {}) | vram-hits {} ram-hits {} host-experts {} uploads {} reads {} read-MB {} read {} \
