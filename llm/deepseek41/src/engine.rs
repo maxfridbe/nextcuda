@@ -514,6 +514,82 @@ fn mv_bench(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api, silo: Option<&ffi::Silo>) -> s
     }
     if let Some(s) = silo {
         dec_bench(f, g, s)?;
+        idx_bench(g, k, s)?;
+    }
+    Ok(())
+}
+
+/// NS_DS41_MV_BENCH: the indexer's scores of a decode step (32 heads of 128, keys of 640 floats at 512) at several key
+/// counts, with and without candidate blocks (2,048 of 8 keys, some ties), the engine's and the silo's: whether the
+/// bits are the same (and a pick of the top 512 the same), and each one's time (stamps, the median of bursts)
+fn idx_bench(g: &Arc<Gpu>, k: &ffi::Api, s: &ffi::Silo) -> std::result::Result<(), String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let Some((sup, sil)) = s.idx_score else { return Ok(()) };
+    let Ok(a) = nextcuda_core::api() else { return Ok(()) };
+    let (h, d, ks, koff, ratio, blk) = (32usize, 128usize, 640usize, 512usize, 4usize, 8i64);
+    println!("{:<26} {:>10} {:>10} {:>6}", "indexer scores (1 row)", "engine us", "silo us", "bits");
+    for n in [640usize, 2500, 5000] {
+        for with_cand in [false, true] {
+            // (every 50th key a copy of key 0: equal scores, ties for the top-k)
+            let mut kv = noise(n * ks, 21);
+            for j in (50..n).step_by(50) {
+                kv.copy_within(0..ks, j * ks);
+            }
+            let keys = DevBuf::from_f32(g, &kv).map_err(er)?;
+            let q = DevBuf::from_f32(g, &noise(h * d, 22)).map_err(er)?;
+            // (weights of both signs, a few heads the same: ties between keys come from equal keys below)
+            let w = DevBuf::from_f32(g, &noise(h, 23)).map_err(er)?;
+            let nb = n.div_ceil(blk as usize);
+            let nc = 2048.min(nb);
+            let cl: Vec<i32> = (0..nc).map(|i| ((i * 7919) % nb) as i32).collect();
+            let cand = DevBuf::new(g, nc * 4).map_err(er)?;
+            cand.write(0, &cl.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(er)?;
+            let ld = n.next_multiple_of(8);
+            let (y0, y1) = (DevBuf::f32(g, ld).map_err(er)?, DevBuf::f32(g, ld).map_err(er)?);
+            let cp = if with_cand { cand.ptr() as *const i32 } else { std::ptr::null() };
+            // (every key visible: the row at position n * ratio)
+            let pos0 = (n * ratio) as i64;
+            // SAFETY: arithmetic only.
+            if unsafe { sup(1, h as i64, d as i64, if with_cand { blk } else { 1 }) } == 0 {
+                continue;
+            }
+            let eng = |y: &DevBuf| -> std::result::Result<(), String> {
+                // SAFETY: q [32][128], w [32], n keys of 640 floats, the score [ld], cand [nc].
+                ffi::check(unsafe { (k.idx_score)(g.raw(), q.fp(), w.fp(), keys.fp(), ks as i64, koff as i64, y.fp(), 1, h as i64, d as i64, n as i64, ld as i64, pos0, ratio as i64, cp, nc as i64, blk) }, "idx_score").map_err(er)
+            };
+            let sl = |y: &DevBuf| -> std::result::Result<(), String> {
+                // SAFETY: as above.
+                ffi::check(unsafe { sil(g.raw(), q.fp(), w.fp(), keys.fp(), ks as i64, koff as i64, y.fp(), 1, h as i64, d as i64, n as i64, ld as i64, pos0, ratio as i64, cp, nc as i64, blk) }, "silo idx_score").map_err(er)
+            };
+            eng(&y0)?;
+            sl(&y1)?;
+            g.sync().map_err(er)?;
+            let (v0, v1) = (y0.to_f32().map_err(er)?, y1.to_f32().map_err(er)?);
+            let same = v0[..n].iter().zip(&v1[..n]).all(|(a, b)| a.to_bits() == b.to_bits());
+            let time = |f: &dyn Fn(&DevBuf) -> std::result::Result<(), String>, y: &DevBuf| -> std::result::Result<f64, String> {
+                let mut v = Vec::new();
+                for _ in 0..15 {
+                    let mut t0 = 0i64;
+                    let mut t1 = 0i64;
+                    // SAFETY: events on this GPU's stream.
+                    unsafe { (a.stamp)(g.raw(), &mut t0) };
+                    for _ in 0..20 {
+                        f(y)?;
+                    }
+                    // SAFETY: as above.
+                    unsafe { (a.stamp)(g.raw(), &mut t1) };
+                    let mut ns = 0f64;
+                    // SAFETY: two stamps of this stream.
+                    unsafe { (a.elapsed)(g.raw(), t0, t1, &mut ns) };
+                    v.push(ns / 20e3);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                v.sort_by(f64::total_cmp);
+                Ok(v[v.len() / 2])
+            };
+            let (te, ts) = (time(&eng, &y0)?, time(&sl, &y1)?);
+            println!("{:<26} {:>10.1} {:>10.1} {:>6}", format!("{n} keys{}", if with_cand { ", candidates" } else { "" }), te, ts, if same { "same" } else { "DIFF" });
+        }
     }
     Ok(())
 }

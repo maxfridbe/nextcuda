@@ -92,6 +92,9 @@ pub struct Silo {
     pub mv1_supported: unsafe extern "C" fn(c_int, i64) -> c_int,
     pub mv1: unsafe extern "C" fn(G, c_int, P, i64, F, FM, i64, i64) -> c_int,
     pub mv1_many: unsafe extern "C" fn(G, c_int, c_int, *const P, *const i64, *const F, *const FM, *const i64, i64) -> c_int,
+    /// ns_ds41s_idx_score(_supported) (an older silo without them: None)
+    #[allow(clippy::type_complexity)]
+    pub idx_score: Option<(unsafe extern "C" fn(i64, i64, i64, i64) -> c_int, unsafe extern "C" fn(G, F, F, F, i64, i64, FM, i64, i64, i64, i64, i64, i64, i64, I, i64, i64) -> c_int)>,
     /// ns_ds41s_mv1_cfg, for NS_DS41_MV_BENCH (an older silo without it: None)
     pub mv1_cfg: Option<unsafe extern "C" fn(G, c_int, c_int, c_int, *const P, *const i64, *const F, *const FM, *const i64, i64) -> c_int>,
     pub attend_supported: unsafe extern "C" fn(i64, i64, i64, i64, i64) -> c_int,
@@ -130,6 +133,10 @@ pub fn silo_on(gpu: usize) -> nextcuda_core::Result<Option<&'static Silo>> {
             mv1: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_mv1")?),
             mv1_many: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_mv1_many")?),
             mv1_cfg: sym("ns_ds41s_mv1_cfg").ok().map(|p| std::mem::transmute::<*mut c_void, _>(p)),
+            idx_score: match (sym("ns_ds41s_idx_score_supported"), sym("ns_ds41s_idx_score")) {
+                (Ok(a), Ok(b)) => Some((std::mem::transmute::<*mut c_void, _>(a), std::mem::transmute::<*mut c_void, _>(b))),
+                _ => None,
+            },
             attend_supported: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_attend_supported")?),
             attend: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_attend")?),
         }

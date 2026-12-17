@@ -352,6 +352,12 @@ pub fn gpu_times() -> bool {
     *ON.get_or_init(|| std::env::var("NS_DS41_GPU_TIMES").as_deref() == Ok("1") && std::env::var("NS_PROFILE").as_deref() == Ok("gpu"))
 }
 
+/// NS_DS41_IDX_SILO=1: a few-row pass's indexer scores on the silo's (ns_ds41s_idx_score: the same bits)
+fn idx_silo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_IDX_SILO").as_deref() == Ok("1"))
+}
+
 /// NS_DS41_GROUP=N: a prompt pass's card experts in groups of N copied ones, each group's products after its own copies
 /// (0, the default: all after the last copy)
 fn group_size() -> usize {
@@ -1339,10 +1345,14 @@ impl<'g> Model<'g> {
                 (true, Some((cb, nc))) => (cb.ptr() as *const i32, *nc),
                 _ => (std::ptr::null(), 0),
             };
+            // a few rows (a decode step, a draft's check) on the silo's scores when NS_DS41_IDX_SILO=1: the same bits, a warp a key
+            let blk = if cp.is_null() { 1 } else { hp.cand_block as i64 };
+            // SAFETY: arithmetic only.
+            let fast = self.silo.filter(|_| silo_decode() && idx_silo()).and_then(|sl| sl.idx_score).filter(|f| unsafe { (f.0)(t as i64, ih as i64, id as i64, blk) } != 0);
             // SAFETY: T rows of ih heads of id; n keys of rows rowsz; the score [T][ld]; cand [T][nc] or null.
             ffi::check(unsafe {
-                (self.k.idx_score)(self.raw(), iq.fp(), iw.fp(), keys.fp(), rowsz as i64, d as i64, score.fp(), t as i64, ih as i64, id as i64, n as i64, ld as i64,
-                                   pos0 as i64, l.ratio as i64, cp, nc as i64, hp.cand_block as i64)
+                (fast.map_or(self.k.idx_score, |f| f.1))(self.raw(), iq.fp(), iw.fp(), keys.fp(), rowsz as i64, d as i64, score.fp(), t as i64, ih as i64, id as i64, n as i64,
+                                   ld as i64, pos0 as i64, l.ratio as i64, cp, nc as i64, hp.cand_block as i64)
             }, "idx_score")?;
             self.gmark(15, l);
             self.tap(tap, "idx_score", Some(il), &score)?;

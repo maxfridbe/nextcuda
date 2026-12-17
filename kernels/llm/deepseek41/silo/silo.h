@@ -44,6 +44,12 @@ int ns_ds41s_attend_supported(int64_t T, int64_t H, int64_t D, int64_t window, i
 int ns_ds41s_attend(ns_gpu* g, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K, const float* sinks,
                     float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale);
 
+/* idx.cu: the indexer's scores of a pass of a few rows (1 to 15), the same bits as ds41.h's ns_llm_deepseek41_idx_score
+ * (its idx_score_k) and its arguments; a warp a key, a lane a head (H <= 32, D <= 128) */
+int ns_ds41s_idx_score_supported(int64_t T, int64_t H, int64_t D, int64_t blk);
+int ns_ds41s_idx_score(ns_gpu* g, const float* iq, const float* w, const float* keys, int64_t ks, int64_t koff, float* score, int64_t T, int64_t H, int64_t D,
+                       int64_t n, int64_t ld, int64_t pos0, int64_t ratio, const int32_t* cand, int64_t nc, int64_t blk);
+
 #ifdef __cplusplus
 }
 #endif
