@@ -785,13 +785,14 @@ impl Server {
         ask.max = ask.max.or(Some(16));
         let mut rid = 0;
         let via = cx.s.kind();
-        let r = self.chat(&mut cx.s, &ask, Api::Completions, &cx.cors, via, &mut rid);
+        let mut streamed = false;
+        let r = self.chat(&mut cx.s, &ask, Api::Completions, &cx.cors, via, &mut rid, &mut streamed);
         if let Some(mut row) = self.running.lock().unwrap().remove(&rid) {
             row["state"] = json!("failed");
             row["error"] = json!(r.as_ref().err());
             self.remember(row);
         }
-        if let Err(e) = r {
+        if let Err(e) = (if streamed { Ok(()) } else { r }) {
             cx.json(500, &routes::fail(e));
         }
         Ok(rpcgen::Sent::new())
@@ -804,14 +805,15 @@ impl Server {
         let ask = self.ask(&b, api).map_err(|e| (400, e))?;
         let via = if api == Api::Lines { "web" } else { cx.s.kind() };
         let mut rid = 0;
-        let r = self.chat(&mut cx.s, &ask, api, &cx.cors, via, &mut rid);
+        let mut streamed = false;
+        let r = self.chat(&mut cx.s, &ask, api, &cx.cors, via, &mut rid, &mut streamed);
         // a request that ended on an error is still recorded
         if let Some(mut row) = self.running.lock().unwrap().remove(&rid) {
             row["state"] = json!("failed");
             row["error"] = json!(r.as_ref().err());
             self.remember(row);
         }
-        if let Err(e) = r {
+        if let Err(e) = (if streamed { Ok(()) } else { r }) {
             cx.json(500, &routes::fail(e));
         }
         Ok(rpcgen::Sent::new())
@@ -1388,7 +1390,9 @@ impl Server {
 
     // ------------------------------------------------------------------ a request's thread
 
-    fn chat(&self, s: &mut Conn, ask: &Ask, api: Api, cors: &str, via: &str, rid_out: &mut u64) -> Result<(), String> {
+    /// `streamed`: set once a streamed answer's headers are out; an error after that is sent in the stream (`stream_error`),
+    /// not as a response of its own
+    fn chat(&self, s: &mut Conn, ask: &Ask, api: Api, cors: &str, via: &str, rid_out: &mut u64, streamed: &mut bool) -> Result<(), String> {
         let messages: Vec<Message> = ask.messages.iter()
             .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls }).collect();
         let tools: Vec<String> = ask.tools.iter().map(py_json).collect();
@@ -1458,7 +1462,15 @@ impl Server {
         if stream {
             let kind = if api == Api::Lines { "application/x-ndjson" } else { "text/event-stream" };
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nCache-Control: no-cache\r\n{cors}Connection: close\r\n\r\n");
+            *streamed = true;
         }
+        // an engine error after the headers: an error event closes the stream (with finish_reason "error")
+        let fail = |s: &mut Conn, e: String| -> String {
+            if stream {
+                let _ = write!(s, "{}", stream_error(api, &id, &self.name, &e)).and_then(|_| s.flush());
+            }
+            e
+        };
         let send = |s: &mut Conn, delta: Value, finish: Option<&str>| -> bool {
             let chunk = json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": self.name,
                                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
@@ -1513,9 +1525,9 @@ impl Server {
             let (next, lp) = match rx.recv() {
                 Ok(Ev::Tok(y, lp)) => (y, lp),
                 Ok(Ev::End { finish, accepted, drafted }) => break (finish, accepted, drafted),
-                Ok(Ev::Fail(e)) => return Err(e),
+                Ok(Ev::Fail(e)) => return Err(fail(s, e)),
                 Ok(Ev::Read { .. }) => continue,
-                Err(_) => return Err("the engine ended the request".into()),
+                Err(_) => return Err(fail(s, "the engine ended the request".into())),
             };
             if gone {
                 continue; // drain until the engine ends it
@@ -1701,11 +1713,40 @@ impl Server {
     }
 }
 
+/// A streamed answer's end after an engine error: an OpenAI-style error object in a last chunk whose finish_reason is
+/// "error", then [DONE] (the NDJSON lines API: one {"error": ...} line)
+fn stream_error(api: Api, id: &str, model: &str, e: &str) -> String {
+    let err = json!({"message": e, "type": "server_error"});
+    match api {
+        Api::Lines => format!("{}\n", json!({"error": e})),
+        Api::OpenAi => format!("data: {}\n\ndata: [DONE]\n\n", json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": model,
+                                                                      "choices": [{"index": 0, "delta": {}, "finish_reason": "error"}], "error": err})),
+        Api::Completions => format!("data: {}\n\ndata: [DONE]\n\n", json!({"id": id, "object": "text_completion", "created": now(), "model": model,
+                                                                           "choices": [{"index": 0, "text": "", "logprobs": null, "finish_reason": "error"}], "error": err})),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::cors_headers;
+    use super::{stream_error, Api};
     use super::{calls_of, py_json, safe_end, typed_args};
     use serde_json::json;
+
+    #[test]
+    fn a_stream_ends_on_an_error_event() {
+        for api in [Api::OpenAi, Api::Completions] {
+            let t = stream_error(api, "chatcmpl-1", "m", "test fault");
+            let mut lines = t.split("\n\n").filter(|l| !l.is_empty());
+            let first: serde_json::Value = serde_json::from_str(lines.next().unwrap().strip_prefix("data: ").unwrap()).unwrap();
+            assert_eq!(first["choices"][0]["finish_reason"], "error");
+            assert_eq!(first["error"]["message"], "test fault");
+            assert_eq!(lines.next(), Some("data: [DONE]"));
+            assert_eq!(lines.next(), None);
+        }
+        let l: serde_json::Value = serde_json::from_str(stream_error(Api::Lines, "x", "m", "e").trim_end()).unwrap();
+        assert_eq!(l["error"], "e");
+    }
 
     #[test]
     fn tool_call_text_is_held_back() {
