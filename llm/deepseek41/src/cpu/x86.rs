@@ -139,6 +139,10 @@ static SMALL: A64<[f32; 16]> = A64({
 });
 
 // (The helpers below carry no target features of their own: they are always inlined into `rows`, which has them.)
+//
+// The prefetches' addresses are made with wrapping_add: they run past the matrix (its last rows) or past a row's 112-byte
+// stack copy of its tail, where `add` would leave the allocation; a prefetch of any address is harmless, the pointer
+// arithmetic is not
 
 #[inline(always)]
 unsafe fn half(h: u16) -> f32 {
@@ -190,8 +194,8 @@ unsafe fn iq2xxs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: u
         for p in 0..np {
             let b = if p < full { row.add(p * 132) } else { tail.as_ptr() };
             // the lines ahead: the matrix is read straight through
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1088).cast());
             let (lo, hi) = (z(b.add(2)), z(b.add(68)));
             let idx = _mm512_permutex2var_epi32(lo, ev, hi);
             let aux = _mm512_permutex2var_epi32(lo, od, hi);
@@ -266,9 +270,9 @@ unsafe fn iq2xs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: us
         let mut acc = [_mm512_setzero_ps(); R];
         for p in 0..np {
             let b = if p < full { row.add(p * 148) } else { tail.as_ptr() };
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1152).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1152).cast());
             let (lo, hi) = (z(b.add(2)), z(b.add(76)));
             let idx = _mm512_permutex2var_epi8(lo, even, hi);
             let hb = _mm512_permutex2var_epi8(lo, odd, hi);
@@ -357,10 +361,10 @@ unsafe fn mxfp4_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: us
         let mut acc = [_mm512_setzero_ps(); R];
         for p in 0..np {
             let b = if p < full { row.add(p * 272) } else { tail.as_ptr() };
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1152).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1216).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1152).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1216).cast());
             let q: [__m512i; 4] = std::array::from_fn(|m| {
                 let l = |k: usize| _mm_loadu_si128(b.add(17 * (4 * m + k) + 1).cast());
                 let v = _mm512_castsi128_si512(l(0));
@@ -413,8 +417,8 @@ unsafe fn q2k_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usiz
         let mut acc = [_mm512_setzero_ps(); R];
         for b in 0..nb {
             let p = row.add(84 * b);
-            _mm_prefetch::<_MM_HINT_T0>(p.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(p.add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(1088).cast());
             let s = _mm512_cvtepu8_epi32(_mm_loadu_si128(p.cast()));
             let (sc, mins) = (_mm512_and_si512(s, _mm512_set1_epi32(15)), _mm512_srli_epi32::<4>(s));
             let q = z(p.add(16));
@@ -546,8 +550,8 @@ unsafe fn iq1m_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usi
         let mut acc = [_mm512_setzero_ps(); R];
         for p in 0..np {
             let b = at(p);
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1088).cast());
             let mut u = [_mm512_setzero_si512(); 8];
             let mut ls = [_mm512_setzero_si512(); 8];
             let mut d = [0f32; 2];
