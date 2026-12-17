@@ -309,8 +309,10 @@ pub fn decode_times() -> bool {
 /// the compressor and indexer's selection, the attention, its output projection, the FFN's mix, the routers (both, and
 /// the norms), the router logits' readback (the CPU's wait: no stamp), the card's experts (with the small arrays' copy),
 /// the shared expert, the host's experts' output on the card, the experts' sum and the shared expert's add
-pub const GPIECES: [&str; 13] =
-    ["engram", "hc-attn", "attn-proj", "comp-index", "attend", "out-proj", "hc-ffn", "routers", "readback", "card-experts", "shared", "host-ready", "moe-reduce"];
+/// (comp-index is split where a layer has them: its compressor, the indexer's projections, its scores, then comp-index
+/// is the rest - the top-k and the candidate blocks)
+pub const GPIECES: [&str; 16] = ["engram", "hc-attn", "attn-proj", "comp-index", "attend", "out-proj", "hc-ffn", "routers", "readback", "card-experts", "shared",
+                                 "host-ready", "moe-reduce", "compress", "idx-proj", "idx-score"];
 /// layer classes: no compression (ratio 0), compressed without an indexer, with one; contexts: under 4096 rows, past
 pub const GCLASSES: [&str; 3] = ["window", "comp", "index"];
 pub const GDEC: usize = GPIECES.len() * 3 * 2;
@@ -1318,6 +1320,7 @@ impl<'g> Model<'g> {
         self.gmark(2, l);
         if let (true, Some(cp)) = (l.compressor, &w.comp) {
             self.compress(s, l, cp, &a, t, pos0)?;
+            self.gmark(13, l);
         }
         let n = (pos0 + t).checked_div(l.ratio).unwrap_or(0);
         let rowsz = d + hp.idx_dim;
@@ -1328,6 +1331,7 @@ impl<'g> Model<'g> {
             let iw = self.mm(&ix.proj, &a, t)?;
             // SAFETY: T rows of ih.
             ffi::check(unsafe { (self.k.scale)(self.raw(), iw.fp(), (t * ih) as i64, 1.0 / ((id * ih) as f32).sqrt()) }, "scale")?;
+            self.gmark(14, l);
             let ld = n.next_multiple_of(8);
             let score = ar.f32(t * ld)?;
             let keys = s.comp.get(&src).ok_or_else(|| e("no compressed rows"))?;
@@ -1340,6 +1344,7 @@ impl<'g> Model<'g> {
                 (self.k.idx_score)(self.raw(), iq.fp(), iw.fp(), keys.fp(), rowsz as i64, d as i64, score.fp(), t as i64, ih as i64, id as i64, n as i64, ld as i64,
                                    pos0 as i64, l.ratio as i64, cp, nc as i64, hp.cand_block as i64)
             }, "idx_score")?;
+            self.gmark(15, l);
             self.tap(tap, "idx_score", Some(il), &score)?;
             let kk = n.min(hp.idx_top_k);
             let sb = sel.get_mut(&il).ok_or_else(|| e("no top-k buffer"))?;

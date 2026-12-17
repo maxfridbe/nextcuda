@@ -512,6 +512,127 @@ fn mv_bench(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api, silo: Option<&ffi::Silo>) -> s
         };
         println!("{:<40} {:>6} {:>14} {:>10.0} {:>10}", t.name, ty.name(), format!("{rows} x {cols}"), eng, sl);
     }
+    if let Some(s) = silo {
+        dec_bench(f, g, s)?;
+    }
+    Ok(())
+}
+
+/// NS_DS41_MV_BENCH: a decode layer's attention products as a one-row pass launches them (layer 3's matrices: q_a and
+/// kv in one launch, q_b, o_a's 8 groups in one launch, o_b), in each of the silo's variants (ns_ds41s_mv1_cfg): GB/s
+/// of weights read, timed by stamps on the card's stream (NS_PROFILE=gpu) over copies of the matrices enough to miss
+/// the L2 each time, and whether each variant's outputs are the default's bits
+fn dec_bench(f: &Gguf, g: &Arc<Gpu>, s: &ffi::Silo) -> std::result::Result<(), String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let Some(cfgf) = s.mv1_cfg else { return Ok(()) };
+    let Ok(a) = nextcuda_core::api() else { return Ok(()) };
+    let tensor = |n: &str| f.tensors.iter().find(|t| t.name == format!("blk.3.{n}")).ok_or(format!("no blk.3.{n}"));
+    // (name, [(tensor, first row, rows, x's offset)], x's length)
+    let cases: [(&str, Vec<(&str, usize, usize, usize)>, usize); 4] = [
+        ("q_a + kv", vec![("attn_q_a.weight", 0, 1280, 0), ("attn_kv.weight", 0, 512, 0)], 5120),
+        ("q_b", vec![("attn_q_b.weight", 0, 32768, 0)], 1280),
+        ("o_a x 8", (0..8).map(|i| ("attn_output_a.weight", i * 1024, 1024, i * 4096)).collect(), 32768),
+        ("o_b", vec![("attn_output_b.weight", 0, 5120, 0)], 8192),
+    ];
+    // (U, R, W) as the silo builds them; cfg = U | R << 4 | W << 8 (| 1 << 12: Q8_0 through shared memory)
+    let cfg = |(u, r, w): (i32, i32, i32)| u | r << 4 | w << 8;
+    let q5: Vec<i32> = [(1, 1, 4), (2, 1, 4), (4, 1, 4), (1, 2, 4), (2, 2, 4), (4, 2, 4), (1, 4, 4), (2, 4, 4), (1, 1, 8), (2, 1, 8), (4, 1, 8), (1, 2, 8), (2, 2, 8), (1, 1, 2), (2, 1, 2), (4, 1, 2)]
+        .into_iter().map(cfg).collect();
+    let q8: Vec<i32> = q5.iter().copied().chain([(1, 1, 4), (2, 1, 4), (4, 1, 4), (1, 2, 4), (2, 2, 4), (1, 1, 8), (2, 1, 8)].into_iter().map(|c| cfg(c) | 1 << 12)).collect();
+    println!("{:<12} {:>8} {:>8} {:>9} {:>9} {:>6}", "decode", "cfg", "MB", "GB/s med", "p90", "bits");
+    for (name, parts, xl) in &cases {
+        let t0 = tensor(parts[0].0)?;
+        let ty = t0.ty.code() as c_int;
+        let cols = t0.shape[1] as usize;
+        let mut mats = Vec::new();
+        let mut bytes = 0usize;
+        for (tn, ..) in parts {
+            if !mats.iter().any(|(n, ..): &(&str, usize, Vec<u8>)| n == tn) {
+                let t = tensor(tn)?;
+                let raw = f.read(t).map_err(|x| x.0)?;
+                mats.push((*tn, raw.len() / t.shape[0] as usize, raw));
+            }
+        }
+        for (tn, _, rows, _) in parts {
+            bytes += rows * mats.iter().find(|m| m.0 == *tn).unwrap().1;
+        }
+        // copies to miss the L2 (4 MB here): 64 MB at least
+        let copies = (64usize << 20).div_ceil(bytes).max(2);
+        let devs: Vec<Vec<(DevBuf, usize)>> = (0..copies).map(|_| mats.iter().map(|(_, rb, raw)| {
+            let d = DevBuf::new(g, raw.len()).map_err(er)?;
+            d.write(0, raw).map_err(er)?;
+            Ok((d, *rb))
+        }).collect::<std::result::Result<Vec<_>, String>>()).collect::<std::result::Result<_, _>>()?;
+        let xd = DevBuf::from_f32(g, &noise(*xl, 11)).map_err(er)?;
+        let ytot: usize = parts.iter().map(|p| p.2).sum();
+        let ys = DevBuf::f32(g, ytot).map_err(er)?;
+        let args = |c: usize| {
+            let mut w = Vec::new();
+            let (mut rb, mut x, mut y, mut rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut yo = 0;
+            for (tn, r0, n, xo) in parts {
+                let k = mats.iter().position(|m| m.0 == *tn).unwrap();
+                let (d, b) = &devs[c][k];
+                // SAFETY: inside the matrix and the buffers.
+                unsafe {
+                    w.push(d.ptr().cast::<u8>().add(r0 * b) as *const std::ffi::c_void);
+                    x.push(xd.fp().add(*xo) as *const f32);
+                    y.push(ys.fp().add(yo));
+                }
+                rb.push(*b as i64);
+                rows.push(*n as i64);
+                yo += n;
+            }
+            (w, rb, x, y, rows)
+        };
+        let run = |cfg: i32, c: usize| -> std::result::Result<(), String> {
+            let (w, rb, x, y, rows) = args(c);
+            // SAFETY: the matrices, x and y above.
+            ffi::check(unsafe { cfgf(g.raw(), cfg, ty, w.len() as c_int, w.as_ptr(), rb.as_ptr(), x.as_ptr(), y.as_ptr(), rows.as_ptr(), cols as i64) }, "mv1_cfg").map_err(er)
+        };
+        let stamp = || -> std::result::Result<i64, String> {
+            let mut t = 0i64;
+            // SAFETY: an event on this GPU's stream.
+            if unsafe { (a.stamp)(g.raw(), &mut t) } != 0 { return Err("stamp (NS_PROFILE=gpu)".into()) }
+            Ok(t)
+        };
+        run(0, 0)?;
+        g.sync().map_err(er)?;
+        let want = ys.to_f32().map_err(er)?;
+        // NS_DS41_MV_CFGS: the variants to time (hex, comma-separated; default all), in 5 interleaved rounds (the card's
+        // clocks drift over a run): the median and the best of the rounds
+        let pick: Option<Vec<i32>> = std::env::var("NS_DS41_MV_CFGS").ok().map(|v| v.split(',').filter_map(|c| i32::from_str_radix(c.trim().trim_start_matches("0x"), 16).ok()).collect());
+        let all: Vec<i32> = std::iter::once(0).chain(if ty == 8 { q8.clone() } else { q5.clone() }).filter(|c| pick.as_ref().is_none_or(|p| *c == 0 || p.contains(c))).collect();
+        let mut same = vec![true; all.len()];
+        for (k, &cfg) in all.iter().enumerate() {
+            run(cfg, 0)?;
+            g.sync().map_err(er)?;
+            same[k] = ys.to_f32().map_err(er)?.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
+        }
+        // short bursts (one launch on each cold copy, a few ms of work: the launches queue behind each other as in a decode
+        // step, so no launch latency in them), then the card idle 10 ms (a sustained stream drops this card's clocks)
+        let mut rates = vec![Vec::new(); all.len()];
+        for round in 0..10 {
+            for (k, &cfg) in all.iter().enumerate() {
+                let t0 = stamp()?;
+                for i in 0..copies {
+                    run(cfg, (i + round) % copies)?;
+                }
+                let t1 = stamp()?;
+                let mut ns = 0f64;
+                // SAFETY: two stamps of this stream.
+                unsafe { (a.elapsed)(g.raw(), t0, t1, &mut ns) };
+                rates[k].push(bytes as f64 * copies as f64 / ns);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        for (k, &cfg) in all.iter().enumerate() {
+            let mut r = rates[k].clone();
+            r.sort_by(f64::total_cmp);
+            let us = bytes as f64 / r[r.len() / 2] / 1e3;
+            println!("{:<12} {:>8} {:>8.2} {:>9.0} {:>9.0} {:>6} {:>8.1} us", name, format!("{cfg:#x}"), bytes as f64 / 1e6, r[r.len() / 2], r[r.len() * 9 / 10], if same[k] { "same" } else { "DIFF" }, us);
+        }
+    }
     Ok(())
 }
 
