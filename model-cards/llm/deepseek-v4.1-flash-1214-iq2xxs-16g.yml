@@ -38,6 +38,10 @@ env:
                                  # ~750 MiB of VRAM (675 expert slots, not 751): CPU experts a decode token +4-5%
   NS_DS41_GROUP_LEND: '1'        # that VRAM lent back to the experts' cache between prompts (751 slots for decode): CPU
                                  # experts a decode token back to K=1's, decode +1.0-1.8%; identical token IDs
+  NS_DS41_CPU_SILO: '1'          # the host's IQ1_M experts with the block delta in the codebook (cpu/silo.rs): same bits,
+                                 # decode +0.5-0.8% (r4q)
+  NS_DS41_HOST_INLINE: '1'       # decode: the host's activation made inline while the CPU pool wakes, no reorder: same
+                                 # products, decode +0.1-0.3% (r4w)
 silo:                            # its tuned kernels: kernels/llm/deepseek41/silo (dist/silo/libnextcuda-deepseek41.so)
   name: deepseek41
   required: false                # its own kernels run it too (prompts and decode slower; NS_SILO=0)
