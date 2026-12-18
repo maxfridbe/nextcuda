@@ -8,7 +8,7 @@ license: apache-2.0
 commercial: true
 title: Qwen4-35B-A3B UD-IQ4_XS (the RTX 3060 + host memory; 700K context)
 about: 'Qwen''s first Qwen4 (2026-12): a 35B mixture of experts with 3B active - 40 layers of gated DeltaNet and QSA sparse attention, four hyper-connection streams, a 20B-parameter n-gram embedding, 256 experts of 512 (8 a token) and a shared one. unsloth''s dynamic UD-IQ4_XS GGUF (IQ4_XS / Q4_K experts, Q8_0 / Q6_K dense, the engram table IQ4_NL). On the RTX 3060: dense weights and about 5,200 of the 10,240 experts in VRAM, the rest computed on the CPU from host memory (the card''s x1 link is too slow to read them); the table read from the file. Thinks before it answers. Pictures in (Qwen3-VL''s tower from the mmproj beside it, its weights read on the first picture and never kept on the card); one token drafted a step by its MTP layer (Qwen''s 2026-12-07 weights). 32K of context. 32 GB on disk, 17.4 GiB of host memory.'
-summary: Qwen4-35B-A3B, a 35B mixture of experts with 3B active, in unsloth's UD-IQ4_XS GGUF on the RTX 3060, the experts that do not fit VRAM computed on the CPU. About 45-60 tok/s decode with its drafter, thinking before it answers; text and pictures. 700K of context (the sealed cache's records in host memory past 64K).
+summary: Qwen4-35B-A3B, a 35B mixture of experts with 3B active, in unsloth's UD-IQ4_XS GGUF on the RTX 3060, the experts that do not fit VRAM computed on the CPU. About 45-60 tok/s decode with its drafter, thinking before it answers; text and pictures; 700K of context (the sealed cache's records in host memory past 64K).
 gpus: '1'
 vram_gib: 11.4
 ctx: '716800'

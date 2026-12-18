@@ -40,7 +40,7 @@ nextcuda audio engines | selftest [--gpu N]";
 pub fn engines() -> Vec<nextcuda_audio::AudioKind> {
     vec![nextcuda_audio_minimaxmusic3::kind(), nextcuda_audio_breezetts2::kind(), nextcuda_audio_qwen3tts::kind(), nextcuda_audio_voxcpm2::kind(),
          nextcuda_audio_whisper::kind(), nextcuda_audio_vibevoice::kind(), nextcuda_audio_acestep::kind(), nextcuda_audio_yue2::kind(),
-         nextcuda_audio_zonos3::kind(), nextcuda_audio_haru::kind(), nextcuda_audio_voiceisolator::kind()]
+         nextcuda_audio_zonos3::kind(), nextcuda_audio_libratts::libra::kind(), nextcuda_audio_ming3::kind(), nextcuda_audio_dotstts::kind(), nextcuda_audio_auk::kind(), nextcuda_audio_fireredtts3::kind(), nextcuda_audio_gepard::kind(), nextcuda_audio_s2pro::kind(), nextcuda_audio_voxtraltts::kind(), nextcuda_audio_haru::kind(), nextcuda_audio_voiceisolator::kind()]
 }
 
 /// Every `--speaker FILE` (a recording a speaker, Speaker 1 first: a multi-speaker script's voices)
@@ -70,12 +70,15 @@ fn model(cfg: &Config, args: &[String]) -> Result<(Value, ModelFiles), String> {
         let vibevoice = std::fs::read_to_string(dir.join("config.json")).is_ok_and(|c| c.contains("\"model_type\": \"vibevoice\""));
         let yue2 = std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("yue2-lm-"));
         let haru = std::fs::read_to_string(dir.join("config.json")).is_ok_and(|c| c.contains("\"model_type\": \"haru\""));
+        let libra = std::fs::read_to_string(dir.join("config.json")).is_ok_and(|c| c.contains("\"model_type\": \"libra-tts\""));
         let zonos3 = ["backbone-ptq-edit.gguf", "backbone-ptq.gguf", "backbone-f16.gguf"].iter().any(|f| dir.join(f).is_file());
         let isolator = dir.join("denoiser.safetensors").is_file() || dir.extension().is_some_and(|e| e == "safetensors");
         let (arch, files) = if isolator {
             (nextcuda_audio_voiceisolator::ARCH, nextcuda_audio_voiceisolator::files_in(dir).map_err(|e| e.0)?)
         } else if haru {
             (nextcuda_audio_haru::ARCH, nextcuda_audio_haru::files_in(dir).map_err(|e| e.0)?)
+        } else if libra {
+            (nextcuda_audio_libratts::libra::ARCH, nextcuda_audio_libratts::libra::files_in(dir).map_err(|e| e.0)?)
         } else if zonos3 {
             (nextcuda_audio_zonos3::ARCH, nextcuda_audio_zonos3::files_in(dir).map_err(|e| e.0)?)
         } else if yue2 {
@@ -88,6 +91,20 @@ fn model(cfg: &Config, args: &[String]) -> Result<(Value, ModelFiles), String> {
             (nextcuda_audio_acestep::ARCH, nextcuda_audio_acestep::files_in(dir).map_err(|e| e.0)?)
         } else if let Ok(f) = nextcuda_audio_breezetts2::files_in(dir) {
             (nextcuda_audio_breezetts2::ARCH, f)
+        } else if let Ok(f) = nextcuda_audio_ming3::files_in(dir) {
+            (nextcuda_audio_ming3::ARCH, f)
+        } else if let Ok(f) = nextcuda_audio_dotstts::files_in(dir) {
+            (nextcuda_audio_dotstts::ARCH, f)
+        } else if let Ok(f) = nextcuda_audio_auk::files_in(dir) {
+            (nextcuda_audio_auk::ARCH, f)
+        } else if let Ok(f) = nextcuda_audio_fireredtts3::files_in(dir) {
+            (nextcuda_audio_fireredtts3::ARCH, f)
+        } else if let Ok(f) = nextcuda_audio_gepard::files_in(dir) {
+            (nextcuda_audio_gepard::ARCH, f)
+        } else if let Ok(f) = nextcuda_audio_s2pro::files_in(dir) {
+            (nextcuda_audio_s2pro::ARCH, f)
+        } else if let Ok(f) = nextcuda_audio_voxtraltts::files_in(dir) {
+            (nextcuda_audio_voxtraltts::ARCH, f)
         } else if dir.join("audiovae.pth").exists() {
             (nextcuda_audio_voxcpm2::ARCH, nextcuda_audio_voxcpm2::files_in(dir).map_err(|e| e.0)?)
         } else if dir.join("speech_tokenizer").is_dir() {
@@ -238,6 +255,11 @@ fn gen(cfg: &Config, args: &[String]) -> Result<(), String> {
     let fps = match e.arch() {
         "voxcpm2" => 6.25,
         "vibevoice" | "haru" => 7.5,
+        nextcuda_audio_dotstts::ARCH => nextcuda_audio_dotstts::PPS as f64,
+        nextcuda_audio_auk::ARCH => nextcuda_audio_auk::LPS as f64,
+        nextcuda_audio_fireredtts3::ARCH => nextcuda_audio_fireredtts3::PPS as f64,
+        nextcuda_audio_gepard::ARCH => nextcuda_audio_gepard::FPS as f64,
+        nextcuda_audio_s2pro::ARCH => nextcuda_audio_s2pro::FPS as f64,
         _ if e.speech().is_some() => 12.5,
         _ => 25.0,
     };
@@ -469,6 +491,38 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("spec,net,chunk,clips").split(',').collect();
         let e = nextcuda_audio_voiceisolator::VoiceIsolator::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
         nextcuda_audio_voiceisolator::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextcuda_audio_voxtraltts::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("prompt,frames,flow,codec").split(',').collect();
+        let e = nextcuda_audio_voxtraltts::VoxtralTts::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextcuda_audio_voxtraltts::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextcuda_audio_s2pro::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("prompt,frames,codec").split(',').collect();
+        let e = nextcuda_audio_s2pro::S2Pro::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextcuda_audio_s2pro::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextcuda_audio_gepard::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("ids,codes,prefix,prefill,frames,codec").split(',').collect();
+        let e = nextcuda_audio_gepard::Gepard::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextcuda_audio_gepard::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextcuda_audio_fireredtts3::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("tokens,speaker,redae,prefill,dit,patches,codec").split(',').collect();
+        let e = nextcuda_audio_fireredtts3::FireRedTts3::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextcuda_audio_fireredtts3::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextcuda_audio_auk::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("mel,tower,ids,text,vae,dit,sample").split(',').collect();
+        let e = nextcuda_audio_auk::Auk::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextcuda_audio_auk::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextcuda_audio_dotstts::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("tokens,speaker,vae,prefill,patches,codec").split(',').collect();
+        let e = nextcuda_audio_dotstts::DotsTts::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextcuda_audio_dotstts::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextcuda_audio_ming3::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("text,prompt,spk,venc,prefill,steps,decode").split(',').collect();
+        let e = nextcuda_audio_ming3::Ming3::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextcuda_audio_ming3::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextcuda_audio_libratts::libra::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("prompt,frames,codec").split(',').collect();
+        let e = nextcuda_audio_libratts::libra::Libra::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextcuda_audio_libratts::libra::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
     } else if m["arch"] == nextcuda_audio_zonos3::ARCH {
         let stages: Vec<String> = opt(args, "--stages").unwrap_or("lm,decoder").split(',').map(str::to_string).collect();
         let e = nextcuda_audio_zonos3::Zonos3::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;

@@ -582,7 +582,7 @@ impl AudioEngine for VibeVoice {
     }
     fn speech(&self) -> Option<Speech> {
         Some(Speech { voices: Vec::new(), languages: vec!["en".into(), "zh".into()], instructions: false, design: false, clone: true, clone_needs_text: false,
-                      clone_takes_text: false, direction: false, events: Vec::new(), requires: Some("reference"), speakers: 4 })
+                      clone_takes_text: false, direction: false, events: Vec::new(), requires: Some("reference"), speakers: 4, enrolled: false })
     }
     fn options(&self) -> &'static [EngineOption] {
         OPTIONS

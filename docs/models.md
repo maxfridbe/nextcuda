@@ -1,6 +1,6 @@
 # Supported models
 
-52 model cards in `model-cards/` (one YAML a model, every file a pinned link with its size and SHA-256);
+131 model cards in `model-cards/` (one YAML a model, every file a pinned link with its size and SHA-256);
 `nextcuda models pull <id> [--from DIR]` downloads what is missing or hard-links a file already on the machine,
 checks it and registers the model. **Served** - running on this box today; **download** - its card is here and it
 runs once pulled; **too big** - more than these 12 GB cards hold: the page shows it "won't run here" (why, in GiB)
@@ -42,6 +42,19 @@ with its Download off (`system.models.pull` still fetches it, for bigger cards).
 | speech | `vibevoice-1.5b` | VibeVoice 1.5B: a script of up to four speakers, each cloned from a recording | 5.1 GiB | served |
 | speech | `vibevoice-1.5b-int8` | VibeVoice, its language model in int8 | (the above's) | served |
 | speech | `zonos3-mini` | ZONOS3-Mini (Zyphra, Apache-2.0): 43 languages at 44.1 kHz, 27 preset voices, a voice cloned from a recording, steering of pace and emotion; ~15x real time | 2.5 GiB | served |
+| speech | `voxtral-4b-tts` | Voxtral 4B TTS Q8_0 (Mistral): nine languages at 24 kHz in 20 preset voices, no cloning (non-commercial); ~3x real time | 4.0 GiB | download |
+| speech | `s2-pro` | Fish Audio S2 Pro Q8_0: ~80 languages at 44.1 kHz, a voice cloned from a recording and its transcript, free-form bracketed directions (non-commercial) | 5.3 GiB | download |
+| speech | `gepard` | Gepard 1.1 (nineninesix.ai): English, Spanish, Portuguese, Dutch at 22.05 kHz in 42 preset voices or a voice cloned from a few seconds; ~23x real time with its silo | 1.5 GiB | download |
+| speech | `fireredtts3` | FireRedTTS3 Base: 24 languages and 21 Chinese dialects at 24 kHz, a voice cloned from a recording and its transcript | 11.5 GiB | download |
+| speech | `dots-tts` | dots.tts SOAR: 48 kHz, a voice cloned from a short recording (its transcript optional) | 4.8 GiB | download |
+| speech | `dots-tts-mf` | dots.tts MeanFlow: SOAR distilled to 4 flow steps a patch | 4.1 GiB | download |
+| speech | `dots-tts-mf-2steps` | dots.tts two-step sCM checkpoint | 4.1 GiB | download |
+| speech | `dots-tts-mf-1step` | dots.tts one-step checkpoint: the fastest | 4.1 GiB | download |
+| speech | `ming3-tts` | Ming-3.0-tts (inclusionAI): 36 built-in voices, a voice cloned or designed from a description, a written direction and inline sounds at 44.1 kHz | 2.8 GiB | download |
+| speech | `ming3-tts-int8` | Ming-3.0-tts, its flow transformer's weights per-row int8 | (shared files) | download |
+| speech | `libra-tts` | Libra-TTS (Ekam): Qwen3-TTS distilled to 0.3B, eight voices in 16 languages, twelve speaking styles, inline vocal tags; ~8x real time | 0.6 GiB | download |
+| speech | `auk` | AuK 1.5B: a voice cloned from a recording, or designed from a description, at 24 kHz (Qwen2.5-Omni Thinker as its text encoder; non-commercial) | 15.6 GiB | too big (12.5 GiB a card) |
+| speech | `auk-int8` | AuK, its flow transformer in int8 ConvRot | (shared files) | download; refused at load here until the engine's memory guard counts int8 (it asks 14.8 GiB; Intel measured 10.5) |
 | listening | `whisper-large-v3-turbo` | Whisper large-v3-turbo: speech to text in 99 languages, words timed, the language detected (MIT) | 1.5 GiB | served |
 | voice isolation | `voice-isolator` | Inworld's Voice Isolator v1 (Apache-2.0): a recording's voice kept, the rest taken away, 48 kHz; ~15x real time on the 5070 | 2.0 GiB | served |
 | songs | `minimax-music3-int8` | MiniMax Music 3, its language model in int8: songs from lyrics and a description, up to 6 minutes, 44.1 kHz stereo | (music3's) | served, both cards |
@@ -142,7 +155,7 @@ c989bf51: a turbo's 6 steps sent to the full 2.1). The rules leave all of that o
 |---|---|---|
 | chat | `qwen35` (Qwen3.8: DeltaNet + attention, MTP drafts, vision), `nemotron_h_moe` | Qwen3.8 over both, pipelined; Nemotron on the 5070 |
 | image, OCR | our Rust + CUDA engines (Qwen-Image 2.1 and 2512, Ming-Image, Z-Image-Turbo, Unlimited-OCR, PaddleOCR-VL, olmOCR-2) | one card each; olmOCR-2 the decoder on one, the vision tower on the other; Ming-Image the DiT on the 5070, its text encoder on the 3060 |
-| speech | `breeze-tts-2`, `qwen3-tts`, `voxcpm2`, `vibevoice` (several speakers), `zonos3` | one card each; VoxCPM2 int8 fits beside the chat model |
+| speech | `breeze-tts-2`, `qwen3-tts`, `voxcpm2`, `vibevoice` (several speakers), `zonos3`, and from nextsycl `voxtral-tts`, `s2-pro`, `gepard`, `fireredtts3`, `dotstts`, `ming3`, `libra-tts` (AuK: more than these cards hold) | one card each; VoxCPM2 int8 fits beside the chat model |
 | songs | `minimax-music3` (int8), `acestep-1.5` | MiniMax: the language model on the 5070, the flow stage and decoder on the 3060 |
 | video | `minimax-h3` (the native daemon, `--span`), `ltx2` (LTX-2.5: Gemma-4 text stage, a 22B audio-video DiT, VAEs, vocoder, latent upsampler) and the video studio (scenes, plans, a film's clips joined) | the denoiser over both cards, nothing streamed: an H3 clip in ~62 s from the SSD; LTX-2.5's DiT resident, 32 blocks on the 5070 and 16 on the 3060, its text stage loaded for a clip and released |
 | 3D | TRELLIS.2, Hunyuan3D-2mini and 2.1 (its paint alone too), UniRig, SkinTokens, RigNet, AnimateAnyMesh, UniMate | one card each |

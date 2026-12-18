@@ -42,7 +42,7 @@ pub const VERSION: &str = match option_env!("NS_VERSION") {
     None => "dev",
 };
 
-const USAGE: &str = "nextcuda - language, image, video, audio and 3D models on Intel Arc GPUs (Rust + SYCL)
+const USAGE: &str = "nextcuda - language, image, video, audio and 3D models on NVIDIA GPUs (Rust + CUDA)
 
 every kind:
   nextcuda models [list] [--json]           the registry (NS_REGISTRY): every model this machine serves, its kind

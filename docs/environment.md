@@ -615,6 +615,91 @@ ACE-Step 1.5 (`NS_ACE_`), MiniMax Music 3 (`NS_MM3_`), YuE2 (`NS_YUE2_`), Qwen3-
 | `NS_YUE2_COT` | full | what YuE2 writes before the music: full (a melody and chords score), melody, off (--opt-cot; a request's `cot` wins) | audio yue2 |
 | `NS_YUE2_INT8` | 1 | 0: the flow's (NAR path's) matrices as stored (Q8_0, dequantized a slice a product) instead of int8 ConvRot rows on the int8 tensor cores (--opt-int8) | audio yue2 |
 
+The speech engines carried from nextsycl (Voxtral TTS, S2 Pro, Gepard, FireRedTTS3, AuK, dots.tts, Ming-3.0-tts, Libra-TTS):
+
+| Variable | Default | What it does |
+|---|---|---|
+| `NS_AUK_TILES` | 1 | the VAE's decoder and encoder over windows of one fixed length, so their kernels are made once (at load) and not for every request's and recording's length (~1 s each); 0: all at once | audio auk |
+| `NS_AUK_CACHE` | 8 | recordings whose audio-tower rows and VAE statistics are kept (a repeat voice skips ~1.4 s of its prompt); 0: none | audio auk |
+| `NS_AUK_FUSE` | 1 | the flow's small element-wise ops in the silo's fused kernels (a gated add with the next adaptive layer norm and the product's half result read as it is; q and k's norm and rotary rotation in one launch); 0: the shared kernels (the silo's convolution stays) | audio auk |
+| `NS_AUK_INT8` | 0 | the flow transformer's attention and MLP matrices in int8 ConvRot (the `auk-int8` card sets it): less video memory and faster flow steps, a quality trade (see docs/ports/auk.md) | audio auk |
+| `NS_AUK_PROFILE` | 0 | Debug: 1 prints a table of seconds a part (each op drained, so slower); steps prints the stage and flow step times only | audio auk |
+| `NS_AUK_REPEAT` | 1 | Debug: the one request made N times, each timed on stderr (the first pays the kernels' first use) | audio auk |
+| `NS_AUK_REPEAT_VARY` | off | Debug: 1 makes each repeat a little longer with a shorter recording (the lengths a server meets) | audio auk |
+| `NS_AUK_SPEED` | 1.0 | the per-request option speed's name: a length guessed from the recording's transcript (or the text alone) is divided by it - above 1, faster speech; a request's options only, the variable itself is not read (--opt-speed) | audio auk |
+| `NS_AUK_SWAY` | -1 | the per-request option sway's name: the sway coefficient bending the sampling times toward the start (the release's -1; 0 an even grid); a request's options only, the variable itself is not read (--opt-sway) | audio auk |
+| `NS_LIBRA_GREEDY` | 0 | the per-request option greedy's name: always the most likely code (top-k 1, no repetition penalty); a request's options only, the variable itself is not read (--opt-greedy) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_TEMPERATURE` | 0.5 | the per-request option temperature's name: the first and the residual codes' temperature; a request's options only (--opt-temperature) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_TOP_K` | 50 | the per-request option top-k's name: the first code's top-k; a request's options only (--opt-top-k) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_PACE` | - | the per-request option pace's name: slow / fast, with a style (instructions); a request's options only (--opt-pace) | audio qwen3tts (libra-tts) |
+| `NS_MING3_TASK` | - | the per-request option task's name: tts, design, freeform, ip, basic, emotion or dialect (by default from what the request carries); a request's options only (--opt-task) | audio ming3 |
+| `NS_MING3_EMOTION` | - | the per-request option emotion's name: 高兴 / 悲伤 / 愤怒 / 恐惧 / 厌恶 / 惊讶 / 中性; a request's options only (--opt-emotion) | audio ming3 |
+| `NS_MING3_SPEED` | - | the per-request option speed's name: 慢速 / 中速 / 快速 (with pitch and volume); a request's options only (--opt-speed) | audio ming3 |
+| `NS_MING3_PITCH` | - | the per-request option pitch's name: 低 / 中 / 高; a request's options only (--opt-pitch) | audio ming3 |
+| `NS_MING3_VOLUME` | - | the per-request option volume's name: 低 / 中 / 高; a request's options only (--opt-volume) | audio ming3 |
+| `NS_MING3_DIALECT` | - | the per-request option dialect's name: cantonese or chuanyu dialect; a request's options only (--opt-dialect) | audio ming3 |
+| `NS_MING3_SPLIT` | 24 | the per-request option split's name: the text is cut into fragments of about this many words or characters, each made on its own; a request's options only (--opt-split) | audio ming3 |
+| `NS_MING3_TRIM` | 1 | the per-request option trim's name: 0 keeps the silence the model leaves after each fragment (1 cuts it to 0.3 s, as the reference); a request's options only (--opt-trim) | audio ming3 |
+| `NS_MG3_FAST` | 1 | 0: the engine's own per-launch step instead of the silo's fused one (the silo's ops unused; a check of the silo's) | audio ming3 |
+| `NS_MG3_GRAPH` | 1 | 0: the silo's kernels launched one by one instead of replayed as command graphs | audio ming3 |
+| `NS_MG3_PROFILE` | 0 | 1: time each kernel of a frame (and of the prompt's layers), printed at the end; the frame runs ungraphed with a sync after each kernel | audio ming3 |
+| `NS_MG3_XMX` | 0 | 1: the flow transformer's and aggregator's products on the matrix engines (DPAS) with half activations - an opt-in precision change (docs/ports/ming3-tts.md "Round 2"); needs the silo | audio ming3 |
+| `NS_MG3_INT8` | 0 | 1: the flow transformer's weights as per-row int8 (the matrix-engine product reads them; the half copies are dropped); the `ming3-tts-int8` card sets it; implies the matrix-engine product | audio ming3 |
+| `NS_MG3_TIMES` | 0 | 1: print each fragment's set-up, first-steps and per-frame times | audio ming3 |
+| `NS_LIBRA_CLONING` | 0 | 1: Libra-TTS clones again - a recording (ref_audio, with the optional speaker file), a saved voice's enrolled row, a recording in context. Off by default (the user's decision 2026-12-04; docs/ports/libra-tts.md): the engine refuses them and the card offers neither `clone` nor `enrolled` | audio qwen3tts (libra) |
+| `NS_LIBRA_ENROL_MODE` | 0 | Libra's GPU enrolment: the products' oneMKL compute mode - 0 float32, 1 bf16x3, 2 bf16x2, 3 tf32 (faster, less exact; 0 is the one checked against enroll.py) | audio qwen3tts (libra enrol) |
+| `NS_LIBRA_ENROLLED` | - | the option enrolled's name: a saved voice's enrolled voice row (`<voice>/enrolled/libra-tts.npy`, [2048] float32) spoken in the voice's place; the audio server sets it for an enrolled saved voice (--opt-enrolled FILE.npy) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_IN_CONTEXT` | 1 for an enrolled saved voice, else 0 | the per-request option in-context's name: with a recording and its transcript, its codec frames ahead of the new ones, the model continuing them (method 3); a request's options only (--opt-in-context) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_CLONE_SCALE` | 1.0 | the per-request option clone-scale's name: a recording's x-vector scaled by this before it takes the voice's place; a request's options only (--opt-clone-scale) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_CODEC` | `<dir>/speech_tokenizer/model.safetensors` | `audio ... --dir DIR` with Libra-TTS's checkpoint: the 12 Hz speech tokenizer's model.safetensors (Qwen3-TTS's; Libra's codec.safetensors is the same decoder relaid) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_SPEAKER` | - | `audio ... --dir DIR` with Libra-TTS's checkpoint: Qwen3-TTS Base's model.safetensors, whose speaker encoder clones a recording (`--ref-audio`) | audio qwen3tts (libra-tts) |
+| `NS_Q3T_INT8_ROWS` | 0 | 1: int8 with a scale a row (as without the silo), not a scale every 32 weights | audio qwen3tts |
+| `NS_Q3T_SPK` | card | `host` runs the speaker encoder (ECAPA-TDNN: Base's clone x-vector, and Libra's x-vector method) on the host, float32 (the reference path); else it runs on the card (the shared speaker-encoder kernels, `ns_audio_spk_*`) | audio qwen3tts |
+| `NS_Q3T_PROFILE` | 0 | 1: each request's stages timed on stderr (the request, the prompt's build and prefill, the frames - with the silo the graph's recording and the time a frame; without it each stage synchronised -, the codec) | audio qwen3tts |
+| `NS_Q3T_STREAM_FIRST` | 8 | a streamed answer (stream / stream_format) hands out its first sound after this many frames (8: 0.64 s of speech); then at 4x and 16x that, then at every 300-frame codec chunk end (or at once when less than 0.2 s of what was handed out is left to play) | audio qwen3tts |
+| `NS_Q3T_STREAM_SCHEDULE` | - | `codec`: the streamed answer's hand-outs at the codec's bucket lengths (the older schedule, which decodes each chunk's start again at every hand-out; the A/B) | audio qwen3tts |
+| `NS_Q3T_WARM_ROWS` | 128 | a model's load runs the talker's prefill once at every padded prompt length up to this many rows (0: none), so no request pays a primitive's creation (0.23 s a new length on the B65) | audio qwen3tts |
+| `NS_Q3T_PAD_ROWS` | - | 0: the prompt's prefill at its exact row count (not padded to 32, 48, 64, 96, 128 ... rows; the A/B) | audio qwen3tts |
+| `NS_Q3T_INT8_KEEP` | - | with int8: a comma list of what stays half (qkv, o, gu, down, head, heads, pred, first=N, last=N): `down` makes int8 closer to half at a few percent of its speed | audio qwen3tts |
+| `NS_Q3T_BENCH_LONG` | a 446-character text | the long text `nextcuda audio check DIR --stages bench` times | audio qwen3tts |
+| `NS_Q3T_BENCH_GREEDY` | 0 | 1: the bench stage's requests take the greedy option, so the speech repeats and the samples (printed as a hash) compare between schedules and between streamed and whole | audio qwen3tts |
+| `NS_Q3T_EAGER` | 0 | 1: the silo's frame launched kernel by kernel, not replayed as a recorded graph (the A/B for the graph) | audio qwen3tts |
+| `NS_S2P_BATCH` | 8 | the requests a frame takes together (the server takes that many at once); 1: one at a time (--opt-batch) | audio s2pro |
+| `NS_S2P_GREEDY` | 0 | the per-request option greedy's name: the most likely code, slow and fast models (deterministic; may not end); a request's options only, the variable itself is not read (--opt-greedy) | audio s2pro |
+| `NS_S2P_TEMPERATURE` | 0.7 | the per-request option temperature's name: the sampling temperature, slow and fast models; a request's options only, the variable itself is not read (--opt-temperature) | audio s2pro |
+| `NS_S2P_TOP_P` | 0.7 | the per-request option top-p's name: the sampling top-p, slow and fast models; a request's options only, the variable itself is not read (--opt-top-p) | audio s2pro |
+| `NS_S2P_TOP_K` | 30 | the per-request option top-k's name: the sampling top-k, slow and fast models; a request's options only, the variable itself is not read (--opt-top-k) | audio s2pro |
+| `NS_FRT_STOP` | 0.5 | the per-request option stop's name: the stop head's threshold (a sentence ends when its sigmoid reaches it, after 6 patches); a request's options only, the variable itself is not read (--opt-stop) | audio fireredtts3 |
+| `NS_FRT_FADE_MS` | 50 | the per-request option cross-fade-ms's name: the cross-fade joining a text's sentences; a request's options only, the variable itself is not read (--opt-cross-fade-ms) | audio fireredtts3 |
+| `NS_FRT_FAST` | 1 | 0 runs the FireRedTTS3 speech engine on the shared kernels, eager (the silo's fused decode and flow head off) |
+| `NS_FRT_GRAPH` | 1 | 0 runs the silo's fast path without recording the patch as two command graphs |
+| `NS_FRT_CAMPP` | card | `host` runs the FireRedTTS3 speaker encoder (CAM++) on the host, float32 (the reference path); else it runs on the card (the shared speaker-encoder kernels, `ns_audio_spk_*`, in the audio library: with or without the silo) | audio fireredtts3 |
+| `NS_MG3_CAMPP` | card | `host` runs the Ming-3.0-tts speaker encoder (CAM++) on the host, float32 (the reference path); else it runs on the card (the shared speaker-encoder kernels, `ns_audio_spk_*`) | audio ming3 |
+| `NS_FRT_SPLIT` | 0\|1 | the per-request option split's name: 0 one generation for the whole text, else sentences of 60-80 tokens (the default); a request's options only, the variable itself is not read (--opt-split) | audio fireredtts3 |
+| `NS_GP_FAST` | 1 | 0 runs the Gepard speech engine's frames on the shared kernels, a launch at a time (the silo's fused step and its graph off) | audio gepard |
+| `NS_GP_GRAPH` | 1 | 0 runs the Gepard silo's fused step eager, without recording it as a command graph | audio gepard |
+| `NS_GP_TEMPERATURE` | 0.3 | the per-request option temperature's name: the Gepard codebook heads' sampling temperature (0: the likeliest code of each head); a request's options only, the variable itself is not read (--opt-temperature) | audio gepard |
+| `NS_GP_TOP_K` | 0 | the per-request option top-k's name: each head sampled from its k likeliest codes (0: all); a request's options only, the variable itself is not read (--opt-top-k) | audio gepard |
+| `NS_GP_STOP` | 0.5 | the per-request option stop's name: the stop head's threshold (an utterance ends when its sigmoid passes it); a request's options only, the variable itself is not read (--opt-stop) | audio gepard |
+| `NS_GP_REP_PENALTY` | 1.0 | the per-request option repetition-penalty's name: the logits of codes a head drew in the last 32 frames divided by it (multiplied when negative; 1 off); a request's options only, the variable itself is not read (--opt-repetition-penalty) | audio gepard |
+| `NS_GP_CFG_FRAMES` | 0 | the per-request option cfg-frames's name: with guidance (`cfg` above 1: a second, text-free branch), only the first N frames guided (0: all); a request's options only, the variable itself is not read (--opt-cfg-frames) | audio gepard |
+| `NS_GP_SPLIT` | 0\|1 | the per-request option split's name: 0 one utterance for the whole text, else groups of sentences of about 30 words (the default); a request's options only, the variable itself is not read (--opt-split) | audio gepard |
+| `NS_GP_GAP_MS` | 120 | the per-request option gap-ms's name: the silence between a text's groups of sentences; a request's options only, the variable itself is not read (--opt-gap-ms) | audio gepard |
+| `NS_GP_STREAM_FIRST` | 8 | the per-request option stream-first's name: a streamed answer's first sound after this many frames (46 ms each), decoded alone; a request's options only, the variable itself is not read (--opt-stream-first) | audio gepard |
+| `NS_GP_STREAM_EVERY` | 32 | the per-request option stream-every's name: a streamed answer's sound then every this many frames (at most the decoder window less its context: 32); a request's options only (--opt-stream-every) | audio gepard |
+| `NS_GP_WARM` | 1 | 0: Gepard pays its first request's costs on the first request instead of at load (the codec decoder's one window shape and the prompt buckets' work buffers, the silo's guided session, the 42 presets' speaker tokens: about 0.9 s on a B70) | audio gepard |
+| `NS_DTS_EOS` | 0.8 | the per-request option eos's name: the dots.tts stop head's threshold (the patch after an LLM row whose stop probability passes it is the last); a request's options only, the variable itself is not read (--opt-eos) | audio dotstts |
+| `NS_DTS_SPEAKER_SCALE` | 1.5 | the per-request option speaker-scale's name: the speaker vector's weight in the dots.tts flow head's condition; a request's options only, the variable itself is not read (--opt-speaker-scale) | audio dotstts |
+| `NS_DTS_PROFILE` | 0 | 1: the dots.tts engine drains the queue after each part of a patch and prints ms a patch (flow, patch encoder, LLM, caching); 2: also the flow evaluations' parts (norms, products, q / k, attention, GELU) - slower, for measuring | audio dotstts |
+| `NS_DTS_FAST` | 1 | 0 runs dots.tts on its shared kernels, a launch at a time (the silo's patch - two recorded graphs - off; also `NS_SILO=0`) | audio dotstts |
+| `NS_DTS_GRAPH` | 1 | 0 runs the dots.tts silo's patch eager, without recording it as two command graphs | audio dotstts |
+| `NS_DTS_SPLIT` | 1 | 0: the dots.tts LLM's prompt products 8 rows a pass (the decode's float32 product) instead of the silo's split half GEMMs (each row scaled and split in two halves, one GEMM, recombined) | audio dotstts |
+| `NS_DTS_SOLVER` | euler | the dots.tts checkpoint's sampler: `euler` (flow matching: SOAR, base, the one-step checkpoint) or `scm` (the two-step sCM checkpoint); a MeanFlow checkpoint is told by its duration embedder; a load setting (the dots-tts-mf-2steps card sets it) | audio dotstts |
+| `NS_DTS_TAU_MID` | 1.3 | the sCM sampler's second noise level (its checkpoint's config.json sampling.tau_mid); a load setting | audio dotstts |
+| `NS_DTS_REFS` | /refs/ | `nextcuda audio check --stages frontend` (dots.tts): the directory that holds the dump's recording (request.json names it under /refs/, the reference container's mount) | audio dotstts check |
+| `NS_VXT_STEPS` | 7 | the option steps's name: the flow's Euler steps a frame (upstream's 7; fewer is faster, the model is trained for 7); read from a request's options (`audio gen --opt-steps` puts it there too), the variable itself is not read | audio voxtraltts |
+| `NS_VXT_ENROLLED` | - | the option enrolled's name: an enrolled voice's fitted codes (experimental; reference/voxtraltts/enroll.py) as the voice; read from a request's options (`audio gen --opt-enrolled` puts it there too), the variable itself is not read | audio voxtraltts |
+
 ## 3D
 
 The `model3d` kind (meshes from pictures, rigging, animation) and its engines' settings, `NS_M3D_*`.

@@ -803,6 +803,7 @@ impl AudioEngine for Zonos3 {
             events: Vec::new(),
             requires: None,
             speakers: 0,
+            enrolled: false,
         })
     }
     fn options(&self) -> &'static [EngineOption] {

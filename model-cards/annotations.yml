@@ -100,3 +100,38 @@ minimax-music3:
     - syntax: '[intro] [verse] [pre-chorus] [chorus] [bridge] [instrumental] [solo] [outro] (a line of their own)'
       does: 'song structure: the section''s lines sung as that section; [instrumental] and [solo] are played'
       tested: 'verified 2026-11-15 (int8, both cards): a 33 s take sang all four lines of [verse] and [chorus] in order (then repeated and ad-libbed); no tag word sung'
+
+voxtral-tts:
+  note: 'Plain text: Voxtral TTS has no inline tags, vocal events or instructions; the style comes from the voice chosen. Brackets and parentheses in the text become pauses, symbols are said as words (the server''s speech text pass).'
+  list:
+    - syntax: '(laugh) [laugh] <laugh>'
+      does: 'not tags: Voxtral TTS reads plain text (its open weights have no vocal events or instructions); the server''s speech text pass makes brackets into pauses'
+      tested: 'unverified: the open release has no tag vocabulary (mistralai/Voxtral-4B-TTS-2603); nextsycl''s card says the same'
+
+gepard:
+  note: 'Plain text: no inline tags, no instructions, no language tag (the model reads the text alone; `language` only checks the request). The text is not normalized: write numbers, dates and symbols as words. A long text is said a group of sentences (about 30 words) at a time, joined by 120 ms of silence.'
+  list:
+    - syntax: '(laugh) [laugh] <laugh>'
+      does: 'not tags: the model reads plain text (no vocal events or instructions); the server''s speech text pass makes brackets into pauses'
+      tested: 'unverified: the model has no tag vocabulary; nextsycl''s card says the same'
+
+fireredtts3:
+  note: 'Plain text: no inline tags, no instructions. The text is cleaned (Markdown marks, emoji) and split into sentences of about 60-80 tokens, each its own generation joined by a 50 ms cross-fade. The reference''s text normalization (numbers, dates) is not ported: write numbers as words.'
+  list:
+    - syntax: '(laugh) [laugh] <laugh>'
+      does: 'not tags: the model reads plain text (no vocal events or instructions); the server''s speech text pass makes brackets into pauses'
+      tested: 'unverified: the model has no tag vocabulary; nextsycl''s card says the same'
+
+auk:
+  note: 'Plain text: AuK reads no inline tags. Send `seconds` for the exact length of the speech; without it the length is guessed from the text (and the recording''s transcript, when sent).'
+  list:
+    - syntax: '(laugh) [laugh] <laugh>'
+      does: 'not tags: the model reads plain text (no vocal events or instructions); the server''s speech text pass makes brackets into pauses'
+      tested: 'unverified: the model has no tag vocabulary; nextsycl''s card says the same'
+
+dotstts:
+  note: 'Plain text: no inline tags, no instructions. `language` adds the model''s language tag ([EN], [ZH] ...); without it there is none (the reference''s default). The reference''s text normalization (numbers, dates) is not ported: write numbers as words. One generation for the whole text: up to 500 patches (80 s) with the recording''s.'
+  list:
+    - syntax: '(laugh) [laugh] <laugh>'
+      does: 'not tags: the model reads plain text (no vocal events or instructions); the server''s speech text pass makes brackets into pauses'
+      tested: 'unverified: the model has no tag vocabulary; nextsycl''s card says the same'

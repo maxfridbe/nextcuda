@@ -925,13 +925,21 @@ dependencies = [
  "backplane-scheduler",
  "nextcuda-audio",
  "nextcuda-audio-acestep",
+ "nextcuda-audio-auk",
  "nextcuda-audio-breezetts2",
+ "nextcuda-audio-dotstts",
+ "nextcuda-audio-fireredtts3",
+ "nextcuda-audio-gepard",
  "nextcuda-audio-haru",
+ "nextcuda-audio-libratts",
+ "nextcuda-audio-ming3",
  "nextcuda-audio-minimaxmusic3",
  "nextcuda-audio-qwen3tts",
+ "nextcuda-audio-s2pro",
  "nextcuda-audio-vibevoice",
  "nextcuda-audio-voiceisolator",
  "nextcuda-audio-voxcpm2",
+ "nextcuda-audio-voxtraltts",
  "nextcuda-audio-whisper",
  "nextcuda-audio-yue2",
  "nextcuda-audio-zonos3",
@@ -1005,11 +1013,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextcuda-audio-auk"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-audio",
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-qwen3vl",
+ "nextcuda-tok",
+ "serde_json",
+]
+
+[[package]]
 name = "nextcuda-audio-breezetts2"
 version = "0.0.0"
 dependencies = [
  "nextcuda-audio",
  "nextcuda-codec12hz",
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-tok",
+ "serde_json",
+]
+
+[[package]]
+name = "nextcuda-audio-dotstts"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-audio",
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-speakerenc",
+ "nextcuda-tok",
+ "serde_json",
+]
+
+[[package]]
+name = "nextcuda-audio-fireredtts3"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-audio",
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-speakerenc",
+ "nextcuda-tok",
+ "serde_json",
+]
+
+[[package]]
+name = "nextcuda-audio-gepard"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-audio",
  "nextcuda-core",
  "nextcuda-diffusion",
  "nextcuda-gguf",
@@ -1031,6 +1090,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextcuda-audio-libratts"
+version = "0.0.0"
+dependencies = [
+ "fancy-regex",
+ "nextcuda-audio",
+ "nextcuda-codec12hz",
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-speakerenc",
+ "nextcuda-tok",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "nextcuda-audio-ming3"
+version = "0.0.0"
+dependencies = [
+ "fancy-regex",
+ "nextcuda-audio",
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-speakerenc",
+ "nextcuda-tok",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "nextcuda-audio-minimaxmusic3"
 version = "0.0.0"
 dependencies = [
@@ -1049,6 +1139,19 @@ version = "0.0.0"
 dependencies = [
  "nextcuda-audio",
  "nextcuda-codec12hz",
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-tok",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "nextcuda-audio-s2pro"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-audio",
  "nextcuda-core",
  "nextcuda-diffusion",
  "nextcuda-gguf",
@@ -1082,6 +1185,18 @@ dependencies = [
 
 [[package]]
 name = "nextcuda-audio-voxcpm2"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-audio",
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-tok",
+ "serde_json",
+]
+
+[[package]]
+name = "nextcuda-audio-voxtraltts"
 version = "0.0.0"
 dependencies = [
  "nextcuda-audio",
@@ -1646,6 +1761,13 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
+]
+
+[[package]]
+name = "nextcuda-speakerenc"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
 ]
 
 [[package]]

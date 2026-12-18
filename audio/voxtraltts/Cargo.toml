@@ -1,0 +1,14 @@
+[package]
+name = "nextcuda-audio-voxtraltts"
+description = "Voxtral 4B TTS 2603 on CUDA: speech in nine languages in its 20 preset voices - a Ministral 3B backbone, a flow-matching acoustic transformer per frame and the Voxtral codec's decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-diffusion.workspace = true
+nextcuda-gguf.workspace = true
+nextcuda-tok.workspace = true
+nextcuda-audio.workspace = true
+serde_json.workspace = true

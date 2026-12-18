@@ -15,3 +15,23 @@ pub use chat::{Chat, Sampler, Written};
 pub use gguf::GgufTextEncoder;
 pub use reader::Reader;
 pub use vision::{Seen, Vision};
+
+/// The normalized regular Hadamard matrix of size g: H4 (x) H4 (x) ... / sqrt(g) (comfy-kitchen's ConvRot; AuK's int8)
+pub fn hadamard(g: usize) -> Vec<f32> {
+    const H4: [[i32; 4]; 4] = [[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]];
+    let norm = 1.0 / (g as f32).sqrt();
+    let mut h = vec![0f32; g * g];
+    for i in 0..g {
+        for j in 0..g {
+            let (mut a, mut b, mut s, mut sign) = (i, j, 1, 1);
+            while s < g {
+                sign *= H4[a % 4][b % 4];
+                a /= 4;
+                b /= 4;
+                s *= 4;
+            }
+            h[i * g + j] = sign as f32 * norm;
+        }
+    }
+    h
+}

@@ -273,6 +273,7 @@ impl AudioEngine for Qwen3Tts {
                 _ => "reference",
             }),
             speakers: 0,
+            enrolled: false,
         })
     }
     fn options(&self) -> &'static [EngineOption] {

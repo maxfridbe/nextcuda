@@ -1,0 +1,15 @@
+[package]
+name = "nextcuda-audio-dotstts"
+description = "dots.tts on CUDA: 48 kHz voice cloning from a recording (with its transcript, or its speaker vector alone); a Qwen2.5 LLM over continuous AudioVAE latents, a KV-cached flow-matching head, CAM++ speaker embeddings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-speakerenc.workspace = true
+nextcuda-diffusion.workspace = true
+nextcuda-gguf.workspace = true
+nextcuda-tok.workspace = true
+nextcuda-audio.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "nextcuda-audio-ming3"
+description = "Ming-3.0-tts-0.5b on CUDA: speech in seven languages at 44.1 kHz - voices cloned from a recording (CAM++ speaker embedding and the recording's VAE latents), designed from a description, built-in voices; a Qwen2 language model, a flow-matching DiT patch head, an AudioVAE with an ISTFT decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-speakerenc.workspace = true
+nextcuda-diffusion.workspace = true
+nextcuda-gguf.workspace = true
+nextcuda-tok.workspace = true
+nextcuda-audio.workspace = true
+serde_json.workspace = true
+fancy-regex = "0.14"
+unicode-normalization = "0.1"
