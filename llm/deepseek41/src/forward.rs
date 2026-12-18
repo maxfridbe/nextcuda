@@ -1742,7 +1742,7 @@ impl<'g> Model<'g> {
         }
         let (x, rest) = all.split_at(t * c);
         let (logits, gl) = rest.split_at(t * ne);
-        let guess = wn.map(|wn| route(gl, &wn.bias, ne, kx, hp.expert_scale).0);
+        let guess = wn.map(|wn| route_ids(gl, &wn.bias, ne, kx));
         self.times.lock().unwrap().card_s += tw.elapsed().as_secs_f64();
         let (ids, wts) = route(logits, &w.bias, ne, kx, hp.expert_scale);
         let mut uniq: Vec<usize> = ids.clone();
@@ -1773,9 +1773,6 @@ impl<'g> Model<'g> {
             (r.0, r.1, tks)
         };
         if let Some(g) = guess {
-            let mut g = g;
-            g.sort_unstable();
-            g.dedup();
             self.store.lock().unwrap().prefetch(il + 1, &g)?;
         }
         let tp = std::time::Instant::now();
@@ -2114,6 +2111,81 @@ impl Model<'_> {
 /// The router on the host (section 1.5): p = sqrt(softplus(logit)), the top `k` of p + bias (in that order, ties to the
 /// lower expert), weights p / (their sum + 1e-20) x scale; ggml's float operations in its order
 pub fn route(logits: &[f32], bias: &[f32], n_expert: usize, k: usize, scale: f32) -> (Vec<usize>, Vec<f32>) {
+    if route_select() && 0 < k && k < n_expert {
+        return route_top(logits, bias, n_expert, k, scale);
+    }
+    route_sorted(logits, bias, n_expert, k, scale)
+}
+
+/// NS_DS41_ROUTE_SELECT=1: the router's top k found by selection, only those k sorted (the same experts, order and weights)
+/// and the next layer's guess not sorted at all
+fn route_select() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_ROUTE_SELECT").as_deref() == Ok("1"))
+}
+
+/// `route`'s order of two experts by their p + bias (keys[x]): higher first, ties to the lower expert
+fn by_key(keys: &[f32]) -> impl Fn(&usize, &usize) -> std::cmp::Ordering + '_ {
+    |&a, &b| keys[b].total_cmp(&keys[a]).then(a.cmp(&b))
+}
+
+fn router_p(x: f32) -> f32 {
+    if x > 20.0 { x } else { x.exp().ln_1p() }.sqrt()
+}
+
+/// `route` by selection: 0 < k < n_expert
+pub fn route_top(logits: &[f32], bias: &[f32], n_expert: usize, k: usize, scale: f32) -> (Vec<usize>, Vec<f32>) {
+    let mut ids = Vec::with_capacity(logits.len() / n_expert * k);
+    let mut wts = Vec::with_capacity(ids.capacity());
+    let mut p = vec![0f32; n_expert];
+    let mut keys = vec![0f32; n_expert];
+    let mut order: Vec<usize> = Vec::with_capacity(n_expert);
+    for row in logits.chunks_exact(n_expert) {
+        for i in 0..n_expert {
+            p[i] = router_p(row[i]);
+            keys[i] = p[i] + bias[i];
+        }
+        order.clear();
+        order.extend(0..n_expert);
+        order.select_nth_unstable_by(k - 1, by_key(&keys));
+        let top = &mut order[..k];
+        top.sort_by(by_key(&keys));
+        let sum = top.iter().fold(0f32, |s, &i| s + p[i]) + 1e-20;
+        for &i in top.iter() {
+            ids.push(i);
+            wts.push(p[i] / sum * scale);
+        }
+    }
+    (ids, wts)
+}
+
+/// The experts `route` takes, as a set (sorted, no repeats; no weights)
+pub fn route_ids(logits: &[f32], bias: &[f32], n_expert: usize, k: usize) -> Vec<usize> {
+    if !(route_select() && 0 < k && k < n_expert) {
+        let mut g = route_sorted(logits, bias, n_expert, k, 1.0).0;
+        g.sort_unstable();
+        g.dedup();
+        return g;
+    }
+    let mut g = Vec::with_capacity(logits.len() / n_expert * k);
+    let mut keys = vec![0f32; n_expert];
+    let mut order: Vec<usize> = Vec::with_capacity(n_expert);
+    for row in logits.chunks_exact(n_expert) {
+        for i in 0..n_expert {
+            keys[i] = router_p(row[i]) + bias[i];
+        }
+        order.clear();
+        order.extend(0..n_expert);
+        order.select_nth_unstable_by(k - 1, by_key(&keys));
+        g.extend_from_slice(&order[..k]);
+    }
+    g.sort_unstable();
+    g.dedup();
+    g
+}
+
+/// `route` as ggml has it: every expert sorted
+pub fn route_sorted(logits: &[f32], bias: &[f32], n_expert: usize, k: usize, scale: f32) -> (Vec<usize>, Vec<f32>) {
     let mut ids = Vec::with_capacity(logits.len() / n_expert * k);
     let mut wts = Vec::with_capacity(ids.capacity());
     for row in logits.chunks_exact(n_expert) {
@@ -2184,5 +2256,70 @@ mod saved_tests {
         assert_eq!((r.pos, r.toks, r.bufs), (k.pos, k.toks, k.bufs));
         b[0] = b'X';
         assert!(super::Saved::read_from(&mut b.as_slice()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::{route_sorted, route_top};
+
+    fn rows(seed: u64, n: usize, ne: usize, ties: bool) -> (Vec<f32>, Vec<f32>) {
+        let mut s = seed;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 40) as f32 / (1u64 << 24) as f32
+        };
+        // ties: values from a few levels, so many experts' p + bias are equal
+        let mut v = |sc: f32| if ties { (next() * 4.0).floor() * sc } else { (next() - 0.5) * 2.0 * sc };
+        let logits: Vec<f32> = (0..n * ne).map(|_| v(6.0)).collect();
+        let bias: Vec<f32> = (0..ne).map(|i| if ties && i % 3 == 0 { 0.0 } else { v(0.5) }).collect();
+        (logits, bias)
+    }
+
+    #[test]
+    fn selection_is_the_sort() {
+        for (seed, ties) in (1..200u64).map(|s| (s, s % 2 == 0)) {
+            for (ne, k) in [(384, 6), (384, 1), (384, 383), (16, 8), (2, 1)] {
+                let (logits, bias) = rows(seed * 7919 + ne as u64, 3, ne, ties);
+                let a = route_sorted(&logits, &bias, ne, k, 1.5);
+                let b = route_top(&logits, &bias, ne, k, 1.5);
+                assert_eq!(a.0, b.0, "ids, seed {seed} ne {ne} k {k}");
+                assert_eq!(a.1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b.1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "weights");
+                let mut g = a.0.clone();
+                g.sort_unstable();
+                g.dedup();
+                // (route_ids' selection path, without the env switch)
+                let mut keys = vec![0f32; ne];
+                let mut s = Vec::new();
+                for row in logits.chunks_exact(ne) {
+                    for i in 0..ne {
+                        keys[i] = super::router_p(row[i]) + bias[i];
+                    }
+                    let mut o: Vec<usize> = (0..ne).collect();
+                    o.select_nth_unstable_by(k - 1, super::by_key(&keys));
+                    s.extend_from_slice(&o[..k]);
+                }
+                s.sort_unstable();
+                s.dedup();
+                assert_eq!(g, s, "guess set");
+            }
+        }
+    }
+
+    /// `cargo test --release -p nextcuda-llm-deepseek41 -- --ignored --nocapture route_rate`
+    #[test]
+    #[ignore]
+    fn route_rate() {
+        let (logits, bias) = rows(41, 2000, 384, false);
+        for (name, f) in [("sort", route_sorted as fn(&[f32], &[f32], usize, usize, f32) -> (Vec<usize>, Vec<f32>)), ("select", route_top)] {
+            let t0 = std::time::Instant::now();
+            let mut n = 0;
+            for row in logits.chunks_exact(384) {
+                n += f(row, &bias, 384, 6, 1.5).0.len();
+            }
+            println!("{name}: {:.2} us a row ({n})", t0.elapsed().as_secs_f64() / 2000.0 * 1e6);
+        }
     }
 }

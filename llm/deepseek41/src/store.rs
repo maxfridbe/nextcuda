@@ -727,7 +727,7 @@ impl Store {
             if !reads.is_empty() {
                 let (files, moe, first) = (self.files.clone(), self.layers[nl], nl * self.experts);
                 // (the slab stays until the store's next call or its drop, which join this first)
-                let job = std::thread::Builder::new().name("ds41-ahead".into()).spawn(move || read(&files, &moe, first, &reads))
+                let job = std::thread::Builder::new().name("ds41-ahead".into()).spawn_counted(move || read(&files, &moe, first, &reads))
                     .map_err(|x| e(format!("a reader thread: {x}")))?;
                 self.ahead = Some(Ahead { layer: nl, buf: nb, keys, job });
             }
@@ -777,7 +777,7 @@ impl Store {
         let job = if test_fault("spawn") {
             Err(std::io::Error::other("test fault"))
         } else {
-            std::thread::Builder::new().name("ds41-fetch".into()).spawn(move || read(&files, &moe, first, &reads))
+            std::thread::Builder::new().name("ds41-fetch".into()).spawn_counted(move || read(&files, &moe, first, &reads))
         };
         let job = match job {
             Ok(j) => j,
@@ -857,6 +857,9 @@ impl Drop for Store {
 }
 
 /// The experts' matrices (keys from `first`, the layer's first) into the slots at the given addresses, READERS reads at a time
+/// Threads spawned to read experts (a fetch's or a read ahead's, and each read's readers), all along: the trace's count
+pub static SPAWNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn read(files: &Files, moe: &Moe, first: usize, reads: &[(u32, usize)]) -> std::result::Result<Read, String> {
     let t0 = Instant::now();
     let mut jobs = Vec::new();
@@ -878,6 +881,7 @@ fn read(files: &Files, moe: &Moe, first: usize, reads: &[(u32, usize)]) -> std::
     let cached = std::sync::atomic::AtomicU64::new(0);
     let (direct, plain) = (&files.direct, &files.plain);
     let errs: Vec<String> = std::thread::scope(|sc| {
+        SPAWNS.fetch_add(READERS.min(jobs.len()) as u64, std::sync::atomic::Ordering::Relaxed);
         let hs: Vec<_> = (0..READERS.min(jobs.len())).map(|_| sc.spawn(|| -> std::result::Result<(), String> {
             loop {
                 let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -992,5 +996,16 @@ mod tail_tests {
         assert_eq!(tail_slots(4 * 193 << 20, vslot, true).1, 4 * 193 * (1 << 20) / vslot);
         assert_eq!(tail_slots(5_000_000, vslot, false), (5_000_192, 0));
         assert_eq!(tail_slots(0, vslot, true), (0, 0));
+    }
+}
+
+trait Counted {
+    fn spawn_counted<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(self, f: F) -> std::io::Result<std::thread::JoinHandle<T>>;
+}
+
+impl Counted for std::thread::Builder {
+    fn spawn_counted<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(self, f: F) -> std::io::Result<std::thread::JoinHandle<T>> {
+        SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.spawn(f)
     }
 }

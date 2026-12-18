@@ -57,6 +57,13 @@ pub fn host_inline() -> bool {
     *ON.get_or_init(|| std::env::var("NS_DS41_HOST_INLINE").as_deref() == Ok("1"))
 }
 
+/// NS_DS41_DOWN_SPIN=US: how long the workers spin after an expert call's last products (the down matrices) before they
+/// sleep, in place of NS_DS41_POOL_SPIN (that stays between the call's own runs): the next call is a layer away
+fn down_spin() -> Option<u64> {
+    static N: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_DOWN_SPIN").ok().and_then(|v| v.parse().ok()).map(|v: u64| v.min(5000)))
+}
+
 /// NS_DS41_EARLY_WAKE=1: a one-row pass wakes the host's workers as soon as the router readback is back (before the
 /// routing, the placement, the prefetch and the card's launches), so that they are up when the host call comes
 pub fn early_wake() -> bool {
@@ -548,7 +555,11 @@ pub(crate) unsafe fn expert_rows_tiled(pool: &Pool, jobs: &[Job], l: &Layout, x:
     }
     let (yo, dc, hr) = (Out(y.as_mut_ptr()), d / tr, &h);
     let of_h = |j: usize| hr[j].as_ref().expect("made above") as *const Act;
-    pool.run(groups.len() * dc, &|i| product(l.down, 2, n_ff, i / dc, i % dc, &of_h, yo, d));
+    let down = |i: usize| product(l.down, 2, n_ff, i / dc, i % dc, &of_h, yo, d);
+    match down_spin() {
+        Some(us) => pool.run_spin(groups.len() * dc, &down, us),
+        None => pool.run(groups.len() * dc, &down),
+    }
     if timed {
         piece(3, tp);
     }

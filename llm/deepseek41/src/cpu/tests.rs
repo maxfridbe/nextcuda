@@ -795,6 +795,7 @@ fn spin_rate() {
         for gap in [300u64, 500, 800, 1200] {
             let n = 300;
             let mut took = 0f64;
+            let cpu0 = cpu_jiffies();
             let mut y = vec![0f32; experts * d];
             for _ in 0..n {
                 let jobs: Vec<Job> = (0..experts).map(|j| {
@@ -808,7 +809,15 @@ fn spin_rate() {
                 unsafe { expert_rows(&pool, &jobs, &l, &x, &mut y) };
                 took += t0.elapsed().as_secs_f64();
             }
-            println!("spin {spin} us, {experts} expert(s), gap {gap:>4} us: {:6.1} us a call", took / n as f64 * 1e6);
+            let cpu = (cpu_jiffies() - cpu0) as f64 * 1e4 / n as f64;
+            println!("spin {spin} us, {experts} expert(s), gap {gap:>4} us: {:6.1} us a call, cpu {cpu:6.0} us a call", took / n as f64 * 1e6);
         }
     }
+}
+
+/// This process's utime + stime, in jiffies (100 a second)
+fn cpu_jiffies() -> u64 {
+    let s = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let r: Vec<&str> = s.rsplit_once(") ").unwrap().1.split(' ').collect();
+    r[11].parse::<u64>().unwrap() + r[12].parse::<u64>().unwrap()
 }

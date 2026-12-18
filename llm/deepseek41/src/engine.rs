@@ -288,7 +288,7 @@ impl Served<'_> {
         let d = |a: f64, b: f64| format!("{:.3}", a - b);
         eprintln!("[ds41 trace: tokens {} passes {} multi {} chunks {} one-row {} last-chunk {} prompt-hash {:016x} fed-hash {:016x} | mv1 {} mv1-many {} attend1 {} | \
                    total {} layers {} ffn {} experts {} host {} card {} place {} tail {} (tiles {} small-copy {} queue {}) gpu (upload-wait {} experts {} shared {}) | vram-hits {} ram-hits {} host-experts {} uploads {} reads {} read-MB {} read {} \
-                   cached {} ahead {} ahead-wait {} fetched {} fetch-used {} fetch-wait {} (none {} in {}, part {} in {}, all {} in {}, p95 {:.4}) demand {} in {} | slots vram {} ram {} tail-takes {} in {} tail-hits {}{}{}]",
+                   cached {} ahead {} ahead-wait {} fetched {} fetch-used {} fetch-wait {} (none {} in {}, part {} in {}, all {} in {}, p95 {:.4}) demand {} in {} | slots vram {} ram {} tail-takes {} in {} tail-hits {} spawns {}{}{}]",
                   tm.tokens - t0.tokens, tm.passes - t0.passes, tm.multi_passes - t0.multi_passes, tm.multi_chunks - t0.multi_chunks, tm.one_row_chunks - t0.one_row_chunks,
                   tm.last_chunk, tm.prompt_hash, tm.fed_hash, tm.mv1 - t0.mv1, tm.mv1_many - t0.mv1_many, tm.attend1 - t0.attend1, d(tm.total_s, t0.total_s),
                   d(tm.layers_s, t0.layers_s), d(tm.ffn_s, t0.ffn_s), d(tm.experts_s, t0.experts_s), d(tm.host_s, t0.host_s), d(tm.card_s, t0.card_s), d(tm.place_s, t0.place_s),
@@ -297,7 +297,11 @@ impl Served<'_> {
                   st.fetched - s0.fetched, st.fetch_used - s0.fetch_used, d(st.fetch_wait_s, s0.fetch_wait_s),
                   d(st.fetch_wait_by[0], s0.fetch_wait_by[0]), st.fetch_calls_by[0] - s0.fetch_calls_by[0], d(st.fetch_wait_by[1], s0.fetch_wait_by[1]),
                   st.fetch_calls_by[1] - s0.fetch_calls_by[1], d(st.fetch_wait_by[2], s0.fetch_wait_by[2]), st.fetch_calls_by[2] - s0.fetch_calls_by[2], p95,
-                  st.demand_reads - s0.demand_reads, d(st.sync_read_s, s0.sync_read_s), slots.0, slots.1, st.tail_takes - s0.tail_takes, d(st.tail_take_s, s0.tail_take_s), st.tail_hits - s0.tail_hits, pieces, eng);
+                  st.demand_reads - s0.demand_reads, d(st.sync_read_s, s0.sync_read_s), slots.0, slots.1, st.tail_takes - s0.tail_takes, d(st.tail_take_s, s0.tail_take_s), st.tail_hits - s0.tail_hits, {
+                      static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                      let n = crate::store::SPAWNS.load(std::sync::atomic::Ordering::Relaxed);
+                      n - LAST.swap(n, std::sync::atomic::Ordering::Relaxed)
+                  }, pieces, eng);
         tm.prompt_hash = 0;
         tm.fed_hash = 0;
         *last = (*tm, st);

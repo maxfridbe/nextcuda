@@ -13,6 +13,8 @@ struct Run {
     f: Task,
     parts: usize,
     gen: u64,
+    /// how long (us) the workers spin after this run before they sleep
+    spin: u64,
 }
 // SAFETY: the function is only called for a part claimed under its generation, and `run` outlasts every part.
 unsafe impl Send for Run {}
@@ -62,10 +64,14 @@ impl Pool {
     }
 
     fn publish(&self, f: Task, parts: usize) -> Run {
+        self.publish_spin(f, parts, spin_us())
+    }
+
+    fn publish_spin(&self, f: Task, parts: usize, spin: u64) -> Run {
         let sh = &*self.sh;
         let run = {
             let mut g = sh.run.lock().unwrap();
-            let run = Run { f, parts, gen: (sh.gen.load(Relaxed) + 1) & 0xffff_ffff };
+            let run = Run { f, parts, gen: (sh.gen.load(Relaxed) + 1) & 0xffff_ffff, spin };
             sh.left.store(parts, Relaxed);
             sh.next.store(run.gen << 32, Release);
             g.0 = Some(run);
@@ -133,6 +139,12 @@ impl Pool {
 
     /// f(0..parts) over the workers and this thread. Panics when a part did.
     pub fn run(&self, parts: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.run_spin(parts, f, spin_us());
+    }
+
+    /// `run`, after which the workers spin `spin` us (not NS_DS41_POOL_SPIN) before they sleep: for a run that is the last
+    /// of its kind for a while (a layer's last host products, the next host call a readback away)
+    pub fn run_spin(&self, parts: usize, f: &(dyn Fn(usize) + Sync), spin: u64) {
         if parts == 0 {
             return;
         }
@@ -141,7 +153,7 @@ impl Pool {
         let sh = &*self.sh;
         // SAFETY: only the lifetime is erased: this function returns after the last call of f has.
         let f: Task = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Task>(f) };
-        let run = self.publish(f, parts);
+        let run = self.publish_spin(f, parts, spin);
         work(sh, run);
         while sh.left.load(Acquire) > 0 {
             std::hint::spin_loop();
@@ -181,7 +193,7 @@ pub(crate) fn spin_us() -> u64 {
 
 fn worker(sh: &Shared) {
     let mut seen = 0;
-    let spin = Duration::from_micros(spin_us());
+    let mut spin = Duration::from_micros(spin_us());
     loop {
         let t = Instant::now();
         while sh.gen.load(Acquire) == seen && t.elapsed() < spin {
@@ -202,6 +214,7 @@ fn worker(sh: &Shared) {
             }
         };
         seen = run.gen;
+        spin = Duration::from_micros(run.spin);
         work(sh, run);
     }
 }
