@@ -50,6 +50,10 @@ env:
                                  # decode +0.8-2.2% on every row (r7p)
   NS_DS41_ATT_ROPE: '1'          # decode: the attention output's inverse rope in the attention's launch: same bits,
                                  # decode +0.1%, never slower (r9r)
+  NS_DS41_ROUTE_SELECT: '1'      # decode: the router's top-k by selection, then sorted (not a full sort): same IDs and
+                                 # weight bits (test selection_is_the_sort); with DOWN_SPIN decode +2.4% (r11c)
+  NS_DS41_DOWN_SPIN: '30'        # decode: the host pool spins 30 us after the down run before sleeping: ~1 ms less CPU
+                                 # a host call, more power to the card; with ROUTE_SELECT decode +2.4% on 27/27 (r11c)
 silo:                            # its tuned kernels: kernels/llm/deepseek41/silo (dist/silo/libnextcuda-deepseek41.so)
   name: deepseek41
   required: false                # its own kernels run it too (prompts and decode slower; NS_SILO=0)
