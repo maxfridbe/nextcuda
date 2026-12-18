@@ -69,6 +69,11 @@ int ns_ds41s_qkv_norm(ns_gpu* g, float* qr, const float* wq, int64_t cq, float* 
 int ns_ds41s_qkv_rope(ns_gpu* g, float* q, int64_t H, float* kv, float* ring, int64_t cap, int64_t T, int64_t D, int64_t n_dims, int64_t pos0, float theta_scale,
                       float freq_scale, float ext_factor, float corr0, float corr1, float mscale);
 
+/* d2h.cu: bytes from the card (src) into pinned host memory (dst_pinned) on the GPU's stream, then waited for: blocking 0
+ * by cudaStreamSynchronize (as ns_copy_from and ns_sync), 1 by an event made with cudaEventBlockingSync (the thread
+ * sleeps). An error leaves the copy perhaps queued: the caller syncs the GPU before the memory is used again */
+int ns_ds41s_read_wait(ns_gpu* g, void* dst_pinned, const void* src, size_t bytes, int blocking);
+
 #ifdef __cplusplus
 }
 #endif
