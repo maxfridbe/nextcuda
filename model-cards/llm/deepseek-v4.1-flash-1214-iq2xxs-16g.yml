@@ -54,6 +54,8 @@ env:
                                  # weight bits (test selection_is_the_sort); with DOWN_SPIN decode +2.4% (r11c)
   NS_DS41_DOWN_SPIN: '30'        # decode: the host pool spins 30 us after the down run before sleeping: ~1 ms less CPU
                                  # a host call, more power to the card; with ROUTE_SELECT decode +2.4% on 27/27 (r11c)
+  NS_DS41_CPU_TILE: '64'         # host experts in 64-row parts (not 256): the 14 threads finish together, same bits;
+                                 # host time -4%, decode +0.65-1.0% (r15, r17)
 silo:                            # its tuned kernels: kernels/llm/deepseek41/silo (dist/silo/libnextcuda-deepseek41.so)
   name: deepseek41
   required: false                # its own kernels run it too (prompts and decode slower; NS_SILO=0)
