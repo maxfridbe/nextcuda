@@ -821,3 +821,173 @@ fn cpu_jiffies() -> u64 {
     let r: Vec<&str> = s.rsplit_once(") ").unwrap().1.split(' ').collect();
     r[11].parse::<u64>().unwrap() + r[12].parse::<u64>().unwrap()
 }
+
+/// Bytes `len`, 2 MiB aligned, MADV_HUGEPAGE asked for when `huge` (transparent huge pages in madvise mode), all touched
+fn arena(len: usize, huge: bool) -> &'static mut [u8] {
+    unsafe extern "C" {
+        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+    }
+    let lay = std::alloc::Layout::from_size_align(len.next_multiple_of(2 << 20), 2 << 20).unwrap();
+    // SAFETY: a fresh allocation of that layout, leaked (a bench)
+    unsafe {
+        let p = std::alloc::alloc(lay);
+        if huge {
+            madvise(p.cast(), lay.size(), 14);
+        }
+        std::ptr::write_bytes(p, 1, lay.size());
+        std::slice::from_raw_parts_mut(p, len)
+    }
+}
+
+/// The host experts, offline: (1) streaming read bandwidth by threads, 4 KiB pages against transparent huge pages;
+/// (2) one-row expert calls (the model's shape: IQ2_XXS gate/up 5120 x 2304, IQ1_M down) of 1 to 4 experts, cold (96
+/// experts, 830 MB, past the L3) against hot (the same experts again, in the L3), 4 KiB against huge pages, in GB/s of
+/// the experts' bytes; (3) a gate/up + down call by hand, each thread's last part's end: how unevenly they finish.
+/// `NS_DS41_CPU_THREADS=14 NS_DS41_HOST_INLINE=1 NS_DS41_CPU_SILO=1 cargo test --release -p nextcuda-llm-deepseek41 -- --ignored --nocapture host_profile`
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore]
+fn host_profile() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let threads = std::env::var("NS_DS41_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(14);
+    // (1) streaming reads
+    let len = 2usize << 30;
+    for huge in [false, true] {
+        let buf: &[u8] = arena(len, huge);
+        for t in [1usize, 4, 8, threads] {
+            let pool = Pool::new(t);
+            let chunk = 1 << 20;
+            let sink = AtomicU64::new(0);
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                pool.run(len / chunk, &|i| {
+                    let s = &buf[i * chunk..(i + 1) * chunk];
+                    let (pre, mid, _) = unsafe { s.align_to::<[u64; 8]>() };
+                    assert!(pre.is_empty());
+                    let mut acc = [0u64; 8];
+                    for v in mid {
+                        for k in 0..8 {
+                            acc[k] ^= v[k];
+                        }
+                    }
+                    sink.fetch_xor(acc.iter().fold(0, |a, b| a ^ b), Relaxed);
+                });
+                best = best.min(t0.elapsed().as_secs_f64());
+            }
+            println!("stream read, {} pages, {t:>2} threads: {:5.1} GB/s ({})", if huge { "huge" } else { "4K" }, len as f64 / best / 1e9, sink.load(Relaxed) & 1);
+        }
+    }
+    let ahp = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    println!("{}", ahp.lines().filter(|l| l.starts_with("AnonHugePages")).collect::<Vec<_>>().join(" "));
+    // (2) expert calls
+    let pool = Pool::new(threads);
+    let mut next = rng(77);
+    let (d, n_ff) = (5120, 2304);
+    let l = Layout { d, n_ff, gu: IQ2_XXS, down: IQ1_M, clamp: 10.0 };
+    let proto: Vec<[Vec<u8>; 3]> = (0..96).map(|_| [matrix(IQ2_XXS, n_ff, d, &mut next), matrix(IQ2_XXS, n_ff, d, &mut next), matrix(IQ1_M, d, n_ff, &mut next)]).collect();
+    let eb: usize = proto[0].iter().map(Vec::len).sum();
+    println!("an expert: {:.2} MB (gate {} + up {} + down {})", eb as f64 / 1e6, proto[0][0].len(), proto[0][1].len(), proto[0][2].len());
+    let x = floats(d, &mut next);
+    for huge in [false, true] {
+        let ar = arena(96 * eb.next_multiple_of(4096), huge);
+        let mut at = Vec::new();
+        for (i, e) in proto.iter().enumerate() {
+            let base = i * eb.next_multiple_of(4096);
+            let mut o = base;
+            let mut ps = [std::ptr::null::<u8>(); 3];
+            for k in 0..3 {
+                ar[o..o + e[k].len()].copy_from_slice(&e[k]);
+                ps[k] = ar[o..].as_ptr();
+                o += e[k].len();
+            }
+            at.push(ps);
+        }
+        for experts in [1usize, 2, 3, 4] {
+            for (name, cold) in [("cold", true), ("hot", false)] {
+                PIECES.iter().for_each(|p| p.store(0, Relaxed));
+                let n = 300;
+                let mut y = vec![0f32; experts * d];
+                let mut k = 0usize;
+                let mut took = 0f64;
+                for _ in 0..n {
+                    let jobs: Vec<Job> = (0..experts).map(|j| {
+                        let e = at[if cold { (k + j) % 96 } else { j }];
+                        Job { gate: e[0], up: e[1], down: e[2], weight: 1.0, row: 0 }
+                    }).collect();
+                    k += experts;
+                    std::thread::sleep(std::time::Duration::from_micros(400));
+                    let t0 = std::time::Instant::now();
+                    // SAFETY: the experts above
+                    unsafe { expert_rows(&pool, &jobs, &l, &x, &mut y) };
+                    took += t0.elapsed().as_secs_f64();
+                }
+                let s = took / n as f64;
+                let pc: Vec<String> = PIECES[..4].iter().map(|p| format!("{:.0}", p.load(Relaxed) as f64 / n as f64 / 1e3)).collect();
+                println!("{} pages, {experts} expert(s), {name}: {:6.1} us a call, {:5.1} GB/s; pieces act/gate-up/middle/down us {}", if huge { "huge" } else { "4K" }, s * 1e6, (experts * eb) as f64 / s / 1e9, pc.join("/"));
+            }
+        }
+        // (3) the threads' finish spread, a gate/up run and a down run by hand (as expert_rows: 256-row parts)
+        let ends: Vec<AtomicU64> = (0..64).map(|_| AtomicU64::new(0)).collect();
+        let gk = super::silo::kernel(IQ2_XXS, 1).or_else(|| super::x86::kernel(IQ2_XXS, 1)).unwrap();
+        let dk = super::silo::kernel(IQ1_M, 1).or_else(|| super::x86::kernel(IQ1_M, 1)).unwrap();
+        let xa = Act::new(IQ2_XXS, &x, LOSS);
+        let ha = Act::new(IQ1_M, &floats(n_ff, &mut next), LOSS);
+        let (rbg, rbd) = (blocks::row_bytes(IQ2_XXS, d), blocks::row_bytes(IQ1_M, n_ff));
+        let id = AtomicU64::new(0);
+        thread_local!(static ME: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) });
+        for experts in [1usize, 2, 3] {
+            let (mut sg, mut sd, mut pg, mut pd) = (0f64, 0f64, 0f64, 0f64);
+            let n = 200;
+            let mut y = vec![0f32; experts * 3 * d];
+            let yo = Out(y.as_mut_ptr());
+            for it in 0..n {
+                let js: Vec<[usize; 3]> = (0..experts).map(|e| at[(it * experts + e) % 96].map(|p| p as usize)).collect();
+                let jr = &js;
+                std::thread::sleep(std::time::Duration::from_micros(400));
+                let (uc, dc) = (n_ff / 256, d / 256);
+                for phase in 0..2 {
+                    ends.iter().for_each(|e| e.store(0, Relaxed));
+                    let t0 = std::time::Instant::now();
+                    let f = |i: usize| {
+                        // SAFETY: part i's rows of its expert's matrix, its own outputs
+                        unsafe {
+                            if phase == 0 {
+                                let (g, c) = (i / (2 * uc), i % (2 * uc));
+                                let (m, c, o) = if c < uc { (jr[g][0], c, 0) } else { (jr[g][1], c - uc, 1) };
+                                gk((m as *const u8).add(c * 256 * rbg), rbg, 256, d, &[&xa], &[yo.at((g * 3 + o) * d + c * 256)]);
+                            } else {
+                                let (g, c) = (i / dc, i % dc);
+                                dk((jr[g][2] as *const u8).add(c * 256 * rbd), rbd, 256, n_ff, &[&ha], &[yo.at((g * 3 + 2) * d + c * 256)]);
+                            }
+                        }
+                        let me = ME.with(|m| {
+                            if m.get() == u64::MAX {
+                                m.set(id.fetch_add(1, Relaxed));
+                            }
+                            m.get()
+                        });
+                        ends[me as usize % 64].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
+                    };
+                    pool.run(if phase == 0 { experts * uc * 2 } else { experts * dc }, &f);
+                    let total = t0.elapsed().as_secs_f64();
+                    let mut e: Vec<u64> = ends.iter().map(|e| e.load(Relaxed)).filter(|&v| v > 0).collect();
+                    e.sort_unstable();
+                    let spread = (e[e.len() - 1] - e[e.len() / 2]) as f64 * 1e-9;
+                    if phase == 0 {
+                        sg += spread;
+                        pg += total;
+                    } else {
+                        sd += spread;
+                        pd += total;
+                    }
+                }
+            }
+            let nf = n as f64;
+            println!("{} pages, {experts} expert(s) by hand: gate/up {:.0} us ({} parts over {threads} threads), last thread {:.0} us after the median one; down {:.0} us ({} parts), last {:.0} us after the median",
+                     if huge { "huge" } else { "4K" }, pg / nf * 1e6, experts * 18, sg / nf * 1e6, pd / nf * 1e6, experts * 20, sd / nf * 1e6);
+        }
+    }
+    let ahp = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    println!("{}", ahp.lines().filter(|l| l.starts_with("AnonHugePages")).collect::<Vec<_>>().join(" "));
+}
