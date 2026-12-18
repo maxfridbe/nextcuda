@@ -191,3 +191,47 @@ symbol is optional: an older libnextcuda-*.so still loads.
 - [ ] Then: prompt prefetch (the next MoE layer's missing experts read during the Mamba/attention layers in between;
   prompt reads were 7 of 19 s), MTP, the 3060 as a helper card (Strata `remote_experts.cpp`), Q6_K mmvq at full
   bandwidth (Mamba ~10 ms a token).
+
+## The prompt cache in a long agent session (2026-12-11, deepthought: qwen4-35b-a3b-atx35-16g, one A5000 Mobile)
+
+An agent (lethetic) at ~387K tokens, 1,470 messages, `--prompt-cache-mib 4096 --cache-disk-gib 32`. Its requests, from
+`/internal_api/server/requests` and the log, three kinds (35 requests):
+
+| reused from | fed | read (s) | how often | why |
+|---|---|---|---|---|
+| live | 23-581 | 2.4-2.6 | 17 | the conversation grew at its end |
+| disk, 339,602 (the last user turn's start) | ~47.5K | 34-37 | 6 | the client changed something after the last user turn (it rewrites its last user message, `<latest_files>`) |
+| disk 8,423 (the first turn's end) / none | ~378K | 212-219 | 12 | the client dropped its oldest messages (the tokens part at 8,428-8,432, just past the first turn) |
+
+What was found, and done:
+
+- **~30 s of every turn was the tokenizer**, not the checkpoints. The client's turn took ~32 s more than the server's
+  request on every kind (38 s for a 3 s live turn, 246-250 s for a 214 s re-read); the request's `started` stamp is
+  taken after the template and the encoding, and the client's turn start was 30 s before it. `Tokenizer::encode`
+  searched the rest of the text for each of the 33 special tokens at each one it found: quadratic. A synthetic prompt
+  of the same size (715K characters, 1,215 turns, Qwen4's vocabulary): 11.8 s, now 0.54 s, the ids identical. One pass now.
+- **Checkpoints are saved inside the prompt's read, before the first token** (`read_some`: at each stop; the end is the
+  last, so the first token waits for every save; nothing is saved after the answer). A live turn fed 23-49 tokens in
+  2.4 s: two saves of ~1.1 s each - a 2.6 GB snapshot out of the GPU (`Engine::save`: pageable copy into fresh
+  `vec![0u8; n]`), then `PromptCache::put`, which with a 4 GiB memory tier pushed the previous 2.6 GB checkpoint to
+  disk on the same thread. Now: the disk writes are a thread of the cache's own (mounted from memory until written; one
+  waits behind the one being written, a third waits for room); the end is not a stop when it is within 64 tokens of
+  the one before (Qwen4's prompt ends 4 tokens past where the reply begins: two 2.6 GB snapshots and two files a turn
+  for 4 tokens); the log line says the time copying from the GPU and putting into the cache, and the mount.
+- Disk tier: 32 GiB cap, 31.8 GiB used (13 files of 0.3-2.6 GB): at its cap, LRU working as meant. Each turn wrote
+  5.2 GB (two files) before; one now.
+
+Not done, and why:
+
+- **A checkpoint at the last tool result's turn, or the second-to-last assistant turn.** The parting points above are
+  at 8.4K (the oldest messages dropped) and at the last user turn's start (that message rewritten): a checkpoint after
+  either is never a prefix of the next prompt. It would pay only for a client that changes its last tool result (it
+  truncates an old one, say) - not seen here. Each costs a 2.6 GB snapshot before the first token and a file. Worth it once the client appends only: then measure the parting points again (the `.tok` files beside the
+  checkpoints are their tokens: the common prefix of consecutive ones is where each request parted).
+- **Replacing a conversation's older reply checkpoints instead of LRU** (a turn's reply checkpoint is a prefix of the
+  next turn's and never mounted again once the live session holds the next): would save the remaining 2.6 GB write a
+  turn (~5.6 TB a day of SSD writes for a session taking a turn every 40 s). Needs each entry's kind (first turn, last user turn, reply)
+  kept, the sidecar too; the client's rewinds decide whether the previous one is worth keeping.
+- **The snapshot itself** (2.6 GB on the critical path; its share of the ~1.1 s a save took is not measured yet - the
+  log line says it after the deploy): pinned staging buffers
+  reused between saves, or a copy on a second stream while the next chunk computes; engine work (llm/qwen4).

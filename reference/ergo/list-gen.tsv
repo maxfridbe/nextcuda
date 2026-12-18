@@ -1,0 +1,5 @@
+code	prompts/code.txt	400	0
+prose	prompts/prose.txt	400	0
+facts	prompts/facts.txt	250	0
+chat	prompts/chat.txt	300	0
+code_think	prompts/code_think.txt	400	0

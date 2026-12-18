@@ -1,0 +1,78 @@
+# Amazon Ergo IQ2_XXS (1.1T, all 256 experts a layer) on one 16 GB card with 128 GB of RAM, the experts streamed
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# The engine (llm/ergo) keeps the dense weights in VRAM, a cache of experts in page-locked host memory (the CPU multiplies
+# them there), the rest read from the drive. How it works and its numbers: docs/ports/ergo.md
+id: ergo-iq2xxs
+kind: llm
+arch: ergo
+license: amazon-ergo-open-weights-license
+commercial: true
+license_note: 'A separate agreement with Amazon is needed to offer it as a Model as a Service business when the yearly revenue of the licensee and its affiliates passes US$20 million; the licence text goes with every copy, and its acceptable use policy applies.'
+title: Amazon Ergo 1.1T IQ2_XXS (one 16 GB card, experts streamed)
+about: 'Amazon''s 1.1T mixture of experts whole (256 experts a layer, none pruned) at about 2 bits (285 GB: IQ1_M / IQ2_XXS experts, Q8_0 dense, made Q4_K on the card at the load), with its DSpark drafter. Needs about 128 GB of RAM and a fast NVMe drive: what RAM does not hold is read while it answers. Text only'
+summary: 'Amazon''s 1.1T mixture-of-experts Ergo whole, none of its experts pruned, in a 2-bit quant (285 GB) on one 16 GB card. It has the knowledge of a very large model but answers slowly, about 2 tokens a second after 12 to 22 seconds, and needs about 128 GB of RAM and a fast NVMe drive; text only.'
+gpus: '0'
+vram_gib: 15.0
+ctx: '8192'
+tools: true
+tasks: false
+env:
+  NS_ERGO_DENSE: q4k          # the dense matrices (21.6 GiB as stored) do not fit the card otherwise
+  NS_ERGO_IMATRIX: '{imatrix}'
+  NS_ERGO_DRAFTER: '{drafter}'
+files:
+  model:
+    key: ergo-iq2xxs-1
+    url: https://huggingface.co/HumanjavaEnterprises/Ergo-upstream-GGUF/resolve/3e60d4983c96ab97eee1e35d8579a7805a0c3a98/Ergo-IQ2_XXS-onecard-00001-of-00007.gguf
+    size: 44080329952
+    sha256: fa4f1789452061a7609d18d62b821181758108c5d0c5280f1d5d05b6b4b70b6c
+    path: ergo/Ergo-IQ2_XXS-onecard-00001-of-00007.gguf
+  shard-2:
+    key: ergo-iq2xxs-2
+    url: https://huggingface.co/HumanjavaEnterprises/Ergo-upstream-GGUF/resolve/3e60d4983c96ab97eee1e35d8579a7805a0c3a98/Ergo-IQ2_XXS-onecard-00002-of-00007.gguf
+    size: 44136889568
+    sha256: 9249ef1a892d6d32ecbfa9365db58af1fc6742c426c9a1f52f25591a6e6e42a5
+    path: ergo/Ergo-IQ2_XXS-onecard-00002-of-00007.gguf
+  shard-3:
+    key: ergo-iq2xxs-3
+    url: https://huggingface.co/HumanjavaEnterprises/Ergo-upstream-GGUF/resolve/3e60d4983c96ab97eee1e35d8579a7805a0c3a98/Ergo-IQ2_XXS-onecard-00003-of-00007.gguf
+    size: 44136889568
+    sha256: 2eb07968be3c0a741fd3bcc7a44447ebe6eae98cff52d83befe6248d8546b00d
+    path: ergo/Ergo-IQ2_XXS-onecard-00003-of-00007.gguf
+  shard-4:
+    key: ergo-iq2xxs-4
+    url: https://huggingface.co/HumanjavaEnterprises/Ergo-upstream-GGUF/resolve/3e60d4983c96ab97eee1e35d8579a7805a0c3a98/Ergo-IQ2_XXS-onecard-00004-of-00007.gguf
+    size: 44136889568
+    sha256: 4bf76dde5dae67c5d4288a8ef607e53dcb9950d258eba67600ce23cd104dd991
+    path: ergo/Ergo-IQ2_XXS-onecard-00004-of-00007.gguf
+  shard-5:
+    key: ergo-iq2xxs-5
+    url: https://huggingface.co/HumanjavaEnterprises/Ergo-upstream-GGUF/resolve/3e60d4983c96ab97eee1e35d8579a7805a0c3a98/Ergo-IQ2_XXS-onecard-00005-of-00007.gguf
+    size: 44136889568
+    sha256: 82a1d40540334dbc7b60cd4bff3a472439cbff18330507a218c6d80d7c0df949
+    path: ergo/Ergo-IQ2_XXS-onecard-00005-of-00007.gguf
+  shard-6:
+    key: ergo-iq2xxs-6
+    url: https://huggingface.co/HumanjavaEnterprises/Ergo-upstream-GGUF/resolve/3e60d4983c96ab97eee1e35d8579a7805a0c3a98/Ergo-IQ2_XXS-onecard-00006-of-00007.gguf
+    size: 44136889568
+    sha256: 886b6699f2f52101a14977f36c944cdba6e50e789a9303fffca1f03ca6bf986b
+    path: ergo/Ergo-IQ2_XXS-onecard-00006-of-00007.gguf
+  shard-7:
+    key: ergo-iq2xxs-7
+    url: https://huggingface.co/HumanjavaEnterprises/Ergo-upstream-GGUF/resolve/3e60d4983c96ab97eee1e35d8579a7805a0c3a98/Ergo-IQ2_XXS-onecard-00007-of-00007.gguf
+    size: 20276261696
+    sha256: 82c026140ae74b45aeb3d116161dfb1d5b3b0186f9bc0607a201ae192514751b
+    path: ergo/Ergo-IQ2_XXS-onecard-00007-of-00007.gguf
+  imatrix:
+    key: ergo-imatrix
+    url: https://huggingface.co/HumanjavaEnterprises/Ergo-upstream-GGUF/resolve/3e60d4983c96ab97eee1e35d8579a7805a0c3a98/ergo-imatrix.gguf
+    size: 1606835328
+    sha256: 66a36b81a3b13ce2b6867b1a7a0d9861b9e00ea2c1122998984c5cc73427364f
+    path: ergo/ergo-imatrix.gguf
+  drafter:
+    key: ergo-dspark-q8
+    url: https://huggingface.co/Firworks/Ergo-dspark-GGUF/resolve/e8f954180fac98deb4974ec35dc5f65ec8faf04d/Ergo-dspark-Q8_0.gguf
+    size: 3447218528
+    sha256: db205ee331c093cf1c8a04f3325bd88683ec0b0669c184a12665505fd4b30cf1
+    path: ergo/Ergo-dspark-Q8_0.gguf
+guide: guides/chat.md

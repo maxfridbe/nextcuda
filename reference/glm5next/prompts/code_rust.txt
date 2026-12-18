@@ -1,0 +1,1 @@
+[gMASK]<sop><|system|>Reasoning Effort: High<|user|>Write a Rust function that parses a TOML-like `key = value` config file into a HashMap, with line numbers in its errors and unit tests.<|assistant|><think>

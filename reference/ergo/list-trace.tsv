@@ -1,0 +1,7 @@
+code	prompts/code.txt	400	0
+prose	prompts/prose.txt	400	0
+chat	prompts/chat.txt	300	0
+code_think	prompts/code_think.txt	300	0
+raw_rust	prompts/raw_rust.txt	200	0
+raw_docs	prompts/raw_docs.txt	200	0
+tool	prompts/tool.txt	80	0

@@ -1,0 +1,81 @@
+# DeepSeek-V4.1-Flash 1214 IQ2_XXS (all 384 experts a layer, the Engram table in Q3_K) on one 16 GB card, the experts streamed
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# The engine (llm/deepseek41) keeps the dense weights and ~770 experts on the card, most of the rest in page-locked RAM
+# (the host multiplies them, int8 AVX-512), the others and the Engram table read from the drive. How it works and its
+# numbers: docs/ports/deepseek41.md
+id: deepseek-v4.1-flash-1214-iq2xxs-16g
+kind: llm
+family: DeepSeek
+arch: deepseek41
+license: mit
+commercial: true
+license_note: 'DeepSeek-V4.1-Flash is MIT; the uncensored 1214 weights and this GGUF of them (AtomicChat) are MIT too.'
+title: DeepSeek-V4.1-Flash 1214 Uncensored IQ2_XXS (one 16 GB card, experts streamed)
+about: 'DeepSeek''s V4.1-Flash mixture of experts whole (384 experts a layer, none pruned) at about 2 bits (223 GB: IQ1_M / IQ2_XXS / IQ2_XS experts, Q5_K / Q8_0 dense, an 84 GB Engram n-gram table in Q3_K), with its DSpark drafter (off: slower here). From the "Uncensored" 1214 weights: their makers removed the refusals. Needs about 128 GB of RAM and a fast NVMe drive. On an RTX 3080 Ti laptop card with 96 GiB page-locked: about 12 tokens a second written, prompts read at 42 to 55 tokens a second. Text only'
+summary: 'DeepSeek''s V4.1-Flash whole, none of its experts pruned, in a 2-bit quant (223 GB) of the uncensored 1214 weights, on one 16 GB card with 128 GB of RAM and a fast NVMe drive. It writes about 12 tokens a second and reads a prompt at 42 to 55 tokens a second; text only.'
+gpus: '0'
+vram_gib: 15.0
+ctx: '32768'
+tools: false
+tasks: false
+env:
+  NS_DS41_DRAFTER: none          # the drafter (files.drafter) slows decode here (6.2 against 7.6 tok/s): off
+  NS_DS41_CHUNK: '1024'          # prompt passes of 1024 rows: the experts not in VRAM read fewer times
+  NS_DS41_PIN_GIB: '96'          # page-locked RAM for experts: a service beside Open WebUI and the desktop (the plan's own
+                                 # default, 12 GiB left free, would take ~103 of 124 GiB); 100 benched ~5% faster
+  NS_DS41_RAM_CLASSES: '3'       # RAM slots in 3 sizes, not all the largest layer's: 10,657 experts in 96 GiB, not 9,290
+                                 # (decode +4-9%, 10K prompt -4%, 25% fewer reads)
+  NS_DS41_SCAN_COLD: '1'         # a prompt's copies to the card evicted first: they are almost never used again
+silo:                            # its tuned kernels: kernels/llm/deepseek41/silo (dist/silo/libnextcuda-deepseek41.so)
+  name: deepseek41
+  required: false                # its own kernels run it too (prompts and decode slower; NS_SILO=0)
+files:
+  model:
+    key: dsv41-1214-iq2xxs-1
+    url: https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/resolve/29306510efd110595bb3d1648d33802568b10389/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf
+    size: 5779232
+    sha256: 6dc8ea53ac8d2a3db43aee954b80b13f6e43c3cc2ed6f33d0bdf8fad1c7f8fff
+    path: deepseek41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf
+  shard-2:
+    key: dsv41-1214-iq2xxs-2
+    url: https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/resolve/29306510efd110595bb3d1648d33802568b10389/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00002-of-00007.gguf
+    size: 455086304
+    sha256: 88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84
+    path: deepseek41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00002-of-00007.gguf
+  shard-3:
+    key: dsv41-1214-iq2xxs-3
+    url: https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/resolve/29306510efd110595bb3d1648d33802568b10389/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00003-of-00007.gguf
+    size: 84482513692
+    sha256: c54e1f6e0b73d74535f59659674de9b6b142611fa8e1d28189b5c1d925c96f6b
+    path: deepseek41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00003-of-00007.gguf
+  shard-4:
+    key: dsv41-1214-iq2xxs-4
+    url: https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/resolve/29306510efd110595bb3d1648d33802568b10389/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00004-of-00007.gguf
+    size: 37857465952
+    sha256: bdc8c353ae5d6ab5c73f26e836f40a384f892852c5fc182c56d44faa03845592
+    path: deepseek41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00004-of-00007.gguf
+  shard-5:
+    key: dsv41-1214-iq2xxs-5
+    url: https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/resolve/29306510efd110595bb3d1648d33802568b10389/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00005-of-00007.gguf
+    size: 37282531776
+    sha256: 58dad3a6990c37c055e58dc2cd1eacbacfa1e8c70c39f129197805243362742e
+    path: deepseek41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00005-of-00007.gguf
+  shard-6:
+    key: dsv41-1214-iq2xxs-6
+    url: https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/resolve/29306510efd110595bb3d1648d33802568b10389/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00006-of-00007.gguf
+    size: 36755743168
+    sha256: c25e724323ba2acae79d2db13cbace6bcdf628eecb685045999b4f37f14f442d
+    path: deepseek41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00006-of-00007.gguf
+  shard-7:
+    key: dsv41-1214-iq2xxs-7
+    url: https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/resolve/29306510efd110595bb3d1648d33802568b10389/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00007-of-00007.gguf
+    size: 26039645760
+    sha256: 5b00bbff550918c9e641b0260678b601293c1c344ab7e3bb3cc1fe261d45f50e
+    path: deepseek41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00007-of-00007.gguf
+  drafter:
+    key: dsv41-1214-dspark
+    url: https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/resolve/29306510efd110595bb3d1648d33802568b10389/DeepSeek-V4.1-Flash-1214-DSpark.gguf
+    size: 8506279680
+    sha256: d469e2c3f121d89beeb6967e9c4e487372a7d96654bcb6c5c3e7304d2322cb6c
+    path: deepseek41/DeepSeek-V4.1-Flash-1214-DSpark.gguf
+guide: guides/chat.md

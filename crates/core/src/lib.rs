@@ -542,6 +542,19 @@ impl DevBuf {
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.cast::<u8>().add(at), src.len()) };
         Ok(())
     }
+    /// `len` bytes of pinned `src` into this buffer at `at`, on the GPU's stream (its later work reads them): the host
+    /// goes on at once. `src` stays alive and unchanged until the stream has passed the copy (the caller's: a ticket)
+    pub fn write_pinned(&self, at: usize, src: &HostBuf, len: usize) -> Result<()> {
+        self.bounds(at, len)?;
+        if len > src.len {
+            return Err(Error(format!("write_pinned: {len} bytes from a buffer of {}", src.len)));
+        }
+        if let (Some((a, r)), Some(p)) = (self.gpu.dev, src.pin) {
+            // SAFETY: in bounds (checked); the source pinned and kept by the caller until the stream is past it.
+            return check(a, unsafe { (a.copy_to)(r, self.ptr.cast::<u8>().add(at).cast(), p.cast(), len) }, "copying to the GPU");
+        }
+        self.write(at, &src.as_slice()[..len])
+    }
     pub fn write_async(&self, at: usize, src: &[u8]) -> Result<()> {
         // a pageable source is staged by the driver before the call returns: no ring needed
         self.write(at, src)

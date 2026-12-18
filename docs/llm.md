@@ -161,6 +161,21 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H "authorization: Bearer $TOK
      -d '{"model": "janus-pro-7b-q4km", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
+## Amazon Ergo 1.1T
+
+**Amazon Ergo IQ2_XXS** (`llm/ergo`; card `ergo-iq2xxs`, 285 GB) runs whole, no expert pruned, on one 16 GB card: the dense
+part and the hottest experts in VRAM, a cache of experts in RAM, the rest read from the drive while it answers. It wants about
+128 GB of RAM (the store page-locks at most 70.6 % of the machine's and stops early when the machine runs short: more than
+that stalled this one) and a fast NVMe drive, which a long answer keeps hot.
+
+```sh
+nextcuda models pull ergo-iq2xxs --from DIR           # link files you have; without --from it downloads 290 GB
+nextcuda llm generate ~/models/ergo/Ergo-IQ2_XXS-onecard-00001-of-00007.gguf --ctx 4096 --opt-dense q4k --prompt "..."
+```
+
+How it works, what was checked against llama.cpp and what it costs: [ports/ergo.md](ports/ergo.md); its settings: `NS_ERGO_*` in
+[environment.md](environment.md).
+
 ## Nemotron 3.5 Super
 
 **Nemotron 3.5 Super 120B-A12B UD-IQ1_M** (`llm/nemotronh`; Mamba-2 + latent MoE + attention) on one

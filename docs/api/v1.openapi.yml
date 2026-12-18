@@ -831,6 +831,11 @@ components:
           type: integer
         total_tokens:
           type: integer
+        prompt_tokens_details:
+          anyOf:
+          - $ref: '#/components/schemas/PromptTokensDetails'
+          - type: 'null'
+          description: how many of the prompt's tokens were not read again (OpenAI's own field)
       required:
       - prompt_tokens
       - completion_tokens
@@ -1221,6 +1226,15 @@ components:
       - seed
       - loras
       description: How pictures were made
+    PromptTokensDetails:
+      type: object
+      properties:
+        cached_tokens:
+          type: integer
+          description: the prompt's tokens reused - from a cached checkpoint or the session's live state - rather than read
+      required:
+      - cached_tokens
+      description: The prompt's tokens taken from the prompt cache
     RealtimeQuery:
       type: object
       properties:

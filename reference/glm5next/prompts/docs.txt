@@ -1,0 +1,66 @@
+[gMASK]<sop><|system|>Reasoning Effort: High<|user|>Summarize these notes in five bullet points for a new colleague:
+
+# MoE decode speed playbook (what made nextcuda's Qwen4-35B-A3B decode fast)
+
+A hand-off list for an agent working on **another engine or another MoE model**. Each item was measured on
+nextcuda (Rust + CUDA, RTX A5000 Laptop 16 GB, Qwen4-35B-A3B "ATX" 3.5 bpw: 40 layers = 30 DeltaNet + 10 sparse
+attention, 256 experts / 8 active + a shared expert, hyper-connections, an MTP draft layer), most of it ported from
+llamAmpere (a llama.cpp fork tuned for Ampere). Starting point 56 tok/s decode; now ~92 tok/s without speculation and
+~140-150 with MTP speculation.
+
+**Ordered by measured impact on this model.** The gain you get depends on your engine: each item says how to check if
+it applies before spending time on it. The full story with every number is in `perf-lessons-llamampere.md`.
+
+## Before you start: measure the right things
+
+Do these first; several items below were only found because of them.
+
+1. **Host time per pass vs GPU time per pass.** Time the host's queuing of one decode pass (wall clock around the
+   launch loop) against the GPU's time (events around the pass). If the host is longer, launch and host overhead is
+   the problem (items 5, 7, 9). If the GPU is longer, kernel time is (items 2, 3, 4, 8).
+2. **Per-part GPU time** with events at part boundaries (embed, attention, DeltaNet/SSM, router, shared expert, routed
+   experts, head). Record them *inside* the graph if you use graphs (`cudaEventRecordWithFlags(...,
+   cudaEventRecordExternal)`). Use **one label per call site**: a shared helper booking time under its caller's label
+   hid a whole layer's worth of time here.
+3. **Event timing inflates small kernels** (each event adds a few µs). A fusion that saves a 3 µs launch looks like a
+   10 µs win under events and can be worth nothing under graph replay. Confirm every win end to end (tok/s).
+4. **For speculation, split the gap into acceptance and cost.** Report per request: tokens, accepted drafts,
+   steps (= tokens - accepted), ms per step, rows per step. Two engines with the same acceptance and different tok/s
+   have a per-step cost gap; the same ms/step and different tok/s is acceptance.
+5. **Compare warm against warm.** A CLI run captures graphs mid-generation; a warm server does not. Run the reference
+   engine and yours on byte-identical prompts.
+6. **Microbenchmark kernels against the shipped library** (small C++ that dlopens the real `.so` and times one entry
+   point at 1/2/4/8 rows). Most kernel findings here came from these, not from end-to-end runs.
+7. Check correctness of every kernel change: greedy text identical where the sum order is unchanged, otherwise a
+   reference kernel compared numerically (e.g. relative RMS < 1e-2 for int8 paths, < 1e-4 for float).
+
+## 1. Speculative decoding with the model's MTP layer — +50% (92 -> ~140 tok/s)
+
+The single biggest lever, **but only after item 2**: a verify pass of k+1 rows must cost close to one row, or deeper
+drafts lose. Before the work below, t=1/2/3/4 passes cost 12.4 / 18.1 / 25.1 / 25.8 ms and only 1 draft paid off.
+Pieces, each measured:
+
+- **PIPESTOP** (stop drafting once the drafter's top-1 probability q < 0.88 or prod(0.25 + 0.75 q) < 0.70, keep at
+  least 1): 122 -> 128 tok/s (+5%). Needs the argmax kernel to also return the softmax probability of the argmax.
+- **Adaptive draft depth** (floor 3, ceiling 4; climb after N consecutive full accepts with N = 2/4/6/5/4/3/2 for depth
+  1..7, drop after max(5 x depth, 20) rejected drafts): +1.5-2.5% on every prompt set.
+- **Draft head over a frequent-token shortlist** (65,536 of 248,320 rows; low BPE ids are the frequent ones, or
+  llamAmpere's curated `flash_next_65536` list) and that shortlist quantized to Q4_0: +3.7% tok/s, draft call -7%,
+  acceptance unchanged. Map the shortlist index back to the real token id.
+- **Each draft step as one replayed CUDA graph** (position in device memory): draft call -10%.
+- **The draft layer's own matrices on the fast kernels** (here its eh_proj was expanded to F32: 55 -> 17 µs at 4 rows
+  once kept quantized on the tensor cores). Check that the draft layer's weight types are covered by every fast path.
+- Copy-first (verify tokens copied from an earlier repeat of the context instead of drafting): no effect on
+  summaries/chat; helps code editing/quoting. Cheap to add.
+
+Check if it applies: the model has an MTP / nextn layer (or you have a draft model), and item 2 is done.
+
+## 2. Make a verify pass of 2-8 rows cost about one row — prerequisite for item 1, +11-20% with speculation
+
+Every decode kernel must take N = 2..8 activation rows per weight read. A T=1 kernel run T times, or a path that only
+fuses at one row, makes verify cost grow linearly.
+
+- **Tensor-core matvecs with the rows as the MMA's N columns** (`mma.m16n8k32.s8`: 16 weight rows decoded per fragment,
+  up to 8 token rows as N): rows 2-8 nearly free. The dp4a kernel cost 56 / 82 / 157 µs at 1 / 2 / 4 rows; the MMA
+  kernel 51 µs at 1-8 rows. With speculation 89.7 -> 108 tok/s.
+- **Fuse<|assistant|><think>

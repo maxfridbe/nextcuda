@@ -1,0 +1,747 @@
+//! The registry entry: `nextcuda info` reads and checks the file and prints the memory plan for the device and the machine;
+//! `nextcuda kernels` runs the decoders and products on the file's own matrices; `load` is phase 2's.
+
+use std::any::Any;
+use std::ffi::c_int;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use nextcuda_core::{At, DevBuf, EngineOption, Gpu, Result};
+use nextcuda_gguf::{GType, Gguf};
+use nextcuda_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, EngineKind, ExpertStats, GpuInfo, LoadOptions, Sampler, Session, SessionState, Tap};
+
+use crate::forward::{HostExperts, Model, Saved, Sess, CHUNK};
+use crate::model::{self, Drafter, Hp, ARCH};
+use crate::plan::{self, Machine, Want};
+use crate::{e, ffi};
+
+pub const OPTIONS: &[EngineOption] = &[
+    EngineOption { name: "ctx", env: "NS_DS41_CTX", value: "TOKENS", help: "the context `nextcuda info` plans the compressed rows for (default 65536)", at: At::Load },
+    EngineOption { name: "chunk", env: "NS_DS41_CHUNK", value: "ROWS", help: "rows a prompt pass takes at most, and the plan sets work buffers aside for (default 1024; 16 to 2048)", at: At::Load },
+    EngineOption { name: "reserve-mib", env: "NS_DS41_RESERVE_MIB", value: "MIB", help: "VRAM kept free beside the weights, the caches and the experts (default 300)", at: At::Load },
+    EngineOption { name: "keep-free-gib", env: "NS_DS41_KEEP_FREE_GIB", value: "GIB", help: "RAM left to the machine and its page cache beside the page-locked experts (default 12)", at: At::Load },
+    EngineOption { name: "pin-gib", env: "NS_DS41_PIN_GIB", value: "GIB", help: "page-locked RAM for experts at most (default: what the machine can give)", at: At::Load },
+    EngineOption { name: "plan-gpu", env: "NS_DS41_PLAN_GPU", value: "N", help: "the GPU whose memory `nextcuda info` plans for (default 0)", at: At::Load },
+    EngineOption { name: "drafter", env: "NS_DS41_DRAFTER", value: "FILE", help: "the DSpark drafter (default: the *DSpark*.gguf beside the model; none: no drafts)", at: At::Load },
+    EngineOption { name: "draft-max", env: "NS_DS41_DRAFT_MAX", value: "N", help: "rows of a draft block, and drafts a verify pass takes at most (default 3, as llama.cpp; at most the drafter's 5; 0: no drafts)", at: At::Load },
+    EngineOption { name: "draft-p-min", env: "NS_DS41_DRAFT_P_MIN", value: "P", help: "a block is cut before its first draft of a confidence below P (default 0: never, as llama.cpp's --spec-draft-p-min)", at: At::Load },
+    EngineOption { name: "cpu-threads", env: "NS_DS41_CPU_THREADS", value: "N", help: "host threads of the experts the host multiplies, the drafter's too (default: every CPU the process may use)", at: At::Load },
+    EngineOption { name: "cpu-experts", env: "NS_DS41_CPU_EXPERTS", value: "0|1", help: "1 (default): routed experts not in VRAM multiplied by the host where they lie in RAM; 0: every one copied to the card", at: At::Load },
+    EngineOption { name: "cpu-rows", env: "NS_DS41_CPU_ROWS", value: "N", help: "an expert more rows of a pass take than this goes to the card (default 8)", at: At::Load },
+    EngineOption { name: "prefetch", env: "NS_DS41_PREFETCH", value: "0|1", help: "a decode step reads the experts it guesses the next layer takes (that layer's router on this one's input) while this one computes (default 1)", at: At::Load },
+    EngineOption { name: "expert-math", env: "NS_DS41_EXPERT_MATH", value: "q8|f32", help: "q8 (default): the card's expert products the host's int8 ones bit for bit, so that where an expert is multiplied does not change the result; f32: float32 on the card", at: At::Load },
+    EngineOption { name: "upload", env: "NS_DS41_UPLOAD", value: "SHARE", help: "of the experts the host would multiply, the share copied to the card all the same, so that VRAM follows what is used (default 0.15)", at: At::Load },
+];
+
+pub fn kind() -> EngineKind {
+    EngineKind { archs: &[ARCH], name: "DeepSeek-V4.1-Flash (compressed sparse attention, hyper-connections, 384 experts a layer, Engram), one card, the host and the drive",
+                 load, info, kernels: Some(kernels), chat: nextcuda_tok::deepseek4_chat, options: OPTIONS, prepare: None }
+}
+
+fn var<T: std::str::FromStr>(k: &str) -> Option<T> {
+    std::env::var(k).ok().filter(|v| !v.is_empty())?.parse().ok()
+}
+
+impl Want {
+    pub fn of_env() -> Want {
+        Want {
+            ctx: var("NS_DS41_CTX").unwrap_or(65536),
+            sessions: 1,
+            chunk: var("NS_DS41_CHUNK").unwrap_or(CHUNK),
+            reserve: var::<u64>("NS_DS41_RESERVE_MIB").unwrap_or(300) << 20,
+            keep_free: var::<u64>("NS_DS41_KEEP_FREE_GIB").unwrap_or(12) << 30,
+            pin_cap: var::<u64>("NS_DS41_PIN_GIB").map(|g| g << 30),
+            expert_cap: None,
+        }
+    }
+}
+
+/// The device's memory as it reports it, without opening it (None: no kernel library, no such GPU)
+fn device_mib(index: usize) -> Option<u64> {
+    nextcuda_core::api().ok()?.device_info(index).ok()?.vram_mb
+}
+
+fn info(f: &Gguf) -> std::result::Result<String, String> {
+    let hp = Hp::of(f).map_err(|x| x.0)?;
+    let layers = hp.layers(f).map_err(|x| x.0)?;
+    let mut s = format!("{ARCH}: {} layers of {}, {} heads of {} (rope on {}), q rank {}, window {}; {} of {} experts of {} and {} shared; vocabulary {}; trained context {}\n",
+                        hp.n_layer, hp.n_embd, hp.n_head, hp.head_dim, hp.rope_dims, hp.q_lora, hp.window, hp.n_used, hp.n_expert, hp.ffn_expert, hp.n_shared,
+                        hp.n_vocab, hp.ctx_train);
+    s += &format!("  hyper-connections {} (Sinkhorn {}, eps {:e}); rms eps {:e}; rope base {} / compressed {} with YaRN x{} from {}\n", hp.hc, hp.hc_iters, hp.hc_eps,
+                  hp.eps, hp.rope_base, hp.comp_rope_base, hp.yarn_factor, hp.yarn_orig_ctx);
+    s += &format!("  compressed rows written by layers {:?}; indexer ({} heads of {}, top {}) on {:?}, candidates from layer {} ({} blocks of {})\n", hp.kv_sources,
+                  hp.idx_heads, hp.idx_dim, hp.idx_top_k, hp.idx_sources, hp.cand_source.map_or("-".into(), |c| c.to_string()), hp.cand_blocks, hp.cand_block);
+    for l in &layers {
+        let role = [(l.compressor, "compressor"), (l.indexer, "indexer"), (l.cand_source, "candidate source"), (l.use_cand, "inside candidates")]
+            .iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join(", ");
+        s += &format!("  layer {:>2}: ratio {}, rows of {:>2}, top-k of {:>2}{}{}; experts {}/{}\n", l.il, l.ratio, l.kv_src.map_or("-".into(), |x| x.to_string()),
+                      l.topk_src.map_or("-".into(), |x| x.to_string()), if role.is_empty() { String::new() } else { format!(" ({role})") },
+                      l.engram.map_or(String::new(), |m| format!("; Engram module {m} before it")), l.gate_ty.name(), l.down_ty.name());
+    }
+    if let Some(g) = &hp.engram {
+        s += &format!("  Engram: {}-grams, {} heads each, rows of {}, before layers {:?}; pad {} -> {}\n", g.ngram, g.heads_per_ngram, g.dim, g.layers, g.pad_id,
+                      g.token_map.get(g.pad_id as usize).copied().unwrap_or(-1));
+    }
+    let drafter = model::drafter_path(f).map(|p| Drafter::open(&p));
+    match &drafter {
+        Some(Ok(d)) => s += &format!("  drafter: {}\n", d.path.display()),
+        Some(Err(x)) => s += &format!("  drafter: {}\n", x.0),
+        None => s += "  drafter: none beside the model\n",
+    }
+    for x in model::check(f, &hp, &layers) {
+        s += &format!("  {x}\n");
+    }
+    let (ram_available, ram_total) = Machine::host();
+    let gpu: usize = var("NS_DS41_PLAN_GPU").unwrap_or(0);
+    let m = Machine { vram: device_mib(gpu).map(|mb| mb << 20), ram_available, ram_total };
+    let w = Want::of_env();
+    let p = plan::plan(f, &hp, &layers, drafter.as_ref().and_then(|d| d.as_ref().ok()), &w, &m);
+    s += &format!("for a context of {} on GPU {gpu}, with {:.1} of {:.1} GiB of RAM available:\n{p}", w.ctx, ram_available as f64 / (1u64 << 30) as f64,
+                  ram_total as f64 / (1u64 << 30) as f64);
+    Ok(s)
+}
+
+fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>> {
+    let g = gpus.first().ok_or_else(|| e("no GPU"))?;
+    let hp = Hp::of(f)?;
+    let layers = hp.layers(f)?;
+    let mut w = Want::of_env();
+    w.ctx = if o.kv.0 == usize::MAX { 16384 } else { o.kv.0.max(256) };
+    // page-locked RAM for experts: the option, else the plan's share of what the machine has
+    let (ram_available, ram_total) = Machine::host();
+    let m = Machine { vram: None, ram_available, ram_total };
+    // the drafter: when asked for, found and drafting at all
+    let dmax: usize = var("NS_DS41_DRAFT_MAX").unwrap_or(3);
+    let dpath = model::drafter_path(f).filter(|p| o.draft && dmax > 0 && p.as_os_str() != "none");
+    let dmeta = dpath.as_deref().map(Drafter::open).transpose()?;
+    // (a mirror of 0 - `llm check` on one card - is no answer: the store needs RAM slots under the file's reads)
+    let pin = match (o.mirror_bytes.filter(|&b| b > 0), w.pin_cap) {
+        (Some(b), c) => c.map_or(b as u64, |c| c.min(b as u64)),
+        (None, Some(c)) => c,
+        (None, None) => plan::plan(f, &hp, &layers, dmeta.as_ref(), &w, &m).pinned_experts,
+    };
+    let threads = var("NS_DS41_CPU_THREADS").unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let hx = HostExperts {
+        threads,
+        on: var::<u8>("NS_DS41_CPU_EXPERTS").unwrap_or(1) != 0,
+        rows: var("NS_DS41_CPU_ROWS").unwrap_or(8),
+        upload: var::<f32>("NS_DS41_UPLOAD").unwrap_or(0.15).clamp(0.0, 1.0),
+        q8: std::env::var("NS_DS41_EXPERT_MATH").as_deref() != Ok("f32"),
+        prefetch: var::<u8>("NS_DS41_PREFETCH").unwrap_or(1) != 0,
+    };
+    let model = Model::load(f, g, o.expert_bytes.map(|b| b as u64), pin, w.reserve, w.ctx, w.chunk, dpath.as_deref(), hx, log)?;
+    let block = model.draft.as_ref().map_or(0, |d| d.block);
+    let pol = Policy { max: dmax.min(block), p_min: var("NS_DS41_DRAFT_P_MIN").unwrap_or(0.0) };
+    Ok(Box::new(Served { m: model, pol, work: Mutex::new(()), last: Mutex::new(Default::default()) }))
+}
+
+/// A session's state in host memory (`Engine::save`)
+pub struct Ck(Saved);
+
+impl CheckpointState for Ck {
+    fn pos(&self) -> usize {
+        self.0.pos
+    }
+    fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+    fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        self.0.write_to(w)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub struct Served<'g> {
+    m: Model<'g>,
+    pol: Policy,
+    work: Mutex<()>,
+    /// NS_DS41_TRACE: the counts at the last session's start
+    last: Mutex<(crate::forward::Times, crate::store::Stats)>,
+}
+
+/// How a block is drafted and cut: `max` rows (0: no drafts), cut before the first draft whose confidence is below `p_min`
+#[derive(Clone, Copy, Debug)]
+pub struct Policy {
+    pub max: usize,
+    pub p_min: f32,
+}
+
+impl Policy {
+    pub fn cut(&self, block: &[(u32, f32)]) -> usize {
+        block.iter().take(self.max).take_while(|x| x.1 >= self.p_min).count()
+    }
+}
+
+impl SessionState for Sess {
+    fn pos(&self) -> usize {
+        self.pos
+    }
+    fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Generation from a fed prompt: the logits to draw the next token from, or the drawn token not fed yet
+pub struct Ds41Decoder {
+    logits: Option<Vec<f32>>,
+    next: Option<u32>,
+    draft: bool,
+    /// drafts verified, accepted
+    counts: (u64, u64),
+}
+
+impl DecoderState for Ds41Decoder {
+    fn drafts(&self) -> (u64, u64) {
+        self.counts
+    }
+    fn pending(&mut self) -> Option<u32> {
+        self.next.take()
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn sess_mut(s: &mut Session) -> Result<&mut Sess> {
+    s.get_mut().ok_or_else(|| e("a session of another engine"))
+}
+
+impl Served<'_> {
+    /// NS_DS41_TRACE=1: at each new session (a request read from its start), what the engine did since the last one -
+    /// the times and the store's counts as differences, the token hashes, the RAM slots held - one line on stderr
+    fn trace(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("NS_DS41_TRACE").as_deref() == Ok("1")) {
+            return;
+        }
+        let (st, slots, mut waits) = {
+            let mut s = self.m.store.lock().unwrap();
+            (s.stats, s.slots(), std::mem::take(&mut s.waits))
+        };
+        waits.sort_by(f32::total_cmp);
+        let p95 = waits.get(waits.len() * 95 / 100).copied().unwrap_or(0.0);
+        let mut tm = self.m.times.lock().unwrap();
+        let mut last = self.last.lock().unwrap();
+        let (t0, s0) = *last;
+        let d = |a: f64, b: f64| format!("{:.3}", a - b);
+        eprintln!("[ds41 trace: tokens {} passes {} multi {} chunks {} one-row {} last-chunk {} prompt-hash {:016x} fed-hash {:016x} | mv1 {} mv1-many {} attend1 {} | \
+                   total {} layers {} ffn {} experts {} host {} card {} place {} tail {} (tiles {} small-copy {} queue {}) gpu (upload-wait {} experts {} shared {}) | vram-hits {} ram-hits {} host-experts {} uploads {} reads {} read-MB {} read {} \
+                   cached {} ahead {} ahead-wait {} fetched {} fetch-used {} fetch-wait {} (none {} in {}, part {} in {}, all {} in {}, p95 {:.4}) demand {} in {} | slots vram {} ram {}]",
+                  tm.tokens - t0.tokens, tm.passes - t0.passes, tm.multi_passes - t0.multi_passes, tm.multi_chunks - t0.multi_chunks, tm.one_row_chunks - t0.one_row_chunks,
+                  tm.last_chunk, tm.prompt_hash, tm.fed_hash, tm.mv1 - t0.mv1, tm.mv1_many - t0.mv1_many, tm.attend1 - t0.attend1, d(tm.total_s, t0.total_s),
+                  d(tm.layers_s, t0.layers_s), d(tm.ffn_s, t0.ffn_s), d(tm.experts_s, t0.experts_s), d(tm.host_s, t0.host_s), d(tm.card_s, t0.card_s), d(tm.place_s, t0.place_s),
+                  d(tm.tail_s, t0.tail_s), d(tm.ex_s[0], t0.ex_s[0]), d(tm.ex_s[1], t0.ex_s[1]), d(tm.ex_s[2], t0.ex_s[2]), d(tm.gpu_s[0], t0.gpu_s[0]), d(tm.gpu_s[1], t0.gpu_s[1]), d(tm.gpu_s[2], t0.gpu_s[2]), st.vram_hits - s0.vram_hits, st.ram_hits - s0.ram_hits, st.host - s0.host, st.uploads - s0.uploads, st.reads - s0.reads,
+                  (st.read_bytes - s0.read_bytes) >> 20, d(st.read_s, s0.read_s), st.cached_reads - s0.cached_reads, st.ahead - s0.ahead, d(st.ahead_wait_s, s0.ahead_wait_s),
+                  st.fetched - s0.fetched, st.fetch_used - s0.fetch_used, d(st.fetch_wait_s, s0.fetch_wait_s),
+                  d(st.fetch_wait_by[0], s0.fetch_wait_by[0]), st.fetch_calls_by[0] - s0.fetch_calls_by[0], d(st.fetch_wait_by[1], s0.fetch_wait_by[1]),
+                  st.fetch_calls_by[1] - s0.fetch_calls_by[1], d(st.fetch_wait_by[2], s0.fetch_wait_by[2]), st.fetch_calls_by[2] - s0.fetch_calls_by[2], p95,
+                  st.demand_reads - s0.demand_reads, d(st.sync_read_s, s0.sync_read_s), slots.0, slots.1);
+        tm.prompt_hash = 0;
+        tm.fed_hash = 0;
+        *last = (*tm, st);
+    }
+}
+
+impl Engine for Served<'_> {
+    fn arch(&self) -> &'static str {
+        ARCH
+    }
+    fn load_seconds(&self) -> f64 {
+        0.0
+    }
+    fn has_draft(&self) -> bool {
+        self.m.draft.is_some() && self.pol.max > 0
+    }
+    fn prefill_chunk(&self) -> usize {
+        self.m.chunk
+    }
+    fn max_verify(&self) -> usize {
+        8
+    }
+    fn cache_fingerprint(&self) -> String {
+        // (the drafter's windows are part of a session: a checkpoint with them fits only an engine with the same drafter)
+        match &self.m.draft {
+            Some(d) => format!("deepseek41 f32 nsds41-1 drafter {}", d.path.file_name().and_then(|n| n.to_str()).unwrap_or("?")),
+            None => "deepseek41 f32 nsds41-1".into(),
+        }
+    }
+    fn session(&self, max_ctx: usize) -> Result<Session> {
+        Ok(Session::new(self.m.session(max_ctx)?))
+    }
+    fn reset_session(&self, s: &mut Session) -> Result<()> {
+        self.m.reset(sess_mut(s)?);
+        if let Some(tr) = crate::forward::place_trace() {
+            use std::io::Write;
+            let pass = self.m.times.lock().unwrap().passes as u32;
+            let mut w = tr.lock().unwrap();
+            let _ = w.write_all(&[&pass.to_le_bytes()[..], &[0, 0, 255, 0, 0, 0, 0, 0, 0, 0]].concat());
+            let _ = w.flush();
+        }
+        self.trace();
+        Ok(())
+    }
+    fn copy_session(&self, dst: &mut Session, src: &Session) -> Result<()> {
+        let _w = self.work.lock().unwrap();
+        let src: &Sess = src.get().ok_or_else(|| e("a session of another engine"))?;
+        self.m.copy_session(sess_mut(dst)?, src)
+    }
+    fn feed(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> Result<Vec<f32>> {
+        Ok(self.forward_rows(s, tokens, 1, tap)?.pop().unwrap_or_default())
+    }
+    fn feed_until(&self, s: &mut Session, tokens: &[u32], _stop: &(dyn Fn(usize) -> bool + Sync), tap: Tap) -> Result<(usize, Vec<f32>)> {
+        Ok((tokens.len(), self.feed(s, tokens, tap)?))
+    }
+    fn forward(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> Result<Vec<f32>> {
+        self.feed(s, tokens, tap)
+    }
+    fn forward_rows(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        let _w = self.work.lock().unwrap();
+        self.m.pass(sess_mut(s)?, tokens, n_out, tap)
+    }
+    fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
+        let _w = self.work.lock().unwrap();
+        self.m.rollback_rows(sess_mut(s)?, keep)
+    }
+    fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for (s, t) in sessions.iter_mut().zip(tokens) {
+            out.push(self.feed(s, &[*t], &mut *tap)?);
+        }
+        Ok(out)
+    }
+    fn batches(&self) -> bool {
+        false
+    }
+    fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
+        Decoder::new(Ds41Decoder { logits: Some(logits), next: None, draft, counts: (0, 0) })
+    }
+    fn decoder_after(&self, next: u32, draft: bool) -> Decoder {
+        Decoder::new(Ds41Decoder { logits: None, next: Some(next), draft, counts: (0, 0) })
+    }
+    fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
+        let d = d.get_mut::<Ds41Decoder>().ok_or_else(|| e("a decoder of another engine"))?;
+        let l = match (d.logits.take(), d.next.take()) {
+            (Some(l), _) => l,
+            (None, Some(x)) if d.draft && self.has_draft() => {
+                let _w = self.work.lock().unwrap();
+                let s = sess_mut(s)?;
+                // a block of the policy's rows always (its rows see each other), as many of its drafts as are confident and fit
+                let block = self.m.draft(s, x, self.pol.max, &mut *tap)?;
+                let n = self.pol.cut(&block).min(s.max_ctx.saturating_sub(s.pos + 1));
+                let rows: Vec<u32> = std::iter::once(x).chain(block[..n].iter().map(|b| b.0)).collect();
+                let p0 = s.pos;
+                let logits = self.m.pass(s, &rows, rows.len(), &mut *tap)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for (i, l) in logits.iter().enumerate() {
+                    let y = smp.sample(l);
+                    out.push(y);
+                    if rows.get(i + 1) != Some(&y) {
+                        break;
+                    }
+                }
+                if out.len() < rows.len() {
+                    self.m.rollback(s, p0 + out.len())?;
+                }
+                d.counts = (d.counts.0 + n as u64, d.counts.1 + out.len() as u64 - 1);
+                d.next = out.last().copied();
+                return Ok(out);
+            }
+            (None, Some(x)) => self.feed(s, &[x], tap)?,
+            (None, None) => return Err(e("a decoder with nothing to draw from")),
+        };
+        let y = smp.sample(&l);
+        d.next = Some(y);
+        Ok(vec![y])
+    }
+    fn save(&self, s: &Session) -> Result<Checkpoint> {
+        let _w = self.work.lock().unwrap();
+        let s: &Sess = s.get().ok_or_else(|| e("a session of another engine"))?;
+        Ok(Checkpoint::new(Ck(self.m.save(s)?)))
+    }
+    fn restore(&self, s: &mut Session, ck: &Checkpoint) -> Result<()> {
+        let _w = self.work.lock().unwrap();
+        let k = ck.get::<Ck>().ok_or_else(|| e("a checkpoint of another engine"))?;
+        self.m.restore(sess_mut(s)?, &k.0)
+    }
+    fn read_checkpoint(&self, r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
+        Ok(Checkpoint::new(Ck(Saved::read_from(r)?)))
+    }
+    fn gpu_info(&self) -> Vec<GpuInfo> {
+        let g = &self.m.g;
+        let (total, free) = g.memory().unwrap_or((0, None));
+        let (v, h) = self.m.store.lock().unwrap().slots();
+        vec![GpuInfo { index: g.index, name: g.name.clone(), pci: g.pci.clone(), total, free, layers: (0, self.m.hp.n_layer as u64), expert_slots: v, host_slots: h }]
+    }
+    fn expert_stats(&self) -> ExpertStats {
+        let s = self.m.store.lock().unwrap().stats;
+        ExpertStats { vram_hits: s.vram_hits, from_host: s.ram_hits, read_direct: s.reads, ..Default::default() }
+    }
+    fn report(&self, _tokens: usize) -> Vec<String> {
+        let s = self.m.store.lock().unwrap().stats;
+        let mut v = vec![format!("deepseek41: {:?}; experts {:?}", self.m.times.lock().unwrap(), s)];
+        if self.has_draft() {
+            v.push(format!("deepseek41 drafts: {:?}", self.pol));
+        }
+        v
+    }
+}
+
+/// A fixed pseudo-random input in [-1, 1)
+fn noise(n: usize, seed: u64) -> Vec<f32> {
+    let mut st = seed | 1;
+    (0..n).map(|_| {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        (st >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    }).collect()
+}
+
+/// The decoders and products on the file's own matrices: one of each type (an expert stack's middle expert too), 64 rows.
+/// The expansion's bits are ggml's (kernels/llm/deepseek41/test checks them against ggml-quants.c); here the products
+/// against double sums of the expansion, and the products' forms (columns 1, 3, 8; the experts' pointer form) the same bits.
+/// NS_DS41_MV_BENCH=1: a one-row product's time on layer 3's whole dense matrices, the engine's and the silo's (GB/s of
+/// weights read)
+fn mv_bench(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api, silo: Option<&ffi::Silo>) -> std::result::Result<(), String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    {
+        // the card's copy rate: bytes read and written a second, for the ceiling
+        let n = 256usize << 20;
+        let (a, b) = (DevBuf::new(g, n).map_err(er)?, DevBuf::new(g, n).map_err(er)?);
+        b.copy_within(0, &a, 0, n).map_err(er)?;
+        g.sync().map_err(er)?;
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            b.copy_within(0, &a, 0, n).map_err(er)?;
+        }
+        g.sync().map_err(er)?;
+        println!("a copy on the card: {:.0} GB/s (read + written)", 2.0 * n as f64 * 20.0 / t0.elapsed().as_secs_f64() / 1e9);
+    }
+    println!("{:<40} {:>6} {:>14} {:>10} {:>10}", "one-row product", "type", "rows x cols", "engine", "silo");
+    for t in f.tensors.iter().filter(|t| t.name.starts_with("blk.3.") && t.shape.len() == 2 && !t.name.contains("hc_")) {
+        let (ty, cols, rows) = (t.ty, t.shape[1] as usize, t.shape[0] as usize);
+        // SAFETY: arithmetic only.
+        if unsafe { (k.supported)(ty.code() as c_int, cols as i64) } == 0 {
+            continue;
+        }
+        let raw = f.read(t).map_err(|x| x.0)?;
+        let rb = raw.len() / rows;
+        let src = DevBuf::new(g, raw.len()).map_err(er)?;
+        src.write(0, &raw).map_err(er)?;
+        let xd = DevBuf::from_f32(g, &noise(cols, 7)).map_err(er)?;
+        let y = DevBuf::f32(g, rows).map_err(er)?;
+        let n = 200;
+        let time = |f: &dyn Fn() -> c_int| -> std::result::Result<f64, String> {
+            ffi::check(f(), "mv").map_err(er)?;
+            g.sync().map_err(er)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                ffi::check(f(), "mv").map_err(er)?;
+            }
+            g.sync().map_err(er)?;
+            Ok(raw.len() as f64 * n as f64 / t0.elapsed().as_secs_f64() / 1e9)
+        };
+        // SAFETY: the matrix, a column of x, rows of y.
+        let eng = time(&|| unsafe { (k.mv)(g.raw(), ty.code() as c_int, src.ptr(), xd.fp(), cols as i64, y.fp(), rows as i64, rows as i64, cols as i64, 1) })?;
+        let sl = match silo.filter(|s| unsafe { (s.mv1_supported)(ty.code() as c_int, cols as i64) } != 0) {
+            // SAFETY: as above.
+            Some(s) => format!("{:.0}", time(&|| unsafe { (s.mv1)(g.raw(), ty.code() as c_int, src.ptr(), rb as i64, xd.fp(), y.fp(), rows as i64, cols as i64) })?),
+            None => "-".into(),
+        };
+        println!("{:<40} {:>6} {:>14} {:>10.0} {:>10}", t.name, ty.name(), format!("{rows} x {cols}"), eng, sl);
+    }
+    Ok(())
+}
+
+fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let f = Gguf::open(model).map_err(|x| x.0)?;
+    let g = Gpu::open(gpu).map_err(er)?;
+    let k = ffi::api().map_err(er)?;
+    println!("gpu: {}", g.name);
+    let silo = ffi::silo_on(gpu).map_err(er)?;
+    if let Some(sl) = silo {
+        println!("silo: {}", sl.path.display());
+    }
+    // one matrix of each type and form (an expert stack's middle expert too) whose sample is not all zeros: a file being
+    // fetched (or a sparse stand-in of one) has holes, and a sample of zeros tests nothing
+    let mut done = std::collections::BTreeSet::new();
+    let mut bad = 0usize;
+    println!("{:<44} {:>8} {:>12} {:>12} {:>10}", "matrix", "type", "rows x cols", "mv rel err", "forms");
+    for (t, ex) in f.tensors.iter().filter(|t| t.shape.len() >= 2).flat_map(|t| {
+        let mid = if t.shape.len() == 3 { Some(t.shape[0] as usize / 2) } else { None };
+        std::iter::once((t, 0)).chain(mid.map(|m| (t, m)))
+    }) {
+        let name = &t.name;
+        let key = (t.ty.code(), t.shape.len(), ex > 0);
+        if done.contains(&key) {
+            continue;
+        }
+        let (ty, cols) = (t.ty, t.shape[t.shape.len() - 1] as usize);
+        let rows_all = t.shape[t.shape.len() - 2] as usize;
+        // SAFETY: arithmetic only.
+        if unsafe { (k.supported)(ty.code() as c_int, cols as i64) } == 0 {
+            if ty != GType::F32 && ty != GType::I32 {
+                println!("{name:<44} {:>8} not a type the kernels take", ty.name());
+            }
+            done.insert(key);
+            continue;
+        }
+        let rb = ty.bytes(cols as u64).ok_or("row size")? as usize;
+        let rows = rows_all.min(64);
+        let mut raw = vec![0u8; rows * rb];
+        f.read_into(t, (ex * rows_all * rb) as u64, &mut raw).map_err(|x| x.0)?;
+        if raw.iter().all(|b| *b == 0) {
+            continue;
+        }
+        done.insert(key);
+        let src = DevBuf::new(&g, raw.len()).map_err(er)?;
+        src.write(0, &raw).map_err(er)?;
+        let deq = DevBuf::f32(&g, rows * cols).map_err(er)?;
+        // SAFETY: rows x cols values of the type, the output as long.
+        ffi::check(unsafe { (k.dequant)(g.raw(), ty.code() as c_int, src.ptr(), rows as i64, cols as i64, deq.ptr(), 0) }, "dequant").map_err(er)?;
+        let w = deq.to_f32().map_err(er)?;
+        // the CPU's plain decoder (cpu/blocks.rs, the reference of its products) against the card's, bit for bit
+        let cpu = if crate::cpu::blocks::block(ty.code() as i32).is_some() {
+            let mut v = vec![0f32; rows * cols];
+            crate::cpu::blocks::dequant(ty.code() as i32, &raw, &mut v);
+            let diff = v.iter().zip(&w).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            bad += usize::from(diff > 0);
+            if diff == 0 { "; CPU decoder the same bits".to_string() } else { format!("; CPU decoder: {diff} values differ  BAD") }
+        } else {
+            String::new()
+        };
+        let nc = 20usize;
+        let x = noise(nc * cols, 0x2545F4914F6CDD1D ^ ty.code() as u64);
+        let xd = DevBuf::from_f32(&g, &x).map_err(er)?;
+        let mut outs = Vec::new();
+        // (20: a prompt's 16 columns a launch, then 4)
+        for c in [1usize, 3, 8, 20] {
+            let y = DevBuf::f32(&g, nc * rows).map_err(er)?;
+            // SAFETY: x holds c columns of cols, y c of rows.
+            ffi::check(unsafe { (k.mv)(g.raw(), ty.code() as c_int, src.ptr(), xd.fp(), cols as i64, y.fp(), rows as i64, rows as i64, cols as i64, c as i64) }, "mv").map_err(er)?;
+            outs.push((c, y.to_f32().map_err(er)?));
+        }
+        // the pointer form: entry i is row block 0 against column i (two entries)
+        let ptrs = DevBuf::new(&g, 16).map_err(er)?;
+        let p = src.ptr() as u64;
+        ptrs.write(0, &[p.to_le_bytes(), p.to_le_bytes()].concat()).map_err(er)?;
+        let xr = DevBuf::new(&g, 8).map_err(er)?;
+        xr.write(0, &[0i32.to_le_bytes(), 1i32.to_le_bytes()].concat()).map_err(er)?;
+        let yp = DevBuf::f32(&g, 2 * rows).map_err(er)?;
+        // SAFETY: two entries, each rows of the matrix against a column of x.
+        ffi::check(unsafe { (k.mv_ptrs)(g.raw(), ty.code() as c_int, ptrs.ptr(), xr.ptr() as *const i32, xd.fp(), yp.fp(), rows as i64, cols as i64, 2) }, "mv_ptrs").map_err(er)?;
+        let yp = yp.to_f32().map_err(er)?;
+        let mut rel = 0f64;
+        for (c, y) in &outs {
+            for col in 0..*c {
+                for r in 0..rows {
+                    let want: f64 = (0..cols).map(|i| w[r * cols + i] as f64 * x[col * cols + i] as f64).sum();
+                    let scale: f64 = (0..cols).map(|i| (w[r * cols + i] as f64 * x[col * cols + i] as f64).abs()).sum::<f64>().max(1e-30);
+                    rel = rel.max((y[col * rows + r] as f64 - want).abs() / scale);
+                }
+            }
+        }
+        let first = &outs[0].1[..rows];
+        let same = outs.iter().filter(|(c, _)| *c <= 8).all(|(c, y)| (0..*c).all(|col| y[col * rows..(col + 1) * rows].iter().zip(&outs[2].1[col * rows..]).all(|(a, b)| a.to_bits() == b.to_bits())))
+            && (0..8).all(|col| outs[2].1[col * rows..(col + 1) * rows].iter().zip(&outs[3].1[col * rows..]).all(|(a, b)| a.to_bits() == b.to_bits()))
+            && first.iter().zip(&yp[..rows]).all(|(a, b)| a.to_bits() == b.to_bits())
+            && outs[2].1[rows..2 * rows].iter().zip(&yp[rows..]).all(|(a, b)| a.to_bits() == b.to_bits());
+        let ok = rel < 2e-6 && same;
+        bad += usize::from(!ok);
+        let label = if ex > 0 { format!("{name}[{ex}]") } else { name.clone() };
+        println!("{label:<44} {:>8} {:>12} {rel:>12.1e} {:>10}{}{cpu}", ty.name(), format!("{rows} x {cols}"), if same { "same bits" } else { "DIFFER" }, if ok { "" } else { "  BAD" });
+        // the silo's one-row product: the same bits as the one-column product above
+        if let Some(sl) = silo.filter(|sl| unsafe { (sl.mv1_supported)(ty.code() as c_int, cols as i64) } != 0) {
+            let y = DevBuf::f32(&g, rows).map_err(er)?;
+            // SAFETY: x holds a column of cols, y rows.
+            ffi::check(unsafe { (sl.mv1)(g.raw(), ty.code() as c_int, src.ptr(), rb as i64, xd.fp(), y.fp(), rows as i64, cols as i64) }, "silo mv1").map_err(er)?;
+            let y = y.to_f32().map_err(er)?;
+            let diff = y.iter().zip(&outs[0].1[..rows]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            bad += usize::from(diff > 0);
+            println!("{:<44} {:>8} {:>12} {:>12} {:>10}", format!("{label}, silo, 1 row"), ty.name(), format!("{rows} x {cols}"), "",
+                     if diff == 0 { "same bits".to_string() } else { format!("{diff} differ  BAD") });
+        }
+        // the silo's prompt product (tensor cores; not the same bits as the products above): 80 rows of x, against the sums
+        // in double
+        if let Some(sl) = silo.filter(|sl| unsafe { (sl.mm_supported)(ty.code() as c_int, cols as i64) } != 0) {
+            let tn = 80usize;
+            let x = noise(tn * cols, 0x9E3779B97F4A7C15 ^ ty.code() as u64);
+            let xd = DevBuf::from_f32(&g, &x).map_err(er)?;
+            let y = DevBuf::f32(&g, tn * rows).map_err(er)?;
+            // SAFETY: x holds tn rows of cols, y tn of rows.
+            ffi::check(unsafe { (sl.mm)(g.raw(), ty.code() as c_int, src.ptr(), rb as i64, xd.fp(), cols as i64, y.fp(), rows as i64, rows as i64, cols as i64, tn as i64) }, "silo mm").map_err(er)?;
+            let y = y.to_f32().map_err(er)?;
+            let mut rel = 0f64;
+            for col in 0..tn {
+                for r in 0..rows {
+                    let want: f64 = (0..cols).map(|i| w[r * cols + i] as f64 * x[col * cols + i] as f64).sum();
+                    let scale: f64 = (0..cols).map(|i| (w[r * cols + i] as f64 * x[col * cols + i] as f64).abs()).sum::<f64>().max(1e-30);
+                    rel = rel.max((y[col * rows + r] as f64 - want).abs() / scale);
+                }
+            }
+            let ok = rel < 4e-6;
+            bad += usize::from(!ok);
+            println!("{:<44} {:>8} {:>12} {rel:>12.1e} {:>10}{}", format!("{label}, silo, {tn} rows"), ty.name(), format!("{rows} x {cols}"), "", if ok { "" } else { "  BAD" });
+        }
+    }
+    bad += q8_experts_check(&f, &g, k)?;
+    bad += attend_check(&f, &g, k)?;
+    if std::env::var("NS_DS41_MV_BENCH").as_deref() == Ok("1") {
+        mv_bench(&f, &g, k, silo)?;
+    }
+    if bad > 0 {
+        return Err(format!("{bad} matrices failed"));
+    }
+    println!("all matrices passed");
+    Ok(())
+}
+
+/// Attention for many rows (8 heads a block) against the same rows one at a time (a head a block), bit for bit: a
+/// window of keys and picked compressed rows, as a decode step and a prompt pass see them
+fn attend_check(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api) -> std::result::Result<usize, String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let hp = Hp::of(f).map_err(er)?;
+    let (h, d, t, cap, nc, kk) = (hp.n_head, hp.head_dim, 24usize, 256usize, 300usize, 64usize);
+    let pos0 = 200usize;
+    let q = noise(t * h * d, 0x51);
+    let ring = noise(cap * d, 0x52);
+    let comp = noise(nc * d, 0x53);
+    let sinks = noise(h, 0x54);
+    let sel: Vec<i32> = (0..t * kk).map(|i| ((i * 7919) % nc) as i32).collect();
+    let (qd, rd, cd, sd) = (DevBuf::from_f32(g, &q).map_err(er)?, DevBuf::from_f32(g, &ring).map_err(er)?, DevBuf::from_f32(g, &comp).map_err(er)?, DevBuf::from_f32(g, &sinks).map_err(er)?);
+    let seld = DevBuf::new(g, sel.len() * 4).map_err(er)?;
+    seld.write(0, &sel.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(er)?;
+    let all = DevBuf::f32(g, t * h * d).map_err(er)?;
+    let one = DevBuf::f32(g, t * h * d).map_err(er)?;
+    let scale = 1.0 / (d as f32).sqrt();
+    // SAFETY: t rows of q, sel and the outputs; the ring and the rows as long as asked.
+    unsafe {
+        ffi::check((k.attend)(g.raw(), qd.fp(), rd.fp(), cap as i64, cd.fp(), d as i64, seld.ptr().cast(), kk as i64, sd.fp(), all.fp(), t as i64, h as i64, d as i64,
+                              pos0 as i64, hp.window.min(cap) as i64, 1, scale), "attend").map_err(er)?;
+        for r in 0..t {
+            ffi::check((k.attend)(g.raw(), qd.fp().add(r * h * d), rd.fp(), cap as i64, cd.fp(), d as i64, (seld.ptr() as *const i32).add(r * kk), kk as i64, sd.fp(),
+                                  one.fp().add(r * h * d), 1, h as i64, d as i64, (pos0 + r) as i64, hp.window.min(cap) as i64, 1, scale), "attend").map_err(er)?;
+        }
+    }
+    let (a, b) = (all.to_f32().map_err(er)?, one.to_f32().map_err(er)?);
+    let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    println!("{:<44} {:>8} {:>12} {:>12} {}", "attention, 24 rows at once vs one at a time", "f32", format!("{t} rows"), "", if diff == 0 { "same bits".to_string() } else { format!("{diff} values differ  BAD") });
+    let mut bad = usize::from(diff > 0);
+    // the silo's (rows one at a time, and 5 at once) against the engine's one at a time
+    if let Some(sl) = ffi::silo_on(g.index).map_err(er)? {
+        let sone = DevBuf::f32(g, t * h * d).map_err(er)?;
+        // SAFETY: as above.
+        unsafe {
+            for r in 0..t {
+                ffi::check((sl.attend)(g.raw(), qd.fp().add(r * h * d), rd.fp(), cap as i64, cd.fp(), d as i64, (seld.ptr() as *const i32).add(r * kk), kk as i64, sd.fp(),
+                                       sone.fp().add(r * h * d), 1, h as i64, d as i64, (pos0 + r) as i64, hp.window.min(cap) as i64, 1, scale), "silo attend").map_err(er)?;
+            }
+            ffi::check((sl.attend)(g.raw(), qd.fp(), rd.fp(), cap as i64, cd.fp(), d as i64, seld.ptr().cast(), kk as i64, sd.fp(), sone.fp(), 5, h as i64, d as i64,
+                                   pos0 as i64, hp.window.min(cap) as i64, 1, scale), "silo attend").map_err(er)?;
+        }
+        let c = sone.to_f32().map_err(er)?;
+        let diff = c.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        println!("{:<44} {:>8} {:>12} {:>12} {}", "attention, silo, 1 and 5 rows vs the engine's", "f32", format!("{t} rows"), "",
+                 if diff == 0 { "same bits".to_string() } else { format!("{diff} values differ  BAD") });
+        bad += usize::from(diff > 0);
+    }
+    Ok(bad)
+}
+
+/// The card's int8 expert products (NS_DS41_EXPERT_MATH q8) against the host's (cpu::expert_rows), bit for bit: an expert
+/// of each pair of types the file has, three activation rows (one with values far above the others: second parts)
+fn q8_experts_check(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api) -> std::result::Result<usize, String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let hp = Hp::of(f).map_err(er)?;
+    let (c, ff, t) = (hp.n_embd, hp.ffn_expert, 3usize);
+    let pool = crate::cpu::Pool::new(std::thread::available_parallelism().map_or(4, |n| n.get()).min(8));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut bad = 0;
+    for il in 0..hp.n_layer {
+        let m = |n: &str| f.tensor(&format!("blk.{il}.ffn_{n}_exps.weight"));
+        let (Some(gt), Some(ut), Some(dt)) = (m("gate"), m("up"), m("down")) else { continue };
+        if !seen.insert((gt.ty.code(), dt.ty.code())) {
+            continue;
+        }
+        let ex = hp.n_expert / 2;
+        let one = |tn: &nextcuda_gguf::Tensor| -> std::result::Result<Vec<u8>, String> {
+            let per = (tn.bytes / tn.shape[0]) as usize;
+            let mut v = vec![0u8; per];
+            f.read_into(tn, (ex * per) as u64, &mut v).map_err(|x| x.0)?;
+            Ok(v)
+        };
+        let (gw, uw, dw) = (one(gt)?, one(ut)?, one(dt)?);
+        if gw.iter().all(|b| *b == 0) || dw.iter().all(|b| *b == 0) {
+            continue;
+        }
+        let mut x = noise(t * c, 0x9E3779B97F4A7C15 ^ il as u64);
+        x.iter_mut().for_each(|v| *v *= 2.0);
+        (0..c).step_by(700).for_each(|i| x[c + i] *= 60.0);
+        let lay = crate::cpu::Layout { d: c, n_ff: ff, gu: gt.ty.code() as i32, down: dt.ty.code() as i32, clamp: hp.clamp[il] };
+        let jobs: Vec<crate::cpu::Job> = (0..t).map(|r| crate::cpu::Job { gate: gw.as_ptr(), up: uw.as_ptr(), down: dw.as_ptr(), weight: 1.0, row: r }).collect();
+        let mut want = vec![0f32; t * c];
+        // SAFETY: the expert's whole matrices above.
+        unsafe { crate::cpu::expert_rows(&pool, &jobs, &lay, &x, &mut want) };
+        let up = |v: &[u8]| -> std::result::Result<DevBuf, String> {
+            let b = DevBuf::new(g, v.len()).map_err(er)?;
+            b.write(0, v).map_err(er)?;
+            Ok(b)
+        };
+        let (gd, ud, dd) = (up(&gw)?, up(&uw)?, up(&dw)?);
+        let ptrs = |b: &DevBuf| up(&(0..t).flat_map(|_| (b.ptr() as u64).to_le_bytes()).collect::<Vec<u8>>());
+        let (pg, pu, pd) = (ptrs(&gd)?, ptrs(&ud)?, ptrs(&dd)?);
+        let rows = up(&(0..t as i32).flat_map(i32::to_le_bytes).collect::<Vec<u8>>())?;
+        // the matrices' rows read once for all three rows (a tile of 3), or once a row (three tiles of 1): the same bits
+        let grouped = il % 2 == 0;
+        let tl = up(&if grouped { vec![0i32, t as i32] } else { (0..t as i32).flat_map(|r| [r, 1]).collect() }.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        let (nt, tm) = if grouped { (1i64, t as i64) } else { (t as i64, 1i64) };
+        let xd = DevBuf::from_f32(g, &x).map_err(er)?;
+        let (nq, nf) = (c.next_multiple_of(512), ff.next_multiple_of(512));
+        let (qx, dx) = (DevBuf::new(g, 2 * t * nq).map_err(er)?, DevBuf::f32(g, 2 * t * nq / 256).map_err(er)?);
+        let (gb, ub, hb) = (DevBuf::f32(g, t * ff).map_err(er)?, DevBuf::f32(g, t * ff).map_err(er)?, DevBuf::f32(g, t * ff).map_err(er)?);
+        let (qh, dh) = (DevBuf::new(g, 2 * t * nf).map_err(er)?, DevBuf::f32(g, 2 * t * nf / 256).map_err(er)?);
+        let y = DevBuf::f32(g, t * c).map_err(er)?;
+        let raw = g.raw();
+        let (gu, dn) = (gt.ty.code() as c_int, dt.ty.code() as c_int);
+        // SAFETY: the buffers above, of the sizes the kernels take.
+        unsafe {
+            ffi::check((k.q8_act)(raw, xd.fp(), c as i64, t as i64, c as i64, crate::cpu::LOSS, qx.ptr(), dx.fp()), "q8_act").map_err(er)?;
+            ffi::check((k.q8_mv)(raw, gu, pg.ptr(), tl.ptr().cast(), nt, tm, rows.ptr().cast(), qx.ptr(), dx.fp(), t as i64, gb.fp(), ff as i64, c as i64), "q8_mv").map_err(er)?;
+            ffi::check((k.q8_mv)(raw, gu, pu.ptr(), tl.ptr().cast(), nt, tm, rows.ptr().cast(), qx.ptr(), dx.fp(), t as i64, ub.fp(), ff as i64, c as i64), "q8_mv").map_err(er)?;
+            ffi::check((k.q8_middle)(raw, gb.fp(), ub.fp(), hb.fp(), (t * ff) as i64, hp.clamp[il]), "q8_middle").map_err(er)?;
+            ffi::check((k.q8_act)(raw, hb.fp(), ff as i64, t as i64, ff as i64, crate::cpu::LOSS_MIDDLE, qh.ptr(), dh.fp()), "q8_act").map_err(er)?;
+            ffi::check((k.q8_mv)(raw, dn, pd.ptr(), tl.ptr().cast(), nt, tm, std::ptr::null(), qh.ptr(), dh.fp(), t as i64, y.fp(), c as i64, ff as i64), "q8_mv").map_err(er)?;
+        }
+        let got = y.to_f32().map_err(er)?;
+        let diff = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let top = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let worst = got.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / top.max(1e-30);
+        bad += usize::from(diff > 0);
+        println!("{:<44} {:>8} {:>12} {:>12} {}", format!("experts of blk.{il} [{ex}], q8{}, card vs host", if grouped { " tile" } else { "" }), format!("{}/{}", gt.ty.name(), dt.ty.name()),
+                 format!("{t} rows"), format!("{worst:.1e}"), if diff == 0 { "same bits".to_string() } else { format!("{diff} of {} values differ  BAD", got.len()) });
+    }
+    Ok(bad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Policy;
+
+    #[test]
+    fn a_block_is_cut_before_its_first_unconfident_draft() {
+        let b = [(1, 0.9), (2, 0.4), (3, 0.95)];
+        assert_eq!(Policy { max: 3, p_min: 0.0 }.cut(&b), 3);
+        assert_eq!(Policy { max: 2, p_min: 0.0 }.cut(&b), 2);
+        assert_eq!(Policy { max: 3, p_min: 0.5 }.cut(&b), 1);
+        assert_eq!(Policy { max: 3, p_min: 0.95 }.cut(&b), 0);
+    }
+}

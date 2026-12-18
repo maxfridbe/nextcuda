@@ -1,10 +1,14 @@
 //! Byte-level BPE (GPT-2 style) from a GGUF's `tokenizer.ggml.*`, as llama.cpp runs it for GLM's `glm4` / `glm5`
 //! and Qwen3.8's `qwen35` pre-tokenizers: special tokens matched in the text first (longest first), the rest split by the pre-tokenizer
 //! regex, each piece's bytes mapped to GPT-2's printable alphabet, then - `ignore_merges` - taken whole when the
-//! vocabulary has it, else merged by rank. No BOS token.
+//! vocabulary has it, else merged by rank. A SentencePiece vocabulary (`tokenizer.ggml.model` llama: Ergo's) is merged by
+//! its pieces' scores. No BOS token.
+
+mod ergo;
 
 use std::collections::HashMap;
 
+pub use ergo::{ergo_channels, ergo_chat, is_ergo_prompt};
 use fancy_regex::Regex;
 use nextcuda_gguf::{Gguf, Value};
 
@@ -68,6 +72,9 @@ pub struct Tokenizer {
     sentencepiece: bool,
     /// SentencePiece-style: a "▁" put ahead of the text (Llama's Prepend; ERNIE's normalizer only replaces spaces)
     prepend: bool,
+    /// SentencePiece's own pieces' scores (a GGUF of tokenizer.ggml.model "llama"): the adjacent pair that makes the
+    /// highest-scored piece is joined first, the leftmost on a tie; empty for the merge-ranked tokenizers
+    scores: Vec<f32>,
     byte_enc: [char; 256],
     byte_dec: HashMap<char, u8>,
     pub eos: Option<u32>,
@@ -167,6 +174,7 @@ impl Tokenizer {
             tiktoken: false,
             sentencepiece,
             prepend,
+            scores: Vec::new(),
             byte_enc,
             byte_dec,
             stop,
@@ -250,6 +258,7 @@ impl Tokenizer {
             tiktoken: false,
             sentencepiece: false,
             prepend: false,
+            scores: Vec::new(),
             byte_enc,
             byte_dec,
             stop,
@@ -263,8 +272,10 @@ impl Tokenizer {
     /// `from_gguf` with the pre-tokenizer named by the caller: a file whose converter left `tokenizer.ggml.pre` out
     /// (YuE2's GGUF carries Qwen's tiktoken pattern in its own key; its split is `qwen2`'s)
     pub fn from_gguf_as(g: &Gguf, pre: &str) -> Result<Tokenizer, String> {
-        if g.meta("tokenizer.ggml.model").and_then(Value::as_str) != Some("gpt2") {
-            return Err("only byte-level BPE (tokenizer.ggml.model gpt2) is read".into());
+        match g.meta("tokenizer.ggml.model").and_then(Value::as_str) {
+            Some("gpt2") => {}
+            Some("llama") => return Self::from_gguf_spm(g),
+            _ => return Err("only byte-level BPE (tokenizer.ggml.model gpt2) and SentencePiece (llama) are read".into()),
         }
         let (split, pre_splits): (&str, &[&str]) = match pre {
             "glm4" | "glm5" | "chatglm-bpe" => (GLM4_SPLIT, &[]),
@@ -321,6 +332,7 @@ impl Tokenizer {
             tiktoken: false,
             sentencepiece: false,
             prepend: false,
+            scores: Vec::new(),
             byte_enc,
             byte_dec,
             stop,
@@ -358,6 +370,7 @@ impl Tokenizer {
             tiktoken: true,
             sentencepiece: false,
             prepend: false,
+            scores: Vec::new(),
             byte_enc,
             byte_dec,
             stop: eos.into_iter().collect(),
@@ -381,6 +394,92 @@ impl Tokenizer {
         self
     }
 
+    /// A GGUF's SentencePiece vocabulary (`tokenizer.ggml.model` "llama": pieces with scores, `<0xNN>` byte tokens), as
+    /// llama.cpp's llm_tokenizer_spm reads it
+    fn from_gguf_spm(g: &Gguf) -> Result<Tokenizer, String> {
+        let tokens = strs(g.meta("tokenizer.ggml.tokens"));
+        let scores: Vec<f32> = g.meta("tokenizer.ggml.scores").and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect()).unwrap_or_default();
+        let types: Vec<u64> = g.meta("tokenizer.ggml.token_type").and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_u64().unwrap_or(1)).collect()).unwrap_or_default();
+        if scores.len() != tokens.len() || tokens.is_empty() {
+            return Err(format!("{} pieces with {} scores", tokens.len(), scores.len()));
+        }
+        // (a piece listed twice: the first stands)
+        let mut ids: HashMap<String, u32> = HashMap::with_capacity(tokens.len());
+        for (i, t) in tokens.iter().enumerate() {
+            ids.entry(t.clone()).or_insert(i as u32);
+        }
+        // 2 = unknown, 3 = control, 4 = user-defined: matched literally
+        let mut special: Vec<(String, u32)> = tokens.iter().enumerate()
+            .filter(|(i, t)| matches!(types.get(*i), Some(2) | Some(3) | Some(4)) && !t.is_empty())
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        special.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
+        let byte_enc = byte_alphabet();
+        let byte_dec = byte_enc.iter().enumerate().map(|(b, c)| (*c, b as u8)).collect();
+        let id_of = |k: &str| g.meta(k).and_then(Value::as_u64).map(|v| v as u32);
+        let mut stop: Vec<u32> = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"].iter().filter_map(|k| id_of(k)).collect();
+        stop.extend(["<eos>", "<end_of_turn>", "</s>"].iter().filter_map(|s| ids.get(*s).copied()).filter(|i| types.get(*i as usize) == Some(&3)));
+        stop.sort();
+        stop.dedup();
+        Ok(Tokenizer {
+            eos: id_of("tokenizer.ggml.eos_token_id"),
+            tokens,
+            ids,
+            ranks: HashMap::new(),
+            special,
+            split: Regex::new(".+").map_err(|e| e.to_string())?,
+            pre: Vec::new(),
+            ignore_merges: false,
+            tiktoken: false,
+            sentencepiece: true,
+            prepend: g.meta("tokenizer.ggml.add_space_prefix").and_then(Value::as_u64) != Some(0),
+            scores,
+            byte_enc,
+            byte_dec,
+            stop,
+        })
+    }
+
+    /// SentencePiece's merges of `t` (spaces already "▁"): the best-scored adjacent pair first, through a heap
+    fn spm_parts(&self, t: &str, out: &mut Vec<String>) {
+        // each symbol a byte range of t, in a linked list; a joined one takes the left's place, the right's length 0
+        let mut sym: Vec<(usize, usize)> = t.char_indices().map(|(i, c)| (i, c.len_utf8())).collect();
+        let n = sym.len();
+        let (mut prev, mut next): (Vec<usize>, Vec<usize>) = ((0..n).map(|i| i.wrapping_sub(1)).collect(), (1..=n).collect());
+        // (score's order, leftmost first, right symbol, the pair's length)
+        type Pair = (i64, std::cmp::Reverse<usize>, usize, usize);
+        let mut heap: std::collections::BinaryHeap<Pair> = Default::default();
+        // a float's order as an integer's (no NaN in a vocabulary)
+        let ord = |f: f32| {
+            let b = f.to_bits() as i32;
+            (if b < 0 { i32::MIN.wrapping_sub(b) } else { b }) as i64
+        };
+        let pair = |sym: &[(usize, usize)], l: usize, r: usize| -> Option<Pair> {
+            let len = sym[l].1 + sym[r].1;
+            let id = self.ids.get(&t[sym[l].0..sym[l].0 + len])?;
+            Some((ord(self.scores[*id as usize]), std::cmp::Reverse(l), r, len))
+        };
+        for r in 1..n {
+            heap.extend(pair(&sym, r - 1, r));
+        }
+        while let Some((_, std::cmp::Reverse(l), r, len)) = heap.pop() {
+            if sym[l].1 == 0 || sym[r].1 == 0 || sym[l].1 + sym[r].1 != len {
+                continue; // one of the two was joined since
+            }
+            sym[l].1 = len;
+            sym[r].1 = 0;
+            next[l] = next[r];
+            if next[l] < n {
+                prev[next[l]] = l;
+                heap.extend(pair(&sym, l, next[l]));
+            }
+            if prev[l] < n {
+                heap.extend(pair(&sym, prev[l], l));
+            }
+        }
+        out.extend(sym.iter().filter(|s| s.1 > 0).map(|s| t[s.0..s.0 + s.1].to_string()));
+    }
+
     pub fn id(&self, token: &str) -> Option<u32> {
         self.ids.get(token).copied()
     }
@@ -396,22 +495,34 @@ impl Tokenizer {
     /// Text to ids; special tokens in the text become their ids (as llama.cpp's parse_special).
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
-        let mut rest = text;
-        while !rest.is_empty() {
-            // the earliest special token (longest at a position wins: the list is sorted longest first)
-            let next = self.special.iter().filter_map(|(s, id)| rest.find(s.as_str()).map(|p| (p, s.len(), *id))).min_by_key(|(p, l, _)| (*p, std::cmp::Reverse(*l)));
-            match next {
-                Some((p, l, id)) => {
-                    self.encode_plain(&rest[..p], &mut out);
-                    out.push(id);
-                    rest = &rest[p + l..];
-                }
-                None => {
-                    self.encode_plain(rest, &mut out);
-                    break;
-                }
+        // one pass over the text: at each byte that begins some special token, the longest one there (the list is
+        // sorted longest first). Searching the rest of the text for every special token at each one found was
+        // quadratic: an agent's 387K-token prompt (672K characters, ~6,000 turn marks) took ~30 s to encode
+        let mut first = [false; 256];
+        for (s, _) in &self.special {
+            if let Some(b) = s.as_bytes().first() {
+                first[*b as usize] = true;
             }
         }
+        let bytes = text.as_bytes();
+        let (mut start, mut i) = (0, 0);
+        while i < bytes.len() {
+            let hit = if first[bytes[i] as usize] {
+                self.special.iter().find(|(s, _)| !s.is_empty() && bytes[i..].starts_with(s.as_bytes()))
+            } else {
+                None
+            };
+            match hit {
+                Some((s, id)) => {
+                    self.encode_plain(&text[start..i], &mut out);
+                    out.push(*id);
+                    i += s.len();
+                    start = i;
+                }
+                None => i += 1,
+            }
+        }
+        self.encode_plain(&text[start..], &mut out);
         out
     }
 
@@ -423,7 +534,11 @@ impl Tokenizer {
             let t = text.replace(' ', "\u{2581}");
             let t = if self.prepend { format!("\u{2581}{t}") } else { t };
             let mut parts = Vec::new();
-            self.bpe_parts(&t, &mut parts);
+            if self.scores.is_empty() {
+                self.bpe_parts(&t, &mut parts);
+            } else {
+                self.spm_parts(&t, &mut parts);
+            }
             for p in parts {
                 match self.ids.get(&p) {
                     Some(id) => out.push(*id),
@@ -580,9 +695,9 @@ impl Effort {
 /// Where a user turn begins in each chat template's prompt (GLM; DeepSeek R1 and V4; ChatML: Qwen, Nemotron; Muse):
 /// the server checkpoints a prompt there, since a template rewrites what follows the last user turn's start for the
 /// next turn (CONTRIBUTING.md rule 1). A template whose user turns begin otherwise adds its marker here.
-pub const USER_TURNS: &[&str] = &["<|user|>", "<\u{ff5c}User\u{ff5c}>", "<|im_start|>user", "<|start|>user", "<|message_user|>", "<|User|>"];
+pub const USER_TURNS: &[&str] = &["<|user|>", "<\u{ff5c}User\u{ff5c}>", "<|im_start|>user", "<|start|>user", "<|message_user|>", "<|User|>", "<ctrl100>\nUser<ctrl0>"];
 /// The same for the assistant's turns (where the reply a prompt asks for begins)
-pub const ASSISTANT_TURNS: &[&str] = &["<|assistant|>", "<\u{ff5c}Assistant\u{ff5c}>", "<|im_start|>assistant", "<|start|>assistant", "<|Assistant|>"];
+pub const ASSISTANT_TURNS: &[&str] = &["<|assistant|>", "<\u{ff5c}Assistant\u{ff5c}>", "<|im_start|>assistant", "<|start|>assistant", "<|Assistant|>", "<ctrl100>\nAssistant<ctrl0>"];
 
 /// One message of a conversation.
 #[derive(Default)]
@@ -603,9 +718,11 @@ pub struct ToolCall {
     pub args: Vec<(String, String)>,
 }
 
-/// GLM-5.3's chat template (`tokenizer.chat_template`), its text-only, tool-free path: `[gMASK]<sop>`, the effort
-/// line, the turns, then `<|assistant|><think>` to generate.
-pub fn glm_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> String {
+/// GLM-5.3's chat template (`tokenizer.chat_template`), text only: `[gMASK]<sop>`, the effort line, with `tools` a system
+/// turn listing them and the call format, the turns (an assistant's calls as `<tool_call>NAME<arg_key>..</arg_key>
+/// <arg_value>..</arg_value></tool_call>`, results in one `<|observation|>` turn), then `<|assistant|><think>` to generate.
+pub fn glm_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    let off = effort == Effort::Off;
     let effort = effort.level();
     let mut s = String::from("[gMASK]<sop>");
     s += match effort {
@@ -613,7 +730,15 @@ pub fn glm_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> Stri
         Effort::High => "<|system|>Reasoning Effort: High",
         _ => "<|system|>Reasoning Effort: Max",
     };
-    for m in messages {
+    if !tools.is_empty() {
+        s += "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for t in tools {
+            s += &glm_tool(t);
+            s += "\n";
+        }
+        s += "</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
+    }
+    for (k, m) in messages.iter().enumerate() {
         match m.role {
             "system" => {
                 s += "<|system|>";
@@ -628,12 +753,51 @@ pub fn glm_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> Stri
                 s += m.reasoning.unwrap_or("");
                 s += "</think>";
                 s += m.content.trim();
+                for c in m.calls {
+                    s += "<tool_call>";
+                    s += &c.name;
+                    for (k, v) in &c.args {
+                        s += &format!("<arg_key>{k}</arg_key><arg_value>{v}</arg_value>");
+                    }
+                    s += "</tool_call>";
+                }
+            }
+            "tool" => {
+                if k == 0 || messages[k - 1].role != "tool" {
+                    s += "<|observation|>";
+                }
+                s += "<tool_response>";
+                s += m.content;
+                s += "</tool_response>";
             }
             _ => {}
         }
     }
     s += "<|assistant|><think>";
+    if off {
+        // (the template has no switch for this: an answer without thinking as it writes one among the past turns)
+        s += "</think>";
+    }
     s
+}
+
+/// A tool as GLM's template lists it: the function itself, without `defer_loading` and `strict`
+fn glm_tool(t: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(t) else { return t.to_string() };
+    let f = v.get("function").unwrap_or(&v);
+    let Some(o) = f.as_object() else { return t.to_string() };
+    let parts: Vec<String> = o.iter().filter(|(k, _)| *k != "defer_loading" && *k != "strict").map(|(k, v)| format!("\"{k}\": {}", spaced_json(v))).collect();
+    format!("{{{}}}", parts.join(", "))
+}
+
+/// JSON as Python's json.dumps writes it (a space after `,` and `:`), what the templates' `tojson` gives
+fn spaced_json(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::Array(a) => format!("[{}]", a.iter().map(spaced_json).collect::<Vec<_>>().join(", ")),
+        Value::Object(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}: {}", Value::from(k.as_str()), spaced_json(v))).collect::<Vec<_>>().join(", ")),
+        _ => v.to_string(),
+    }
 }
 
 /// DeepSeek-V3 / R1's chat template (`tokenizer.chat_template`), its text-only, tool-free path: the BOS token, the
@@ -1550,7 +1714,7 @@ pub fn inkling_channels(raw: &str) -> (String, String, bool) {
 /// The template's call-format instructions after the tool list
 const QWEN_TOOL_FORMAT: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
 
-/// The tool calls in a Qwen answer (`<tool_call><function=NAME><parameter=P>\nvalue\n</parameter>...`): the text
+/// The tool calls in an answer (Qwen's `<tool_call><function=NAME><parameter=P>\nvalue\n</parameter>...`, GLM's, or JSON): the text
 /// before the first call, and each call's name and raw parameter values (a value's single leading and trailing
 /// newline dropped, as the template writes them)
 pub fn qwen_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
@@ -1567,6 +1731,21 @@ pub fn qwen_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
             let args = v["arguments"].as_object().map(|o| o.iter().map(|(k, x)| (k.clone(), x.as_str().map_or_else(|| x.to_string(), str::to_string))).collect())
                 .unwrap_or_default();
             if !name.is_empty() {
+                calls.push(ToolCall { name, args });
+            }
+        } else if !body.contains("<function=") {
+            // GLM's: NAME<arg_key>K</arg_key><arg_value>V</arg_value>...
+            let at = body.find("<arg_key>").unwrap_or(body.len());
+            let (name, mut p) = (body[..at].trim().to_string(), &body[at..]);
+            let mut args = Vec::new();
+            while let Some((k, r)) = p.split_once("<arg_key>").and_then(|x| x.1.split_once("</arg_key>")) {
+                let Some((_, v)) = r.split_once("<arg_value>") else { break };
+                let (v, r) = v.split_once("</arg_value>").unwrap_or((v, ""));
+                args.push((k.trim().to_string(), v.to_string()));
+                p = r;
+            }
+            // (a name is one word: text between the marks is no call)
+            if !name.is_empty() && !name.contains(char::is_whitespace) {
                 calls.push(ToolCall { name, args });
             }
         } else if let Some(f) = body.find("<function=") {
@@ -1687,6 +1866,15 @@ mod tests {
     fn the_template() {
         let m = [Message { role: "user", content: "Hi", ..Default::default() }];
         assert_eq!(glm_chat(&m, Effort::Low, &[]), "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>Hi<|assistant|><think>");
+        assert!(glm_chat(&m, Effort::Off, &[]).ends_with("<|user|>Hi<|assistant|><think></think>"));
+        // a tool's round trip: listed, called, answered
+        let call = crate::ToolCall { name: "weather".into(), args: vec![("city".into(), "Den Haag".into()), ("days".into(), "2".into())] };
+        let (c, calls) = ([call.clone()], "<tool_call>weather<arg_key>city</arg_key><arg_value>Den Haag</arg_value><arg_key>days</arg_key><arg_value>2</arg_value></tool_call>");
+        let m = [Message { role: "user", content: "Hi", ..Default::default() }, Message { role: "assistant", calls: &c, ..Default::default() }, Message { role: "tool", content: "rain", ..Default::default() }];
+        let p = glm_chat(&m, Effort::High, &[r#"{"type":"function","function":{"name":"weather","strict":true,"parameters":{"type":"object","required":["city","days"]}}}"#.into()]);
+        assert!(p.contains("<tools>\n{\"name\": \"weather\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\", \"days\"]}}\n</tools>\n\nFor each"));
+        assert!(p.ends_with(&format!("<|user|>Hi<|assistant|><think></think>{calls}<|observation|><tool_response>rain</tool_response><|assistant|><think>")));
+        assert_eq!(crate::qwen_tool_calls(&format!("Let me look.{calls}")), ("Let me look.".to_string(), vec![call]));
     }
 }
 
@@ -1779,6 +1967,57 @@ mod hf_json_tests {
         let t = super::Tokenizer::from_hf_json_text(&j.to_string()).unwrap();
         // single digits; the special token whole; a space joins the word after it
         assert_eq!(t.encode("<role>hi hi12!"), vec![9, 2, 4, 5, 6, 7]);
+    }
+
+    /// The one-pass special-token scan gives what the search it replaced gave (the earliest special token in the rest,
+    /// the longest at a position), on texts made of overlapping marks, partial marks and plain text
+    #[test]
+    fn special_tokens_are_found_as_the_search_found_them() {
+        let j = serde_json::json!({
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "\\s+|[^\\s]+"}, "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}]},
+            "added_tokens": [{"id": 20, "content": "<|im_start|>"}, {"id": 21, "content": "<|im_end|>"}, {"id": 22, "content": "<think>"},
+                             {"id": 23, "content": "</think>"}, {"id": 24, "content": "<|im"}, {"id": 25, "content": "é>"}],
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "<": 2, ">": 3, "|": 4, "\u{120}": 5, "\u{10a}": 6, "/": 7, "i": 8, "m": 9},
+                      "merges": []}
+        });
+        let t = super::Tokenizer::from_hf_json_text(&j.to_string()).unwrap();
+        // the search it replaced
+        let searched = |text: &str| {
+            let mut out = Vec::new();
+            let mut rest = text;
+            while !rest.is_empty() {
+                let next = t.special.iter().filter_map(|(s, id)| rest.find(s.as_str()).map(|p| (p, s.len(), *id)))
+                    .min_by_key(|(p, l, _)| (*p, std::cmp::Reverse(*l)));
+                match next {
+                    Some((p, l, id)) => {
+                        t.encode_plain(&rest[..p], &mut out);
+                        out.push(id);
+                        rest = &rest[p + l..];
+                    }
+                    None => {
+                        t.encode_plain(rest, &mut out);
+                        break;
+                    }
+                }
+            }
+            out
+        };
+        let parts = ["<|im_start|>", "<|im_end|>", "<|im", "<think>", "</think>", "<", "|", ">", "a b", "\n", "é>", "é", "ab", "<|", "<thin"];
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        for _ in 0..2000 {
+            let mut text = String::new();
+            for _ in 0..(seed % 24) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                text.push_str(parts[(seed % parts.len() as u64) as usize]);
+            }
+            assert_eq!(t.encode(&text), searched(&text), "{text:?}");
+        }
+        assert_eq!(t.encode("<|im_start|>a<|im_end|>"), vec![20, 0, 21]);
+        assert_eq!(t.encode("<|imb"), vec![24, 1]);
     }
 }
 

@@ -9,7 +9,8 @@
 //!                              temperature, top_p, stream, reasoning_effort (or
 //!                              chat_template_kwargs.reasoning_effort): low | high | max; think_budget: 0 (no
 //!                              thinking: closed before it starts, as enable_thinking false); logprobs, top_logprobs
-//!                              (the answer's tokens, as OpenAI's choices[0].logprobs.content); usage.energy_wh;
+//!                              (the answer's tokens, as OpenAI's choices[0].logprobs.content); usage.energy_wh,
+//!                              usage.prompt_tokens_details.cached_tokens (the prompt's tokens reused, as OpenAI's);
 //!                              logprob_chain: true - each entry also "chain": its logprob chained through the
 //!                              attention to this turn's own earlier tokens (see chain_entry), and each
 //!                              alternative a "chained_logprob" (decoded one token a pass, no draft block)
@@ -46,8 +47,8 @@
 //! weights read once for all of them; each row as its own pass would be) - one active request decodes alone, with
 //! the draft block. The rest wait in order. The prompt cache (cache.rs, --prompt-cache-mib) keeps the
 //! conversation state at three points of every prompt - the end of its first turn (a system prompt other
-//! conversations share), the start of its last user turn (an edited or regenerated message), its end (the next turn
-//! of the conversation) - and a request mounts the longest cached prefix of its tokens, or continues the live
+//! conversations share), the start of its last user turn (an edited or regenerated message), the start of the reply
+//! it asks for, or its end when that is further (the next turn of the conversation) - and a request mounts the longest cached prefix of its tokens, or continues the live
 //! session when that is longer, and reads only the rest. GLM's thinking comes back as `reasoning_content`, the
 //! answer as `content`.
 
@@ -79,6 +80,8 @@ use serde_json::{json, Value};
 use nextcuda_llm::sampling::{sample, Rng};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// No request runs and none will: the engine's thread ends
+static ENDED: AtomicBool = AtomicBool::new(false);
 
 pub struct Server {
     /// the model's engine (engines/<arch>, chosen by the file's architecture)
@@ -274,8 +277,8 @@ struct Job {
 
 /// What the engine tells a request's thread
 enum Ev {
-    /// its prompt is read: tokens reused, from where, seconds reading, checkpoints saved
-    Read { from: usize, source: &'static str, seconds: f64, saved: usize },
+    /// its prompt is read: tokens reused, from where, seconds reading, its checkpoints
+    Read { from: usize, source: &'static str, seconds: f64, saved: Saving },
     /// a token, and its logprob entry when asked for
     Tok(u32, Option<Value>),
     /// the end: why, and the drafts accepted / proposed
@@ -316,7 +319,22 @@ struct Reading {
     source: &'static str,
     stops: Vec<usize>,
     t0: Instant,
-    saved: usize,
+    saved: Saving,
+}
+
+/// A prompt's checkpoints: the one it started from and those it saved, and their time (all of it in its reading,
+/// before its first token)
+#[derive(Clone, Copy, Default)]
+struct Saving {
+    /// checkpoints saved
+    n: usize,
+    /// the checkpoint it started from mounted (from memory, or a disk tier's file read)
+    mount: f64,
+    /// the snapshots out of the GPU into host memory (Engine::save)
+    copy: f64,
+    /// into the cache: room made in memory, the ones pushed out handed to the disk tier's writer (which waits only
+    /// while two are ahead of it)
+    store: f64,
 }
 
 /// Prompt tokens read a round while other requests decode: three chunks (18K; the GPUs' pipeline keeps ~75% of
@@ -392,6 +410,36 @@ fn turn_marks(tok: &Tokenizer, marks: &[&str]) -> Vec<Vec<u32>> {
         .filter(|m| m.find('>').and_then(|e| tok.id(&m[..=e])).is_some())
         .map(|m| tok.encode(m))
         .collect()
+}
+
+/// The checkpoint positions of a prompt of `len` tokens read from `from`, its user turns starting at `user` and the
+/// reply it asks for at `reply` (Server::stops). A stop within MIN_CHECKPOINT tokens after the one before it is
+/// dropped: the prompt's end is a few tokens past where its reply begins (Qwen4's `<|im_start|>assistant\n<think>`,
+/// 4), and each of those two was a whole snapshot of the conversation - 2.6 GB at 387K tokens, ~1 s before the first
+/// token, and a file of the disk tier - where the earlier one costs the next turn only those few tokens' read.
+fn stops_of(len: usize, user: &[usize], reply: Option<usize>, from: usize) -> Vec<usize> {
+    let mut v = Vec::new();
+    v.extend(user.first().copied());
+    v.extend(user.last().copied());
+    v.extend(reply);
+    v.push(len);
+    v.retain(|p| *p >= MIN_CHECKPOINT && *p > from);
+    v.sort();
+    v.dedup();
+    let mut out: Vec<usize> = Vec::new();
+    for p in v {
+        if out.last().is_none_or(|q| p - q >= MIN_CHECKPOINT) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// A chat's `usage`: the prompt's and the answer's tokens, the prompt's tokens not read again (`cached`: a cached
+/// checkpoint's or the live session's, as OpenAI reports its own cache's), the energy (watt-hours, when known)
+fn usage_json(prompt: usize, completion: usize, cached: usize, wh: Option<f64>) -> Value {
+    json!({"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
+           "prompt_tokens_details": {"cached_tokens": cached}, "energy_wh": wh})
 }
 
 /// Where in `ids` one of `marks` begins
@@ -575,18 +623,12 @@ impl Server {
     /// turn) and its end. The end alone is seldom a prefix of the next turn's prompt - the templates rewrite the last
     /// turns (past thinking dropped, the reply's opening) - so the next turn mounts the start of this one's reply (a
     /// pasted document read once: Open WebUI's follow-up on a 16.6K-token prompt read it all again) or of its last
-    /// user turn.
-    fn stops(&self, ids: &[u32]) -> Vec<usize> {
-        let mut v = Vec::new();
-        let at = turn_starts(ids, &user_turn_marks(&self.tok));
-        v.extend(at.first().copied());
-        v.extend(at.last().copied());
-        v.extend(turn_starts(ids, &assistant_turn_marks(&self.tok)).last().copied());
-        v.push(ids.len());
-        v.retain(|p| *p >= MIN_CHECKPOINT);
-        v.sort();
-        v.dedup();
-        v
+    /// user turn. Only those past `from` (where the read starts), and none within MIN_CHECKPOINT tokens after the one
+    /// before it (see stops_of).
+    fn stops(&self, ids: &[u32], from: usize) -> Vec<usize> {
+        let user = turn_starts(ids, &user_turn_marks(&self.tok));
+        let reply = turn_starts(ids, &assistant_turn_marks(&self.tok)).last().copied();
+        stops_of(ids.len(), &user, reply, from)
     }
 
     /// Serves until SIGTERM / SIGINT, then ends once no request runs: a GPU process stopped inside a kernel can
@@ -616,12 +658,19 @@ impl Server {
             None => None,
         };
         let me = self.clone();
-        std::thread::spawn(move || me.engine());
+        let mut engine = Some(std::thread::spawn(move || me.engine()));
         eprintln!("[serving {} on http://{addr}{}, {} request(s) at once]", self.name, socket.as_ref().map_or(String::new(), |p| format!(" and {}", p.display())),
                   self.parallel);
         loop {
             if STOP.load(Ordering::SeqCst) && self.inflight.load(Ordering::SeqCst) == 0 {
                 eprintln!("[stopping: no request running]");
+                // the engine's thread first (a warm prefill ends at its chunk's end): the process must not end, and the
+                // CUDA libraries unload, under a kernel it is launching
+                ENDED.store(true, Ordering::SeqCst);
+                self.wake.notify_all();
+                if let Some(t) = engine.take() {
+                    let _ = t.join();
+                }
                 // the experts decode asked for, for the next load's VRAM fill (NS_EXPERT_PROFILE)
                 if let Ok(p) = std::env::var("NS_EXPERT_PROFILE") {
                     match self.engine.save_profile(std::path::Path::new(&p)) {
@@ -963,6 +1012,9 @@ impl Server {
                 self.lives(&slots);
             }
             if active.is_empty() {
+                if ENDED.load(Ordering::SeqCst) {
+                    return;
+                }
                 // idle: the warm prefill, if one waits (stopped at a chunk's end by a request)
                 let warm = if self.queue.lock().unwrap().is_empty() { self.warm.lock().unwrap().take() } else { None };
                 if let Some(ids) = warm {
@@ -1080,8 +1132,8 @@ impl Server {
         match r {
             Ok((true, from, saved)) => {
                 slots[i].live = ids.to_vec();
-                eprintln!("[warm prefill: {} tokens ({from} reused, {} read in {:.1} s, {saved} checkpoint(s) saved)]", ids.len(), ids.len() - from,
-                          t0.elapsed().as_secs_f64());
+                eprintln!("[warm prefill: {} tokens ({from} reused, {} read in {:.1} s, {} checkpoint(s) saved: {:.1} s copying, {:.1} s into the cache)]",
+                          ids.len(), ids.len() - from, t0.elapsed().as_secs_f64(), saved.n, saved.copy, saved.store);
             }
             Ok((false, _, _)) => eprintln!("[warm prefill: stopped for a request after {:.1} s]", t0.elapsed().as_secs_f64()),
             Err(e) => eprintln!("[warm prefill: {e}]"),
@@ -1133,9 +1185,11 @@ impl Server {
         let mut cache = self.cache.lock().unwrap();
         let live_len = if sl.live.len() < ids.len() && ids.starts_with(&sl.live) { sl.live.len() } else { 0 };
         let cached = if cache.enabled() { cache.best(ids) } else { None };
+        let mut saved = Saving::default();
         let (from, source) = match cached {
             Some((hit, len)) if len > live_len => {
                 cache.with(hit, &|r| self.engine.read_checkpoint(r), |ck| self.engine.restore(&mut sl.sess, ck))?.map_err(|e| e.0)?;
+                saved.mount = t0.elapsed().as_secs_f64();
                 (len, if matches!(hit, crate::cache::Hit::Disk(_)) { "disk" } else { "cache" })
             }
             _ if live_len > 0 => (live_len, "live"),
@@ -1145,8 +1199,8 @@ impl Server {
             }
         };
         sl.live.clear(); // until this prompt is read, the session is in between
-        let stops = self.stops(ids).into_iter().filter(|p| *p > from).collect();
-        Ok(Reading { at: from, from, source, stops, t0, saved: 0 })
+        let stops = self.stops(ids, from);
+        Ok(Reading { at: from, from, source, stops, t0, saved })
     }
 
     /// Up to `limit` more of a prompt's tokens (a checkpoint saved at each stop passed): the last token's logits once
@@ -1169,7 +1223,7 @@ impl Server {
             let base = rd.at;
             let arrived = |read: usize| {
                 progress(base + read);
-                limit == usize::MAX && !self.queue.lock().unwrap().is_empty()
+                limit == usize::MAX && (!self.queue.lock().unwrap().is_empty() || ENDED.load(Ordering::SeqCst))
             };
             let (fed, logits) = self.engine.feed_until(&mut sl.sess, &ids[rd.at..end], &arrived, &mut *none).map_err(|e| e.0)?;
             budget = budget.saturating_sub(fed);
@@ -1182,10 +1236,14 @@ impl Server {
                 rd.stops.remove(0);
                 let mut cache = self.cache.lock().unwrap();
                 if cache.enabled() && !cache.touch(&ids[..stop]) {
+                    let t = Instant::now();
                     let ck = self.engine.save(&sl.sess).map_err(|e| e.0)?;
+                    rd.saved.copy += t.elapsed().as_secs_f64();
+                    let t = Instant::now();
                     if cache.put(ids[..stop].to_vec(), ck) {
-                        rd.saved += 1;
+                        rd.saved.n += 1;
                     }
+                    rd.saved.store += t.elapsed().as_secs_f64();
                 }
             }
             if rd.at == ids.len() {
@@ -1345,6 +1403,9 @@ impl Server {
         let channels = !raw_prompt && text.ends_with("<|start|>assistant");
         // Inkling 2's messages: the model opens its own turn, its thinking and answer each a message of its own kind
         let ink = !raw_prompt && text.ends_with("<|end_message|>") && text.contains("<|message_system|><|content_text|>Thinking effort level: ");
+        // Ergo's: its reasoning ends at <ctrl2>, its tool calls are <ctrl3>json<ctrl4>
+        let ergo = !raw_prompt && nextcuda_tok::is_ergo_prompt(&text);
+        let ergo_thinks = ergo && !text.ends_with("<ctrl2>");
         let ids = self.tok.encode(&text);
         // the pictures through the vision tower (before the prompt is queued: its time is not in read_seconds)
         let t_see = Instant::now();
@@ -1436,7 +1497,7 @@ impl Server {
         }
         let _ = &send;
         let (mut reasoning, mut content) = (String::new(), String::new());
-        let mut thinking = opens_thinking || channels || ink;
+        let mut thinking = opens_thinking || channels || ink || ergo_thinks;
         // the channel model's text so far, and how much of each part has gone out
         let (mut raw, mut sent_r, mut sent_c) = (String::new(), 0usize, 0usize);
         let mut pending: Vec<u8> = Vec::new();
@@ -1479,9 +1540,9 @@ impl Server {
             let piece = String::from_utf8_lossy(&pending[..valid]).into_owned();
             pending.drain(..valid);
             let mut parts: Vec<(bool, String)> = Vec::new();
-            if channels || ink {
+            if channels || ink || ergo {
                 raw.push_str(&piece);
-                let (r, c, answering) = if ink { nextcuda_tok::inkling_channels(&raw) } else { nextcuda_tok::muse_channels(&raw) };
+                let (r, c, answering) = if ergo { nextcuda_tok::ergo_channels(&raw, ergo_thinks) } else if ink { nextcuda_tok::inkling_channels(&raw) } else { nextcuda_tok::muse_channels(&raw) };
                 if r.len() > sent_r && r.is_char_boundary(sent_r) {
                     parts.push((true, r[sent_r..].to_string()));
                     sent_r = r.len();
@@ -1535,8 +1596,10 @@ impl Server {
             }
         };
         let dt = t1.elapsed().as_secs_f64();
-        eprintln!("[request #{rid}: {} prompt tokens ({} reused from {source}, {} fed in {prefill:.1} s, {saved} checkpoint(s) saved), {n} generated in {dt:.1} s ({:.2} tok/s), drafts {}/{} accepted, {finish}]",
-                  ids.len(), from, ids.len() - from, n as f64 / dt.max(1e-9), accepted, drafted);
+        // (the checkpoints' times are part of the reading's: the one mounted, the ones saved)
+        let mounted = if source == "disk" || source == "cache" { format!(" in {:.1} s", saved.mount) } else { String::new() };
+        eprintln!("[request #{rid}: {} prompt tokens ({} reused from {source}{mounted}, {} fed in {prefill:.1} s, {} checkpoint(s) saved: {:.1} s copying, {:.1} s into the cache), {n} generated in {dt:.1} s ({:.2} tok/s), drafts {}/{} accepted, {finish}]",
+                  ids.len(), from, ids.len() - from, saved.n, saved.copy, saved.store, n as f64 / dt.max(1e-9), accepted, drafted);
         // NS_REPORT_EACH=1: the engine's report after each request (its part timings with NS_QW4_TIME; no control socket on Windows)
         if std::env::var("NS_REPORT_EACH").is_ok_and(|v| v == "1") {
             for line in self.engine.report(0) {
@@ -1546,7 +1609,7 @@ impl Server {
         // the energy both cards drew while it ran (idle power included): joules, and watt-hours in the answer
         let e = energy();
         let wh = e.map(|j| (j / 3600.0 * 1e4).round() / 1e4);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": n, "total_tokens": ids.len() + n, "energy_wh": wh});
+        let usage = usage_json(ids.len(), n, from, wh);
         if let Some(mut row) = self.running.lock().unwrap().remove(&rid) {
             row["state"] = json!("done");
             row["finish"] = json!(finish);
@@ -1554,7 +1617,8 @@ impl Server {
             row["tok_s"] = json!(n as f64 / dt.max(1e-9));
             row["generate_seconds"] = json!(dt);
             row["drafts"] = json!([accepted, drafted]);
-            row["checkpoints_saved"] = json!(saved);
+            row["checkpoints_saved"] = json!(saved.n);
+            row["checkpoint_seconds"] = json!({"mount": saved.mount, "copy": saved.copy, "store": saved.store});
             row["ended"] = json!(now());
             let r1 = |x: f64| (x * 10.0).round() / 10.0;
             row["energy_j"] = json!(e.map(r1));
@@ -1692,5 +1756,28 @@ mod tests {
         let ids = [10, 99, 1, 10, 3263, 5, 11, 10, 42, 7, 2, 10, 3263];
         assert_eq!(super::turn_starts(&ids, &marks), vec![3, 9, 11]);
         assert!(super::turn_starts(&ids, &[vec![]]).is_empty());
+    }
+
+    #[test]
+    fn usage_reports_the_cached_tokens_as_openai_does() {
+        let u = super::usage_json(387_000, 120, 386_900, Some(0.5));
+        assert_eq!(u["prompt_tokens_details"]["cached_tokens"], 386_900);
+        // the route's own type of it (docs/api/llm.openapi.yml) reads it whole
+        let typed: super::routes::ChatUsage = serde_json::from_value(u).unwrap();
+        assert_eq!((typed.prompt_tokens, typed.completion_tokens, typed.total_tokens), (387_000, 120, 387_120));
+        assert_eq!(typed.prompt_tokens_details.map(|d| d.cached_tokens), Some(386_900));
+    }
+
+    #[test]
+    fn stops_are_the_turns_and_the_end_less_those_a_few_tokens_apart() {
+        // a system turn, user turns at 100 and 5,000, the reply at 9,996 of 10,000: the end (4 past the reply) is not a stop
+        assert_eq!(super::stops_of(10_000, &[100, 5_000], Some(9_996), 0), vec![100, 5_000, 9_996]);
+        // read from the live state past the reply's start: the end is the one left
+        assert_eq!(super::stops_of(10_000, &[100, 5_000], Some(9_996), 9_998), vec![10_000]);
+        // only those past where the read starts; none before MIN_CHECKPOINT
+        assert_eq!(super::stops_of(10_000, &[10, 5_000], Some(9_000), 4_000), vec![5_000, 9_000, 10_000]);
+        assert_eq!(super::stops_of(10_000, &[10], None, 0), vec![10_000]);
+        // a short prompt: one stop where its reply begins
+        assert_eq!(super::stops_of(300, &[70], Some(296), 0), vec![70, 296]);
     }
 }

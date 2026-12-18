@@ -174,7 +174,8 @@ fn gib(b: u64) -> f64 {
 /// The llm engines this program has, one a model architecture (llm/<arch>)
 pub(crate) fn engines() -> Vec<EngineKind> {
     vec![nextcuda_llm_nemotronh::engine::kind(), nextcuda_llm_qwen35::kind(), nextcuda_llm_qwen35loop::kind(), nextcuda_llm_inkling2::kind(),
-         nextcuda_llm_llama::kind(), nextcuda_llm_qwen4::kind()]
+         nextcuda_llm_llama::kind(), nextcuda_llm_qwen4::kind(), nextcuda_llm_ergo::engine::kind(), nextcuda_llm_glm5next::kind(),
+         nextcuda_llm_deepseek41::kind()]
 }
 
 /// The engine for `f`'s architecture, loaded on `gpus` (nextcuda_llm::load)
@@ -702,7 +703,10 @@ fn generate(args: &[String]) -> Result<(), String> {
     dec.set_context(&ids);
     let mut pending: Vec<u8> = Vec::new();
     let mut out = std::io::stdout();
-    print!("<think>");
+    // the template has opened the thinking in the prompt; with --effort none it is closed there already
+    if effort != nextcuda_tok::Effort::Off {
+        print!("<think>");
+    }
     let t1 = std::time::Instant::now();
     let mut n = 0;
     // --ids-out FILE: the generated token ids, comma-separated (a reference's greedy tokens to compare with)

@@ -171,50 +171,87 @@ The llm kind's common options (`nextsycl_llm::COMMON_OPTIONS`); what each engine
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
+| `NS_GLM_WARM` | 2 | Experts the idle cores read into their caches for the next layer, on the same guess as NS_GLM_AHEAD (--opt-warm) | llm glm5next |
+| `NS_KV` | q8 | The caches' form, shown among the server's settings; glm5next keeps q8 (544 bytes a token and layer) whatever it says | glue serve; cli (passes it to the container) |
+| `NS_PREFILL_CHUNK` | the engine's | Tokens a prompt chunk, shown among the server's settings; glm5next takes NS_GLM_GROUP | glue serve; cli (passes it to the container) |
 | `NS_PROFILE` | off | Time the passes by section (1: GPU synced at each boundary; gpu: device timestamps, no syncs; deepseek2: 1 its decode passes, prompt its prompt passes) (--opt-profile) | llm glm5next, llm qwen35 (NS_Q35_PROFILE needs gpu), llm deepseek2, kernels:ns (gpu: profiling queues) |
 | `NS_SPLIT` | even by layer count (glm5next); planned by free VRAM (qwen4exp, qwen35) | Layers per GPU. glm5next: A,B,... layer counts of each GPU but the last; qwen4exp, qwen35: the first layer of each GPU after the first (same for two GPUs) (--opt-split) | llm glm5next, llm qwen4exp, llm qwen35 |
 | `NS_VRAM_GUARD_GIB` | glm5next: off; qwen4exp: 1.5 | VRAM (GiB) to keep free. glm5next: a prompt read stops with an error once a GPU has less free after a chunk; qwen4exp: the load plan's margin a GPU (--opt-vram-guard-gib) | llm glm5next, llm qwen4exp; cli (passes it to the container) |
 
-### glm5next
+### deepseek41
 
-GLM-5.3 (`llm/glm5next`, `kernels/llm/glm5next`; docs/glm5next.md).
+DeepSeek-V4.1-Flash (`llm/deepseek41`, `kernels/llm/deepseek41`; docs/ports/deepseek41.md). `nextcuda info` plans with these and a
+load takes them.
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
-| `NS_ARENA_MIB` | max(1 GiB, ~660 KiB a token of the prompt chunk) | MiB of each GPU's arena for the prompt path's temporaries (--opt-arena-mib) | llm glm5next |
-| `NS_DECODE_DIRECT` | 0 | Experiment: 1 = decode reads host-slot experts in place instead of making them resident | llm glm5next |
-| `NS_DECODE_LANES` | 4 | Experiment: lanes a row in decode's grouped MoE kernels (also a verify pass's) | llm glm5next |
-| `NS_DENSE_F16` | 1 | Experiment: 0 = only the experts take the fp16 XMX prompt path, not the dense matrices | llm glm5next |
-| `NS_DRAFTS` | 1 | Drafts a verify pass checks: 1, or 2 (the draft block chained on its own output) (--opt-drafts) | llm glm5next |
-| `NS_ESIMD_MAX` | the GPU's limit (B70 256, B65 128) | Experiment: most tokens of an expert the ESIMD gate/up kernel takes; 0 = never | llm glm5next |
-| `NS_EXPERT_PROFILE` | none (cli service sets /cache/expert-profile.txt) | File of layer expert weight lines (qwen4: Basalt's binary profile): which experts fill VRAM first at load; the server writes decode's requests to it at stop (--opt-expert-profile) | llm glm5next, serve (llm server, saves it) |
-| `NS_FREE_MISSES` | 0 | Debug: 1 = decode's expert misses read resident slots instead (WRONG output; the speed with no copies) | llm glm5next |
-| `NS_FUSED_DOWN_MAX` | 128 | Experiment: most tokens of an expert the fused down kernel takes in prompt chunks (Q2_K only); 0 = never | llm glm5next |
-| `NS_FUSED_MAX` | 64 | Experiment: most tokens of an expert the fused gate/up kernel takes in prompt chunks (oneMKL above); 0 = never | llm glm5next |
-| `NS_HC_FUSED` | 1 | Experiment: 0 = the hyper-connection pre-mix as separate steps, not the fused two-launch kernel | llm glm5next |
-| `NS_KDA_COLS` | by GPU size (4 at 200+ compute units, else 8) | Experiment: columns a sub-group in the KDA scan kernel: 1, 2, 4 or 8 | kernels:llm glm5next |
-| `NS_KV` | q8 | The MLA latent cache's form: q8 (544 bytes a token and layer) or f16 (1,024) (--opt-kv) | llm glm5next; cli (passes it to the container) |
-| `NS_LEND` | 1 | 0 = the prompt arena does not hold experts while no chunk needs it (--opt-lend) | llm glm5next |
-| `NS_MLA_DEC` | 1 | Experiment: 0 = decode widths take the generic MLA attention kernel, not the 512-latent decode one | kernels:llm glm5next |
-| `NS_MLA_HG` | 1 head a work-group | Experiment: 4 = 4 heads a work-group in prompt-chunk MLA attention (measured slower) | kernels:llm glm5next |
-| `NS_MLA_KERNEL` | 0 | Experiment: 1 = prompt chunks take the per-row MLA attention kernel, not the GEMM path | llm glm5next |
-| `NS_MMVQ_IQ_FIRST` | 0 | Experiment: 1 = decode mat-vec tries the IQ kernels before the tuned dense ones | kernels:llm glm5next |
-| `NS_NGRAM` | 0 | Up to K (1..4) tokens drafted from the context's repeats (prompt lookup); 0 = the draft block's (--opt-ngram) | llm glm5next |
-| `NS_PIPELINE` | 1 | 0 = a long prompt's chunks on two GPUs run in turn, not pipelined (--opt-pipeline) | llm glm5next |
-| `NS_PIPE_TRACE` | 0 | Debug: each pipeline stage's time a chunk and the GPUs' free VRAM | llm glm5next; cli (passes it to the container) |
-| `NS_PREFETCH` | 8 | Experts swapped in ahead of their layer, at most, a layer; 0 = none (--opt-prefetch) | llm glm5next |
-| `NS_PREFETCH_P` | 0.6 | Experiment: chance of use from which a guessed expert is fetched ahead | llm glm5next |
-| `NS_PREFILL_CHUNK` | 6144 (64..8192) | Tokens a prompt chunk (--opt-prefill-chunk) | llm glm5next; cli (passes it to the container) |
-| `NS_PROFILE_PART` | all parts | Debug: with NS_PROFILE, only part (GPU) i's sections | llm glm5next |
-| `NS_PROMPT_DEQUANT` | 0 | Experiment: 1 = prompt chunks take the float32 expanded-GEMM MoE path | llm glm5next |
-| `NS_PROMPT_F16_MIN` | 1024 | Experiment: prompt chunks of this many tokens or more multiply in fp16 on the XMX units; 0 = never | llm glm5next |
-| `NS_PROMPT_LANES` | 32 | Experiment: lanes a row in prompt chunks' grouped MoE kernels | llm glm5next |
-| `NS_SPEC_DRAFT_TEMP` | 1.0 | The draft distribution's temperature relative to the request's (--opt-spec-draft-temp) | llm glm5next |
-| `NS_SPEC_SAMPLING` | 1 | 0 = argmax drafts, accepted when the sampled token is them, instead of speculative sampling (--opt-spec-sampling) | llm glm5next |
-| `NS_SPLIT_COPY` | 1 | Experiment: 0 = an arriving expert's gate/up waits until its down is in too | llm glm5next |
-| `NS_SWAP_WAIT` | 0 | Experiment: 1 = decode's expert swaps wait for the GPU's queued work first (not needed) | llm glm5next |
-| `NS_TRACE_EXPERTS` | off | Debug: FILE to append every decode expert request to (GPU, tick, layer, experts) for offline policy studies | llm glm5next |
-| `NS_TRACE_GUESS` | off | Debug: FILE to append the next two layers' router guesses on this layer's input (16 best a row), for scoring prefetch | llm glm5next |
+| `DS41_GEN_RE` | none | Ds41-ref: the same for the generated rows | reference/deepseek41 |
+| `DS41_LIST` | none | Ds41-ref: the texts, name<TAB>file<TAB>tokens to generate<TAB>logits | reference/deepseek41 |
+| `DS41_OUT` | none | Ds41-ref: the directory it writes to | reference/deepseek41 |
+| `DS41_RE` | none | Ds41-ref: a pattern of graph tensor names to write for the text's rows | reference/deepseek41 |
+| `DS41_REF` | ~/models/nextcuda/dsv41-iq2/work/ref | Where ds41-ref is built (beside the llama.cpp image's libraries) | reference/deepseek41 |
+| `DS41_STRINGS` | none | Ds41-ref: a JSON list of strings to tokenize | reference/deepseek41 |
+| `NS_DS41_CHUNK` | 1024 | Rows a prompt pass takes at most (16 to 2048), and the plan sets work buffers aside for: a pass reads every expert a layer routes to once, so bigger passes read the experts not in VRAM fewer times, at the cost of VRAM expert slots (on a 16 GB card 512 rows leave 855 slots, 1024 rows 777: decode 9.85 against 9.78 tok/s over 1000 tokens, a 10K prompt 39.1 against 48.1 tok/s) (--opt-chunk) | llm deepseek41 |
+| `NS_DS41_CPU` | the vector products where the CPU has them | `plain`: the CPU expert products one value at a time (their reference) | llm deepseek41 |
+| `NS_DS41_CPU_THREADS` | every CPU the process may use | Host threads of the experts the host multiplies, the drafter's too (--opt-cpu-threads) | llm deepseek41 |
+| `NS_DS41_CPU_EXPERTS` | 1 | Routed experts not in VRAM multiplied by the host where they lie in page-locked RAM (8-bit activations, as llama.cpp's CPU products); 0: every one copied to the card and multiplied there in float32 (--opt-cpu-experts) | llm deepseek41 |
+| `NS_DS41_PREFETCH` | 1 | `0`: no guesses; `1`: a decode step (fewer rows than a prompt pass) runs the next layer's router on this layer's input and reads the experts it picks that are in neither cache into RAM slots on a thread while this layer computes (--opt-prefetch) | llm deepseek41 |
+| `NS_DS41_SILO_ROWS` | 64 | the fewest rows a pass of DeepSeek-V4.1's dense products takes to the silo's tensor-core product (kernels/llm/deepseek41/silo, its Q8_0 and Q5_K matrices; at least 16): a pass of fewer rows, a decode step and a draft's check among them, stays on the engine's own kernels, so that those agree bit for bit. `NS_SILO=0`: never | llm deepseek41 |
+| `NS_DS41_AHEAD_ROWS` | 128 | The fewest rows of a prompt pass (a scan: 32 or more) whose layers also read the next layer's uncached experts while they compute - all of them, which a shorter pass mostly does not use (a 35-token prompt's first token: 8.56 s at 32, 2.11 s at 128) | llm deepseek41 |
+| `NS_DS41_SCAN_COLD` | unset | `1`: the experts a prompt pass (32 rows or more) copies to the card are held through their layer's call, then evicted first (scan-resistant insertion), so a prompt does not push out what decode keeps using; an experiment (~/try_deepseek.md step 1) | llm deepseek41 |
+| `NS_DS41_SILO_DECODE` | 1 | `0`: the silo's one-row products and few-row attention off (decode and draft checks on the engine's kernels), its prompt products still on; for A/B runs | llm deepseek41 |
+| `NS_DS41_SMALL_PINNED` | `0` | How each MoE layer's small arrays (expert pointers, tiles, rows, weights) reach the card. `0`: a pageable copy; the host waits behind the copy engine's queue of expert uploads (41 s of a 10K prompt). `1`: copied from a pinned ring on the stream; the host goes on, but the stream still waits behind the uploads. `2`: the card reads them in place in the pinned ring, with no copy. Prompt passes only: decode steps keep the plain copy. Same results | llm deepseek41 |
+| `NS_DS41_TRACE` | unset | `1`: at each request read from its start, one stderr line of what the engine did since the last (times, the store's counts, the silo's decode calls, prompt chunks, hashes of the prompt's and of all fed tokens, slots held) | llm deepseek41 |
+| `NS_DS41_STAGE_TIMES` | unset | `1`: the card waited for after each stage of a layer (mixes, attention's projections, compressor and indexer, attention's core, its output, FFN) and the wall times added up in the engine's Times line (stage_s); slower, for finding where a pass's time goes | llm deepseek41 |
+| `NS_DS41_EXPERT_MATH` | q8 | `q8`: the card's routed-expert products the host's int8 ones bit for bit (activations as int8 a block of 256 with a second part where a block loses more than its share, the host's sum order), so that where an expert is multiplied does not change a result; `f32`: float32 products on the card (--opt-expert-math) | llm deepseek41 |
+| `NS_DS41_CPU_ROWS` | 8 | An expert more rows of a pass take than this goes to the card (--opt-cpu-rows) | llm deepseek41 |
+| `NS_DS41_UPLOAD` | 0.15 | Of the experts the host would multiply, the share copied to the card all the same (on the copy lane), so that VRAM follows what is used (--opt-upload) | llm deepseek41 |
+| `NS_DS41_CTX` | 65536 | The context `nextcuda info` plans the compressed rows for (--opt-ctx) | llm deepseek41 |
+| `NS_DS41_DRAFTER` | the `*DSpark*.gguf` beside the model | The DSpark drafter file; `none`: no drafts (--opt-drafter) | llm deepseek41 |
+| `NS_DS41_DRAFT_MAX` | 3 | Rows of a draft block, and drafts a verify pass takes at most (at most the drafter's 5; 0: no drafts) (--opt-draft-max) | llm deepseek41 |
+| `NS_DS41_DRAFT_P_MIN` | 0 | A block is cut before its first draft of a confidence below this, as llama.cpp's --spec-draft-p-min (--opt-draft-p-min) | llm deepseek41 |
+| `NS_DS41_KEEP_FREE_GIB` | 12 | RAM (GiB) left to the machine and its page cache beside the page-locked experts (--opt-keep-free-gib) | llm deepseek41 |
+| `NS_DS41_GPU_TIMES` | unset | `1` with `NS_PROFILE=gpu`: in prompt passes, stamps on the card's stream around each MoE layer's expert products (its wait for the store's uploads, the experts, the shared expert), summed into the `NS_DS41_TRACE` line; read after the router's sync, so no extra waits | llm deepseek41 |
+| `NS_DS41_GROUP_CHUNKS` | `1` | K > 1: a prompt's full chunks, apart from the pass's last, run K at a time layer by layer. A layer's experts come to the card once for all K chunks, and the store keeps that layer's staged experts across them. Each extra chunk keeps ~140 MiB of VRAM for its streams (give it room with `NS_DS41_RESERVE_MIB`). Same results | llm deepseek41 |
+| `NS_DS41_GROUP` | `0` | N > 0: in prompt passes, the card's experts are multiplied in groups. The experts already on the card go first, then each N experts copied now. Each group waits only for its own copies, so the products overlap the remaining uploads. Same results | llm deepseek41 |
+| `NS_DS41_SHARED_FIRST` | unset | `1`: in prompt passes, the shared expert is queued before the card's experts wait for their copies. Same results | llm deepseek41 |
+| `NS_DS41_MV_BENCH` | unset | `1`: `nextcuda llm kernels` also times a one-row product on layer 3's whole dense matrices, the engine's and the silo's (GB/s of weights read), and a copy on the card (the ceiling) | llm deepseek41 |
+| `NS_DS41_PLACE_TRACE` | unset | A file: every expert a layer's placement asks for, 14 bytes each (forward.rs `place_trace`: the pass, its rows, the layer, what the store did - VRAM hit, upload from RAM or after a read, host from RAM, after a read or staged - scan, host allowed, the expert, its rows), a request's start a record of layer 255; for offline cache replays | llm deepseek41 |
+| `NS_DS41_PIN_GIB` | the plan's share of the machine's | Page-locked RAM (GiB) for experts at most, a server's share included: the RAM cache over the file, got as it is wanted, and (when that leaves the cache two layers) two layers' staging slots for prompt passes, made at load (--opt-pin-gib) | llm deepseek41 |
+| `NS_DS41_PLAN_GPU` | 0 | The GPU whose memory `nextcuda info` plans for (--opt-plan-gpu) | llm deepseek41 |
+| `NS_DS41_PROBATION` | unset | `1`: a decode step's guessed expert (`NS_DS41_PREFETCH`) that the next layer did not take is the first RAM slot reclaimed afterwards, so wrong guesses do not push out cached experts; an experiment (~/try_deepseek.md step 2) | llm deepseek41 |
+| `NS_DS41_RAM_CLASSES` | `1` | How many RAM slot sizes the pinned expert cache uses (1 to 4). At 1 every slot is the largest layer's expert size; at 2 or 3 the layers are cut into size classes, each with its own slots and LRU, splitting the same bytes in proportion to the layers' sizes, so smaller layers waste less on padding and more experts fit. Results are unchanged | llm deepseek41 |
+| `NS_DS41_RESERVE_MIB` | 300 | VRAM (MiB) kept free beside the weights, the caches and the experts (--opt-reserve-mib) | llm deepseek41 |
+
+### glm5next
+
+GLM-5.3-Flash (`llm/glm5next`, `kernels/llm/glm5next`; docs/ports/glm5next.md).
+
+| Variable | Default | What it does | Read by |
+|---|---|---|---|
+| `GLM_GEN_RE` | none | Glm-ref: the same for the generated rows | reference/glm5next |
+| `GLM_LIST` | none | Glm-ref: the texts, name<TAB>file<TAB>tokens to generate<TAB>logits | reference/glm5next |
+| `GLM_OUT` | none | Glm-ref: the directory it writes to | reference/glm5next |
+| `GLM_RE` | none | Glm-ref: a pattern of graph tensor names to write for the text's rows | reference/glm5next |
+| `GLM_REF` | ~/models/nextcuda/glm53-iq2/ref | Where the pinned llama.cpp is built | reference/glm5next |
+| `GLM_STRINGS` | none | Glm-ref: a JSON list of strings to tokenize | reference/glm5next |
+| `NS_GLM_AHEAD` | 0 | Experts a step copies to VRAM for the next layer, on what that layer's router says of this one's state (--opt-ahead) | llm glm5next |
+| `NS_GLM_CPU` | by processor | Debug: plain = the CPU's products by the plain definition, not AVX-512 VNNI (slow) | llm glm5next |
+| `NS_GLM_CPU_SHARE` | 1 | Of a prompt's experts, how many the CPU multiplies while the others cross PCIe: 1 as many as should take as long, 0 none (--opt-cpu-share) | llm glm5next |
+| `NS_GLM_CROSS` | 1 | Experts missing in VRAM that a step copies there and multiplies on the card, at most, a layer (--opt-cross) | llm glm5next |
+| `NS_GLM_CROSS_COST` | 3 | How many experts the CPU multiplies while one crosses: more of the missing cross only while that many stay behind (--opt-cross-cost) | llm glm5next |
+| `NS_GLM_DENSE` | file | The dense matrices' types on the card: file (as stored), q5k, q4k, or a list such as q4k,attn_=q5k,output=file: faster, other numbers (--opt-dense) | llm glm5next |
+| `NS_GLM_DRAFT_ALL` | 0 | And while all of them together are at least this likely to be right (--opt-draft-all) | llm glm5next |
+| `NS_GLM_DRAFT_FLOOR` | 0.3 | A draft is verified when the draft block gives it at least this chance (--opt-draft-floor) | llm glm5next |
+| `NS_GLM_DRAFT_MAX` | 1 | Drafts a verify pass takes at most (--opt-draft-max) | llm glm5next |
+| `NS_GLM_GROUP` | 8192 | Rows of a prompt each layer goes over before the next: an expert crosses to the card once for all of them; 512 to 16384, more take room from the expert cache (--opt-group) | llm glm5next |
+| `NS_GLM_KEEP_FREE_GIB` | 12 | Refuse a load that would leave less of the machine's RAM free than this (--opt-keep-free-gib) | llm glm5next |
+| `NS_GLM_PROFILE` | glm-5.3-flash.routes beside the model | The routing counts of earlier runs, read at the start: which experts are held in VRAM (--opt-profile) | llm glm5next |
+| `NS_GLM_LINE` | 1 | The rows of a verify pass one behind the other: the card does one row's dense part while the CPU has the experts of another; 0: side by side (--opt-line) | llm glm5next |
+| `NS_GLM_LINE_COST` | 5 | With NS_GLM_LINE: a missing expert crosses to the card when the row lacks this many for each that does (--opt-line-cost) | llm glm5next |
+| `NS_GLM_LEND` | 1 | The work memory that only prompts need holds experts while it answers (--opt-lend) | llm glm5next |
+| `NS_GLM_RESERVE_MIB` | 300 | VRAM kept free beside the weights, the caches and the experts (--opt-reserve-mib) | llm glm5next |
+| `NS_GLM_THREADS` | the physical cores | CPU threads for the experts that are not in VRAM (--opt-threads) | llm glm5next |
 
 ### qwen4exp
 
@@ -417,6 +454,38 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_NH_PRED_K` | 22 | the top experts of a guess whose misses are read ahead | llm nemotronh |
 | `NS_NH_PRELOAD` | 1 | nh: 0 skips filling VRAM and the pinned cache from the expert profile at start | llm nemotronh |
 | `NS_NH_PRE_K` | 8 | copies toward VRAM for only the first this many of a guess's experts (by score): a wrong guess's copy costs the link's time | llm nemotronh |
+| `NS_ERGO_DENSE` | file | The dense matrices' types on the card, made by the GPU at every load: `file` (as stored; what does not fit VRAM is read over PCIe), `q4k`, `q5k`, or a list where the last word found in a matrix's name decides: `q4k,attn_output=q5k,output=file` (--opt-dense). The routed experts are never changed | llm ergo |
+| `NS_ERGO_AHEAD` | 1 | Layers ahead (up to 3) whose routers are run on this layer's rows, the experts they name read from the file early; the output never depends on it (--opt-ahead) | llm ergo |
+| `NS_ERGO_GROUP` | 2048 | Rows of a prompt each layer goes over before the next layer starts: an expert is read and copied once for all of them; a row takes ~110 KB of VRAM (--opt-group) | llm ergo |
+| `NS_ERGO_SERIAL` | | 1: the CPU's experts wait for the GPU's shared expert, to measure what doing both at once gives | llm ergo |
+| `NS_ERGO_IMATRIX` | ergo-imatrix.gguf beside the model | The importance matrix the errors of `NS_ERGO_DENSE` are weighted by; without one they are unweighted (--opt-imatrix) | llm ergo |
+| `NS_ERGO_EXPERTS` | store | `file`: every routed expert copied to the GPU from the mapped file: slow, what the store and the CPU's products are checked against (--opt-experts) | llm ergo |
+| `NS_ERGO_PINNED` | 1 | The experts' RAM is page-locked, at most 70.6 % of the machine's: copies to the card run at the link's speed. It cannot be swapped out: 26 GiB stay free beside it (with 10 the machine stalled). 0: ordinary memory, at most 60 % (88 of 125 GiB of it stalled the machine) (--opt-pinned) | llm ergo |
+| `NS_ERGO_PROFILE` | none | file of the routing counts of earlier runs, read at the start (the hottest experts go to VRAM, the next to RAM) and written when the engine goes (--opt-profile) | llm ergo |
+| `NS_ERGO_RAM_GIB` | what is available but 26 | GiB of RAM for experts, page-locked at most 70 % of the machine's whatever is asked for (--opt-ram-gib) | llm ergo |
+| `NS_ERGO_SPLIT` | 0 | 1: in short passes a part of the experts in RAM crosses to the card while the CPU multiplies the rest, by timings made at load (`NS_ERGO_KEEP` goes with it). The step gets 20 % shorter without the waits for the drive, about 3 % with them: within the noise, so it is off (--opt-split) | llm ergo |
+| `NS_ERGO_KEEP` | 1 | With `NS_ERGO_SPLIT=1`: an expert that crosses to the card takes the place of a colder one in VRAM, where later tokens find it; 0: VRAM holds the profile's hottest for good (--opt-keep) | llm ergo |
+| `NS_ERGO_THREADS` | the physical cores | CPU threads for the experts in RAM (--opt-threads) | llm ergo |
+| `NS_ERGO_TRACE` | none | File the routing is written to as it happens: u16 little-endian (layer, n, n expert ids), for the store's simulator | llm ergo |
+| `NS_ERGO_DRAFTER` | Ergo-dspark-Q8_0.gguf beside the model | The DSpark drafter's GGUF; `none`: no drafts (--opt-drafter) | llm ergo |
+| `NS_ERGO_DRAFTER_DENSE` | q4k | The drafter's matrices' types on the card, as `NS_ERGO_DENSE`: they change how often it is right, never the text (--opt-drafter-dense) | llm ergo |
+| `NS_ERGO_DRAFT_MAX` | 7 | Drafts a verify pass takes at most; 0: none (--opt-draft-max) | llm ergo |
+| `NS_ERGO_DRAFT_FLOOR` | 0.6 | A draft is verified while the drafter's chance of reaching it and it being right is at least this (--opt-draft-floor) | llm ergo |
+| `NS_ERGO_CPU` | | `plain`: the CPU's products without AVX-512, to check it | llm ergo |
+| `NS_ERGO_RESERVE_MIB` | 400 | MiB of VRAM kept free beside the weights and caches (--opt-reserve-mib) | llm ergo |
+| `ERGO_LIST` | none | Reference (`reference/ergo`): the texts `ergo-ref` runs: lines of name, prompt file, tokens to generate, level | llm ergo (check) |
+| `ERGO_OUT` | none | Reference (`reference/ergo`): the directory of its dumps, one a text | llm ergo (check) |
+| `ERGO_STRINGS` | none | Reference (`reference/ergo`): a JSON list of strings whose token ids it writes to tokenizer.json | llm ergo (check) |
+| `ERGO_AHEAD` | unset | Reference (`reference/ergo`): set: it writes what the next layers' routers say on each layer's rows | llm ergo (check) |
+| `ERGO_DRAFT` | none | Reference (`reference/ergo`): the drafter's GGUF: it drafts at every position of a text | llm ergo (check) |
+| `ERGO_DRAFT_DEBUG` | unset | Reference (`reference/ergo`): that many first passes: the drafter's largest values and NaNs | llm ergo (check) |
+| `ERGO_MODELS` | ~/models/nextcuda/ergo | Reference (`reference/ergo`): `run.sh`: the directory of the models | llm ergo (check) |
+| `MODEL` | Ergo-E100-IQ1_S-00001-of-00003.gguf | Reference (`reference/ergo`): `run.sh`: the first shard | llm ergo (check) |
+| `DRAFTER` | Ergo-dspark-Q8_0.gguf | Reference (`reference/ergo`): `run.sh` with DRAFT=1: the drafter's file | llm ergo (check) |
+| `DRAFT_DEBUG` | unset | Reference (`reference/ergo`): `run.sh`: passed on as `ERGO_DRAFT_DEBUG` | llm ergo (check) |
+| `NVIDIA_USERSPACE` | ~/nvdriver-assets/NVIDIA-580.178.04 | Reference (`reference/ergo`): `run.sh cuda`: the directory of the driver's libraries | llm ergo (check) |
+| `ERGO_REF` | ~/models/nextcuda/ergo/ref | Reference (`reference/ergo`): `build.sh`: where the patched llama.cpp is built | llm ergo (check) |
+| `ERGO_CONTAINER` | ergo-ref-PID | Reference (`reference/ergo`): `run.sh`: its container's name, so that a memory guard around it can end it | llm ergo (check) |
 | `NS_NH_RESERVE_MIB` | 700 | MiB of VRAM kept free beside the weights (--opt-reserve-mib) | llm nemotronh |
 | `NS_NH_RESIDENT_ROWS` | 128 | prompt rows a pass keeps resident without borrowing (at most the chunk) | llm nemotronh |
 | `NS_NH_RING` | 1 | 0: small uploads written directly, not through the pinned ring (8 MiB) without a sync each | llm nemotronh |
@@ -771,6 +840,8 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `NS_GATE_RECORD` | 0 | 1: write the measured values into tooling/gate-baselines.json instead of comparing - under each card's id, with what it reports and the box | tooling/gate.sh |
 | `NS_GATE_WAIT` | 7200 | seconds a run waits for the box to be idle (no other process on its GPUs, nothing running or queued for the creative platform) before it is skipped | tooling/gate.sh |
 | `NS_GATE_SKIP_BUILD` | 0 | 1: run what the build copy holds already (a second pass over the same <head>) | tooling/gate.sh |
+| `LLAMA` | - | deepseek41's kernel check: the llama.cpp checkout whose ggml-quants.c it links (the decoders' reference) | kernels/llm/deepseek41/test/build.sh |
+| `DIST` | - | deepseek41's kernel check: the directory of the libnextcuda-llm.so it links (OUT: where the check and a copy of the library go) | kernels/llm/deepseek41/test/build.sh |
 | `NC_Z3_EDIT_DUMP` | unset | a directory: speech editing's first region's prompt written there for the reference (ids.npy, ids.cond.json) | audio zonos3 (check) |
 | `NC_Z3_ENC_DUMP` | unset | a directory: the reference encoder's first lane's stages as .npy, named as zac-encoder-cli --dump names them | audio zonos3 (check) |
 | `NC_Z3_ENC_F32` | 0 | 1: the reference encoder in float32 activations and matrices instead of the production BF16 recipe (a diagnostic) | audio zonos3 (check) |

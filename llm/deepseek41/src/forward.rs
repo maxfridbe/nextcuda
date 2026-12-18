@@ -1,0 +1,1662 @@
+//! The forward pass (docs/ports/deepseek41.md, section 1) on this engine's kernels: the dense weights on the card as the
+//! file has them, the experts from the store, the Engram's rows from the file. A pass takes up to CHUNK rows; longer
+//! prompts go in chunks. Every row of a pass gets its own causal window, visible compressed rows, top-k and candidate
+//! blocks, as llama.cpp's prompt pass does.
+
+use std::collections::HashMap;
+use std::ffi::{c_int, c_void};
+use std::sync::{Arc, Mutex};
+
+use nextcuda_core::{Arena, DevBuf, Gpu, HostBuf, Result};
+use nextcuda_gguf::{GType, Gguf};
+
+use crate::engram::{self, Table};
+use crate::ffi::{self, Api};
+use crate::model::{Hp, Layer, Rope};
+use crate::cpu;
+use crate::store::{Store, Where};
+use crate::{e, ModelResult};
+
+pub mod draft;
+use draft::{Drafter, DRING};
+
+/// Rows a pass takes at most, by default (NS_DS41_CHUNK)
+pub const CHUNK: usize = 1024;
+
+/// A pass of this many rows takes most of a layer's experts: the store's reads past a full cache do not evict (`Store::place`)
+const SCAN_ROWS: usize = 32;
+
+/// The host's share of the routed experts (`ffn`)
+#[derive(Clone, Copy, Debug)]
+pub struct HostExperts {
+    /// threads of the host's products (the drafter's too)
+    pub threads: usize,
+    /// whether experts not in VRAM are multiplied where they lie in RAM
+    pub on: bool,
+    /// an expert taken by more rows of a pass than this goes to the card
+    pub rows: usize,
+    /// the share of the others copied to the card all the same, so that VRAM follows what is used
+    pub upload: f32,
+    /// a decode step reads the experts it guesses the next layer takes while this one computes
+    pub prefetch: bool,
+    /// the card's expert products the host's int8 ones, bit for bit (else float32): where an expert is multiplied does not
+    /// change the result
+    pub q8: bool,
+}
+
+/// A matrix on the card, in the file's type
+pub struct Mat {
+    pub buf: DevBuf,
+    pub ty: GType,
+    pub rows: usize,
+    pub cols: usize,
+    pub rb: usize,
+}
+
+fn mat(f: &Gguf, g: &Arc<Gpu>, name: &str, stage: &mut Vec<u8>) -> Result<Mat> {
+    let t = f.tensor(name).ok_or_else(|| e(format!("{name} is missing")))?;
+    if t.shape.len() != 2 {
+        return Err(e(format!("{name}: {} dimensions, want 2", t.shape.len())));
+    }
+    let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
+    let rb = t.ty.bytes(cols as u64).ok_or_else(|| e(format!("{name}: rows of {cols} are not whole blocks")))? as usize;
+    stage.resize(t.bytes as usize, 0);
+    f.read_into(t, 0, stage).map_err(|x| e(x.0))?;
+    let buf = DevBuf::new(g, stage.len())?;
+    buf.write(0, stage)?;
+    Ok(Mat { buf, ty: t.ty, rows, cols, rb })
+}
+
+fn host_f32(f: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = f.tensor(name).ok_or_else(|| e(format!("{name} is missing")))?;
+    if t.ty != GType::F32 {
+        return Err(e(format!("{name}: {}, want F32", t.ty.name())));
+    }
+    let b = f.read(t).map_err(|x| e(x.0))?;
+    Ok(b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+}
+
+fn vecf(f: &Gguf, g: &Arc<Gpu>, name: &str) -> Result<DevBuf> {
+    DevBuf::from_f32(g, &host_f32(f, name)?)
+}
+
+/// Layer `il`'s weights on the card: attention, mixes, router, shared expert, and as `parts` says (compressor, its ratio,
+/// indexer, Engram) those. (The drafter's stages have the same names, none of the parts.)
+fn layer_w(f: &Gguf, g: &Arc<Gpu>, il: usize, parts: (bool, usize, bool, bool), stage: &mut Vec<u8>) -> Result<Lw> {
+    let (compressor, ratio, indexer, engram) = parts;
+    let b = |n: &str| format!("blk.{il}.{n}.weight");
+    let mut m = |n: &str| mat(f, g, &b(n), stage);
+    let q_a = m("attn_q_a")?;
+    let q_b = m("attn_q_b")?;
+    let kv = m("attn_kv")?;
+    let o_a = m("attn_output_a")?;
+    let o_b = m("attn_output_b")?;
+    let gate_inp = m("ffn_gate_inp")?;
+    let sh_gate = m("ffn_gate_shexp")?;
+    let sh_up = m("ffn_up_shexp")?;
+    let sh_down = m("ffn_down_shexp")?;
+    let comp = if compressor {
+        Some(Comp { kv: m("attn_compressor_kv")?, gate: if ratio > 1 { Some(m("attn_compressor_gate")?) } else { None },
+                    norm: vecf(f, g, &b("attn_compressor_norm"))?, ik: m("indexer.attn_k")?, ik_norm: vecf(f, g, &b("indexer.k_norm"))? })
+    } else {
+        None
+    };
+    let idx = if indexer { Some(Idx { q_b: m("indexer.attn_q_b")?, proj: m("indexer.proj")? }) } else { None };
+    let eng = if engram { Some(Eng { kv: m("engram_kv")?, gate: vecf(f, g, &b("engram_gate"))? }) } else { None };
+    let hc = |p: &str| -> Result<Hc> { Ok(Hc { func: vecf(f, g, &b(&format!("hc_{p}_fn")))?, scale: vecf(f, g, &b(&format!("hc_{p}_scale")))?, base: vecf(f, g, &b(&format!("hc_{p}_base")))? }) };
+    Ok(Lw {
+        attn_norm: vecf(f, g, &b("attn_norm"))?,
+        q_a_norm: vecf(f, g, &b("attn_q_a_norm"))?,
+        kv_norm: vecf(f, g, &b("attn_kv_a_norm"))?,
+        sinks: vecf(f, g, &b("attn_sinks"))?,
+        ffn_norm: vecf(f, g, &b("ffn_norm"))?,
+        bias: host_f32(f, &format!("blk.{il}.exp_probs_b.bias"))?,
+        hc_attn: hc("attn")?,
+        hc_ffn: hc("ffn")?,
+        q_a, q_b, kv, o_a, o_b, gate_inp, sh_gate, sh_up, sh_down, comp, idx, eng,
+    })
+}
+
+struct Hc {
+    func: DevBuf,
+    scale: DevBuf,
+    base: DevBuf,
+}
+
+struct Comp {
+    kv: Mat,
+    gate: Option<Mat>,
+    norm: DevBuf,
+    ik: Mat,
+    ik_norm: DevBuf,
+}
+
+struct Idx {
+    q_b: Mat,
+    proj: Mat,
+}
+
+struct Eng {
+    kv: Mat,
+    gate: DevBuf,
+}
+
+struct Lw {
+    attn_norm: DevBuf,
+    q_a: Mat,
+    q_a_norm: DevBuf,
+    q_b: Mat,
+    kv: Mat,
+    kv_norm: DevBuf,
+    sinks: DevBuf,
+    o_a: Mat,
+    o_b: Mat,
+    ffn_norm: DevBuf,
+    gate_inp: Mat,
+    bias: Vec<f32>,
+    sh_gate: Mat,
+    sh_up: Mat,
+    sh_down: Mat,
+    hc_attn: Hc,
+    hc_ffn: Hc,
+    comp: Option<Comp>,
+    idx: Option<Idx>,
+    eng: Option<Eng>,
+}
+
+/// A conversation's state on the card: every layer's raw window, the source layers' compressed rows and their
+/// compressor's unfinished block; the tokens so far (the Engram reads the last three)
+pub struct Sess {
+    pub pos: usize,
+    pub max_ctx: usize,
+    pub toks: Vec<u32>,
+    ring: Vec<DevBuf>,
+    comp: HashMap<usize, DevBuf>,
+    pend: HashMap<usize, (DevBuf, DevBuf)>,
+    /// the last chunk's rows of each compressor of more than one row a block, behind its unfinished block then: what a
+    /// rollback into that chunk takes its unfinished block from
+    hist: HashMap<usize, (DevBuf, DevBuf)>,
+    /// the last chunk's first position
+    last: Option<usize>,
+    /// the drafter's stages' windows [DRING][head_dim]: keys of the target's features, and a draft block's
+    dring: Vec<DevBuf>,
+}
+
+pub struct Model<'g> {
+    pub f: &'g Gguf,
+    pub hp: Hp,
+    pub layers: Vec<Layer>,
+    pub g: Arc<Gpu>,
+    k: &'static Api,
+    w: Vec<Lw>,
+    embed: Vec<u8>,
+    embed_rb: usize,
+    embed_ty: GType,
+    out_norm: DevBuf,
+    output: Mat,
+    table: Option<Table<'g>>,
+    /// the silo's prompt products (passes of at least `silo_rows` rows), when it is there
+    silo: Option<&'static ffi::Silo>,
+    silo_rows: usize,
+    pub store: Mutex<Store>,
+    arena: Arena,
+    ropes: [Rope; 2],
+    pub dense_bytes: u64,
+    pub times: Mutex<Times>,
+    pub draft: Option<Drafter>,
+    pool: Arc<cpu::Pool>,
+    hx: HostExperts,
+    /// NS_DS41_SMALL_PINNED: pinned buffers for the FFN's small arrays, each with the ticket of its last copy, in turn
+    small: Mutex<(usize, Vec<(HostBuf, Option<i64>)>)>,
+    /// NS_DS41_GPU_TIMES: stamps not yet read, (which of gpu_s, from, to)
+    gstamps: Mutex<Vec<(usize, i64, i64)>>,
+    /// NS_DS41_GROUP_CHUNKS: the lasting buffers of a group's chunks after the first (kept, made when first wanted)
+    gbufs: Mutex<Vec<DevBuf>>,
+    /// rows a pass takes at most
+    pub chunk: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Times {
+    pub tokens: u64,
+    pub passes: u64,
+    pub experts_s: f64,
+    /// of experts_s: the host's products, while the card does its share
+    pub host_s: f64,
+    /// waiting for the card before the router's read (attention and what came before), in the store's `place` (the
+    /// file's reads, the copies' queueing), for the card's experts after the host's
+    pub card_s: f64,
+    pub place_s: f64,
+    pub tail_s: f64,
+    /// of experts_s, in turn after place_s (wall time, none overlapping): the tiles and the small arrays built, their
+    /// copy to the card (`write_async`: it waits for the card's queue), the card's products queued (the ticket's wait,
+    /// q8 experts, the shared expert)
+    pub ex_s: [f64; 3],
+    /// NS_DS41_GPU_TIMES=1 with NS_PROFILE=gpu, prompt passes only: the card's stream waiting for the store's uploads
+    /// (from the small arrays' copy to the ticket's wait passed), the card's expert products, the shared expert
+    pub gpu_s: [f64; 3],
+    pub engram_s: f64,
+    /// the layers' wall time: in all, in the FFN (route, experts, combine)
+    pub layers_s: f64,
+    pub ffn_s: f64,
+    /// NS_DS41_STAGE_TIMES=1 only (the card waited for after each): the layers' stages: hyper-connection mixes,
+    /// attention's projections, its compressor and indexer, its core, its output, the FFN
+    pub stage_s: [f64; 6],
+    pub draft_s: f64,
+    pub draft_experts_s: f64,
+    pub drafts: u64,
+    pub total_s: f64,
+    /// the silo's one-row decode paths taken (n == 1 products alone, batched launches, the few-row attention)
+    pub mv1: u64,
+    pub mv1_many: u64,
+    pub attend1: u64,
+    /// passes of more than one token (prompts, draft checks): how many, their chunks, those of one row, the last's size
+    pub multi_passes: u64,
+    pub multi_chunks: u64,
+    pub one_row_chunks: u64,
+    pub last_chunk: u64,
+    /// FNV-1a over the tokens of passes of more than one token (the prompts as read), and over every token fed
+    pub prompt_hash: u64,
+    pub fed_hash: u64,
+}
+
+/// NS_DS41_AHEAD_ROWS: the fewest rows of a prompt pass whose layers read the next layer's uncached experts ahead
+/// (default 128: a pass of fewer routes to a minority of a layer's experts, and reading all the others ahead cost a
+/// 35-token prompt 6.4 s)
+fn ahead_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_AHEAD_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(128))
+}
+
+/// NS_DS41_SMALL_PINNED: how the FFN's small arrays reach the card. 0 (default): a pageable copy, which waits for the
+/// copy engine to get through the store's uploads, the host with it. 1: copied from a pinned ring on the stream, the host
+/// on at once (the stream still waits behind the uploads). 2: read by the card where they are, in the pinned ring
+fn small_mode() -> u8 {
+    static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_SMALL_PINNED").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// The pinned ring's buffers (NS_DS41_SMALL_PINNED)
+const RING: usize = 4;
+
+/// NS_DS41_GPU_TIMES=1 (with NS_PROFILE=gpu): the card's stream stamped around the experts' products, into Times::gpu_s
+fn gpu_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_GPU_TIMES").as_deref() == Ok("1") && std::env::var("NS_PROFILE").as_deref() == Ok("gpu"))
+}
+
+/// NS_DS41_GROUP=N: a prompt pass's card experts in groups of N copied ones, each group's products after its own copies
+/// (0, the default: all after the last copy)
+fn group_size() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// NS_DS41_GROUP_CHUNKS=K: a prompt's full chunks K at a time, layer by layer (1, the default: one at a time)
+fn group_chunks() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_GROUP_CHUNKS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1))
+}
+
+/// NS_DS41_SHARED_FIRST=1: the shared expert queued before the card's experts wait for their copies
+fn shared_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_SHARED_FIRST").as_deref() == Ok("1"))
+}
+
+/// NS_DS41_SILO_DECODE=0: the silo's one-row products and few-row attention off (its prompt products stay)
+fn silo_decode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_SILO_DECODE").as_deref() != Ok("0"))
+}
+
+/// NS_DS41_PLACE_TRACE=FILE: every expert `place` is asked for, 14 bytes each (little-endian): u32 the pass (Times::passes
+/// before it ends: its index from 0), u16 its rows, u8 the layer, u8 store::Kind, u8 whether a scan, u8 whether the host
+/// may take it, u16 the expert, u16 the rows that take it. A request's start: a record with layer 255 (engine.rs)
+pub(crate) fn place_trace() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
+    static T: std::sync::OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let p = std::env::var("NS_DS41_PLACE_TRACE").ok().filter(|p| !p.is_empty())?;
+        std::fs::File::create(p).ok().map(|f| Mutex::new(std::io::BufWriter::with_capacity(1 << 20, f)))
+    }).as_ref()
+}
+
+fn fnv(mut h: u64, toks: &[u32]) -> u64 {
+    if h == 0 {
+        h = 0xcbf2_9ce4_8422_2325;
+    }
+    for t in toks {
+        for b in t.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// A session's state in host memory (`Model::save`): its tokens (the Engram reads them) and `parts`' bytes
+pub struct Saved {
+    pub pos: usize,
+    pub toks: Vec<u32>,
+    pub bufs: Vec<Vec<u8>>,
+}
+
+const MAGIC: &[u8; 6] = b"NSDS41";
+
+impl Saved {
+    pub fn bytes(&self) -> usize {
+        self.bufs.iter().map(Vec::len).sum::<usize>() + self.toks.len() * 4
+    }
+
+    pub fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        w.write_all(MAGIC)?;
+        for x in [self.pos, self.toks.len(), self.bufs.len()] {
+            w.write_all(&(x as u64).to_le_bytes())?;
+        }
+        for t in &self.toks {
+            w.write_all(&t.to_le_bytes())?;
+        }
+        for b in &self.bufs {
+            w.write_all(&(b.len() as u64).to_le_bytes())?;
+            w.write_all(b)?;
+        }
+        Ok(())
+    }
+
+    pub fn read_from(r: &mut dyn std::io::Read) -> std::io::Result<Saved> {
+        let bad = |s: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, s.to_string());
+        let u = |r: &mut dyn std::io::Read| -> std::io::Result<usize> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b) as usize)
+        };
+        let mut magic = [0u8; 6];
+        r.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(bad("not a deepseek41 checkpoint"));
+        }
+        let (pos, nt, nb) = (u(r)?, u(r)?, u(r)?);
+        if nt > 1 << 24 || nb > 4096 {
+            return Err(bad("a deepseek41 checkpoint of too many parts"));
+        }
+        let mut t = vec![0u8; nt * 4];
+        r.read_exact(&mut t)?;
+        let toks = t.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let mut bufs = Vec::with_capacity(nb);
+        for _ in 0..nb {
+            let n = u(r)?;
+            if n > 1 << 34 {
+                return Err(bad("a deepseek41 checkpoint's buffer is too large"));
+            }
+            let mut v = vec![0u8; n];
+            r.read_exact(&mut v)?;
+            bufs.push(v);
+        }
+        Ok(Saved { pos, toks, bufs })
+    }
+}
+
+/// The ring of a raw window: the window and a pass's rows
+pub fn ring_rows(chunk: usize) -> usize {
+    128 + chunk
+}
+
+impl<'g> Model<'g> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(f: &'g Gguf, g: &Arc<Gpu>, expert_vram: Option<u64>, pin_bytes: u64, reserve: u64, ctx: usize, chunk: usize, drafter: Option<&std::path::Path>,
+                hx: HostExperts, log: &mut dyn FnMut(String)) -> Result<Model<'g>> {
+        let t0 = std::time::Instant::now();
+        let hp = Hp::of(f)?;
+        let layers = hp.layers(f)?;
+        let k = ffi::api()?;
+        let mut stage = Vec::new();
+        let mut w = Vec::with_capacity(hp.n_layer);
+        let mut dense_bytes = 0u64;
+        for l in &layers {
+            let il = l.il;
+            let lw = layer_w(f, g, il, (l.compressor, l.ratio, l.indexer, l.engram.is_some()), &mut stage)?;
+            w.push(lw);
+            if il % 8 == 7 {
+                log(format!("dense weights: {} of {} layers on the card", il + 1, hp.n_layer));
+            }
+        }
+        for t in &f.tensors {
+            if crate::model::class(t) == crate::model::Class::Dense {
+                dense_bytes += t.bytes;
+            }
+        }
+        let output = mat(f, g, "output.weight", &mut stage)?;
+        let out_norm = vecf(f, g, "output_norm.weight")?;
+        drop(stage);
+        let te = f.tensor("token_embd.weight").ok_or_else(|| e("token_embd.weight is missing"))?;
+        let embed = f.read(te).map_err(|x| e(x.0))?;
+        let embed_rb = te.ty.bytes(hp.n_embd as u64).unwrap_or(0) as usize;
+        let table = match &hp.engram {
+            Some(gm) => Some(Table::open(f, gm)?),
+            None => None,
+        };
+        let chunk = chunk.clamp(16, 2048);
+        let silo = ffi::silo_on(g.index)?;
+        if let Some(s) = silo {
+            log(format!("silo: {}", s.path.display()));
+        }
+        let silo_rows = std::env::var("NS_DS41_SILO_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(64usize).max(16);
+        let arena = Arena::new(g, work_bytes(&hp, chunk, ctx))?;
+        // the drafter before the experts: they take what VRAM it leaves
+        let pool = Arc::new(cpu::Pool::new(hx.threads.max(1)));
+        let draft = match drafter {
+            Some(p) => Some(Drafter::load(p, g, &hp, pool.clone(), log)?),
+            None => None,
+        };
+        let ropes = [hp.rope(0), hp.rope(1)];
+        // the experts: what VRAM is left, less the sessions' share (`ctx`) and the reserve
+        let sess = session_bytes(&hp, &layers, chunk, ctx) as u64;
+        let free = g.memory()?.1.ok_or_else(|| e("the card's free memory is not known"))?;
+        let vram = expert_vram.unwrap_or_else(|| free.saturating_sub(sess + reserve));
+        let store = Store::open(f, g, hp.n_layer, vram, pin_bytes)?;
+        let (nv, _) = store.slots();
+        log(format!("loaded in {:.1} s: dense {:.2} GiB on the card, {nv} expert slots in VRAM, RAM slots up to {:.1} GiB as wanted; experts not in VRAM: {}",
+                    t0.elapsed().as_secs_f64(), dense_bytes as f64 / (1u64 << 30) as f64, pin_bytes as f64 / (1u64 << 30) as f64,
+                    if hx.on { format!("the host's ({} threads, {}; to the card past {} rows, and {:.0}% of the others)", hx.threads, cpu::path(), hx.rows, hx.upload * 100.0) }
+                    else { "copied to the card".into() }));
+        Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, silo, silo_rows, store: Mutex::new(store), arena, ropes,
+                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), gbufs: Mutex::new(Vec::new()), chunk })
+    }
+
+    pub fn session(&self, max_ctx: usize) -> Result<Sess> {
+        let d = self.hp.head_dim;
+        let ring = (0..self.hp.n_layer).map(|_| DevBuf::f32(&self.g, ring_rows(self.chunk) * d)).collect::<Result<_>>()?;
+        let mut comp = HashMap::new();
+        let mut pend = HashMap::new();
+        let mut hist = HashMap::new();
+        for l in self.layers.iter().filter(|l| l.compressor) {
+            comp.insert(l.il, DevBuf::f32(&self.g, (max_ctx / l.ratio + 1) * (d + self.hp.idx_dim))?);
+            pend.insert(l.il, (DevBuf::f32(&self.g, l.ratio * d)?, DevBuf::f32(&self.g, l.ratio * d)?));
+            if l.ratio > 1 {
+                hist.insert(l.il, (DevBuf::f32(&self.g, (l.ratio + self.chunk) * d)?, DevBuf::f32(&self.g, (l.ratio + self.chunk) * d)?));
+            }
+        }
+        let dring = match &self.draft {
+            Some(dr) => (0..dr.stages()).map(|_| DevBuf::f32(&self.g, DRING * d)).collect::<Result<_>>()?,
+            None => Vec::new(),
+        };
+        Ok(Sess { pos: 0, max_ctx, toks: Vec::new(), ring, comp, pend, hist, last: None, dring })
+    }
+
+    pub fn reset(&self, s: &mut Sess) {
+        s.pos = 0;
+        s.toks.clear();
+        s.last = None;
+    }
+
+    /// The buffers that make up a session's state at `pos`, and the bytes of each that count: every layer's window, each
+    /// compressor's finished rows and unfinished block, the drafter's windows. (The rollback history is not state: a
+    /// restored or copied session has no last pass to roll back into.)
+    fn parts<'a>(&self, s: &'a Sess, pos: usize) -> Vec<(&'a DevBuf, usize)> {
+        let rowsz = (self.hp.head_dim + self.hp.idx_dim) * 4;
+        let mut v: Vec<(&DevBuf, usize)> = s.ring.iter().map(|b| (b, b.len)).collect();
+        for l in self.layers.iter().filter(|l| l.compressor) {
+            if let (Some(c), Some((pk, ps))) = (s.comp.get(&l.il), s.pend.get(&l.il)) {
+                v.extend([(c, (pos / l.ratio * rowsz).min(c.len)), (pk, pk.len), (ps, ps.len)]);
+            }
+        }
+        v.extend(s.dring.iter().map(|b| (b, b.len)));
+        v
+    }
+
+    /// The session's state in host memory
+    pub fn save(&self, s: &Sess) -> Result<Saved> {
+        let bufs = self.parts(s, s.pos).into_iter().map(|(b, n)| {
+            let mut v = vec![0u8; n];
+            if n > 0 {
+                b.read(0, &mut v)?;
+            }
+            Ok(v)
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(Saved { pos: s.pos, toks: s.toks.clone(), bufs })
+    }
+
+    pub fn restore(&self, s: &mut Sess, k: &Saved) -> Result<()> {
+        if k.pos > s.max_ctx || k.toks.len() != k.pos {
+            return Err(e(format!("a checkpoint of {} tokens into a session of {}", k.pos, s.max_ctx)));
+        }
+        let p = self.parts(s, k.pos);
+        if p.len() != k.bufs.len() || p.iter().zip(&k.bufs).any(|(p, b)| p.1 != b.len()) {
+            return Err(e("a checkpoint of another shape (another context, or with the drafter where this has none)"));
+        }
+        for ((d, n), b) in p.iter().zip(&k.bufs) {
+            if *n > 0 {
+                d.write(0, b)?;
+            }
+        }
+        (s.pos, s.last) = (k.pos, None);
+        s.toks.clone_from(&k.toks);
+        Ok(())
+    }
+
+    /// dst = src (dst at least as long)
+    pub fn copy_session(&self, d: &mut Sess, src: &Sess) -> Result<()> {
+        if src.pos > d.max_ctx || d.dring.len() != src.dring.len() {
+            return Err(e(format!("a session of {} tokens into one of {}", src.pos, d.max_ctx)));
+        }
+        for ((to, n), (from, _)) in self.parts(d, src.pos).into_iter().zip(self.parts(src, src.pos)) {
+            if n > 0 {
+                to.copy_within(0, from, 0, n)?;
+            }
+        }
+        (d.pos, d.last) = (src.pos, None);
+        d.toks.clone_from(&src.toks);
+        Ok(())
+    }
+
+    /// The first `keep` rows of the last pass kept (`Engine::rollback`; a verify pass is one chunk)
+    pub fn rollback_rows(&self, s: &mut Sess, keep: usize) -> Result<()> {
+        let p0 = s.last.ok_or_else(|| e("no pass to keep rows of"))?;
+        self.rollback(s, p0 + keep)
+    }
+
+    /// Back to the first `keep` positions, inside the last chunk: the windows and the compressed rows past it are not
+    /// seen again before they are written; a compressor's unfinished block comes back from the chunk's rows
+    pub fn rollback(&self, s: &mut Sess, keep: usize) -> Result<()> {
+        if keep == s.pos {
+            return Ok(());
+        }
+        let pos0 = s.last.ok_or_else(|| e("a rollback with no pass to undo"))?;
+        if keep > s.pos || keep < pos0 {
+            return Err(e(format!("a rollback to {keep}: only inside the last chunk ({pos0}..{})", s.pos)));
+        }
+        let d = self.hp.head_dim;
+        for l in self.layers.iter().filter(|l| l.compressor && l.ratio > 1) {
+            let (r, np) = (l.ratio, pos0 % l.ratio);
+            let rem = keep % r;
+            if rem > 0 {
+                let (hk, hs) = &s.hist[&l.il];
+                let (pk, ps) = &s.pend[&l.il];
+                // rows keep - rem .. keep, at np + (p - pos0) in the chunk's rows
+                let at = (np + keep - rem - pos0) * d * 4;
+                pk.copy_within(0, hk, at, rem * d * 4)?;
+                ps.copy_within(0, hs, at, rem * d * 4)?;
+            }
+        }
+        s.toks.truncate(keep);
+        s.pos = keep;
+        Ok(())
+    }
+
+    fn raw(&self) -> *mut c_void {
+        self.g.raw()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mv(&self, m: &Mat, row0: usize, rows: usize, x: *const f32, xs: usize, y: *mut f32, ys: usize, n: usize) -> Result<()> {
+        // SAFETY: rows [row0, row0 + rows) of the matrix; x n rows of xs floats (cols read), y n rows of ys (rows written).
+        let w = unsafe { (m.buf.ptr() as *const u8).add(row0 * m.rb) };
+        // a one-row pass on the silo's product of the same bits (Q5_K: the faster one; F32 and Q8_0 alone stay on the
+        // engine's, as fast)
+        if let Some(s) = self.silo.filter(|_| n == 1 && m.ty.code() == 13 && silo_decode() && (x as usize).is_multiple_of(16) && (w as usize).is_multiple_of(16)) {
+            let ty = m.ty.code() as c_int;
+            // SAFETY: as above; the silo takes the type at this many columns.
+            if unsafe { (s.mv1_supported)(ty, m.cols as i64) } != 0 {
+                self.times.lock().unwrap().mv1 += 1;
+                return ffi::check(unsafe { (s.mv1)(self.raw(), ty, w.cast(), m.rb as i64, x, y, rows as i64, m.cols as i64) }, "silo mv1");
+            }
+        }
+        // a pass of many rows on the silo's tensor-core product (not the same bits: never a decode step or a draft's check)
+        if let Some(s) = self.silo.filter(|_| n >= self.silo_rows && xs.is_multiple_of(4) && (x as usize).is_multiple_of(16)) {
+            let ty = m.ty.code() as c_int;
+            // SAFETY: as above; the silo takes the type at this many columns.
+            if unsafe { (s.mm_supported)(ty, m.cols as i64) } != 0 {
+                return ffi::check(unsafe { (s.mm)(self.raw(), ty, w.cast(), m.rb as i64, x, xs as i64, y, ys as i64, rows as i64, m.cols as i64, n as i64) }, "silo mm");
+            }
+        }
+        ffi::check(unsafe { (self.k.mv)(self.raw(), m.ty.code() as c_int, w.cast(), x, xs as i64, y, ys as i64, rows as i64, m.cols as i64, n as i64) }, "mv")
+    }
+
+    /// One-row products of one type and width in one launch of the silo's (the same bits as one at a time): entries (the
+    /// matrix, its first row, rows, x, y). False when the silo is not there or does not take them (nothing done)
+    fn mv1_many(&self, m: &Mat, e: &[(usize, usize, *const f32, *mut f32)], others: &[(&Mat, usize, usize, *const f32, *mut f32)]) -> Result<bool> {
+        let Some(s) = self.silo.filter(|_| silo_decode()) else { return Ok(false) };
+        let ty = m.ty.code() as c_int;
+        let all: Vec<(&Mat, usize, usize, *const f32, *mut f32)> = e.iter().map(|&(r0, n, x, y)| (m, r0, n, x, y)).chain(others.iter().copied()).collect();
+        // SAFETY: arithmetic only.
+        if all.len() > 8 || all.iter().any(|a| a.0.ty != m.ty || a.0.cols != m.cols || !(a.3 as usize).is_multiple_of(16)) || unsafe { (s.mv1_supported)(ty, m.cols as i64) } == 0 {
+            return Ok(false);
+        }
+        // SAFETY: rows [r0, r0 + n) of each matrix (rb bytes apart); x a row of cols, y n values.
+        let w: Vec<*const c_void> = all.iter().map(|a| unsafe { (a.0.buf.ptr() as *const u8).add(a.1 * a.0.rb) as *const c_void }).collect();
+        if w.iter().any(|p| !(*p as usize).is_multiple_of(16)) {
+            return Ok(false);
+        }
+        let rb: Vec<i64> = all.iter().map(|a| a.0.rb as i64).collect();
+        let xs: Vec<*const f32> = all.iter().map(|a| a.3).collect();
+        let ys: Vec<*mut f32> = all.iter().map(|a| a.4).collect();
+        let rows: Vec<i64> = all.iter().map(|a| a.2 as i64).collect();
+        // SAFETY: as above, n entries each.
+        self.times.lock().unwrap().mv1_many += 1;
+        ffi::check(unsafe { (s.mv1_many)(self.raw(), ty, all.len() as c_int, w.as_ptr(), rb.as_ptr(), xs.as_ptr(), ys.as_ptr(), rows.as_ptr(), m.cols as i64) }, "silo mv1_many")?;
+        Ok(true)
+    }
+
+    /// (m1 . x1, m2 . x2) for T rows: one launch of the silo's for a one-row pass when it takes both
+    fn mm_pair(&self, m1: &Mat, x1: &DevBuf, m2: &Mat, x2: &DevBuf, t: usize) -> Result<(DevBuf, DevBuf)> {
+        if t == 1 {
+            let (y1, y2) = (self.arena.f32(m1.rows)?, self.arena.f32(m2.rows)?);
+            if self.mv1_many(m1, &[(0, m1.rows, x1.fp(), y1.fp())], &[(m2, 0, m2.rows, x2.fp(), y2.fp())])? {
+                return Ok((y1, y2));
+            }
+            self.mv(m1, 0, m1.rows, x1.fp(), m1.cols, y1.fp(), m1.rows, 1)?;
+            self.mv(m2, 0, m2.rows, x2.fp(), m2.cols, y2.fp(), m2.rows, 1)?;
+            return Ok((y1, y2));
+        }
+        Ok((self.mm(m1, x1, t)?, self.mm(m2, x2, t)?))
+    }
+
+    /// y [T][rows] = m . x [T][cols]
+    fn mm(&self, m: &Mat, x: &DevBuf, t: usize) -> Result<DevBuf> {
+        let y = self.arena.f32(t * m.rows)?;
+        self.mv(m, 0, m.rows, x.fp(), m.cols, y.fp(), m.rows, t)?;
+        Ok(y)
+    }
+
+    fn rms(&self, x: &DevBuf, w: Option<&DevBuf>, y: &DevBuf, t: usize, c: usize) -> Result<()> {
+        let wp = w.map_or(std::ptr::null(), |w| w.fp() as *const f32);
+        // SAFETY: T rows of C floats each.
+        ffi::check(unsafe { (self.k.rms_norm)(self.raw(), x.fp(), c as i64, wp, y.fp(), c as i64, t as i64, c as i64, self.hp.eps) }, "rms_norm")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rope(&self, x: &DevBuf, rs: usize, t: usize, h: usize, hs: usize, off: usize, pos0: usize, pstep: usize, ratio: usize, inverse: bool) -> Result<()> {
+        self.rope_with(&self.ropes[usize::from(ratio != 0)], x, rs, t, h, hs, off, pos0, pstep, inverse)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rope_with(&self, r: &Rope, x: &DevBuf, rs: usize, t: usize, h: usize, hs: usize, off: usize, pos0: usize, pstep: usize, inverse: bool) -> Result<()> {
+        // SAFETY: T rows of H heads, dims [off, off + n_dims) of each, inside the buffer.
+        ffi::check(unsafe {
+            (self.k.rope)(self.raw(), x.fp(), rs as i64, t as i64, h as i64, hs as i64, off as i64, r.n_dims as i64, pos0 as i64, pstep as i64, r.theta_scale, r.freq_scale,
+                          r.ext_factor, r.corr[0], r.corr[1], r.mscale, c_int::from(inverse))
+        }, "rope")
+    }
+
+    fn tap(&self, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>, name: &str, il: Option<usize>, b: &DevBuf) -> Result<()> {
+        match il {
+            Some(i) => tap(&format!("{name}-{i}"), b),
+            None => tap(name, b),
+        }
+    }
+
+    /// Rows `toks` after the session's; the logits of the last `n_out`
+    pub fn pass(&self, s: &mut Sess, toks: &[u32], n_out: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<Vec<Vec<f32>>> {
+        if s.pos + toks.len() > s.max_ctx {
+            return Err(e(format!("{} tokens past a session of {}", s.pos + toks.len(), s.max_ctx)));
+        }
+        let t0 = std::time::Instant::now();
+        let mut out = Vec::new();
+        let first_out = toks.len().saturating_sub(n_out);
+        let mut at = 0;
+        let k = group_chunks();
+        while at < toks.len() {
+            // NS_DS41_GROUP_CHUNKS: full chunks with no outputs, not the pass's last, k at a time layer by layer
+            let full = (toks.len() - at) / self.chunk;
+            let kk = if at + full * self.chunk >= toks.len() { full.saturating_sub(1) } else { full }.min(k);
+            if kk >= 2 && self.draft.is_none() && first_out >= at + kk * self.chunk {
+                self.group(s, &toks[at..at + kk * self.chunk], kk, tap)?;
+                at += kk * self.chunk;
+                continue;
+            }
+            let end = (at + self.chunk).min(toks.len());
+            let want = first_out.max(at)..end;
+            out.extend(self.chunk(s, &toks[at..end], want.start - at..want.end - at, tap)?);
+            at = end;
+        }
+        let mut tm = self.times.lock().unwrap();
+        tm.tokens += toks.len() as u64;
+        tm.passes += 1;
+        tm.fed_hash = fnv(tm.fed_hash, toks);
+        if toks.len() > 1 {
+            let n = toks.len().div_ceil(self.chunk) as u64;
+            tm.multi_passes += 1;
+            tm.multi_chunks += n;
+            tm.last_chunk = (toks.len() - (n as usize - 1) * self.chunk) as u64;
+            tm.one_row_chunks += u64::from(tm.last_chunk == 1);
+            tm.prompt_hash = fnv(tm.prompt_hash, toks);
+        }
+        tm.total_s += t0.elapsed().as_secs_f64();
+        Ok(out)
+    }
+
+    /// `k` full chunks of `toks`, layer by layer: each layer's chunks in turn before the next layer, so that a layer's
+    /// experts come to the card once for them all (NS_DS41_GROUP_CHUNKS). No outputs, no drafter. Each chunk's attention
+    /// sees what it would alone: a layer's own state holds the chunks before it only; a source layer's compressed rows
+    /// past its positions are there, but its count of rows stops at its own end
+    fn group(&self, s: &mut Sess, toks: &[u32], k: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<()> {
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (t, c, pos0) = (self.chunk, hp.n_embd, s.pos);
+        ar.reset();
+        // each chunk's lasting buffers: the first in the arena, the others in buffers kept for this
+        // SAFETY: a constant.
+        let npart = unsafe { (self.k.hc_part)() } as usize;
+        let sizes: Vec<usize> = {
+            let mut v = vec![t * 4 * c * 4, t * 4 * c * 4, t * 4 * 4, t * 4 * 4, t * 16 * 4, t * 4 * 4, t * 4 * 4, t * 16 * 4];
+            for l in &self.layers {
+                if l.indexer {
+                    v.push(t * hp.idx_top_k * 4);
+                }
+                if l.cand_source {
+                    v.push(t * hp.cand_blocks * 4);
+                }
+            }
+            v
+        };
+        let per: usize = sizes.iter().map(|n| n.next_multiple_of(256)).sum();
+        let mut gb = self.gbufs.lock().unwrap();
+        while gb.len() < k - 1 {
+            gb.push(DevBuf::new(&self.g, per)?);
+        }
+        let part = ar.f32(t * npart)?;
+        struct Cb {
+            x: DevBuf,
+            x2: DevBuf,
+            hc: [DevBuf; 6],
+            sel: HashMap<usize, (DevBuf, usize)>,
+            cand: Option<(DevBuf, usize)>,
+            have_pre: bool,
+        }
+        let mut cbs: Vec<Cb> = Vec::with_capacity(k);
+        for i in 0..k {
+            let mut at = 0;
+            let mut take = |n: usize| -> Result<DevBuf> {
+                if i == 0 {
+                    return ar.bytes(n);
+                }
+                let v = gb[i - 1].view(at, n)?;
+                at += n.next_multiple_of(256);
+                Ok(v)
+            };
+            let (x, x2) = (take(sizes[0])?, take(sizes[1])?);
+            let hc = [take(sizes[2])?, take(sizes[3])?, take(sizes[4])?, take(sizes[5])?, take(sizes[6])?, take(sizes[7])?];
+            let mut sel = HashMap::new();
+            let mut cand = None;
+            for l in &self.layers {
+                if l.indexer {
+                    sel.insert(l.il, (take(t * hp.idx_top_k * 4)?, 0));
+                }
+                if l.cand_source {
+                    cand = Some((take(t * hp.cand_blocks * 4)?, 0));
+                }
+            }
+            let mark = ar.mark();
+            let emb = self.embed_rows(&toks[i * t..(i + 1) * t])?;
+            for h in 0..4 {
+                x.copy_2d(h * c * 4, 4 * c * 4, &emb, 0, c * 4, c * 4, t)?;
+            }
+            ar.rewind(mark);
+            cbs.push(Cb { x, x2, hc, sel, cand, have_pre: false });
+        }
+        // the tokens before each chunk, for Engram's n-grams
+        let ng = hp.engram.as_ref().map_or(0, |g| g.ngram);
+        let mut all: Vec<u32> = s.toks[s.toks.len().saturating_sub(ng)..].to_vec();
+        let base = all.len();
+        all.extend_from_slice(toks);
+        let tl = std::time::Instant::now();
+        for l in &self.layers {
+            let il = l.il;
+            let w = &self.w[il];
+            for (i, cb) in cbs.iter_mut().enumerate() {
+                let (p0, ct) = (pos0 + i * t, &toks[i * t..(i + 1) * t]);
+                let mark = ar.mark();
+                let [pre_a, post_a, comb_a, pre_f, post_f, comb_f] = &cb.hc;
+                if let (Some(m), Some(eg)) = (l.engram, &w.eng) {
+                    self.engram(&all[..base + i * t], p0, ct, m, eg, &cb.x)?;
+                }
+                self.mix(&cb.x, &w.hc_attn, pre_a, post_a, comb_a, &part, t)?;
+                let a_in = ar.f32(t * c)?;
+                let wp = if cb.have_pre { pre_f.fp() as *const f32 } else { std::ptr::null() };
+                // SAFETY: T rows of 4 streams of C.
+                ffi::check(unsafe { (self.k.hc_pre)(self.raw(), cb.x.fp(), wp, a_in.fp(), t as i64, c as i64) }, "hc_pre")?;
+                let y = self.attention(s, l, w, &a_in, t, p0, &mut cb.sel, &mut cb.cand, tap)?;
+                // SAFETY: T rows of the streams.
+                ffi::check(unsafe { (self.k.hc_post)(self.raw(), y.fp(), cb.x.fp(), post_a.fp(), comb_a.fp(), cb.x2.fp(), t as i64, c as i64) }, "hc_post")?;
+                self.mix(&cb.x2, &w.hc_ffn, pre_f, post_f, comb_f, &part, t)?;
+                cb.have_pre = true;
+                let f_in = ar.f32(t * c)?;
+                // SAFETY: as above.
+                ffi::check(unsafe { (self.k.hc_pre)(self.raw(), cb.x2.fp(), pre_a.fp(), f_in.fp(), t as i64, c as i64) }, "hc_pre")?;
+                // (the layer's next call is this layer's again, but for the last chunk)
+                self.store.lock().unwrap().hold = i + 1 < k;
+                let tf = std::time::Instant::now();
+                let z = self.ffn(l, w, &f_in, t, tap);
+                self.store.lock().unwrap().hold = false;
+                let z = z?;
+                self.times.lock().unwrap().ffn_s += tf.elapsed().as_secs_f64();
+                // SAFETY: as above.
+                ffi::check(unsafe { (self.k.hc_post)(self.raw(), z.fp(), cb.x2.fp(), post_f.fp(), comb_f.fp(), cb.x.fp(), t as i64, c as i64) }, "hc_post")?;
+                ar.rewind(mark);
+            }
+        }
+        self.times.lock().unwrap().layers_s += tl.elapsed().as_secs_f64();
+        // the chunks' kernels done before the buffers kept for them are written again
+        self.g.sync()?;
+        s.toks.extend_from_slice(toks);
+        s.last = Some(pos0 + (k - 1) * t);
+        s.pos += k * t;
+        Ok(())
+    }
+
+    fn chunk(&self, s: &mut Sess, toks: &[u32], outs: std::ops::Range<usize>, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<Vec<Vec<f32>>> {
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (t, c, pos0) = (toks.len(), hp.n_embd, s.pos);
+        ar.reset();
+        // the streams: every one a copy of the token's embedding row
+        let emb = self.embed_rows(toks)?;
+        let x = ar.f32(t * 4 * c)?;
+        let x2 = ar.f32(t * 4 * c)?;
+        for h in 0..4 {
+            x.copy_2d(h * c * 4, 4 * c * 4, &emb, 0, c * 4, c * 4, t)?;
+        }
+        self.tap(tap, "hc_init", None, &x)?;
+        let small = |n: usize| ar.f32(t * n);
+        let (pre_a, post_a, comb_a) = (small(4)?, small(4)?, small(16)?);
+        let (pre_f, post_f, comb_f) = (small(4)?, small(4)?, small(16)?);
+        // SAFETY: a constant.
+        let part = ar.f32(t * unsafe { (self.k.hc_part)() } as usize)?;
+        // the top-k of each index source and the candidate blocks, for the layers after it
+        let mut sel: HashMap<usize, (DevBuf, usize)> = HashMap::new();
+        let mut cand: Option<(DevBuf, usize)> = None;
+        for l in &self.layers {
+            if l.indexer {
+                sel.insert(l.il, (ar.bytes(t * hp.idx_top_k * 4)?, 0));
+            }
+            if l.cand_source {
+                cand = Some((ar.bytes(t * hp.cand_blocks * 4)?, 0));
+            }
+        }
+        // the drafter's features [T][taps][C]: the streams' mean into its target layers
+        let feats = match &self.draft {
+            Some(dr) => Some(ar.f32(t * dr.taps.len() * c)?),
+            None => None,
+        };
+        let mut have_pre = false;
+        let tl = std::time::Instant::now();
+        for l in &self.layers {
+            let il = l.il;
+            let w = &self.w[il];
+            let mark = ar.mark();
+            if let (Some(m), Some(eg)) = (l.engram, &w.eng) {
+                self.engram(&s.toks, s.pos, toks, m, eg, &x)?;
+                self.tap(tap, "engram_out", Some(il), &x)?;
+            }
+            if let (Some(dr), Some(fb)) = (&self.draft, &feats) {
+                if let Some(j) = dr.taps.iter().position(|&x| x == il) {
+                    let mean = ar.f32(t * c)?;
+                    // SAFETY: T rows of 4 streams of C, T rows of C.
+                    ffi::check(unsafe { (self.k.hc_mean)(self.raw(), x.fp(), mean.fp(), t as i64, c as i64) }, "hc_mean")?;
+                    self.tap(tap, "layer_inp", Some(il), &mean)?;
+                    let nt = dr.taps.len();
+                    fb.copy_2d(j * c * 4, nt * c * 4, &mean, 0, c * 4, c * 4, t)?;
+                }
+            }
+            let mut st = self.stage_timer();
+            self.mix(&x, &w.hc_attn, &pre_a, &post_a, &comb_a, &part, t)?;
+            let a_in = ar.f32(t * c)?;
+            let wp = if have_pre { pre_f.fp() as *const f32 } else { std::ptr::null() };
+            // SAFETY: T rows of 4 streams of C.
+            ffi::check(unsafe { (self.k.hc_pre)(self.raw(), x.fp(), wp, a_in.fp(), t as i64, c as i64) }, "hc_pre")?;
+            self.tap(tap, "hc_attn_pre", Some(il), &a_in)?;
+            st.lap(0)?;
+            let y = self.attention(s, l, w, &a_in, t, pos0, &mut sel, &mut cand, tap)?;
+            // (attention's own laps timed it)
+            st.restart();
+            self.tap(tap, "attn_out", Some(il), &y)?;
+            // SAFETY: T rows of the streams.
+            ffi::check(unsafe { (self.k.hc_post)(self.raw(), y.fp(), x.fp(), post_a.fp(), comb_a.fp(), x2.fp(), t as i64, c as i64) }, "hc_post")?;
+            self.tap(tap, "hc_attn_post", Some(il), &x2)?;
+            self.mix(&x2, &w.hc_ffn, &pre_f, &post_f, &comb_f, &part, t)?;
+            have_pre = true;
+            let f_in = ar.f32(t * c)?;
+            // SAFETY: as above.
+            ffi::check(unsafe { (self.k.hc_pre)(self.raw(), x2.fp(), pre_a.fp(), f_in.fp(), t as i64, c as i64) }, "hc_pre")?;
+            self.tap(tap, "hc_ffn_pre", Some(il), &f_in)?;
+            st.lap(0)?;
+            let tf = std::time::Instant::now();
+            let z = self.ffn(l, w, &f_in, t, tap)?;
+            self.times.lock().unwrap().ffn_s += tf.elapsed().as_secs_f64();
+            st.lap(5)?;
+            self.tap(tap, "ffn_out", Some(il), &z)?;
+            // SAFETY: as above.
+            ffi::check(unsafe { (self.k.hc_post)(self.raw(), z.fp(), x2.fp(), post_f.fp(), comb_f.fp(), x.fp(), t as i64, c as i64) }, "hc_post")?;
+            self.tap(tap, "l_out", Some(il), &x)?;
+            ar.rewind(mark);
+        }
+        self.times.lock().unwrap().layers_s += tl.elapsed().as_secs_f64();
+        // the head: the last layer's FFN pre-mix
+        let h = ar.f32(t * c)?;
+        // SAFETY: as above.
+        ffi::check(unsafe { (self.k.hc_pre)(self.raw(), x.fp(), pre_f.fp(), h.fp(), t as i64, c as i64) }, "hc_pre")?;
+        self.tap(tap, "hc_out", None, &h)?;
+        self.rms(&h, Some(&self.out_norm), &h, t, c)?;
+        self.tap(tap, "result_norm", None, &h)?;
+        let mut rows = Vec::new();
+        if !outs.is_empty() {
+            let n = outs.len();
+            let lg = ar.f32(n * hp.n_vocab)?;
+            // SAFETY: rows outs of h, in bounds.
+            self.mv(&self.output, 0, hp.n_vocab, unsafe { h.fp().add(outs.start * c) }, c, lg.fp(), hp.n_vocab, n)?;
+            self.tap(tap, "result_output", None, &lg)?;
+            let v = lg.to_f32()?;
+            rows = v.chunks_exact(hp.n_vocab).map(<[f32]>::to_vec).collect();
+        }
+        if let (Some(dr), Some(fb)) = (&self.draft, &feats) {
+            self.inject(dr, s, fb, t, pos0, tap)?;
+        }
+        s.toks.extend_from_slice(toks);
+        s.last = Some(pos0);
+        s.pos += t;
+        Ok(rows)
+    }
+
+    /// The tokens' embedding rows [T][C], in the arena
+    fn embed_rows(&self, toks: &[u32]) -> Result<DevBuf> {
+        let (t, c) = (toks.len(), self.hp.n_embd);
+        let mut raw = Vec::with_capacity(t * self.embed_rb);
+        for &x in toks {
+            let x = x as usize;
+            if x >= self.hp.n_vocab {
+                return Err(e(format!("token {x} past the vocabulary of {}", self.hp.n_vocab)));
+            }
+            raw.extend_from_slice(&self.embed[x * self.embed_rb..(x + 1) * self.embed_rb]);
+        }
+        let rb = self.arena.bytes(raw.len())?;
+        rb.write(0, &raw)?;
+        let emb = self.arena.f32(t * c)?;
+        // SAFETY: T rows of the embedding's type into T rows of C floats.
+        ffi::check(unsafe { (self.k.dequant)(self.raw(), self.embed_ty.code() as c_int, rb.ptr(), t as i64, c as i64, emb.ptr(), 0) }, "dequant")?;
+        Ok(emb)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mix(&self, x: &DevBuf, hc: &Hc, pre: &DevBuf, post: &DevBuf, comb: &DevBuf, part: &DevBuf, t: usize) -> Result<()> {
+        // SAFETY: T rows of the streams; the mixes' outputs T rows each.
+        ffi::check(unsafe {
+            (self.k.hc_mix)(self.raw(), x.fp(), hc.func.fp(), hc.scale.fp(), hc.base.fp(), pre.fp(), post.fp(), comb.fp(), part.fp(), t as i64, self.hp.n_embd as i64,
+                            self.hp.eps, self.hp.hc_eps, self.hp.hc_iters as c_int)
+        }, "hc_mix")
+    }
+
+    /// The Engram module `m` on the streams x (section 1.1)
+    /// (`before`: the tokens before `toks`, at least the n-gram's; `pos`: the first of `toks`' positions)
+    fn engram(&self, before: &[u32], pos: usize, toks: &[u32], m: usize, eg: &Eng, x: &DevBuf) -> Result<()> {
+        let t1 = std::time::Instant::now();
+        let (gm, table) = (self.hp.engram.as_ref().ok_or_else(|| e("no Engram constants"))?, self.table.as_ref().ok_or_else(|| e("no Engram table"))?);
+        let (t, cols, c) = (toks.len(), gm.cols(), self.hp.n_embd);
+        let mut ids = vec![0i32; t * cols];
+        let mut hist: Vec<u32> = before[before.len().saturating_sub(gm.ngram)..].to_vec();
+        for (i, &tok) in toks.iter().enumerate() {
+            let prev = &hist[hist.len().saturating_sub(gm.ngram - 1)..];
+            engram::hash(gm, m, Some(tok), pos + i, prev, &mut ids[i * cols..(i + 1) * cols]);
+            hist.push(tok);
+        }
+        let mut raw = vec![0u8; ids.len() * table.row_bytes];
+        table.read(&ids, &mut raw)?;
+        let ar = &self.arena;
+        let rb = ar.bytes(raw.len())?;
+        rb.write(0, &raw)?;
+        let rows = ar.f32(t * cols * gm.dim)?;
+        // SAFETY: T cols rows of the table's type, gm.dim each.
+        ffi::check(unsafe { (self.k.dequant)(self.raw(), table.ty as c_int, rb.ptr(), (t * cols) as i64, gm.dim as i64, rows.ptr(), 0) }, "dequant")?;
+        let kv = self.mm(&eg.kv, &rows, t)?;
+        // SAFETY: T rows of the streams and of (4 + 1) C.
+        ffi::check(unsafe { (self.k.engram)(self.raw(), x.fp(), kv.fp(), eg.gate.fp(), t as i64, c as i64, self.hp.eps) }, "engram")?;
+        self.times.lock().unwrap().engram_s += t1.elapsed().as_secs_f64();
+        Ok(())
+    }
+
+    /// The compressor of a source layer: the pass's rows behind the unfinished block, its closed blocks into the rows
+    fn compress(&self, s: &Sess, l: &Layer, cp: &Comp, a: &DevBuf, t: usize, pos0: usize) -> Result<()> {
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (r, d, id) = (l.ratio, hp.head_dim, hp.idx_dim);
+        let skv = self.mm(&cp.kv, a, t)?;
+        let ssc = match &cp.gate {
+            Some(gm) => Some(self.mm(gm, a, t)?),
+            None => None,
+        };
+        let np = pos0 % r;
+        let (pk, ps) = s.pend.get(&l.il).ok_or_else(|| e("a compressor without its state"))?;
+        let (kv, sc) = if np > 0 {
+            let kv = ar.f32((np + t) * d)?;
+            kv.copy_within(0, pk, 0, np * d * 4)?;
+            kv.copy_within(np * d * 4, &skv, 0, t * d * 4)?;
+            let sc = match &ssc {
+                Some(x) => {
+                    let sc = ar.f32((np + t) * d)?;
+                    sc.copy_within(0, ps, 0, np * d * 4)?;
+                    sc.copy_within(np * d * 4, x, 0, t * d * 4)?;
+                    Some(sc)
+                }
+                None => None,
+            };
+            (kv, sc)
+        } else {
+            (skv, ssc)
+        };
+        if let Some((hk, hs)) = s.hist.get(&l.il) {
+            hk.copy_within(0, &kv, 0, (np + t) * d * 4)?;
+            if let Some(x) = &sc {
+                hs.copy_within(0, x, 0, (np + t) * d * 4)?;
+            }
+        }
+        let nb = (np + t) / r;
+        let b0 = (pos0 - np) / r;
+        if nb > 0 {
+            let pooled = ar.f32(nb * d)?;
+            let scp = sc.as_ref().map_or(std::ptr::null(), |x| x.fp() as *const f32);
+            // SAFETY: nb blocks of r rows of d.
+            ffi::check(unsafe { (self.k.comp_pool)(self.raw(), kv.fp(), scp, pooled.fp(), nb as i64, r as i64, d as i64) }, "comp_pool")?;
+            self.rms(&pooled, Some(&cp.norm), &pooled, nb, d)?;
+            let ik = self.mm(&cp.ik, &pooled, nb)?;
+            self.rms(&ik, Some(&cp.ik_norm), &ik, nb, id)?;
+            let rd = hp.rope_dims;
+            self.rope(&ik, id, nb, 1, id, id - rd, b0 * r, r, r, false)?;
+            self.rope(&pooled, d, nb, 1, d, d - rd, b0 * r, r, r, false)?;
+            let rows = s.comp.get(&l.il).ok_or_else(|| e("a compressor without its rows"))?;
+            let w = (d + id) * 4;
+            rows.copy_2d(b0 * w, w, &pooled, 0, d * 4, d * 4, nb)?;
+            rows.copy_2d(b0 * w + d * 4, w, &ik, 0, id * 4, id * 4, nb)?;
+        }
+        let rem = np + t - nb * r;
+        if rem > 0 {
+            let (pk, ps) = s.pend.get(&l.il).ok_or_else(|| e("a compressor without its state"))?;
+            pk.copy_within(0, &kv, nb * r * d * 4, rem * d * 4)?;
+            if let Some(x) = &sc {
+                ps.copy_within(0, x, nb * r * d * 4, rem * d * 4)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention(&self, s: &Sess, l: &Layer, w: &Lw, a_in: &DevBuf, t: usize, pos0: usize, sel: &mut HashMap<usize, (DevBuf, usize)>,
+                 cand: &mut Option<(DevBuf, usize)>, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<DevBuf> {
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (c, h, d, rd, il) = (hp.n_embd, hp.n_head, hp.head_dim, hp.rope_dims, l.il);
+        let a = ar.f32(t * c)?;
+        let mut st = self.stage_timer();
+        self.rms(a_in, Some(&w.attn_norm), &a, t, c)?;
+        self.tap(tap, "attn_norm", Some(il), &a)?;
+        let (qr, kv) = self.mm_pair(&w.q_a, &a, &w.kv, &a, t)?;
+        self.rms(&qr, Some(&w.q_a_norm), &qr, t, hp.q_lora)?;
+        self.tap(tap, "qr_norm", Some(il), &qr)?;
+        let q = self.mm(&w.q_b, &qr, t)?;
+        self.rope(&q, h * d, t, h, d, d - rd, pos0, 1, l.ratio, false)?;
+        self.tap(tap, "q", Some(il), &q)?;
+        self.rms(&kv, Some(&w.kv_norm), &kv, t, d)?;
+        self.rope(&kv, d, t, 1, d, d - rd, pos0, 1, l.ratio, false)?;
+        self.tap(tap, "kv", Some(il), &kv)?;
+        let ring = &s.ring[il];
+        // SAFETY: T rows of d into the ring of ring_rows rows.
+        ffi::check(unsafe { (self.k.window_put)(self.raw(), kv.fp(), ring.fp(), ring_rows(self.chunk) as i64, pos0 as i64, t as i64, d as i64) }, "window_put")?;
+        st.lap(1)?;
+        if let (true, Some(cp)) = (l.compressor, &w.comp) {
+            self.compress(s, l, cp, &a, t, pos0)?;
+        }
+        let n = (pos0 + t).checked_div(l.ratio).unwrap_or(0);
+        let rowsz = d + hp.idx_dim;
+        if let (true, true, Some(ix), Some(src)) = (l.indexer, n > 0, &w.idx, l.kv_src) {
+            let iq = self.mm(&ix.q_b, &qr, t)?;
+            let (ih, id) = (hp.idx_heads, hp.idx_dim);
+            self.rope(&iq, ih * id, t, ih, id, id - rd, pos0, 1, l.ratio, false)?;
+            let iw = self.mm(&ix.proj, &a, t)?;
+            // SAFETY: T rows of ih.
+            ffi::check(unsafe { (self.k.scale)(self.raw(), iw.fp(), (t * ih) as i64, 1.0 / ((id * ih) as f32).sqrt()) }, "scale")?;
+            let ld = n.next_multiple_of(8);
+            let score = ar.f32(t * ld)?;
+            let keys = s.comp.get(&src).ok_or_else(|| e("no compressed rows"))?;
+            let (cp, nc) = match (l.use_cand, cand.as_ref()) {
+                (true, Some((cb, nc))) => (cb.ptr() as *const i32, *nc),
+                _ => (std::ptr::null(), 0),
+            };
+            // SAFETY: T rows of ih heads of id; n keys of rows rowsz; the score [T][ld]; cand [T][nc] or null.
+            ffi::check(unsafe {
+                (self.k.idx_score)(self.raw(), iq.fp(), iw.fp(), keys.fp(), rowsz as i64, d as i64, score.fp(), t as i64, ih as i64, id as i64, n as i64, ld as i64,
+                                   pos0 as i64, l.ratio as i64, cp, nc as i64, hp.cand_block as i64)
+            }, "idx_score")?;
+            self.tap(tap, "idx_score", Some(il), &score)?;
+            let kk = n.min(hp.idx_top_k);
+            let sb = sel.get_mut(&il).ok_or_else(|| e("no top-k buffer"))?;
+            // SAFETY: T rows of n scores ld apart, kk places each.
+            ffi::check(unsafe { (self.k.topk)(self.raw(), score.fp(), sb.0.ptr().cast(), t as i64, n as i64, ld as i64, kk as i64) }, "topk")?;
+            sb.1 = kk;
+            if l.cand_source {
+                let blk = hp.cand_block;
+                let nbld = n.div_ceil(blk);
+                let bs = ar.f32(t * nbld)?;
+                // SAFETY: T rows of nbld blocks.
+                ffi::check(unsafe { (self.k.block_max)(self.raw(), score.fp(), bs.fp(), t as i64, n as i64, ld as i64, blk as i64, nbld as i64, pos0 as i64, l.ratio as i64) },
+                           "block_max")?;
+                let nc = nbld.min(hp.cand_blocks);
+                let cb = cand.as_mut().ok_or_else(|| e("no candidate buffer"))?;
+                // SAFETY: T rows of nbld, nc places each.
+                ffi::check(unsafe { (self.k.topk)(self.raw(), bs.fp(), cb.0.ptr().cast(), t as i64, nbld as i64, nbld as i64, nc as i64) }, "topk")?;
+                cb.1 = nc;
+            }
+        }
+        st.lap(2)?;
+        let out = ar.f32(t * h * d)?;
+        let scale = 1.0 / (d as f32).sqrt();
+        let (comp, cs, sp, kk, ratio) = match (n > 0, l.kv_src, l.topk_src) {
+            (true, Some(src), Some(ts)) => {
+                let (sb, kk) = sel.get(&ts).ok_or_else(|| e(format!("layer {il}: no top-k of layer {ts}")))?;
+                let rows = s.comp.get(&src).ok_or_else(|| e("no compressed rows"))?;
+                (rows.fp() as *const f32, rowsz, sb.ptr() as *const i32, *kk, l.ratio)
+            }
+            _ => (std::ptr::null(), 0, std::ptr::null(), 0, l.ratio.max(1)),
+        };
+        // a few rows (a decode step, a draft's check) on the silo's attention: the same bits, 512 threads a head
+        let fast = self.silo.filter(|_| silo_decode()).filter(|sl| unsafe { (sl.attend_supported)(t as i64, h as i64, d as i64, hp.window as i64, kk as i64) } != 0);
+        if fast.is_some() {
+            self.times.lock().unwrap().attend1 += 1;
+        }
+        // SAFETY: q [T][h][d], the ring, the rows and their top-k as checked above.
+        ffi::check(unsafe {
+            (fast.map_or(self.k.attend, |sl| sl.attend))(self.raw(), q.fp(), ring.fp(), ring_rows(self.chunk) as i64, comp, cs as i64, sp, kk as i64, w.sinks.fp(), out.fp(), t as i64, h as i64, d as i64, pos0 as i64,
+                            hp.window as i64, ratio as i64, scale)
+        }, "attend")?;
+        self.tap(tap, if l.ratio == 0 { "attn_raw" } else { "attn_comp" }, Some(il), &out)?;
+        self.rope(&out, h * d, t, h, d, d - rd, pos0, 1, l.ratio, true)?;
+        st.lap(3)?;
+        // the output in groups: heads 8g..8g+8 through rows g of o_a
+        let (og, ol) = (hp.o_groups, hp.o_lora);
+        let gw = h * d / og;
+        let oa = ar.f32(t * og * ol)?;
+        // SAFETY: as below.
+        let groups: Vec<(usize, usize, *const f32, *mut f32)> = (0..og).map(|gi| (gi * ol, ol, unsafe { out.fp().add(gi * gw) } as *const f32, unsafe { oa.fp().add(gi * ol) })).collect();
+        let one = t == 1 && self.mv1_many(&w.o_a, &groups, &[])?;
+        for gi in (0..og).filter(|_| !one) {
+            // SAFETY: group gi's columns of out, its rows of oa.
+            self.mv(&w.o_a, gi * ol, ol, unsafe { out.fp().add(gi * gw) }, h * d, unsafe { oa.fp().add(gi * ol) }, og * ol, t)?;
+        }
+        self.tap(tap, "attn_wo_a", Some(il), &oa)?;
+        let y = self.mm(&w.o_b, &oa, t)?;
+        st.lap(4)?;
+        Ok(y)
+    }
+
+    /// `bytes` into `sb` through the next pinned buffer of the ring (its last copy waited for first: long done, four
+    /// calls back), the copy on the stream, the host going on
+    /// NS_DS41_SMALL_PINNED=2: `bytes` in the next pinned buffer of the ring, the card reading them there (no copy for the
+    /// copy engine to queue behind the store's uploads); the buffer's last reader's ticket is set after the FFN's add
+    fn small_view(&self, bytes: &[u8]) -> Result<DevBuf> {
+        let mut r = self.small.lock().unwrap();
+        let i = r.0 % RING;
+        r.0 += 1;
+        if r.1.len() <= i {
+            r.1.push((HostBuf::new(&self.g, bytes.len().max(1 << 16))?, None));
+        }
+        if let Some(t) = r.1[i].1.take() {
+            self.g.wait_ticket(t)?;
+        }
+        if r.1[i].0.len < bytes.len() {
+            r.1[i].0 = HostBuf::new(&self.g, bytes.len().next_power_of_two())?;
+        }
+        let hb = &mut r.1[i].0;
+        hb.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+        hb.device_view(0, bytes.len())
+    }
+
+    /// A stamp on the card's stream (NS_DS41_GPU_TIMES)
+    fn stamp(&self) -> Option<i64> {
+        let a = nextcuda_core::api().ok()?;
+        let mut t = 0i64;
+        // SAFETY: an event on this GPU's stream.
+        (unsafe { (a.stamp)(self.g.raw(), &mut t) } == 0).then_some(t)
+    }
+
+    /// The stamps queued so far into Times::gpu_s (after a sync: they are done)
+    fn settle_stamps(&self) {
+        let v = std::mem::take(&mut *self.gstamps.lock().unwrap());
+        let Ok(a) = nextcuda_core::api() else { return };
+        let mut tm = self.times.lock().unwrap();
+        for (k, t0, t1) in v {
+            let mut ns = 0f64;
+            // SAFETY: two tickets of this GPU's stream.
+            unsafe { (a.elapsed)(self.g.raw(), t0, t1, &mut ns) };
+            tm.gpu_s[k] += ns * 1e-9;
+        }
+    }
+
+    fn write_small(&self, sb: &DevBuf, bytes: &[u8]) -> Result<()> {
+        let mut r = self.small.lock().unwrap();
+        let i = r.0 % RING;
+        r.0 += 1;
+        if r.1.len() <= i {
+            r.1.push((HostBuf::new(&self.g, bytes.len().max(1 << 16))?, None));
+        }
+        if let Some(t) = r.1[i].1.take() {
+            self.g.wait_ticket(t)?;
+        }
+        if r.1[i].0.len < bytes.len() {
+            r.1[i].0 = HostBuf::new(&self.g, bytes.len().next_power_of_two())?;
+        }
+        let (hb, tk) = &mut r.1[i];
+        hb.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+        sb.write_pinned(0, hb, bytes.len())?;
+        *tk = self.g.ticket()?;
+        Ok(())
+    }
+
+    fn ffn(&self, l: &Layer, w: &Lw, f_in: &DevBuf, t: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<DevBuf> {
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (c, ff, kx, il) = (hp.n_embd, hp.ffn_expert, hp.n_used, l.il);
+        // what the host reads in one copy: the FFN's input (the host's experts take it), the router's logits, and in a
+        // decode step the next layer's router's on this input (its guess of that layer's experts, read meanwhile)
+        let ne = hp.n_expert;
+        let wn = self.w.get(il + 1).filter(|_| self.hx.prefetch && t < SCAN_ROWS && il + 1 < hp.n_layer);
+        let back = ar.f32(t * c + t * ne * (1 + usize::from(wn.is_some())))?;
+        let fx = back.view(0, t * c * 4)?;
+        self.rms(f_in, Some(&w.ffn_norm), &fx, t, c)?;
+        self.tap(tap, "ffn_norm", Some(il), &fx)?;
+        let lg = back.view(t * c * 4, t * ne * 4)?;
+        let gx = match wn {
+            Some(wn) => {
+                let gx = ar.f32(t * c)?;
+                self.rms(f_in, Some(&wn.ffn_norm), &gx, t, c)?;
+                Some(gx)
+            }
+            None => None,
+        };
+        // (a decode step: both routers in one launch of the silo's, the same bits)
+        // SAFETY: the last t rows of ne in `back`.
+        let gl = unsafe { back.fp().add(t * c + t * ne) };
+        let both = match (wn, &gx) {
+            (Some(wn), Some(gx)) if t == 1 => self.mv1_many(&w.gate_inp, &[(0, ne, fx.fp(), lg.fp())], &[(&wn.gate_inp, 0, ne, gx.fp(), gl)])?,
+            _ => false,
+        };
+        if !both {
+            self.mv(&w.gate_inp, 0, ne, fx.fp(), c, lg.fp(), ne, t)?;
+        }
+        self.tap(tap, "ffn_moe_logits", Some(il), &lg)?;
+        if let (false, Some(wn), Some(gx)) = (both, wn, &gx) {
+            self.mv(&wn.gate_inp, 0, ne, gx.fp(), c, gl, ne, t)?;
+        }
+        let tw = std::time::Instant::now();
+        let all = back.to_f32()?;
+        if gpu_times() {
+            self.settle_stamps();
+        }
+        let (x, rest) = all.split_at(t * c);
+        let (logits, gl) = rest.split_at(t * ne);
+        let guess = wn.map(|wn| route(gl, &wn.bias, ne, kx, hp.expert_scale).0);
+        self.times.lock().unwrap().card_s += tw.elapsed().as_secs_f64();
+        let (ids, wts) = route(logits, &w.bias, ne, kx, hp.expert_scale);
+        let mut uniq: Vec<usize> = ids.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let at: HashMap<usize, usize> = uniq.iter().enumerate().map(|(i, &x)| (x, i)).collect();
+        let mut uses = vec![0usize; uniq.len()];
+        ids.iter().for_each(|x| uses[at[x]] += 1);
+        let host: Vec<bool> = uses.iter().map(|&n| self.hx.on && n <= self.hx.rows).collect();
+        let t1 = std::time::Instant::now();
+        let (places, ticket, tks) = {
+            let mut st = self.store.lock().unwrap();
+            let r = st.place(il, &uniq, &host, self.hx.upload, t >= SCAN_ROWS, t >= SCAN_ROWS.max(ahead_rows()))?;
+            let tks = st.tickets.clone();
+            if let Some(tr) = place_trace() {
+                let pass = self.times.lock().unwrap().passes;
+                let mut b = Vec::with_capacity(uniq.len() * 12);
+                for (i, &x) in uniq.iter().enumerate() {
+                    b.extend((pass as u32).to_le_bytes());
+                    b.extend((t as u16).to_le_bytes());
+                    b.extend([il as u8, st.kinds[i], u8::from(t >= SCAN_ROWS), u8::from(host[i])]);
+                    b.extend((x as u16).to_le_bytes());
+                    b.extend((uses[i] as u16).to_le_bytes());
+                }
+                use std::io::Write;
+                let _ = tr.lock().unwrap().write_all(&b);
+            }
+            (r.0, r.1, tks)
+        };
+        if let Some(g) = guess {
+            let mut g = g;
+            g.sort_unstable();
+            g.dedup();
+            self.store.lock().unwrap().prefetch(il + 1, &g)?;
+        }
+        let tp = std::time::Instant::now();
+        self.times.lock().unwrap().place_s += tp.duration_since(t1).as_secs_f64();
+        let n = t * kx;
+        // the card's entries first, then the host's: entry i's row of the experts' outputs
+        let (mut card, on_host): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| matches!(places[at[&ids[i]]], Where::Card(_)));
+        // the card's entries of an expert together, in tiles of up to 8 that read its weights once (NS_DS41_GROUP: those
+        // on the card already first, then the ones copied now, in their copies' order)
+        let gsize = if self.hx.q8 && t >= SCAN_ROWS { group_size() } else { 0 };
+        let copied = |i: usize| gsize > 0 && tks[at[&ids[i]]].is_some();
+        card.sort_by_key(|&i| (copied(i), ids[i]));
+        let mut tiles: Vec<[i32; 2]> = Vec::new();
+        for (j, &i) in card.iter().enumerate() {
+            match tiles.last_mut() {
+                Some(tl) if ids[card[tl[0] as usize]] == ids[i] && tl[1] < 8 => tl[1] += 1,
+                _ => tiles.push([j as i32, 1]),
+            }
+        }
+        let tmax = tiles.iter().map(|tl| tl[1]).max().unwrap_or(1) as i64;
+        // NS_DS41_GROUP=N: the tiles in groups, each its tiles, its entries and the ticket its products wait for: those on
+        // the card first (no wait), then every N experts copied (their last copy's ticket); each tile's first entry then
+        // counted from its group's
+        let mut groups: Vec<(usize, usize, usize, usize, Option<i64>)> = Vec::new();
+        if gsize > 0 {
+            let mut experts = 0;
+            for (k, tl) in tiles.iter().enumerate() {
+                let i = card[tl[0] as usize];
+                let tk = tks[at[&ids[i]]];
+                let new_expert = k == 0 || ids[card[tiles[k - 1][0] as usize]] != ids[i];
+                let start = match groups.last() {
+                    None => true,
+                    Some(g) => g.4.is_none() != tk.is_none() || (tk.is_some() && new_expert && experts == gsize),
+                };
+                if start {
+                    groups.push((k, k, tl[0] as usize, tl[0] as usize, tk));
+                    experts = 0;
+                }
+                if new_expert && tk.is_some() {
+                    experts += 1;
+                }
+                let g = groups.last_mut().expect("a group");
+                g.1 = k + 1;
+                g.3 = (tl[0] + tl[1]) as usize;
+                if tk.is_some() {
+                    g.4 = tk;
+                }
+            }
+            for g in &groups {
+                for tl in &mut tiles[g.0..g.1] {
+                    tl[0] -= g.2 as i32;
+                }
+            }
+        }
+        let mut row_of = vec![0i32; n];
+        for (r, &i) in card.iter().chain(&on_host).enumerate() {
+            row_of[i] = r as i32;
+        }
+        let nc = card.len();
+        // the small arrays in one copy: the card's entries' matrices, their rows of x; every entry's row of the outputs
+        // and its weight; the ids as floats (llama.cpp's ffn_moe_topk, its int32 ids: to_check.py converts the reference's)
+        let mut small: Vec<u8> = Vec::with_capacity(3 * nc * 8 + nc * 4 + 3 * n * 4);
+        for k in 0..3 {
+            for &i in &card {
+                let Where::Card(p) = places[at[&ids[i]]] else { unreachable!() };
+                small.extend([p.gate, p.up, p.down][k].to_le_bytes());
+            }
+        }
+        card.iter().for_each(|&i| small.extend(((i / kx) as i32).to_le_bytes()));
+        tiles.iter().flatten().for_each(|v| small.extend(v.to_le_bytes()));
+        row_of.iter().for_each(|r| small.extend(r.to_le_bytes()));
+        wts.iter().for_each(|w| small.extend(w.to_le_bytes()));
+        ids.iter().for_each(|&x| small.extend((x as f32).to_le_bytes()));
+        // (prompt passes only, as the other modes: a decode step's small reads across the bus cost its products more
+        // than the copy's wait, which is short there; decode steps keep the plain copy)
+        let zc = small_mode() == 2 && t >= SCAN_ROWS;
+        let ts = std::time::Instant::now();
+        let sb = if zc { self.small_view(&small)? } else { ar.bytes(small.len())? };
+        if zc {
+            // (nothing to copy)
+        } else if small_mode() == 1 && t >= SCAN_ROWS {
+            self.write_small(&sb, &small)?;
+        } else {
+            // (the driver stages a pageable source and the call waits for the card's queue: for a prompt pass, behind
+            // the store's copies to the card, before the host starts its experts)
+            sb.write_async(0, &small)?;
+        }
+        let tq = std::time::Instant::now();
+        let (o_x, o_t) = (3 * nc * 8, 3 * nc * 8 + nc * 4);
+        let o_r = o_t + tiles.len() * 8;
+        let (rb, wb, ti) = (sb.view(o_r, n * 4)?, sb.view(o_r + n * 4, n * 4)?, sb.view(o_r + 2 * n * 4, n * 4)?);
+        self.tap(tap, "ffn_moe_topk", Some(il), &ti)?;
+        let db = ar.f32(n * c)?;
+        // NS_DS41_SHARED_FIRST: the shared expert queued before the card's experts (it needs no copy: it runs while they come)
+        let early = if shared_first() && t >= SCAN_ROWS { Some(self.shared(w, &fx, t, il)?) } else { None };
+        if nc > 0 {
+            let (pb, xb, tb) = (sb.view(0, o_x)?, sb.view(o_x, nc * 4)?, sb.view(o_t, tiles.len() * 8)?);
+            let (gb, ub, hb) = (ar.f32(nc * ff)?, ar.f32(nc * ff)?, ar.f32(nc * ff)?);
+            let pp = |k: usize| unsafe { (pb.ptr() as *const u8).add(k * nc * 8) as *const c_void };
+            let gt = gpu_times() && t >= SCAN_ROWS;
+            let s0 = if gt { self.stamp() } else { None };
+            if let (Some(tk), true) = (ticket, groups.is_empty()) {
+                self.g.await_ticket(tk)?;
+            }
+            let s1 = if gt { self.stamp() } else { None };
+            if let (Some(a), Some(b)) = (s0, s1) {
+                self.gstamps.lock().unwrap().push((0, a, b));
+            }
+            if !groups.is_empty() {
+                self.q8_groups(l, &fx, t, &pp, &xb, (&tb, tmax), nc, &db, &groups)?;
+            } else if self.hx.q8 {
+                self.q8_experts(l, &fx, t, &pp, &xb, (&tb, tiles.len(), tmax), nc, &db)?;
+            } else {
+            // SAFETY: nc entries: the pointers on the card, x rows of fx, outputs nc rows (the first of db).
+            unsafe {
+                ffi::check((self.k.mv_ptrs)(self.raw(), l.gate_ty.code() as c_int, pp(0), xb.ptr().cast(), fx.fp(), gb.fp(), ff as i64, c as i64, nc as i64), "mv_ptrs")?;
+                ffi::check((self.k.mv_ptrs)(self.raw(), l.gate_ty.code() as c_int, pp(1), xb.ptr().cast(), fx.fp(), ub.fp(), ff as i64, c as i64, nc as i64), "mv_ptrs")?;
+                ffi::check((self.k.swiglu)(self.raw(), gb.fp(), ub.fp(), hb.fp(), (nc * ff) as i64, hp.clamp[il]), "swiglu")?;
+                ffi::check((self.k.mv_ptrs)(self.raw(), l.down_ty.code() as c_int, pp(2), std::ptr::null(), hb.fp(), db.fp(), c as i64, ff as i64, nc as i64), "mv_ptrs")?;
+            }
+            }
+        }
+        let s2 = if gpu_times() && t >= SCAN_ROWS { self.stamp() } else { None };
+        // the shared expert queued behind them
+        let sh = match early {
+            Some(sh) => sh,
+            None => self.shared(w, &fx, t, il)?,
+        };
+        if let Some(a) = s2 {
+            if let Some(b) = self.stamp() {
+                let mut g = self.gstamps.lock().unwrap();
+                // (the products' interval from the ticket's wait passed: the last stamp queued before s2)
+                if let Some(&(0, _, s1)) = g.last() {
+                    g.push((1, s1, a));
+                }
+                g.push((2, a, b));
+            }
+        }
+        {
+            let te = std::time::Instant::now();
+            let mut tm = self.times.lock().unwrap();
+            tm.ex_s[0] += ts.duration_since(tp).as_secs_f64();
+            tm.ex_s[1] += tq.duration_since(ts).as_secs_f64();
+            tm.ex_s[2] += te.duration_since(tq).as_secs_f64();
+        }
+        // the host's entries while the card works: one read of an expert for every row that takes it
+        if !on_host.is_empty() {
+            let th = std::time::Instant::now();
+            let mut jobs: Vec<(usize, cpu::Job)> = on_host.iter().map(|&i| {
+                let Where::Host([g, u, d]) = places[at[&ids[i]]] else { unreachable!() };
+                (i, cpu::Job { gate: g, up: u, down: d, weight: 1.0, row: i / kx })
+            }).collect();
+            jobs.sort_by_key(|(_, j)| (j.gate as usize, j.row));
+            let js: Vec<cpu::Job> = jobs.iter().map(|j| j.1).collect();
+            let lay = cpu::Layout { d: c, n_ff: ff, gu: l.gate_ty.code() as i32, down: l.down_ty.code() as i32, clamp: hp.clamp[il] };
+            let mut y = vec![0f32; js.len() * c];
+            // SAFETY: whole experts in page-locked RAM slots the store keeps until its next call.
+            unsafe { cpu::expert_rows(&self.pool, &js, &lay, x, &mut y) };
+            // into db's rows after the card's, in the order of on_host
+            let mut ordered = vec![0f32; on_host.len() * c];
+            let slot: HashMap<usize, usize> = on_host.iter().enumerate().map(|(r, &i)| (i, r)).collect();
+            for (k, (i, _)) in jobs.iter().enumerate() {
+                ordered[slot[i] * c..][..c].copy_from_slice(&y[k * c..][..c]);
+            }
+            let tt = std::time::Instant::now();
+            db.write(nc * c * 4, draft::bytes_of(&ordered))?;
+            let mut tm = self.times.lock().unwrap();
+            tm.tail_s += tt.elapsed().as_secs_f64();
+            tm.host_s += tt.duration_since(th).as_secs_f64();
+        }
+        self.times.lock().unwrap().experts_s += t1.elapsed().as_secs_f64();
+        let moe = ar.f32(t * c)?;
+        // SAFETY: T rows of kx entries, each a row of db.
+        ffi::check(unsafe { (self.k.combine_at)(self.raw(), db.fp(), rb.ptr().cast(), wb.fp(), moe.fp(), t as i64, kx as i64, c as i64) }, "combine_at")?;
+        self.tap(tap, "ffn_moe_out", Some(il), &moe)?;
+        self.tap(tap, "ffn_shexp", Some(il), &sh)?;
+        // SAFETY: T rows of C.
+        ffi::check(unsafe { (self.k.add)(self.raw(), moe.fp(), sh.fp(), (t * c) as i64) }, "add")?;
+        if zc {
+            // (the small arrays' last reader queued: the ring's buffer is free again after this)
+            let mut r = self.small.lock().unwrap();
+            let i = (r.0 + RING - 1) % RING;
+            r.1[i].1 = self.g.ticket()?;
+        }
+        Ok(moe)
+    }
+}
+
+/// NS_DS41_STAGE_TIMES: the wall time between laps, the card waited for at each, into Times::stage_s
+pub(crate) struct StageTimer<'a> {
+    m: Option<&'a Model<'a>>,
+    t: std::time::Instant,
+}
+
+impl StageTimer<'_> {
+    fn restart(&mut self) {
+        self.t = std::time::Instant::now();
+    }
+
+    fn lap(&mut self, i: usize) -> Result<()> {
+        if let Some(m) = self.m {
+            m.g.sync()?;
+            m.times.lock().unwrap().stage_s[i] += self.t.elapsed().as_secs_f64();
+            self.t = std::time::Instant::now();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Model<'a> {
+    fn stage_timer(&'a self) -> StageTimer<'a> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var("NS_DS41_STAGE_TIMES").as_deref() == Ok("1"));
+        StageTimer { m: on.then_some(self), t: std::time::Instant::now() }
+    }
+}
+
+impl Model<'_> {
+    /// The card's nc routed entries as the host multiplies them (cpu::expert_rows): fx's rows as int8 (`xb` the row of
+    /// each entry), gate and up, the middle, its int8, down into db's first nc rows
+    #[allow(clippy::too_many_arguments)]
+    /// The shared expert on `fx`'s `t` rows
+    fn shared(&self, w: &Lw, fx: &DevBuf, t: usize, il: usize) -> Result<DevBuf> {
+        let ff = self.hp.ffn_expert;
+        let (sg, su) = self.mm_pair(&w.sh_gate, fx, &w.sh_up, fx, t)?;
+        // SAFETY: T rows of ff.
+        ffi::check(unsafe { (self.k.swiglu)(self.raw(), sg.fp(), su.fp(), sg.fp(), (t * ff) as i64, self.hp.clamp_shared[il]) }, "swiglu")?;
+        self.mm(&w.sh_down, &sg, t)
+    }
+
+    /// As q8_experts, a group of tiles at a time, each after its copies' ticket (NS_DS41_GROUP): the groups' tiles count
+    /// their entries from the group's first, so each group's products see their own pointers, rows and outputs
+    #[allow(clippy::too_many_arguments)]
+    fn q8_groups(&self, l: &Layer, fx: &DevBuf, t: usize, pp: &dyn Fn(usize) -> *const c_void, xb: &DevBuf, tiles: (&DevBuf, i64), nc: usize, db: &DevBuf,
+                 groups: &[(usize, usize, usize, usize, Option<i64>)]) -> Result<()> {
+        let (tb, tmax) = (tiles.0.ptr() as *const i32, tiles.1);
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (c, ff) = (hp.n_embd, hp.ffn_expert);
+        let (nq, nf) = (c.next_multiple_of(512), ff.next_multiple_of(512));
+        let (qx, dx) = (ar.bytes(2 * t * nq)?, ar.f32(2 * t * nq / 256)?);
+        let (gb, ub, hb) = (ar.f32(nc * ff)?, ar.f32(nc * ff)?, ar.f32(nc * ff)?);
+        let (qh, dh) = (ar.bytes(2 * nc * nf)?, ar.f32(2 * nc * nf / 256)?);
+        let raw = self.raw();
+        let (gu, dn) = (l.gate_ty.code() as c_int, l.down_ty.code() as c_int);
+        // SAFETY: the buffers above, of the sizes the kernels take; each group's entries e0..e1 within nc, its tiles
+        // within the tile array; the entries' matrices on the card once the group's ticket is passed.
+        unsafe {
+            ffi::check((self.k.q8_act)(raw, fx.fp(), c as i64, t as i64, c as i64, cpu::LOSS, qx.ptr(), dx.fp()), "q8_act")?;
+            for &(t0, t1, e0, e1, tk) in groups {
+                if let Some(tk) = tk {
+                    self.g.await_ticket(tk)?;
+                }
+                let (ng, nt) = (e1 - e0, (t1 - t0) as i64);
+                let p = |k: usize| (pp(k) as *const u64).add(e0) as *const c_void;
+                let tg = tb.add(2 * t0);
+                let xg = (xb.ptr() as *const i32).add(e0);
+                let (g, u, h) = (gb.fp().add(e0 * ff), ub.fp().add(e0 * ff), hb.fp().add(e0 * ff));
+                let (q, d) = ((qh.ptr() as *mut i8).add(2 * e0 * nf), dh.fp().add(2 * e0 * nf / 256));
+                ffi::check((self.k.q8_mv)(raw, gu, p(0), tg, nt, tmax, xg, qx.ptr(), dx.fp(), t as i64, g, ff as i64, c as i64), "q8_mv")?;
+                ffi::check((self.k.q8_mv)(raw, gu, p(1), tg, nt, tmax, xg, qx.ptr(), dx.fp(), t as i64, u, ff as i64, c as i64), "q8_mv")?;
+                ffi::check((self.k.q8_middle)(raw, g, u, h, (ng * ff) as i64, hp.clamp[l.il]), "q8_middle")?;
+                ffi::check((self.k.q8_act)(raw, h, ff as i64, ng as i64, ff as i64, cpu::LOSS_MIDDLE, q.cast(), d), "q8_act")?;
+                ffi::check((self.k.q8_mv)(raw, dn, p(2), tg, nt, tmax, std::ptr::null(), q.cast(), d, ng as i64, db.fp().add(e0 * c), c as i64, ff as i64), "q8_mv")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn q8_experts(&self, l: &Layer, fx: &DevBuf, t: usize, pp: &dyn Fn(usize) -> *const c_void, xb: &DevBuf, tiles: (&DevBuf, usize, i64), nc: usize, db: &DevBuf)
+                  -> Result<()> {
+        let (tb, nt, tmax) = (tiles.0.ptr() as *const i32, tiles.1 as i64, tiles.2);
+        let (hp, ar) = (&self.hp, &self.arena);
+        let (c, ff) = (hp.n_embd, hp.ffn_expert);
+        let (nq, nf) = (c.next_multiple_of(512), ff.next_multiple_of(512));
+        let (qx, dx) = (ar.bytes(2 * t * nq)?, ar.f32(2 * t * nq / 256)?);
+        let (gb, ub, hb) = (ar.f32(nc * ff)?, ar.f32(nc * ff)?, ar.f32(nc * ff)?);
+        let (qh, dh) = (ar.bytes(2 * nc * nf)?, ar.f32(2 * nc * nf / 256)?);
+        let raw = self.raw();
+        // SAFETY: the buffers above, of the sizes the kernels take; the entries' matrices on the card.
+        unsafe {
+            ffi::check((self.k.q8_act)(raw, fx.fp(), c as i64, t as i64, c as i64, cpu::LOSS, qx.ptr(), dx.fp()), "q8_act")?;
+            let gu = l.gate_ty.code() as c_int;
+            ffi::check((self.k.q8_mv)(raw, gu, pp(0), tb, nt, tmax, xb.ptr().cast(), qx.ptr(), dx.fp(), t as i64, gb.fp(), ff as i64, c as i64), "q8_mv")?;
+            ffi::check((self.k.q8_mv)(raw, gu, pp(1), tb, nt, tmax, xb.ptr().cast(), qx.ptr(), dx.fp(), t as i64, ub.fp(), ff as i64, c as i64), "q8_mv")?;
+            ffi::check((self.k.q8_middle)(raw, gb.fp(), ub.fp(), hb.fp(), (nc * ff) as i64, hp.clamp[l.il]), "q8_middle")?;
+            ffi::check((self.k.q8_act)(raw, hb.fp(), ff as i64, nc as i64, ff as i64, cpu::LOSS_MIDDLE, qh.ptr(), dh.fp()), "q8_act")?;
+            ffi::check((self.k.q8_mv)(raw, l.down_ty.code() as c_int, pp(2), tb, nt, tmax, std::ptr::null(), qh.ptr(), dh.fp(), nc as i64, db.fp(), c as i64, ff as i64),
+                       "q8_mv")?;
+        }
+        Ok(())
+    }
+}
+
+/// The router on the host (section 1.5): p = sqrt(softplus(logit)), the top `k` of p + bias (in that order, ties to the
+/// lower expert), weights p / (their sum + 1e-20) x scale; ggml's float operations in its order
+pub fn route(logits: &[f32], bias: &[f32], n_expert: usize, k: usize, scale: f32) -> (Vec<usize>, Vec<f32>) {
+    let mut ids = Vec::with_capacity(logits.len() / n_expert * k);
+    let mut wts = Vec::with_capacity(ids.capacity());
+    for row in logits.chunks_exact(n_expert) {
+        let p: Vec<f32> = row.iter().map(|&x| if x > 20.0 { x } else { x.exp().ln_1p() }.sqrt()).collect();
+        let mut order: Vec<usize> = (0..n_expert).collect();
+        order.sort_by(|&a, &b| (p[b] + bias[b]).total_cmp(&(p[a] + bias[a])).then(a.cmp(&b)));
+        let top = &order[..k];
+        let sum = top.iter().fold(0f32, |s, &i| s + p[i]) + 1e-20;
+        for &i in top {
+            ids.push(i);
+            wts.push(p[i] / sum * scale);
+        }
+    }
+    (ids, wts)
+}
+
+/// Bytes of VRAM a session of `ctx` tokens takes
+pub fn session_bytes(hp: &Hp, layers: &[Layer], chunk: usize, ctx: usize) -> usize {
+    let d = hp.head_dim;
+    let mut b = hp.n_layer * ring_rows(chunk) * d * 4;
+    for l in layers.iter().filter(|l| l.compressor) {
+        b += (ctx / l.ratio + 1) * (d + hp.idx_dim) * 4 + 2 * l.ratio * d * 4;
+    }
+    b
+}
+
+/// The arena: a pass of `chunk` rows, its largest layer (the indexer's scores over the context)
+pub fn work_bytes(hp: &Hp, chunk: usize, ctx: usize) -> usize {
+    crate::plan::work_bytes(hp, chunk, ctx) as usize * 3 / 2 + (64 << 20)
+}
+
+pub type R<T> = ModelResult<T>;
+
+#[cfg(test)]
+mod saved_tests {
+    #[test]
+    fn a_checkpoint_reads_back_as_written() {
+        let k = super::Saved { pos: 3, toks: vec![7, 8, 9], bufs: vec![vec![1, 2, 3], Vec::new(), vec![255; 1000]] };
+        let mut b = Vec::new();
+        k.write_to(&mut b).unwrap();
+        let r = super::Saved::read_from(&mut b.as_slice()).unwrap();
+        assert_eq!((r.pos, r.toks, r.bufs), (k.pos, k.toks, k.bufs));
+        b[0] = b'X';
+        assert!(super::Saved::read_from(&mut b.as_slice()).is_err());
+    }
+}

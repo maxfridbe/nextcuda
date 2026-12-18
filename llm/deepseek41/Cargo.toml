@@ -1,0 +1,12 @@
+[package]
+name = "nextcuda-llm-deepseek41"
+description = "DeepSeek-V4.1-Flash (deepseek41, llama.cpp's GGUF form): hyper-connections, a sliding window with compressed rows picked by a lightning indexer, the Engram n-gram table, 384 routed experts a layer - one card, the host and the drive: the dense weights on the card, the experts in VRAM, page-locked RAM and the file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-gguf.workspace = true
+nextcuda-llm.workspace = true
+nextcuda-tok.workspace = true
