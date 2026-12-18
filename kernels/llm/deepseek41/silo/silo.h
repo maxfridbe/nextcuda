@@ -73,6 +73,9 @@ int ns_ds41s_qkv_rope(ns_gpu* g, float* q, int64_t H, float* kv, float* ring, in
  * by cudaStreamSynchronize (as ns_copy_from and ns_sync), 1 by an event made with cudaEventBlockingSync (the thread
  * sleeps). An error leaves the copy perhaps queued: the caller syncs the GPU before the memory is used again */
 int ns_ds41s_read_wait(ns_gpu* g, void* dst_pinned, const void* src, size_t bytes, int blocking);
+/* d2h.cu: as ns_ds41s_read_wait, but asleep for sleep_ns from the call's start (CLOCK_MONOTONIC, the calling thread's timer
+ * slack set to 1 ns) unless the copy is done already, then spinning (cudaEventSynchronize of an ordinary event) */
+int ns_ds41s_read_hybrid(ns_gpu* g, void* dst_pinned, const void* src, size_t bytes, int64_t sleep_ns);
 
 #ifdef __cplusplus
 }

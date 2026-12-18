@@ -217,6 +217,8 @@ pub struct Model<'g> {
     dlast: Mutex<Option<usize>>,
     /// NS_DS41_D2H_PINNED: a one-row pass's router readback's pinned buffer, made when first wanted
     rb_pin: Mutex<Option<HostBuf>>,
+    /// NS_DS41_D2H_HYBRID: each layer's readback wait so far (an average, s)
+    rb_ema: Mutex<Vec<f64>>,
     /// NS_DS41_GPU_TIMES: a sampled one-row pass's marks not yet read (`GMarks`), and what they added up to (`gdec_at`)
     gm: Mutex<GMarks>,
     pub gdec: Mutex<Vec<[f64; 6]>>,
@@ -679,7 +681,7 @@ impl<'g> Model<'g> {
                     if hx.on { format!("the host's ({} threads, {}; to the card past {} rows, and {:.0}% of the others)", hx.threads, cpu::path(), hx.rows, hx.upload * 100.0) }
                     else { "copied to the card".into() }));
         Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, silo, silo_rows, store: Mutex::new(store), arena, ropes,
-                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), dstamps: Mutex::new(Vec::new()), dlast: Mutex::new(None), rb_pin: Mutex::new(None), gm: Mutex::new(GMarks::default()), gdec: Mutex::new(vec![[0.0; 6]; GDEC]), gbufs: Mutex::new(gbufs), chunk, group_k: gk, lend })
+                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), dstamps: Mutex::new(Vec::new()), dlast: Mutex::new(None), rb_pin: Mutex::new(None), rb_ema: Mutex::new(Vec::new()), gm: Mutex::new(GMarks::default()), gdec: Mutex::new(vec![[0.0; 6]; GDEC]), gbufs: Mutex::new(gbufs), chunk, group_k: gk, lend })
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Sess> {
@@ -812,9 +814,13 @@ impl<'g> Model<'g> {
     }
 
     /// A one-row pass's readback of `back` (NS_DS41_D2H_PINNED: through the pinned buffer)
-    fn read_back(&self, back: &DevBuf) -> Result<Vec<f32>> {
+    fn read_back(&self, back: &DevBuf, il: usize) -> Result<Vec<f32>> {
         let mode = d2h_pinned();
-        let Some(rw) = self.silo.and_then(|sl| sl.read_wait).filter(|_| mode != 0) else { return back.to_f32() };
+        let hy = d2h_hybrid().and_then(|tail| self.silo.and_then(|sl| sl.read_hybrid).map(|f| (f, tail)));
+        let rw = self.silo.and_then(|sl| sl.read_wait).filter(|_| mode != 0);
+        if hy.is_none() && rw.is_none() {
+            return back.to_f32();
+        }
         let n = back.floats() * 4;
         let mut pin = self.rb_pin.lock().unwrap();
         if pin.as_ref().is_none_or(|h| h.as_slice().len() < n) {
@@ -823,8 +829,26 @@ impl<'g> Model<'g> {
             *pin = Some(HostBuf::new(&self.g, n)?);
         }
         let h = pin.as_mut().expect("made above");
-        // SAFETY: n bytes of the card's buffer into the pinned buffer (at least n), waited for before it returns.
-        let r = unsafe { rw(self.raw(), h.as_mut_slice().as_mut_ptr().cast(), back.ptr(), n, c_int::from(mode == 2)) };
+        let r = if let Some((f, tail)) = hy {
+            // asleep until `tail` before the layer's usual wait is over, then spinning (an estimate that runs long: the
+            // rest spun; one that runs short: the copy found done on waking, and the average comes down)
+            let t0 = std::time::Instant::now();
+            let est = self.rb_ema.lock().unwrap().get(il).copied().unwrap_or(0.0);
+            let sleep = ((est - tail) * 1e9).max(0.0) as i64;
+            // SAFETY: n bytes of the card's buffer into the pinned buffer (at least n), waited for before it returns.
+            let r = unsafe { f(self.raw(), h.as_mut_slice().as_mut_ptr().cast(), back.ptr(), n, sleep) };
+            let w = t0.elapsed().as_secs_f64();
+            let mut e = self.rb_ema.lock().unwrap();
+            if e.len() <= il {
+                e.resize(il + 1, 0.0);
+            }
+            e[il] = if e[il] == 0.0 { w } else { e[il] + (w - e[il]) / 8.0 };
+            r
+        } else {
+            let rw = rw.expect("one of the two");
+            // SAFETY: n bytes of the card's buffer into the pinned buffer (at least n), waited for before it returns.
+            unsafe { rw(self.raw(), h.as_mut_slice().as_mut_ptr().cast(), back.ptr(), n, c_int::from(mode == 2)) }
+        };
         if r != 0 {
             let x = ffi::check(r, "the router readback (pinned)");
             // the copy may still be queued: done before the buffer is written again or freed
@@ -1754,7 +1778,7 @@ impl<'g> Model<'g> {
         self.gmark(7, l);
         let tw = std::time::Instant::now();
         let c0 = if t == 1 { thread_cpu_s() } else { 0.0 };
-        let all = if t == 1 { self.read_back(&back)? } else { back.to_f32()? };
+        let all = if t == 1 { self.read_back(&back, il)? } else { back.to_f32()? };
         if t == 1 {
             let mut tm = self.times.lock().unwrap();
             tm.rb[0] += 1.0;
@@ -2170,6 +2194,14 @@ fn d2h_pinned() -> i32 {
         Ok("2") => 2,
         _ => 0,
     })
+}
+
+/// NS_DS41_D2H_HYBRID=TAIL_US: a one-row pass's router readback through the pinned buffer, the main thread asleep for
+/// its layer's average wait (an average of the last ~8 tokens') less TAIL_US, then spinning (the silo's
+/// ns_ds41s_read_hybrid; it sets the thread's timer slack to 1 ns). Unset, or without the silo: as NS_DS41_D2H_PINNED
+fn d2h_hybrid() -> Option<f64> {
+    static N: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_D2H_HYBRID").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 0.0).map(|v| v * 1e-6))
 }
 
 /// The router on the host (section 1.5): p = sqrt(softplus(logit)), the top `k` of p + bias (in that order, ties to the

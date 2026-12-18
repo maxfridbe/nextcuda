@@ -109,6 +109,8 @@ pub struct Silo {
     pub mv1_cfg: Option<unsafe extern "C" fn(G, c_int, c_int, c_int, *const P, *const i64, *const F, *const FM, *const i64, i64) -> c_int>,
     /// ns_ds41s_read_wait (an older silo without it: None)
     pub read_wait: Option<unsafe extern "C" fn(G, *mut c_void, *const c_void, usize, c_int) -> c_int>,
+    /// ns_ds41s_read_hybrid (an older silo without it: None)
+    pub read_hybrid: Option<unsafe extern "C" fn(G, *mut c_void, *const c_void, usize, i64) -> c_int>,
     pub attend_supported: unsafe extern "C" fn(i64, i64, i64, i64, i64) -> c_int,
     #[allow(clippy::type_complexity)]
     pub attend: unsafe extern "C" fn(G, F, F, i64, F, i64, I, i64, F, FM, i64, i64, i64, i64, i64, i64, f32) -> c_int,
@@ -156,6 +158,7 @@ pub fn silo_on(gpu: usize) -> nextcuda_core::Result<Option<&'static Silo>> {
             attend_cfg: sym("ns_ds41s_attend_cfg").ok().map(|p| std::mem::transmute::<*mut c_void, _>(p)),
             attend_rope: sym("ns_ds41s_attend_rope").ok().map(|p| std::mem::transmute::<*mut c_void, _>(p)),
             read_wait: sym("ns_ds41s_read_wait").ok().map(|p| std::mem::transmute::<*mut c_void, _>(p)),
+            read_hybrid: sym("ns_ds41s_read_hybrid").ok().map(|p| std::mem::transmute::<*mut c_void, _>(p)),
             attend_supported: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_attend_supported")?),
             attend: std::mem::transmute::<*mut c_void, _>(sym("ns_ds41s_attend")?),
         }
