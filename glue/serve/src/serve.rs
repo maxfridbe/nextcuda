@@ -550,11 +550,15 @@ fn message_json(text: &str, reasoning: &str, calls: &[Value]) -> Value {
 /// `<|image_pad|>` is replaced by the picture's tokens once the prompt is tokenized
 const PICTURE_MARK: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
-/// A content part's picture source (OpenAI's image_url as an object or a string; `image` / `input_image` forms)
+/// A content part's picture source (OpenAI's image_url as an object or a string; `image` / `input_image` forms;
+/// Anthropic's `image` part with a base64 `source`)
 fn picture_source(p: &Value) -> Option<String> {
     let t = p["type"].as_str().unwrap_or("");
     if !matches!(t, "image_url" | "image" | "input_image") {
         return None;
+    }
+    if let Some(data) = p["source"]["data"].as_str() {
+        return Some(format!("data:{};base64,{data}", p["source"]["media_type"].as_str().unwrap_or("image/png")));
     }
     let v = if p["image_url"].is_null() { &p["image"] } else { &p["image_url"] };
     v.as_str().or_else(|| v["url"].as_str()).map(str::to_string)
@@ -849,8 +853,13 @@ impl Server {
         let thinking_key = if api == Api::Lines { "thinking" } else { "reasoning_content" };
         let mut pictures = Vec::new();
         let messages = req["messages"].as_array().ok_or("messages are required")?.iter().map(|m| {
-            let (content, pics) = content_of(&m["content"]);
+            let (mut content, pics) = content_of(&m["content"]);
             pictures.extend(pics);
+            // a message's `images` (base64, Ollama's /api/chat form): after its text
+            for im in m["images"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                content += PICTURE_MARK;
+                pictures.push(im.to_string());
+            }
             Msg { role: m["role"].as_str().unwrap_or("user").to_string(), content, reasoning: m[thinking_key].as_str().map(str::to_string),
                   calls: calls_of(&m["tool_calls"]) }
         }).collect();
@@ -895,8 +904,9 @@ impl Server {
         if !self.engine.sees() {
             return Err(format!("{} takes no pictures (no vision tower loaded)", self.name));
         }
-        let pad = self.tok.encode("<|image_pad|>");
-        let [pad] = pad[..] else { return Err("the tokenizer has no <|image_pad|> token".into()) };
+        let mark = self.engine.picture_marker().unwrap_or("<|image_pad|>");
+        let pad = self.tok.encode(mark);
+        let [pad] = pad[..] else { return Err(format!("the tokenizer has no {mark} token")) };
         let n_marks = ids.iter().filter(|t| **t == pad).count();
         if n_marks != sources.len() {
             return Err(format!("{} pictures and {n_marks} picture marks in the prompt (a message's text holds <|image_pad|>?)", sources.len()));
@@ -1420,6 +1430,11 @@ impl Server {
         // Ergo's: its reasoning ends at <ctrl2>, its tool calls are <ctrl3>json<ctrl4>
         let ergo = !raw_prompt && nextcuda_tok::is_ergo_prompt(&text);
         let ergo_thinks = ergo && !text.ends_with("<ctrl2>");
+        // a model's own picture marker in place of Qwen-VL's (DeepSeek-V4.1's <｜deepseek_image｜>)
+        let text = match self.engine.picture_marker() {
+            Some(m) if !ask.pictures.is_empty() => text.replace(PICTURE_MARK, m),
+            _ => text,
+        };
         let ids = self.tok.encode(&text);
         // the pictures through the vision tower (before the prompt is queued: its time is not in read_seconds)
         let t_see = Instant::now();

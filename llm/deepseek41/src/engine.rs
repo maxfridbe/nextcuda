@@ -132,7 +132,14 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
         q8: std::env::var("NS_DS41_EXPERT_MATH").as_deref() != Ok("f32"),
         prefetch: var::<u8>("NS_DS41_PREFETCH").unwrap_or(1) != 0,
     };
-    let model = Model::load(f, g, o.expert_bytes.map(|b| b as u64), pin, w.reserve, w.ctx, w.chunk, dpath.as_deref(), hx, log)?;
+    let mut model = Model::load(f, g, o.expert_bytes.map(|b| b as u64), pin, w.reserve, w.ctx, w.chunk, dpath.as_deref(), hx, log)?;
+    // NS_DS41_VISION: the projector (opt-in; the card names it)
+    if let Some(vp) = f.paths.first().and_then(|p| crate::vision::path_of(p)) {
+        let v = crate::vision::Vision::open(&vp, f, model.hp.n_layer, model.hp.n_embd)?;
+        log(format!("deepseek41 vision: {} ({} blocks of {}, rows of {}; image biases in {} layers; the tower's weights read when a picture comes)",
+                    vp.display(), v.cfg.layers, v.cfg.dim, v.cfg.out, v.biased_layers()));
+        model.vision = Some(v);
+    }
     let block = model.draft.as_ref().map_or(0, |d| d.block);
     let pol = Policy { max: dmax.min(block), p_min: var("NS_DS41_DRAFT_P_MIN").unwrap_or(0.0) };
     Ok(Box::new(Served { m: model, pol, work: Mutex::new(()), last: Mutex::new(Default::default()) }))
@@ -431,6 +438,17 @@ impl Engine for Served<'_> {
     }
     fn read_checkpoint(&self, r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
         Ok(Checkpoint::new(Ck(Saved::read_from(r)?)))
+    }
+    fn sees(&self) -> bool {
+        self.m.vision.is_some()
+    }
+    /// A picture's span: (positions, 1), its ids `key | i` for i in the span (crate::vision)
+    fn add_picture(&self, key: u32, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize)> {
+        let v = self.m.vision.as_ref().ok_or_else(|| e("this model takes no pictures (NS_DS41_VISION: the projector)"))?;
+        Ok((v.add(key, rgb, w, h)?, 1))
+    }
+    fn picture_marker(&self) -> Option<&'static str> {
+        self.m.vision.as_ref().map(|_| crate::vision::MARKER)
     }
     fn gpu_info(&self) -> Vec<GpuInfo> {
         let g = &self.m.g;

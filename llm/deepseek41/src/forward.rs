@@ -18,6 +18,7 @@ use crate::store::{Store, Where};
 use crate::{e, ModelResult};
 
 pub mod draft;
+mod vision;
 use draft::{Drafter, DRING};
 
 /// Rows a pass takes at most, by default (NS_DS41_CHUNK)
@@ -206,6 +207,8 @@ pub struct Model<'g> {
     pub dense_bytes: u64,
     pub times: Mutex<Times>,
     pub draft: Option<Drafter>,
+    /// the vision projector (NS_DS41_VISION), set after the load
+    pub vision: Option<crate::vision::Vision>,
     pool: Arc<cpu::Pool>,
     hx: HostExperts,
     /// NS_DS41_SMALL_PINNED: pinned buffers for the FFN's small arrays, each with the ticket of its last copy, in turn
@@ -681,7 +684,7 @@ impl<'g> Model<'g> {
                     if hx.on { format!("the host's ({} threads, {}; to the card past {} rows, and {:.0}% of the others)", hx.threads, cpu::path(), hx.rows, hx.upload * 100.0) }
                     else { "copied to the card".into() }));
         Ok(Model { f, hp, layers, g: g.clone(), k, w, embed, embed_rb, embed_ty: te.ty, out_norm, output, table, silo, silo_rows, store: Mutex::new(store), arena, ropes,
-                   dense_bytes, times: Mutex::new(Times::default()), draft, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), dstamps: Mutex::new(Vec::new()), dlast: Mutex::new(None), rb_pin: Mutex::new(None), rb_ema: Mutex::new(Vec::new()), gm: Mutex::new(GMarks::default()), gdec: Mutex::new(vec![[0.0; 6]; GDEC]), gbufs: Mutex::new(gbufs), chunk, group_k: gk, lend })
+                   dense_bytes, times: Mutex::new(Times::default()), draft, vision: None, pool, hx, small: Mutex::new((0, Vec::new())), gstamps: Mutex::new(Vec::new()), dstamps: Mutex::new(Vec::new()), dlast: Mutex::new(None), rb_pin: Mutex::new(None), rb_ema: Mutex::new(Vec::new()), gm: Mutex::new(GMarks::default()), gdec: Mutex::new(vec![[0.0; 6]; GDEC]), gbufs: Mutex::new(gbufs), chunk, group_k: gk, lend })
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Sess> {
@@ -963,6 +966,10 @@ impl<'g> Model<'g> {
             return Err(e(format!("{} tokens past a session of {}", s.pos + toks.len(), s.max_ctx)));
         }
         let t0 = std::time::Instant::now();
+        // a picture's rows made before the chunks take the arena (the tower runs in it)
+        if toks.iter().any(|&x| crate::vision::is_image(x)) {
+            self.images_ready(toks)?;
+        }
         let mut out = Vec::new();
         let first_out = toks.len().saturating_sub(n_out);
         let mut at = 0;
@@ -1120,7 +1127,7 @@ impl<'g> Model<'g> {
                 // (the layer's next call is this layer's again, but for the last chunk)
                 self.store.lock().unwrap().hold = i + 1 < k;
                 let tf = std::time::Instant::now();
-                let z = self.ffn(l, w, &f_in, t, tap);
+                let z = self.ffn(l, w, &f_in, ct, tap);
                 self.store.lock().unwrap().hold = false;
                 let z = z?;
                 self.times.lock().unwrap().ffn_s += tf.elapsed().as_secs_f64();
@@ -1219,7 +1226,7 @@ impl<'g> Model<'g> {
             st.lap(0)?;
             self.gmark(6, l);
             let tf = std::time::Instant::now();
-            let z = self.ffn(l, w, &f_in, t, tap)?;
+            let z = self.ffn(l, w, &f_in, toks, tap)?;
             self.times.lock().unwrap().ffn_s += tf.elapsed().as_secs_f64();
             st.lap(5)?;
             self.tap(tap, "ffn_out", Some(il), &z)?;
@@ -1261,7 +1268,8 @@ impl<'g> Model<'g> {
         let (t, c) = (toks.len(), self.hp.n_embd);
         let mut raw = Vec::with_capacity(t * self.embed_rb);
         for &x in toks {
-            let x = x as usize;
+            // a picture's position: row 0's (its own row is written over it: image_spans)
+            let x = if crate::vision::is_image(x) { 0 } else { x as usize };
             if x >= self.hp.n_vocab {
                 return Err(e(format!("token {x} past the vocabulary of {}", self.hp.n_vocab)));
             }
@@ -1272,6 +1280,9 @@ impl<'g> Model<'g> {
         let emb = self.arena.f32(t * c)?;
         // SAFETY: T rows of the embedding's type into T rows of C floats.
         ffi::check(unsafe { (self.k.dequant)(self.raw(), self.embed_ty.code() as c_int, rb.ptr(), t as i64, c as i64, emb.ptr(), 0) }, "dequant")?;
+        if toks.iter().any(|&x| crate::vision::is_image(x)) {
+            self.image_spans(toks, &emb)?;
+        }
         Ok(emb)
     }
 
@@ -1302,6 +1313,13 @@ impl<'g> Model<'g> {
         let tr = std::time::Instant::now();
         let slow = if timed { table.read_timed(&ids, &mut raw, std::time::Duration::from_micros(30))? } else { table.read(&ids, &mut raw).map(|_| (0, 0.0))? };
         let read_s = tr.elapsed().as_secs_f64();
+        // a picture's position takes nothing from the Engram (model.py: its gate shut): its rows zero, so the gate adds
+        // nothing (its n-grams are the pad already: a picture's id is a dead token)
+        for (i, &tok) in toks.iter().enumerate() {
+            if crate::vision::is_image(tok) {
+                raw[i * cols * table.row_bytes..(i + 1) * cols * table.row_bytes].fill(0);
+            }
+        }
         let ar = &self.arena;
         let rb = ar.bytes(raw.len())?;
         rb.write(0, &raw)?;
@@ -1741,7 +1759,8 @@ impl<'g> Model<'g> {
         Ok(())
     }
 
-    fn ffn(&self, l: &Layer, w: &Lw, f_in: &DevBuf, t: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<DevBuf> {
+    fn ffn(&self, l: &Layer, w: &Lw, f_in: &DevBuf, toks: &[u32], tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<DevBuf> {
+        let t = toks.len();
         let (hp, ar) = (&self.hp, &self.arena);
         let (c, ff, kx, il) = (hp.n_embd, hp.ffn_expert, hp.n_used, l.il);
         // what the host reads in one copy: the FFN's input (the host's experts take it), the router's logits, and in a
@@ -1804,7 +1823,20 @@ impl<'g> Model<'g> {
         let (logits, gl) = rest.split_at(t * ne);
         let guess = wn.map(|wn| route_ids(gl, &wn.bias, ne, kx));
         self.times.lock().unwrap().card_s += tw.elapsed().as_secs_f64();
-        let (ids, wts) = route(logits, &w.bias, ne, kx, hp.expert_scale);
+        let (ids, wts) = match self.vision.as_ref().and_then(|v| v.bias_vl[il].as_ref()).filter(|_| toks.iter().any(|&x| crate::vision::is_image(x))) {
+            // a picture's positions route by the layer's image bias (model.py: bias_vl), each row apart
+            Some(bvl) => {
+                let (mut ids, mut wts) = (Vec::with_capacity(t * kx), Vec::with_capacity(t * kx));
+                for (r, &tok) in toks.iter().enumerate() {
+                    let b = if crate::vision::is_image(tok) { bvl } else { &w.bias };
+                    let (i, x) = route(&logits[r * ne..(r + 1) * ne], b, ne, kx, hp.expert_scale);
+                    ids.extend(i);
+                    wts.extend(x);
+                }
+                (ids, wts)
+            }
+            None => route(logits, &w.bias, ne, kx, hp.expert_scale),
+        };
         let mut uniq: Vec<usize> = ids.clone();
         uniq.sort_unstable();
         uniq.dedup();

@@ -277,6 +277,11 @@ pub trait Engine: Send + Sync {
     fn add_picture(&self, _key: u32, _rgb: &[u8], _w: usize, _h: usize) -> Result<(usize, usize)> {
         Err(Error("this model takes no pictures".into()))
     }
+    /// The text a picture's place becomes in this model's prompt, one token that `add_picture`'s ids replace (None:
+    /// Qwen-VL's `<|vision_start|><|image_pad|><|vision_end|>`, whose `<|image_pad|>` they replace)
+    fn picture_marker(&self) -> Option<&'static str> {
+        None
+    }
     fn expert_stats(&self) -> ExpertStats {
         ExpertStats::default()
     }

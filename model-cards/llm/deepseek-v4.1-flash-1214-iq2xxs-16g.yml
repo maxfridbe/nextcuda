@@ -11,8 +11,8 @@ license: mit
 commercial: true
 license_note: 'DeepSeek-V4.1-Flash is MIT; the uncensored 1214 weights and this GGUF of them (AtomicChat) are MIT too.'
 title: DeepSeek-V4.1-Flash 1214 Uncensored IQ2_XXS (one 16 GB card, experts streamed)
-about: 'DeepSeek''s V4.1-Flash mixture of experts whole (384 experts a layer, none pruned) at about 2 bits (223 GB: IQ1_M / IQ2_XXS / IQ2_XS experts, Q5_K / Q8_0 dense, an 84 GB Engram n-gram table in Q3_K), with its DSpark drafter (off: slower here). From the "Uncensored" 1214 weights: their makers removed the refusals. Needs about 128 GB of RAM and a fast NVMe drive. On an RTX 3080 Ti laptop card with 96 GiB page-locked: about 12 tokens a second written, prompts read at 42 to 55 tokens a second. Text only'
-summary: 'DeepSeek''s V4.1-Flash whole, none of its experts pruned, in a 2-bit quant (223 GB) of the uncensored 1214 weights, on one 16 GB card with 128 GB of RAM and a fast NVMe drive. It writes about 12 tokens a second and reads a prompt at 42 to 55 tokens a second; text only.'
+about: 'DeepSeek''s V4.1-Flash mixture of experts whole (384 experts a layer, none pruned) at about 2 bits (223 GB: IQ1_M / IQ2_XXS / IQ2_XS experts, Q5_K / Q8_0 dense, an 84 GB Engram n-gram table in Q3_K), with its DSpark drafter (off: slower here). From the "Uncensored" 1214 weights: their makers removed the refusals. Needs about 128 GB of RAM and a fast NVMe drive. On an RTX 3080 Ti laptop card with 96 GiB page-locked: about 12 tokens a second written, prompts read at 42 to 55 tokens a second. Pictures in (the mmproj)'
+summary: 'DeepSeek''s V4.1-Flash whole, none of its experts pruned, in a 2-bit quant (223 GB) of the uncensored 1214 weights, on one 16 GB card with 128 GB of RAM and a fast NVMe drive. It writes about 12 tokens a second and reads a prompt at 42 to 55 tokens a second; it reads pictures too.'
 gpus: '0'
 vram_gib: 15.0
 ctx: '32768'
@@ -56,6 +56,8 @@ env:
                                  # a host call, more power to the card; with ROUTE_SELECT decode +2.4% on 27/27 (r11c)
   NS_DS41_CPU_TILE: '64'         # host experts in 64-row parts (not 256): the 14 threads finish together, same bits;
                                  # host time -4%, decode +0.65-1.0% (r15, r17)
+  NS_DS41_VISION: '{mmproj}'     # pictures: the projector (ViT + aligner, float32 on the card in the prompt arena, its
+                                 # weights never kept there); unset or 0: text only
 silo:                            # its tuned kernels: kernels/llm/deepseek41/silo (dist/silo/libnextcuda-deepseek41.so)
   name: deepseek41
   required: false                # its own kernels run it too (prompts and decode slower; NS_SILO=0)
@@ -102,6 +104,12 @@ files:
     size: 26039645760
     sha256: 5b00bbff550918c9e641b0260678b601293c1c344ab7e3bb3cc1fe261d45f50e
     path: deepseek41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00007-of-00007.gguf
+  mmproj:                        # AtomicChat's vision projector (llama.cpp's clip, deepseek41v; tested by them on AD-MXFP4 only)
+    key: dsv41-1214-mmproj-bf16
+    url: https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/resolve/29306510efd110595bb3d1648d33802568b10389/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf
+    size: 972208064
+    sha256: f64f55130b490ef480df81e86a6cfcdc03e644e0213168428633bc1cca7d1437
+    path: deepseek41/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf
   drafter:
     key: dsv41-1214-dspark
     url: https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/resolve/29306510efd110595bb3d1648d33802568b10389/DeepSeek-V4.1-Flash-1214-DSpark.gguf

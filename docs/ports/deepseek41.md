@@ -1010,3 +1010,34 @@ Through the API (tools1, `tooltest.sh`):
   integer.
 - Streamed, the same calls arrived in one `tool_calls` chunk, with `finish_reason` tool_calls.
 - The follow-up with the four results answered from them.
+
+## 11. Pictures (2026-12-18)
+
+AtomicChat's projector `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` (llama.cpp's clip, projector `deepseek41v`: a 32-block ViT of 1024
+with 2-D RoPE, then a 3 x 3 unfold and a two-layer GELU aligner to 5120) is read straight from the GGUF; opt-in with
+`NS_DS41_VISION` (the card sets it). The design is nextsycl's:
+
+- `<｜deepseek_image｜>` in the prompt becomes a span of picture ids past the vocabulary, `[start] ([row] x w, [newline]) x h [end]`
+  (h x (w + 1) + 2 positions); the server's picture ids carry the picture's key and the place in it. The span's embedding rows are
+  written over the placeholders' after the token embedding.
+- Picture positions route with `blk.N.exp_probs_b_vl.bias` in place of `exp_probs_b` (routing is on the host, so this is per row),
+  take nothing from the Engram (their n-grams are dead and their rows zeroed), and never take the GPU decode path.
+- The plan and pixels are the model's processor's (`image_processor.py`): up to 544² pixels at least, sides ceiled to 14, the
+  1,024-position cap solved as the processor does, PIL's bicubic `ImageOps.pad` on gray 127, `(x/255 - 0.5)/0.5` rounded to bf16.
+- The tower runs in float32 on the card (cuBLAS SGEMM, no TF32; `kernels/llm/deepseek41/vision.cu` for bf16 widening, biases, the
+  ViT RoPE, softmax and SiLU), attention a block of query rows at a time, entirely inside the prompt arena: its weights (0.97 GB,
+  BF16) are held in host memory for `NS_DS41_VISION_IDLE_S` (300 s) and copied a block at a time into the arena; nothing stays on
+  the card and the 751 expert slots are untouched. Rows are kept for the last 8 pictures, so a picture sent again costs nothing.
+- The server takes an OpenAI `image_url` (data URL), an Anthropic `{type: image, source: {type: base64, ...}}` part, and an Ollama
+  style `images` array on a message, on the one chat route.
+
+Parity, against llama.cpp's mtmd (`reference/deepseek41/ds41-vis-ref.cpp`, the CPU, the projector made F32 first since the CPU's
+products round activations to a BF16 weight's type, plain attention, `image_max_tokens` 1024 as the processor's cap; mtmd's default
+memory cap is 940 positions): two PNGs (2875 x 1500 RGBA, 948 positions; 1280 x 800, 642) have identical patches, the ViT output
+within 1.5e-5 relative and the rows within 9e-6. A JPEG differs in its decoded pixels (llama.cpp decodes with Wuffs), 6e-3 in
+the patches, 7e-2 in the rows (cos 0.997); the answers read it the same.
+
+Time a picture (ViT and aligner): 1.6 s at 35 x 46 patches (0.4 s of it reading the weights the first time), 2.3 s at 58 x 92,
+4.8 s at 66 x 126. Answers (AtomicChat tested pictures on AD-MXFP4 only; here on IQ2_XXS): a 1969 newspaper front page read word
+for word (headline, date, edition, price), ggml's matmul layout diagram described right (C^T = A B^T against C = B A^T, the ne
+labels, row- against column-major), a browser screenshot read in detail.
