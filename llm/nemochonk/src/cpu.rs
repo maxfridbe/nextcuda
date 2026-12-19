@@ -92,13 +92,13 @@ pub fn act(u: f32) -> f32 {
     r * r
 }
 
-fn q3_scale(sc: &[u8], k: usize) -> i32 {
+pub(crate) fn q3_scale(sc: &[u8], k: usize) -> i32 {
     let lo = if k < 8 { sc[k] & 15 } else { sc[k - 8] >> 4 } as i32;
     let hi = ((sc[8 + (k & 3)] >> (2 * (k >> 2))) & 3) as i32;
     (lo | (hi << 4)) - 32
 }
 
-fn scale_min_k4(q: &[u8], j: usize) -> (i32, i32) {
+pub(crate) fn scale_min_k4(q: &[u8], j: usize) -> (i32, i32) {
     if j < 4 {
         ((q[j] & 63) as i32, (q[j + 4] & 63) as i32)
     } else {
@@ -158,5 +158,141 @@ pub fn rows(ty: i32, w: &[u8], cols: usize, q: &[i8], d: &[f32], y: &mut [f32]) 
     let rb = cols / 256 * block_bytes(ty);
     for (i, o) in y.iter_mut().enumerate() {
         *o = dot(ty, &w[i * rb..(i + 1) * rb], q, d);
+    }
+}
+
+/// The sums of an int8 activation row's groups of 16 (the AVX-512 products' corrections)
+pub fn sums16(q: &[i8], out: &mut [i32]) {
+    for (g, o) in q.chunks_exact(16).zip(out.iter_mut()) {
+        *o = g.iter().map(|&v| v as i32).sum();
+    }
+}
+
+/// `rows` with AVX-512 VNNI where the CPU has it (the same bits: the blocks' integer sums, then the same float steps in
+/// the same order); rows r0..r1 of W into y[0..r1-r0]. `s16`: the activation row's sums16.
+pub fn rows_fast(ty: i32, w: &[u8], cols: usize, q: &[i8], d: &[f32], s16: &[i32], r0: usize, r1: usize, y: &mut [f32]) {
+    let rb = cols / 256 * block_bytes(ty);
+    #[cfg(target_arch = "x86_64")]
+    if x86::available() {
+        for (i, o) in (r0..r1).zip(y.iter_mut()) {
+            let row = &w[i * rb..(i + 1) * rb];
+            // SAFETY: the CPU has the features (checked); the row has cols / 256 blocks, q cols values, d and s16 theirs.
+            *o = unsafe {
+                if ty == Q3_K {
+                    x86::dot_q3k(row, q, d, s16)
+                } else {
+                    x86::dot_q4k(row, q, d, s16)
+                }
+            };
+        }
+        return;
+    }
+    for (i, o) in (r0..r1).zip(y.iter_mut()) {
+        *o = dot(ty, &w[i * rb..(i + 1) * rb], q, d);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub mod x86 {
+    use super::{half, q3_scale, scale_min_k4};
+    use std::arch::x86_64::*;
+
+    pub fn available() -> bool {
+        static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *A.get_or_init(|| {
+            is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("avx512vnni")
+        })
+    }
+
+    /// A Q3_K row . an int8 row: per block, the unsigned values u = q2 + 4 h (0..7) against the int8 values by VNNI, each
+    /// group of 16 times its scale, less 4 x (the group's sum x its scale): the scalar `dot`'s integer sum exactly
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub unsafe fn dot_q3k(w: &[u8], q: &[i8], d: &[f32], s16: &[i32]) -> f32 {
+        let mut acc = 0f32;
+        let three = _mm256_set1_epi8(3);
+        let one = _mm256_set1_epi8(1);
+        for (blk, b) in w.chunks_exact(110).enumerate() {
+            let mut sc = [0i32; 16];
+            for (g, v) in sc.iter_mut().enumerate() {
+                *v = q3_scale(&b[96..108], g);
+            }
+            let scv = _mm512_loadu_si512(sc.as_ptr().cast());
+            let hm = _mm256_loadu_si256(b.as_ptr().cast());
+            let a0 = q.as_ptr().add(blk * 256);
+            let mut tot = _mm512_setzero_si512();
+            for n in 0..2 {
+                let qs = _mm256_loadu_si256(b.as_ptr().add(32 + 32 * n).cast());
+                for jp in 0..2 {
+                    let mut half_u = [_mm256_setzero_si256(); 2];
+                    for (e, hu) in half_u.iter_mut().enumerate() {
+                        let j = 2 * jp + e;
+                        let q2 = _mm256_and_si256(_mm256_srlv_epi16_const(qs, 2 * j as i32), three);
+                        let h = _mm256_and_si256(_mm256_srlv_epi16_const(hm, (4 * n + j) as i32), one);
+                        *hu = _mm256_or_si256(q2, _mm256_slli_epi16(h, 2));
+                    }
+                    let u = _mm512_inserti64x4(_mm512_castsi256_si512(half_u[0]), half_u[1], 1);
+                    let c = 2 * n + jp;
+                    let a = _mm512_loadu_si512(a0.add(64 * c).cast());
+                    let dp = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u, a);
+                    // lane k: group 4 c + k / 4
+                    let idx = _mm512_set_epi32(
+                        4 * c as i32 + 3, 4 * c as i32 + 3, 4 * c as i32 + 3, 4 * c as i32 + 3, 4 * c as i32 + 2, 4 * c as i32 + 2, 4 * c as i32 + 2,
+                        4 * c as i32 + 2, 4 * c as i32 + 1, 4 * c as i32 + 1, 4 * c as i32 + 1, 4 * c as i32 + 1, 4 * c as i32, 4 * c as i32, 4 * c as i32,
+                        4 * c as i32,
+                    );
+                    tot = _mm512_add_epi32(tot, _mm512_mullo_epi32(dp, _mm512_permutexvar_epi32(idx, scv)));
+                }
+            }
+            let bs = _mm512_loadu_si512(s16.as_ptr().add(16 * blk).cast());
+            let corr = _mm512_reduce_add_epi32(_mm512_mullo_epi32(scv, bs));
+            let isc = _mm512_reduce_add_epi32(tot) - 4 * corr;
+            let dw = half(u16::from_le_bytes([b[108], b[109]]));
+            acc += (dw * d[blk]) * isc as f32;
+        }
+        acc
+    }
+
+    /// A Q4_K row . an int8 row: the nibbles against the int8 values by VNNI, each group of 32 times its scale; the mins
+    /// against the groups' sums
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub unsafe fn dot_q4k(w: &[u8], q: &[i8], d: &[f32], s16: &[i32]) -> f32 {
+        let mut acc = 0f32;
+        let m4 = _mm256_set1_epi8(15);
+        for (blk, b) in w.chunks_exact(144).enumerate() {
+            let mut sc = [0i32; 16];
+            let mut imn = 0i32;
+            for s in 0..8 {
+                let (k, m) = scale_min_k4(&b[4..16], s);
+                sc[s] = k;
+                imn += m * (s16[16 * blk + 2 * s] + s16[16 * blk + 2 * s + 1]);
+            }
+            let scv = _mm512_loadu_si512(sc.as_ptr().cast());
+            let a0 = q.as_ptr().add(blk * 256);
+            let mut tot = _mm512_setzero_si512();
+            for p in 0..4 {
+                let qs = _mm256_loadu_si256(b.as_ptr().add(16 + 32 * p).cast());
+                let lo = _mm256_and_si256(qs, m4);
+                let hi = _mm256_and_si256(_mm256_srli_epi16(qs, 4), m4);
+                let v = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+                let a = _mm512_loadu_si512(a0.add(64 * p).cast());
+                let dp = _mm512_dpbusd_epi32(_mm512_setzero_si512(), v, a);
+                // lanes 0-7: group 2 p, 8-15: 2 p + 1
+                let g0 = 2 * p as i32;
+                let idx = _mm512_set_epi32(g0 + 1, g0 + 1, g0 + 1, g0 + 1, g0 + 1, g0 + 1, g0 + 1, g0 + 1, g0, g0, g0, g0, g0, g0, g0, g0);
+                tot = _mm512_add_epi32(tot, _mm512_mullo_epi32(dp, _mm512_permutexvar_epi32(idx, scv)));
+            }
+            let isc = _mm512_reduce_add_epi32(tot);
+            let dw = half(u16::from_le_bytes([b[0], b[1]]));
+            let dmw = half(u16::from_le_bytes([b[2], b[3]]));
+            acc += d[blk] * (dw * isc as f32 - dmw * imn as f32);
+        }
+        acc
+    }
+
+    /// x >> n for each 16-bit lane, n not a constant (the byte masks after it drop what crossed from the next byte)
+    #[inline(always)]
+    unsafe fn _mm256_srlv_epi16_const(x: __m256i, n: i32) -> __m256i {
+        _mm256_srl_epi16(x, _mm_cvtsi32_si128(n))
     }
 }

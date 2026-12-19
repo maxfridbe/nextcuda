@@ -551,6 +551,12 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 | `NS_NC_RESERVE_MIB` | 600 | VRAM left free when the load plans the largest context (--opt-reserve-mib) | llm nemochonk |
 | `NS_NC_CACHE_MIB` | what is free less the context and the reserve | VRAM for routed experts (slots of an expert's up and down blocks, least recently used out) (--opt-cache-mib) | llm nemochonk |
 | `NS_NC_CACHE_CTX` | 32768 (or the sessions asked for) | the context the default expert cache leaves room for (--opt-cache-ctx) | llm nemochonk |
+| `NS_NC_CPU` | 8 with AVX-512 VNNI, else 0 | decode: the experts not on the card multiplied by this many host threads (AVX-512 VNNI, the same bits as the card's) instead of uploaded and waited for (--opt-cpu; 0: uploaded) | llm nemochonk |
+| `NS_NC_CPU_UPLOAD` | 4 | with NS_NC_CPU: how many of a layer's host experts are also uploaded to the cache for later passes (not waited for) | llm nemochonk |
+| `NS_NC_POOL_SPIN` | 200 | with NS_NC_CPU: microseconds the host threads spin after a run before they sleep | llm nemochonk |
+| `NS_NC_FUSE` | on | 0: decode's products of one input one at a time (on: q with k, gate with alpha and beta, k with the indexer's k - grouped by the product's shape, the same bits) | llm nemochonk |
+| `NS_NC_PREDICT` | 0 | decode: the next MoE layer's router on this layer's input, its top N picks' experts uploaded ahead (measured slower at 10: off) | llm nemochonk |
+| `NS_NC_TRACE` | off | Debug: a file each MoE layer's picks are written to, a line a layer of a pass | llm nemochonk |
 | `NS_NC_PROFILE` | off | Debug: 1 drains the stream at each phase of a pass and prints the phases' wall time every 64 passes | llm nemochonk |
 
 ### inkling2

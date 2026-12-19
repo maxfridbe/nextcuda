@@ -404,6 +404,13 @@ __global__ void idx_red_k(const float* S, const float* w, float ws, float* score
     score[t * ld + j] = s;
 }
 
+// dst row pos[k] = src row k (rows of D floats)
+__global__ void rows_put_k(const float* src, const int32_t* pos, float* dst, int64_t D) {
+    const int64_t k = blockIdx.y;
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i < D) dst[(int64_t) pos[k] * D + i] = src[k * D + i];
+}
+
 // ---- the MoE ----
 
 // a block (256 threads) a row: sigmoid, the biased scores, K rounds of the block's largest (the lower index on a tie)
@@ -828,6 +835,15 @@ int ns_llm_nemochonk_idx_red(ns_gpu* g, const float* S, const float* w, float ws
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (T > 0 && ld > 0) idx_red_k<<<dim3(blocks(ld, 256), (unsigned) T), 256, 0, g->q>>>(S, w, ws, score, H, n, ld, pos0);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_rows_put(ns_gpu* g, const float* src, const int32_t* pos, int64_t n, int64_t D, float* dst) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (n > 0 && D > 0) rows_put_k<<<dim3(blocks(D, 256), (unsigned) n), 256, 0, g->q>>>(src, pos, dst, D);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

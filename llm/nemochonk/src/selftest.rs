@@ -110,6 +110,24 @@ pub fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
                 y
             })
             .collect();
+        // the host's AVX-512 rows (the CPU path for a pass's experts not on the card) against the scalar ones
+        {
+            let mut d = 0;
+            let t0 = std::time::Instant::now();
+            for e in 0..nt {
+                let qe = &qh[e * cols..(e + 1) * cols];
+                let mut s16 = vec![0i32; cols / 16];
+                cpu::sums16(qe, &mut s16);
+                let mut y = vec![0f32; rows];
+                cpu::rows_fast(ty, &raw[ent_ex[e] * eb..(ent_ex[e] + 1) * eb], cols, qe, &dh[e * cols / 256..(e + 1) * cols / 256], &s16, 0, rows, &mut y);
+                d += same_bits(&y, &want[e * rows..(e + 1) * rows]);
+            }
+            #[cfg(target_arch = "x86_64")]
+            let simd = if cpu::x86::available() { "AVX-512 VNNI" } else { "scalar" };
+            #[cfg(not(target_arch = "x86_64"))]
+            let simd = "scalar";
+            verdict(&format!("host rows ({simd})"), d == 0, format!("{d} values differ from the scalar rows ({:.2} ms for {nt} entries)", t0.elapsed().as_secs_f64() * 1e3));
+        }
         // the float32 truth: the dequantized rows . the int8 activations
         for (label, base) in [("card", dev.ptr() as u64), ("pinned host", hv.ptr() as u64)] {
             let ptrs: Vec<u8> = ent_ex.iter().flat_map(|e| (base + (e * eb) as u64).to_le_bytes()).collect();

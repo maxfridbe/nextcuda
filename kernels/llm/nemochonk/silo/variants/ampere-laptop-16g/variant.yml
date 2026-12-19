@@ -1,0 +1,14 @@
+# The nemochonk silo on Ampere laptop cards of 16 GB (compute capability 8.6, 15-17 GB: the RTX A5000 Laptop and its
+# GA104 kin). NemoChonk's 41.7 GiB of Q3_K_M experts sit in pinned host memory behind a PCIe 4.0 x8 link (~12 GB/s); about
+# 3,600 of its 14,336 experts fit in VRAM beside the dense weights, a decode token misses ~48 of them (LRU).
+#
+# The op that differs: xmv, the decode's int8 expert products. The latent MoE's up product has rows of 768 values (3
+# blocks): the default's warp a row leaves a quarter of its lanes idle and ends after one round; here a warp takes four rows,
+# its (row, block) units four to a round - the same sums in the same order (`nextcuda llm kernels`: 0 differ).
+description: Ampere laptop, 16 GB - the narrow expert rows four to a warp
+measured: RTX A5000 Laptop (16 GB, 48 SMs, PCIe 4.0 x8, Xeon W-11955M), NemoChonk-Nano-95B-A7B Q3_K_M, 2026-12-19
+match:
+  cc_min: 86
+  cc_max: 86
+  vram_mb_min: 15000
+  vram_mb_max: 17500
