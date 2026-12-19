@@ -35,7 +35,7 @@ pub const OPTIONS: &[EngineOption] = &[
 
 pub fn kind() -> EngineKind {
     EngineKind { archs: &[ARCH], name: "DeepSeek-V4.1-Flash (compressed sparse attention, hyper-connections, 384 experts a layer, Engram), one card, the host and the drive",
-                 load, info, kernels: Some(kernels), chat: nextcuda_tok::deepseek4_chat, options: OPTIONS, prepare: None }
+                 load, info, kernels: Some(kernels), chat: nextcuda_tok::deepseek41_chat, options: OPTIONS, prepare: None }
 }
 
 fn var<T: std::str::FromStr>(k: &str) -> Option<T> {
