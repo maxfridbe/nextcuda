@@ -35,6 +35,10 @@ pub struct Api {
     pub combine: unsafe extern "C" fn(G, F, I, F, FM, i64, i64, i64) -> c_int,
     pub add2: unsafe extern "C" fn(G, F, F, FM, i64) -> c_int,
     pub i2f: unsafe extern "C" fn(G, I, FM, i64) -> c_int,
+    pub mm_f32: unsafe extern "C" fn(G, F, F, FM, i64, i64, i64) -> c_int,
+    pub att_soft: unsafe extern "C" fn(G, F, M, i64, i64, i64, i64, i64, I, i64, f32) -> c_int,
+    pub tr_h: unsafe extern "C" fn(G, P, M, i64, i64, i64) -> c_int,
+    pub idx_red: unsafe extern "C" fn(G, F, F, f32, FM, i64, i64, i64, i64, i64) -> c_int,
     // nh.h
     pub embed: unsafe extern "C" fn(G, c_int, P, i64, I, i64, i64, FM) -> c_int,
     pub rms_norm: unsafe extern "C" fn(G, F, F, FM, i64, i64, f32) -> c_int,
@@ -97,6 +101,10 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             combine: sym!("ns_llm_nemochonk_combine"),
             add2: sym!("ns_llm_nemochonk_add2"),
             i2f: sym!("ns_llm_nemochonk_i2f"),
+            mm_f32: sym!("ns_llm_nemochonk_mm_f32"),
+            att_soft: sym!("ns_llm_nemochonk_att_soft"),
+            tr_h: sym!("ns_llm_nemochonk_tr_h"),
+            idx_red: sym!("ns_llm_nemochonk_idx_red"),
             embed: sym!("ns_nh_embed"),
             rms_norm: sym!("ns_nh_rms_norm"),
             mmvq_supported: sym!("ns_nh_mmvq_supported"),
@@ -136,6 +144,9 @@ pub struct Silo {
     pub xmv_supported: unsafe extern "C" fn(c_int, i64) -> c_int,
     #[allow(clippy::type_complexity)]
     pub xmv: unsafe extern "C" fn(G, c_int, P, I, i64, i64, I, *const i8, F, FM, i64, i64) -> c_int,
+    pub moe_scratch: unsafe extern "C" fn(i64, i64, i64, i64, i64, i64) -> usize,
+    #[allow(clippy::type_complexity)]
+    pub moe: unsafe extern "C" fn(G, c_int, c_int, *const u64, *const u64, I, i64, I, F, i64, i64, i64, M, usize, FM) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -165,6 +176,8 @@ pub fn silo_on(gpu: usize) -> nextcuda_core::Result<Option<&'static Silo>> {
             path: lib.path.clone(),
             xmv_supported: std::mem::transmute::<*mut c_void, _>(sym("ns_ncs_xmv_supported")?),
             xmv: std::mem::transmute::<*mut c_void, _>(sym("ns_ncs_xmv")?),
+            moe_scratch: std::mem::transmute::<*mut c_void, _>(sym("ns_ncs_moe_scratch")?),
+            moe: std::mem::transmute::<*mut c_void, _>(sym("ns_ncs_moe")?),
         }
     };
     let s: &'static Silo = Box::leak(Box::new(s));

@@ -68,6 +68,16 @@ int ns_llm_nemochonk_xmv(ns_gpu* g, int type, const void* wptrs, const int32_t* 
                          const float* d, float* y, int64_t rows, int64_t cols);
 /* out [T][C] = sum over k < K of w[t K + k] y[at[t K + k]] (rows of C), k in order */
 int ns_llm_nemochonk_combine(ns_gpu* g, const float* y, const int32_t* at, const float* w, float* out, int64_t T, int64_t K, int64_t C);
+/* a prompt pass's attention through products. P [R][ld] half = softmax(S [R][ld] scale) by row, row r a head of token
+ * r / H at position pos0 + r / H: keys past it, at n.. and (sel [R/H][K] nullable) not selected are 0 */
+int ns_llm_nemochonk_att_soft(ns_gpu* g, const float* S, void* P, int64_t R, int64_t H, int64_t n, int64_t ld, int64_t pos0, const int32_t* sel, int64_t K,
+                              float scale);
+/* dst [D][ld] half = src [n][D]^T, zeros at columns n..ld */
+int ns_llm_nemochonk_tr_h(ns_gpu* g, const void* src, void* dst, int64_t n, int64_t D, int64_t ld);
+/* score [T][ld] = sum_h relu(S [T][H][ld]) (w [T][H] ws); -inf at n.. and past each row's position pos0 + t */
+int ns_llm_nemochonk_idx_red(ns_gpu* g, const float* S, const float* w, float ws, float* score, int64_t T, int64_t H, int64_t n, int64_t ld, int64_t pos0);
+/* y [T][R] = x [T][C] W^T, W [R][C] float32 (cuBLAS, float32 sums): a prompt pass's router */
+int ns_llm_nemochonk_mm_f32(ns_gpu* g, const float* W, const float* x, float* y, int64_t T, int64_t R, int64_t C);
 /* y [n] = float(x [n]) (an int32 table tapped as floats) */
 int ns_llm_nemochonk_i2f(ns_gpu* g, const int32_t* x, float* y, int64_t n);
 /* y [n] = a [n] + b [n] */

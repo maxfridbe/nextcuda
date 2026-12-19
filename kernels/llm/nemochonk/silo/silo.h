@@ -20,6 +20,15 @@ int ns_ncs_xmv_supported(int type, int64_t cols);
 int ns_ncs_xmv(ns_gpu* g, int type, const void* wptrs, const int32_t* tiles, int64_t ntiles, int64_t tile_max, const int32_t* arow, const int8_t* q,
                const float* d, float* y, int64_t rows, int64_t cols);
 
+/* moe.cu: a prompt pass's routed experts on the tensor cores (half activations: not xmv's bits; for many rows only).
+ * The experts' blocks at up_addrs[j] / down_addrs[j] (host arrays of device addresses, n experts), entry rows
+ * [bounds[j], bounds[j+1]) (a host array, n + 1) of expert j, entry r reading latent row tok[r] (a device array) of
+ * x [T][d]; y [R][d] float32 = down(act(up(x row))) by entry. 0 done, 1 not taken (a type or shape, too little
+ * scratch), -1 an error. The scratch: ns_ncs_moe_scratch bytes for `batch` experts expanded at a time */
+size_t ns_ncs_moe_scratch(int64_t T, int64_t R, int64_t n, int64_t d, int64_t ff, int64_t batch);
+int ns_ncs_moe(ns_gpu* g, int type_up, int type_down, const uint64_t* up_addrs, const uint64_t* down_addrs, const int32_t* bounds, int64_t n,
+               const int32_t* tok, const float* x, int64_t T, int64_t d, int64_t ff, void* scratch, size_t scratch_bytes, float* y);
+
 #ifdef __cplusplus
 }
 #endif

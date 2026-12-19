@@ -8,6 +8,9 @@
 #include "nc.h"
 
 #include <cuda_fp16.h>
+#include <cublas_v2.h>
+#include <mutex>
+#include <string>
 #include <cfloat>
 #include <cmath>
 
@@ -332,6 +335,72 @@ __global__ void idx_score_k(const float* q, const float* w, float ws, const __ha
         for (int64_t d = 0; d < D; ++d) qk += qs[hh * D + d] * __half2float(kr[d]);
         s += fmaxf(qk, 0.0f) * __fmul_rn(w[t * H + hh], ws);
     }
+    score[t * ld + j] = s;
+}
+
+
+// ---- a prompt pass's attention and indexer through products (cuBLAS, half in, float32 sums) ----
+
+// a block a row of S [R][ld] (row r: token r / H of the block, at position pos0 + r / H): the keys past its position, and
+// past those its selection lists (sel [R / H][K], nullable) leave out, masked; P [R][ld] half = softmax(S scale) (0 where
+// masked and at columns n..ld)
+__global__ void att_soft_k(const float* S, __half* P, int64_t H, int64_t n, int64_t ld, int64_t pos0, const int32_t* sel, int64_t K, float scale) {
+    extern __shared__ uint32_t bits[];
+    const int64_t r = blockIdx.x, tt = r / H, pos = pos0 + tt;
+    const int i = threadIdx.x, nt = blockDim.x;
+    const int64_t nw = (ld + 31) / 32;
+    const float* srow = S + r * ld;
+    __half* prow = P + r * ld;
+    if (sel) {
+        for (int64_t w = i; w < nw; w += nt) bits[w] = 0;
+        __syncthreads();
+        for (int64_t j = i; j < K; j += nt) {
+            const int32_t key = sel[tt * K + j];
+            if (key >= 0 && key <= pos && key < n) atomicOr(&bits[key >> 5], 1u << (key & 31));
+        }
+        __syncthreads();
+    }
+    auto ok = [&](int64_t j) { return j < n && j <= pos && (!sel || ((bits[j >> 5] >> (j & 31)) & 1)); };
+    float m = -INFINITY;
+    for (int64_t j = i; j < ld; j += nt)
+        if (ok(j)) m = fmaxf(m, srow[j] * scale);
+    m = block_max(m);
+    float sum = 0.0f;
+    for (int64_t j = i; j < ld; j += nt)
+        if (ok(j)) sum += expf(srow[j] * scale - m);
+    sum = block_sum(sum);
+    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (int64_t j = i; j < ld; j += nt) prow[j] = __float2half_rn(ok(j) ? expf(srow[j] * scale - m) * inv : 0.0f);
+}
+
+// dst [D][ld] = src [n][D]^T (half), zeros at columns n..ld
+__global__ void tr_h_k(const __half* src, __half* dst, int64_t n, int64_t D, int64_t ld) {
+    __shared__ __half tile[32][33];
+    const int64_t j0 = blockIdx.x * 32, d0 = blockIdx.y * 32;
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    for (int k = ty; k < 32; k += 8) {
+        const int64_t j = j0 + k, d = d0 + tx;
+        tile[k][tx] = (j < n && d < D) ? src[j * D + d] : __float2half(0.0f);
+    }
+    __syncthreads();
+    for (int k = ty; k < 32; k += 8) {
+        const int64_t d = d0 + k, j = j0 + tx;
+        if (d < D && j < ld) dst[d * ld + j] = tile[tx][k];
+    }
+}
+
+// the indexer's scores from its heads' products S [T][H][ld]: score [T][ld] = sum over heads of relu(S) w ws (-inf past
+// each row's position)
+__global__ void idx_red_k(const float* S, const float* w, float ws, float* score, int64_t H, int64_t n, int64_t ld, int64_t pos0) {
+    const int64_t t = blockIdx.y;
+    const int64_t j = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (j >= ld) return;
+    if (j >= n || j > pos0 + t) {
+        score[t * ld + j] = -INFINITY;
+        return;
+    }
+    float s = 0.0f;
+    for (int64_t hh = 0; hh < H; ++hh) s += fmaxf(S[(t * H + hh) * ld + j], 0.0f) * __fmul_rn(w[t * H + hh], ws);
     score[t * ld + j] = s;
 }
 
@@ -703,6 +772,62 @@ int ns_llm_nemochonk_combine(ns_gpu* g, const float* y, const int32_t* at, const
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (T * C > 0) combine_k<<<blocks(T * C, 256), 256, 0, g->q>>>(y, at, w, out, K, C, T * C);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+// this GPU's cuBLAS handle on its stream
+static cublasHandle_t nc_blas(ns_gpu* g) {
+    static std::mutex mu;
+    static cublasHandle_t h[64] = {};
+    std::lock_guard<std::mutex> lk(mu);
+    if (g->dev < 0 || g->dev >= 64) return nullptr;
+    if (!h[g->dev] && cublasCreate(&h[g->dev]) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    cublasSetStream(h[g->dev], g->q);
+    return h[g->dev];
+}
+
+int ns_llm_nemochonk_mm_f32(ns_gpu* g, const float* W, const float* x, float* y, int64_t T, int64_t R, int64_t C) {
+    NS_TRY
+    if (T <= 0 || R <= 0) return 0;
+    NS_CU(cudaSetDevice(g->dev));
+    cublasHandle_t h = nc_blas(g);
+    if (!h) return ns_fail("ns_llm_nemochonk_mm_f32: no cuBLAS handle");
+    const float one = 1.0f, zero = 0.0f;
+    // column-major: Y^T [R, T] = W^T (W is C x R column-major) . X^T [C, T]; float32 sums (no TF32)
+    const cublasStatus_t st = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) R, (int) T, (int) C, &one, W, CUDA_R_32F, (int) C, x, CUDA_R_32F, (int) C,
+                                           &zero, y, CUDA_R_32F, (int) R, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (st != CUBLAS_STATUS_SUCCESS) return ns_fail("ns_llm_nemochonk_mm_f32: cublasGemmEx failed (" + std::to_string((int) st) + ")");
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_att_soft(ns_gpu* g, const float* S, void* P, int64_t R, int64_t H, int64_t n, int64_t ld, int64_t pos0, const int32_t* sel, int64_t K,
+                              float scale) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    const size_t smem = sel ? (size_t) ((ld + 31) / 32) * 4 : 0;
+    if (smem > 48 * 1024) return ns_fail("att_soft: up to 393216 keys with a selection");
+    if (R > 0) att_soft_k<<<(unsigned) R, 256, smem, g->q>>>(S, (__half*) P, H, n, ld, pos0, sel, K, scale);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_tr_h(ns_gpu* g, const void* src, void* dst, int64_t n, int64_t D, int64_t ld) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (ld > 0 && D > 0) tr_h_k<<<dim3((unsigned) ((ld + 31) / 32), (unsigned) ((D + 31) / 32)), dim3(32, 8), 0, g->q>>>((const __half*) src, (__half*) dst, n, D, ld);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_idx_red(ns_gpu* g, const float* S, const float* w, float ws, float* score, int64_t T, int64_t H, int64_t n, int64_t ld, int64_t pos0) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T > 0 && ld > 0) idx_red_k<<<dim3(blocks(ld, 256), (unsigned) T), 256, 0, g->q>>>(S, w, ws, score, H, n, ld, pos0);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

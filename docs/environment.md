@@ -542,8 +542,16 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
-| `NS_NC_CHUNK` | 512 | a prompt pass's rows (--opt-chunk; 16 to 2048) | llm nemochonk |
+| `NS_NC_CHUNK` | 4096 | a prompt pass's rows (--opt-chunk; 16 to 8192); passes longer than NS_NC_RESIDENT_ROWS borrow their arena from the expert cache's tail | llm nemochonk |
+| `NS_NC_RESIDENT_ROWS` | 256 | the rows the arena's own buffer holds (decode, short prompts) | llm nemochonk |
+| `NS_NC_PREFETCH_ROWS` | 256 | a pass of at least these rows uploads the next MoE layer's experts while the current layer runs (the first MoE layers that fit stay on the card from pass to pass) | llm nemochonk |
+| `NS_NC_PROMPT_MOE` | 64 | a pass of at least these rows multiplies its routed experts with the silo's grouped products on the tensor cores (half activations); 0 keeps the int8 products | llm nemochonk |
+| `NS_NC_ATT_GEMM` | on | 0: a prompt pass's attention and indexer with the plain kernels instead of products (half in, float32 sums) | llm nemochonk |
+| `NS_NC_COPY_BATCH` | on | 0: the experts' uploads one copy at a time instead of one ns_stream_copy_batch a layer | llm nemochonk |
 | `NS_NC_RESERVE_MIB` | 600 | VRAM left free when the load plans the largest context (--opt-reserve-mib) | llm nemochonk |
+| `NS_NC_CACHE_MIB` | what is free less the context and the reserve | VRAM for routed experts (slots of an expert's up and down blocks, least recently used out) (--opt-cache-mib) | llm nemochonk |
+| `NS_NC_CACHE_CTX` | 32768 (or the sessions asked for) | the context the default expert cache leaves room for (--opt-cache-ctx) | llm nemochonk |
+| `NS_NC_PROFILE` | off | Debug: 1 drains the stream at each phase of a pass and prints the phases' wall time every 64 passes | llm nemochonk |
 
 ### inkling2
 
