@@ -592,11 +592,18 @@ fn every_silo_variant_has_a_gate_baseline_on_a_card_it_matches() {
             }
         }
     }
+    let backlog = std::fs::read_to_string(root().join("backlog.md")).unwrap_or_default();
+    let waived = backlog.split("## Waived tests").nth(1).and_then(|s| s.split("\n## ").next()).unwrap_or_default().to_string();
     for (kind, arch, name, m) in silo_variants() {
         let engine = format!("{kind}/{arch}");
         let cards: Vec<&String> = b["engines"].as_object().unwrap().iter().filter(|(k, _)| k.split('#').next() == Some(engine.as_str()))
             .flat_map(|(_, e)| e["cards"].as_object().into_iter().flatten())
             .filter(|(_, c)| devices(&c["device"]).iter().any(|d| m.rule.matches(d))).map(|(id, _)| id).collect();
+        // a variant waived in backlog.md (its path in backlog.md's "Waived tests") is skipped until its card is here
+        let at = format!("kernels/{kind}/{arch}/silo/variants/{name}");
+        if cards.is_empty() && waived.contains(&format!("`{at}`")) {
+            continue;
+        }
         if cards.is_empty() {
             bad.push(format!("kernels/{kind}/{arch}/silo/variants/{name}: no gate baseline for {engine} on a card it matches \
                               (record one on that card: NS_GATE_HOST=local NS_GATE_RECORD=1 tooling/gate.sh HEAD HEAD {engine})"));
