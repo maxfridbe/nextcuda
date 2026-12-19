@@ -16,7 +16,7 @@ summary: 'DeepSeek''s V4.1-Flash whole, none of its experts pruned, in a 2-bit q
 gpus: '0'
 vram_gib: 15.0
 ctx: '32768'
-tools: false
+tools: true
 tasks: false
 env:
   NS_DS41_DRAFTER: none          # the drafter (files.drafter) slows decode here (6.2 against 7.6 tok/s): off

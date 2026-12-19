@@ -5,6 +5,9 @@
 //! its pieces' scores. No BOS token.
 
 mod ergo;
+pub mod dsml;
+#[cfg(test)]
+mod dsml_tests;
 
 use std::collections::HashMap;
 
@@ -855,6 +858,26 @@ pub fn deepseek4_chat(messages: &[Message], effort: Effort, _tools: &[String]) -
     s += "<\u{ff5c}Assistant\u{ff5c}>";
     s += if thinking { "<think>" } else { "</think>" };
     s
+}
+
+/// DeepSeek-V4.1's prompt (the deepseek41 engine): a conversation with tools, tool calls or tool results is DeepSeek's
+/// reference encoder (`dsml`, nextsycl's: the tools' DSML block in the system turn, calls as DSML, results as
+/// `<tool_result>`, the effort as its numeric budget); one without is `deepseek4_chat` as before, byte for byte.
+pub fn deepseek41_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    if dsml::needs_tools(messages, tools) {
+        if let Ok(p) = dsml::chat(messages, effort, tools, dsml::Dialect::V41, "") {
+            return p;
+        }
+    }
+    deepseek4_chat(messages, effort, tools)
+}
+
+/// An answer's tool calls in whichever form it has them: DeepSeek's DSML blocks, else Qwen's (and GLM's, JSON)
+pub fn tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
+    if dsml::has_dsml_calls(answer) {
+        return dsml::dsml_tool_calls(answer);
+    }
+    qwen_tool_calls(answer)
 }
 
 /// Muse Glimmer's default system persona (its template's `default_persona`, as this file's GGUF has it)

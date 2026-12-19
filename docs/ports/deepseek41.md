@@ -987,3 +987,26 @@ Order once builds are allowed again:
 3. P1 drafts re-measured.
 4. P7.
 5. Then the silo: Q1/Q2, P3, L6, P4, P10, L4. Each one is measured and compared with `NS_SILO=0` before the next.
+
+## 10. Tool calls (2026-12-18)
+
+The chat template is `nextcuda_tok::deepseek41_chat`. A conversation with tools, tool calls or tool results is
+written by DeepSeek's reference encoder, `crates/tok/src/dsml.rs`. That file is nextsycl's port of `encoding_dsv41.py`,
+checked against DeepSeek's own test cases in `crates/tok/testdata/deepseek-dsml`, which are MIT licensed. It puts:
+- the tools' DSML block in the system turn;
+- an assistant's calls as `<｜DSML｜ calls>` blocks;
+- tool results as `<tool_result>` in the next user turn, in the order of the calls;
+- the effort as its numeric budget. Off and the default effort do not think, as without tools.
+
+A conversation without any of these keeps the plain `deepseek4_chat` prompt, byte for byte. The test
+`deepseek41_chat_is_the_old_prompt_without_tools` checks that, and the replay chats' ids matched r17's on all 14 rows
+(tools1).
+
+The server turns a reply's DSML block into OpenAI `tool_calls`, several calls a reply. Each argument is typed by the
+tool's schema. A streamed answer holds back the text that could start a block. The card sets `tools: true`.
+
+Through the API (tools1, `tooltest.sh`):
+- One request with two tools gave four calls: the weather and the time for Paris and for Tokyo, with `days` typed as an
+  integer.
+- Streamed, the same calls arrived in one `tool_calls` chunk, with `finish_reason` tool_calls.
+- The follow-up with the four results answered from them.
