@@ -31,6 +31,8 @@ pub const ARCH: &str = "nemochonk";
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "chunk", env: "NS_NC_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 512)", at: At::Load },
     EngineOption { name: "reserve-mib", env: "NS_NC_RESERVE_MIB", value: "MIB", help: "VRAM left free when planning the largest context (default 600)", at: At::Load },
+    EngineOption { name: "cache-mib", env: "NS_NC_CACHE_MIB", value: "MIB", help: "VRAM for routed experts (default: what is free less the context and the reserve)", at: At::Load },
+    EngineOption { name: "cache-ctx", env: "NS_NC_CACHE_CTX", value: "TOKENS", help: "the context the default expert cache leaves room for (default 32768)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -226,6 +228,73 @@ enum Mix {
     Mqa(Box<Mqa>),
 }
 
+/// NS_NC_PROFILE=1: wall time by phase (the stream drained at each boundary), printed every 64 passes
+struct Prof {
+    on: bool,
+    t: std::cell::Cell<Option<Instant>>,
+    acc: Mutex<(Vec<(&'static str, f64, u64)>, u64)>,
+}
+
+impl Prof {
+    fn new() -> Prof {
+        Prof { on: std::env::var("NS_NC_PROFILE").is_ok_and(|v| v == "1"), t: std::cell::Cell::new(None), acc: Mutex::new((Vec::new(), 0)) }
+    }
+    fn mark(&self, gpu: &Gpu, name: &'static str) {
+        if !self.on {
+            return;
+        }
+        let _ = gpu.sync();
+        let now = Instant::now();
+        if let Some(t0) = self.t.get() {
+            let mut a = self.acc.lock().unwrap();
+            let dt = now.duration_since(t0).as_secs_f64();
+            match a.0.iter_mut().find(|x| x.0 == name) {
+                Some(x) => {
+                    x.1 += dt;
+                    x.2 += 1;
+                }
+                None => a.0.push((name, dt, 1)),
+            }
+        }
+        self.t.set(Some(now));
+    }
+    fn pass_done(&self, rows: usize) {
+        if !self.on {
+            return;
+        }
+        self.t.set(None);
+        let mut a = self.acc.lock().unwrap();
+        a.1 += 1;
+        if a.1 % 64 == 0 {
+            let tot: f64 = a.0.iter().map(|x| x.1).sum();
+            let line: Vec<String> = a.0.iter().map(|x| format!("{} {:.2} ms ({:.0}%)", x.0, 1e3 * x.1 / a.1 as f64, 100.0 * x.1 / tot)).collect();
+            eprintln!("[nc profile: {} passes (last {rows} rows), {:.2} ms a pass: {}]", a.1, 1e3 * tot / a.1 as f64, line.join(", "));
+            a.0.clear();
+            a.1 = 0;
+        }
+    }
+}
+// SAFETY: the cell is only touched under the engine's work lock.
+unsafe impl Sync for Prof {}
+
+/// Routed experts on the card: slots of an expert's up and down blocks, least recently used out
+struct Cache {
+    slots: DevBuf,
+    slot_bytes: usize,
+    /// the down blocks' place in a slot
+    down_at: usize,
+    n: usize,
+    /// layer x experts -> slot (-1: not on the card)
+    map: Vec<i32>,
+    /// slot -> layer x experts (-1: free)
+    owner: Vec<i32>,
+    stamp: Vec<u64>,
+    clock: u64,
+    hits: u64,
+    swapped: u64,
+    direct: u64,
+}
+
 pub struct Nc {
     g: Geometry,
     gpu: Arc<Gpu>,
@@ -242,6 +311,9 @@ pub struct Nc {
     load_s: f64,
     load_bytes: u64,
     fit: usize,
+    cache: Mutex<Option<Cache>>,
+    prof: Prof,
+    silo: Option<&'static ffi::Silo>,
 }
 
 /// Per layer of a conversation: a delta-product layer's conv rows [3][channels] and state [heads][64][128]; an
@@ -383,6 +455,10 @@ impl Nc {
         let g = Geometry::read(f).map_err(e)?;
         let k = ffi::api()?;
         let gpu = gpus.last().ok_or_else(|| e("no GPU"))?.clone();
+        let silo = ffi::silo_on(gpu.index)?;
+        if let Some(sl) = silo {
+            log(format!("nemochonk: silo {}", sl.path.display()));
+        }
         let get = |name: &str| f.tensor(name).ok_or_else(|| e(format!("{name} missing")));
         let small = |name: &str| -> Result<Vec<u8>> { f.read(get(name)?).map_err(|x| e(x.0)) };
         let three = |name: &str| -> Result<[f32; 3]> {
@@ -573,21 +649,40 @@ impl Nc {
         let arena_bytes = c * per_row + 2 * wmax + (64 << 20) + 4 * 64 * g.vocab + (96 << 20);
         let arena = Arena::new(&gpu, arena_bytes)?;
         let reserve = env_usize("NS_NC_RESERVE_MIB").unwrap_or(600) << 20;
-        let free = gpu.free_or_guess()? as usize;
         let na = g.attn.iter().filter(|a| **a).count();
         let per_token = na * (2 * g.head + g.idx_dim) * 2;
         let fixed = (g.layers - na) * (3 * gdp_ch + g.gh * g.gv * g.gk) * 4;
+        // the expert cache: what is free less a context of NS_NC_CACHE_CTX tokens (or the sessions asked for) and the reserve
+        let (ub, db) = layers.iter().find_map(|ly| match &ly.ffn { Ffn::Moe(m) => Some((m.up_bytes, m.down_bytes)), _ => None }).unwrap_or((0, 0));
+        let down_at = ub.next_multiple_of(256);
+        let slot_bytes = (down_at + db).next_multiple_of(256);
+        let free0 = gpu.free_or_guess()? as usize;
+        let ctx_room = if o.kv.0 != usize::MAX && o.kv.0 > 0 { o.kv.0 } else { env_usize("NS_NC_CACHE_CTX").unwrap_or(32768) };
+        let want = match env_usize("NS_NC_CACHE_MIB") {
+            Some(m) => m << 20,
+            None => free0.saturating_sub(reserve + fixed + ctx_room * per_token + (256 << 20)),
+        };
+        let nslots = if slot_bytes > 0 { (want / slot_bytes).min(g.experts * g.layers) } else { 0 };
+        let cache = if nslots >= g.experts {
+            let slots = DevBuf::new(&gpu, nslots * slot_bytes)?;
+            Some(Cache { slots, slot_bytes, down_at, n: nslots, map: vec![-1; g.layers * g.experts], owner: vec![-1; nslots], stamp: vec![0; nslots], clock: 0,
+                         hits: 0, swapped: 0, direct: 0 })
+        } else {
+            log(format!("nemochonk: no expert cache ({} slots of {} MiB room)", nslots, want >> 20));
+            None
+        };
+        let free = gpu.free_or_guess()? as usize;
         let fit = free.saturating_sub(reserve + fixed) / per_token;
         log(format!("nemochonk: {} layers of {}, {:.2} GiB of dense weights on {}, {:.1} GiB of experts in pinned host memory, arena {} MiB, \
-                     room for {fit} tokens of cache ({} B a token) ({:.0} s)",
-                    g.layers, ne, total as f64 / (1u64 << 30) as f64, gpu.name, host_bytes as f64 / (1u64 << 30) as f64, arena_bytes >> 20, per_token,
-                    t0.elapsed().as_secs_f64()));
+                     {nslots} experts cached on the card ({:.2} GiB), room for {fit} tokens of cache ({} B a token) ({:.0} s)",
+                    g.layers, ne, total as f64 / (1u64 << 30) as f64, gpu.name, host_bytes as f64 / (1u64 << 30) as f64, arena_bytes >> 20,
+                    (nslots * slot_bytes) as f64 / (1u64 << 30) as f64, per_token, t0.elapsed().as_secs_f64()));
         let want = o.kv.0;
         if want != usize::MAX && want > fit {
             log(format!("nemochonk: the sessions asked for {want} tokens, the card holds {fit}"));
         }
         Ok(Nc { g, gpu, k, _slab: slab, embd, layers, head_read, out_norm, out, arena, chunk, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(),
-                load_bytes: (total + host_bytes) as u64, fit })
+                load_bytes: (total + host_bytes) as u64, fit, cache: Mutex::new(cache), prof: Prof::new(), silo })
     }
 
     fn raw(&self) -> *mut std::ffi::c_void {
@@ -654,6 +749,19 @@ impl Nc {
         Ok(())
     }
 
+    /// The experts' int8 products (nc.h ns_llm_nemochonk_xmv): the silo's when it takes them, the same bits
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn xmv(&self, ty: i32, w: *const std::ffi::c_void, tiles: *const i32, ntiles: usize, tile_max: i64, arow: *const i32, q: *const i8, d: *const f32,
+                  y: *mut f32, rows: usize, cols: usize) -> Result<()> {
+        // SAFETY: the caller's buffers as nc.h describes them.
+        unsafe {
+            if let Some(sl) = self.silo.filter(|sl| (sl.xmv_supported)(ty, cols as i64) != 0) {
+                return ffi::check((sl.xmv)(self.raw(), ty, w, tiles, ntiles as i64, tile_max, arow, q, d, y, rows as i64, cols as i64), "expert product (silo)");
+            }
+            ffi::check((self.k.xmv)(self.raw(), ty, w, tiles, ntiles as i64, arow, q, d, y, rows as i64, cols as i64), "expert product")
+        }
+    }
+
     fn rms(&self, x: &DevBuf, w: &DevBuf, y: &DevBuf, rows: usize, c: usize) -> Result<()> {
         // SAFETY: x and y [rows][c], w c floats.
         ffi::check(unsafe { (self.k.rms_norm)(self.raw(), x.fp(), w.fp(), y.fp(), rows as i64, c as i64, self.g.eps) }, "rms norm")
@@ -712,6 +820,7 @@ impl Nc {
             self.hc_read(&x, &ly.hc_attn.read, &ly.attn_norm, &h, t)?;
             tap(&format!("attn_norm-{l}"), &h)?;
             // the routed input is read before the mixer writes the streams
+            self.prof.mark(&self.gpu, "start");
             let routed = match &ly.ffn {
                 Ffn::Moe(m) => {
                     let r = a.f32(t * ne)?;
@@ -721,11 +830,13 @@ impl Nc {
                 _ => None,
             };
             let u = a.f32(t * ne)?;
+            self.prof.mark(&self.gpu, "reads");
             match &ly.mix {
                 Mix::Gdp(d) => self.gdp(l, d, &ly.out, &h, s, t, &u)?,
                 Mix::Mqa(m) => self.mqa(l, m, &ly.out, &h, s, t, &u)?,
             }
             tap(&format!("attn_output-{l}"), &u)?;
+            self.prof.mark(&self.gpu, if matches!(ly.mix, Mix::Gdp(_)) { "gdp" } else { "mqa" });
             self.hc_write(&x, &ly.hc_attn, &u, t)?;
             if let Some(fnorm) = &ly.ffn_norm {
                 let fx = a.f32(t * ne)?;
@@ -733,15 +844,20 @@ impl Nc {
                 let y = a.f32(t * ne)?;
                 match &ly.ffn {
                     Ffn::Dense { up, down } => {
+                        self.prof.mark(&self.gpu, "writes+reads");
                         let hh = a.f32(t * up.rows)?;
                         self.mm(up, &fx, &mut Vec::new(), t, &hh)?;
                         // SAFETY: t x n_ff floats in place.
                         ffi::check(unsafe { (k.act)(self.raw(), hh.fp(), (t * up.rows) as i64) }, "act")?;
                         self.mm(down, &hh, &mut Vec::new(), t, &y)?;
                     }
-                    Ffn::Moe(m) => self.moe(l, m, &fx, routed.as_ref().unwrap(), t, &y, tap)?,
+                    Ffn::Moe(m) => {
+                        self.prof.mark(&self.gpu, "writes+reads");
+                        self.moe(l, m, &fx, routed.as_ref().unwrap(), t, &y, tap)?
+                    }
                     Ffn::None => unreachable!(),
                 }
+                self.prof.mark(&self.gpu, if matches!(ly.ffn, Ffn::Moe(_)) { "shared" } else { "dense ffn" });
                 self.hc_write(&x, &ly.hc_ffn, &y, t)?;
             }
             tap(&format!("l_out-{l}"), &x)?;
@@ -749,6 +865,7 @@ impl Nc {
         a.rewind(mark);
         s.pos += t;
         s.last_rows = t;
+        self.prof.mark(&self.gpu, "writes");
         // the last n_out rows through the head read and the head, 64 rows a product
         let xl = x.view((t - n_out) * ne * 3 * 4, n_out * ne * 3 * 4)?;
         let hn = a.f32(n_out * ne)?;
@@ -769,6 +886,8 @@ impl Nc {
             a.rewind(mk);
             r += m;
         }
+        self.prof.mark(&self.gpu, "head");
+        self.prof.pass_done(t);
         Ok(out)
     }
 
@@ -887,6 +1006,7 @@ impl Nc {
         // the picks tapped as floats (llama.cpp's ids, as to_check.py turns them)
         let idf = a.f32(t * kk)?;
         idf.write(0, &idv.iter().flat_map(|v| (*v as f32).to_le_bytes()).collect::<Vec<_>>())?;
+        self.prof.mark(&self.gpu, "route+read ids");
         tap(&format!("ffn_moe_topk-{l}"), &idf)?;
         tap(&format!("ffn_moe_weights_scaled-{l}"), &wts)?;
         let mut order: Vec<usize> = (0..t * kk).collect();
@@ -896,6 +1016,62 @@ impl Nc {
         let mut arow = vec![0i32; ne_];
         let mut wup = vec![0u64; ne_];
         let mut wdn = vec![0u64; ne_];
+        // each distinct expert's address: its slot on the card (uploaded into the least recently used one when not
+        // there), else (more experts than slots) its pinned host blocks read in place
+        let mut place: std::collections::HashMap<usize, (u64, u64)> = std::collections::HashMap::new();
+        {
+            let mut guard = self.cache.lock().unwrap();
+            let mut tickets = Vec::new();
+            if let Some(c) = guard.as_mut() {
+                c.clock += 1;
+                let base = c.slots.ptr() as u64;
+                for &i in &order {
+                    let ex = idv[i] as usize;
+                    if ex >= g.experts || place.contains_key(&ex) {
+                        continue;
+                    }
+                    let key = l * g.experts + ex;
+                    let slot = if c.map[key] >= 0 {
+                        c.hits += 1;
+                        c.map[key] as usize
+                    } else {
+                        let (mut v, mut vs) = (usize::MAX, u64::MAX);
+                        for (j, st) in c.stamp.iter().enumerate() {
+                            if *st < vs {
+                                vs = *st;
+                                v = j;
+                                if vs == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        if v == usize::MAX || vs == c.clock {
+                            c.direct += 1;
+                            place.insert(ex, (m.up_dev + (ex * m.up_bytes) as u64, m.down_dev + (ex * m.down_bytes) as u64));
+                            continue;
+                        }
+                        if c.owner[v] >= 0 {
+                            c.map[c.owner[v] as usize] = -1;
+                        }
+                        c.owner[v] = key as i32;
+                        c.map[key] = v as i32;
+                        tickets.push(c.slots.copy_from_host_async(v * c.slot_bytes, &m.up, ex * m.up_bytes, m.up_bytes, &[])?);
+                        tickets.push(c.slots.copy_from_host_async(v * c.slot_bytes + c.down_at, &m.down, ex * m.down_bytes, m.down_bytes, &[])?);
+                        c.swapped += 1;
+                        v
+                    };
+                    c.stamp[slot] = c.clock;
+                    let at = base + (slot * c.slot_bytes) as u64;
+                    place.insert(ex, (at, at + c.down_at as u64));
+                }
+            }
+            drop(guard);
+            self.prof.mark(&self.gpu, "plan+upload issue");
+            for t in tickets {
+                self.gpu.await_ticket(t)?;
+            }
+            self.prof.mark(&self.gpu, "upload wait");
+        }
         let mut tiles: Vec<i32> = Vec::new();
         for (p, &i) in order.iter().enumerate() {
             let ex = idv[i] as usize;
@@ -904,8 +1080,9 @@ impl Nc {
             }
             at[i] = p as i32;
             arow[p] = (i / kk) as i32;
-            wup[p] = m.up_dev + (ex * m.up_bytes) as u64;
-            wdn[p] = m.down_dev + (ex * m.down_bytes) as u64;
+            let (pu, pd) = place.get(&ex).copied().unwrap_or((m.up_dev + (ex * m.up_bytes) as u64, m.down_dev + (ex * m.down_bytes) as u64));
+            wup[p] = pu;
+            wdn[p] = pd;
             let start = tiles.len() >= 2 && {
                 let (f0, c0) = (tiles[tiles.len() - 2] as usize, tiles[tiles.len() - 1]);
                 idv[order[f0]] as usize == ex && c0 < 8
@@ -917,6 +1094,8 @@ impl Nc {
             }
         }
         let ntiles = tiles.len() / 2;
+        let tile_max = tiles.chunks(2).map(|c| c[1]).max().unwrap_or(1) as i64;
+        self.prof.mark(&self.gpu, "tiles");
         let meta = a.bytes(ne_ * (4 + 4 + 8 + 8) + tiles.len() * 4 + 64)?;
         let mut mb = Vec::with_capacity(meta.len);
         mb.extend(wup.iter().flat_map(|v| v.to_le_bytes()));
@@ -937,13 +1116,13 @@ impl Nc {
         // SAFETY: each buffer sized above for its rows; the expert addresses are the pinned host buffers' device views.
         unsafe {
             ffi::check((k.q8k)(self.raw(), latent.fp(), lq.ptr().cast(), ld.fp(), t as i64, lat as i64), "q8k")?;
-            ffi::check((k.xmv)(self.raw(), m.up_ty, p_up.cast(), p_tiles, ntiles as i64, p_arow, lq.ptr().cast(), ld.fp(), yu.fp(), ef as i64, lat as i64), "expert up")?;
+            self.xmv(m.up_ty, p_up.cast(), p_tiles, ntiles, tile_max, p_arow, lq.ptr().cast(), ld.fp(), yu.fp(), ef, lat)?;
             ffi::check((k.act)(self.raw(), yu.fp(), (ne_ * ef) as i64), "act")?;
             ffi::check((k.q8k)(self.raw(), yu.fp(), uq.ptr().cast(), ud.fp(), ne_ as i64, ef as i64), "q8k")?;
-            ffi::check((k.xmv)(self.raw(), m.down_ty, p_dn.cast(), p_tiles, ntiles as i64, std::ptr::null(), uq.ptr().cast(), ud.fp(), yd.fp(), lat as i64, ef as i64),
-                       "expert down")?;
+            self.xmv(m.down_ty, p_dn.cast(), p_tiles, ntiles, tile_max, std::ptr::null(), uq.ptr().cast(), ud.fp(), yd.fp(), lat, ef)?;
             ffi::check((k.combine)(self.raw(), yd.fp(), p_at, wts.fp(), latent.fp(), t as i64, kk as i64, lat as i64), "combine")?;
         }
+        self.prof.mark(&self.gpu, "experts");
         let ln = a.f32(t * lat)?;
         self.rms(&latent, &m.routed_norm, &ln, t, lat)?;
         let lu = a.f32(t * ne)?;
@@ -1173,9 +1352,16 @@ impl Engine for Nc {
     fn read_checkpoint(&self, r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
         Ok(Checkpoint::new(read_checkpoint(r)?))
     }
+    fn expert_stats(&self) -> nextcuda_llm::ExpertStats {
+        let c = self.cache.lock().unwrap();
+        match c.as_ref() {
+            Some(c) => nextcuda_llm::ExpertStats { vram_hits: c.hits, swapped_in: c.swapped, from_host: c.swapped, read_direct: c.direct, prefetched: 0, prefetch_used: 0 },
+            None => nextcuda_llm::ExpertStats::default(),
+        }
+    }
     fn gpu_info(&self) -> Vec<GpuInfo> {
         let (total, free) = self.gpu.memory().unwrap_or((0, None));
         vec![GpuInfo { index: self.gpu.index, name: self.gpu.name.clone(), pci: self.gpu.pci.clone(), total, free, layers: (0, self.g.layers as u64),
-                       expert_slots: 0, host_slots: self.g.experts * self.g.n_ff_exp.iter().filter(|x| **x > 0).count() }]
+                       expert_slots: self.cache.lock().unwrap().as_ref().map_or(0, |c| c.n), host_slots: self.g.experts * self.g.n_ff_exp.iter().filter(|x| **x > 0).count() }]
     }
 }

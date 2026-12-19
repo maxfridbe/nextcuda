@@ -41,6 +41,10 @@ pub fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
     let g = Gpu::open(gpu).map_err(er)?;
     let k = ffi::api().map_err(er)?;
     println!("gpu: {}", g.name);
+    let silo = ffi::silo_on(gpu).map_err(er)?;
+    if let Some(sl) = silo {
+        println!("silo: {}", sl.path.display());
+    }
     let mut bad = 0usize;
     let mut verdict = |name: &str, ok: bool, what: String| {
         println!("{name:<28} {what}{}", if ok { "" } else { "  BAD" });
@@ -111,7 +115,7 @@ pub fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
             let ptrs: Vec<u8> = ent_ex.iter().flat_map(|e| (base + (e * eb) as u64).to_le_bytes()).collect();
             let pd = DevBuf::new(&g, ptrs.len()).map_err(er)?;
             pd.write(0, &ptrs).map_err(er)?;
-            let td = DevBuf::new(&g, tiles.len() * 4).map_err(er)?;
+            let td = DevBuf::new(&g, 12 * 4).map_err(er)?;
             td.write(0, &tiles.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).map_err(er)?;
             let ad = DevBuf::new(&g, nt * 4).map_err(er)?;
             ad.write(0, &arow.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).map_err(er)?;
@@ -122,6 +126,19 @@ pub fn kernels(model: &Path, gpu: usize) -> std::result::Result<(), String> {
             let got = y.to_f32().map_err(er)?;
             let d = same_bits(&got, &want);
             verdict(&format!("xmv {} {rows}x{cols} {label}", t.ty.name()), d == 0, format!("{d} of {} values differ from the host", got.len()));
+            if let Some(sl) = silo {
+                for tm in [8i64, 2] {
+                    // tile_max 2 with tiles of up to 2: the same entries cut finer
+                    let tl: Vec<i32> = if tm == 8 { tiles.clone() } else { vec![0, 2, 2, 2, 4, 2, 6, 2, 8, 1, 9, 2] };
+                    td.write(0, &tl.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).map_err(er)?;
+                    let y2 = DevBuf::f32(&g, nt * rows).map_err(er)?;
+                    // SAFETY: as above, the silo's form.
+                    ffi::check(unsafe { (sl.xmv)(g.raw(), ty as c_int, pd.ptr(), td.ptr().cast(), (tl.len() / 2) as i64, tm, ad.ptr().cast(), qg.ptr().cast(), dg.fp(), y2.fp(),
+                                                 rows as i64, cols as i64) }, "silo xmv").map_err(er)?;
+                    let d2 = same_bits(&y2.to_f32().map_err(er)?, &want);
+                    verdict(&format!("  silo xmv tiles<={tm} {label}"), d2 == 0, format!("{d2} values differ from the host"));
+                }
+            }
         }
         // against float64 of the dequantized weights (nh's dequant) times the int8 rows: the products' own error
         let deq = DevBuf::new(&g, rows * cols * 2 * 2).map_err(er)?;
