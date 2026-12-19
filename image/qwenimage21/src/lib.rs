@@ -7,6 +7,7 @@
 
 pub mod describe;
 pub mod ffi;
+pub mod layered;
 pub mod q2512;
 pub mod rust;
 pub mod selftest;
@@ -52,6 +53,17 @@ pub fn kind_2512() -> ImageKind {
 fn load_2512(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn ImageEngine>> {
     let gpu = gpus.first().ok_or_else(|| Error("no GPU".into()))?;
     Ok(Box::new(q2512::Q2512::load(files, gpu, o, log)?))
+}
+
+/// Qwen-Image-Layered (the 20B MMDiT taking a picture apart into RGBA layers): its own engine on 2512's pieces
+pub fn kind_layered() -> ImageKind {
+    ImageKind { archs: &[layered::ARCH], name: "Qwen-Image-Layered (20B MMDiT, Qwen2.5-VL text encoder, RGBA VAE): a picture into RGBA layers; Rust + CUDA",
+                roles: layered::ROLES, load: load_layered, options: layered::OPTIONS }
+}
+
+fn load_layered(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn ImageEngine>> {
+    let gpu = gpus.first().ok_or_else(|| Error("no GPU".into()))?;
+    Ok(Box::new(layered::Layered::load(files, gpu, o, log)?))
 }
 
 /// Qwen-Image 2.1 on the Rust engine, on the first of `gpus`

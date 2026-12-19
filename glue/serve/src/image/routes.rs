@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{edit_body, err, init_picture, ImageServer};
-use crate::home::methods::{ImageEditBody, ImageGenerateBody, ImageOcrReq, ImageRemoveBackgroundBody, ImageSvgFitBody, ImageUpscaleBody, ImageVectorizeBody, VideoInpaintBody, VideoUpscaleBody};
+use crate::home::methods::{ImageEditBody, ImageGenerateBody, ImageLayersBody, ImageOcrReq, ImageRemoveBackgroundBody, ImageSvgFitBody, ImageUpscaleBody, ImageVectorizeBody, VideoInpaintBody, VideoUpscaleBody};
 use crate::page::{CancelReq, Cancelled, Cx, Fail, FileName, Gpu, Health, ModelList};
 
 /// The engine's own defaults (a request's absent fields)
@@ -499,6 +499,53 @@ pub struct CutOut {
     pub nextsycl: CutOutRun,
 }
 
+/// One layer of a decomposition: the RGBA PNG (straight alpha) at the working size
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct LayerItem {
+    /// its place, the bottom layer (the background) 0
+    pub index: i64,
+    pub width: i64,
+    pub height: i64,
+    /// a link (response_format url, the default) or base64 (b64_json)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b64_json: Option<String>,
+}
+
+/// How a decomposition went
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct LayersRun {
+    pub seconds: f64,
+    /// the card's energy over the request, watt-hours
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wh: Option<f64>,
+    pub steps: i64,
+    pub seed: i64,
+}
+
+/// A picture taken apart into layers
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct Layers {
+    pub created: i64,
+    pub model: String,
+    /// the layers, the bottom one first as the model returns them
+    pub data: Vec<LayerItem>,
+    /// what the layers were made under: the request's prompt, or the one a describer wrote
+    pub caption: String,
+    /// a describer wrote the caption (the request gave none)
+    pub captioned: bool,
+    /// the layers asked for
+    pub layers: i64,
+    pub width: i64,
+    pub height: i64,
+    pub steps: i64,
+    pub cfg: f64,
+    pub resolution: i64,
+    pub seed: i64,
+    pub nextsycl: LayersRun,
+}
+
 /// How an upscale went
 #[derive(Serialize, Deserialize, Rpc)]
 pub struct UpscaleRun {
@@ -683,6 +730,13 @@ fn upscale(s: &ImageServer, cx: &mut Cx, req: ImageUpscaleBody) -> Result<Checke
     s.upscale(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?, &cx.base()).map(Checked::new)
 }
 
+/// A picture taken apart into RGBA layers (Qwen-Image-Layered): each a link, or the PNG as base64; the denoising step is in
+/// /internal_api/progress. The public call is image.layers on the front door (which writes the caption when none is given)
+#[route(post = "/internal_api/images/layers", tags = "internal")]
+fn layers(s: &ImageServer, cx: &mut Cx, req: ImageLayersBody) -> Result<Checked<Layers>, Fail> {
+    s.layers(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?, &cx.base()).map(Checked::new)
+}
+
 /// A picture's background removed (BiRefNet, IS-Net): the RGBA PNG and with mask the mask, linked or as base64
 #[route(post = "/internal_api/images/remove-background", tags = "openai")]
 fn remove_background(s: &ImageServer, cx: &mut Cx, req: ImageRemoveBackgroundBody) -> Result<Checked<CutOut>, Fail> {
@@ -833,7 +887,7 @@ fn ocr(s: &ImageServer, _cx: &mut Cx, req: ImageOcrReq) -> Result<Checked<Readin
     s.ocr(&serde_json::to_value(&req).map_err(|e| (500, e.to_string()))?).map(Checked::new)
 }
 
-routes![sync ImageServer, Cx, Fail; gpu, health, models, info, progress, history, cancel, file, generations, edits, vectorize, svg_fit, upscale, remove_background, upscale_video, inpaint_video, depth_video, ocr, describe];
+routes![sync ImageServer, Cx, Fail; gpu, health, models, info, progress, history, cancel, file, generations, edits, vectorize, svg_fit, upscale, remove_background, layers, upscale_video, inpaint_video, depth_video, ocr, describe];
 
 /// The table, made once
 pub fn table() -> &'static [rpcgen::SyncRoute<ImageServer, Cx, Fail>] {

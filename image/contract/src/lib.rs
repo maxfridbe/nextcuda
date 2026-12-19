@@ -85,6 +85,40 @@ pub struct Edit {
     pub condition: bool,
 }
 
+/// A picture split into layers (`ImageEngine::decompose`: Qwen-Image-Layered): the picture, RGBA, and how to take it apart
+#[derive(Clone, Debug)]
+pub struct LayersRequest {
+    /// the picture to decompose (RGBA; an RGB one is opaque)
+    pub picture: Picture,
+    /// what the picture shows (the server writes one with a describer when the caller gives none)
+    pub caption: Option<String>,
+    /// what to steer away from (None: the model's own, a single space)
+    pub negative: Option<String>,
+    /// how many layers to make besides the picture's own composite (the model was trained on 3 to 8)
+    pub layers: u32,
+    pub steps: Option<u32>,
+    /// true classifier-free guidance (above 1: two passes a step)
+    pub cfg: Option<f32>,
+    /// the working size's bucket: the picture is scaled to about resolution x resolution pixels (640 or 1024)
+    pub resolution: Option<u32>,
+    pub seed: u64,
+    /// rescale the guided prediction to the conditional one's norm
+    pub cfg_normalize: Option<bool>,
+    pub extra: Given,
+}
+
+/// The layers made: RGBA pictures at the working size, the bottom layer first as the model returns them
+#[derive(Clone, Debug, Default)]
+pub struct LayersOutput {
+    pub layers: Vec<Picture>,
+    /// the caption the layers were made under
+    pub caption: String,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub seconds: f64,
+}
+
 /// One reading (an OCR model's request): pictures in reading order and the instruction
 #[derive(Clone, Debug, Default)]
 pub struct OcrRequest {
@@ -499,6 +533,14 @@ pub trait ImageEngine: Send + Sync {
     /// a picture made bigger, reporting each tile done (`Step::at` of `of`)
     fn upscale(&self, _req: &UpscaleRequest, _progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<(Picture, UpscaleInfo)> {
         Err(Error(format!("{} does not upscale (an upscaler: real-esrgan, waifu2x)", self.arch())))
+    }
+    /// Whether `decompose` works: the engine takes a picture apart into RGBA layers (Qwen-Image-Layered)
+    fn decomposes(&self) -> bool {
+        false
+    }
+    /// A picture taken apart into layers; `progress` is told each step and may stop the run by returning an error
+    fn decompose(&self, _req: &LayersRequest, _progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<LayersOutput> {
+        Err(Error(format!("{} does not decompose pictures into layers (qwen-image-layered does)", self.arch())))
     }
     /// whether it removes pictures' backgrounds (`remove_background`: BiRefNet, IS-Net)
     fn removes_background(&self) -> bool {

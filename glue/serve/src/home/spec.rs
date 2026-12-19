@@ -37,6 +37,17 @@ const UPSCALED: &str = r#"{"type": "object", "properties": {"created": {"type": 
     "noise": {"type": "integer", "nullable": true}, "frames": {"type": "integer", "description": "video.upscale: frames made"}, "fps": {"type": "string"}}}},
   "run": {"type": "object", "properties": {"seconds": {"type": "number"}, "tiles": {"type": "integer"}, "frames": {"type": "integer"}, "wh": {"type": "number", "nullable": true}}}}}"#;
 
+/// image.layers's answer: the layers as RGBA PNGs, the bottom one first
+const LAYERS: &str = r#"{"type": "object", "properties": {"created": {"type": "integer"}, "model": {"type": "string"},
+  "data": {"type": "array", "description": "the layers, the bottom one first (the background is item 0)", "items": {"type": "object", "properties": {
+    "index": {"type": "integer"}, "url": {"type": "string", "description": "response_format url (the default): the RGBA PNG (straight alpha) - GET it with the token"},
+    "b64_json": {"type": "string", "description": "response_format b64_json: the PNG as base64"}, "width": {"type": "integer"}, "height": {"type": "integer"}}}},
+  "caption": {"type": "string", "description": "what the layers were made under: the request's prompt, or the one a describer wrote"},
+  "captioned": {"type": "boolean", "description": "the request gave no prompt: a describer wrote the caption"},
+  "layers": {"type": "integer"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "steps": {"type": "integer"}, "cfg": {"type": "number"},
+  "resolution": {"type": "integer"}, "seed": {"type": "integer"},
+  "nextsycl": {"type": "object", "properties": {"seconds": {"type": "number"}, "wh": {"type": "number", "nullable": true}, "steps": {"type": "integer"}, "seed": {"type": "integer"}}}}}"#;
+
 /// image.remove_background's answer
 const CUT_OUT: &str = r#"{"type": "object", "properties": {"created": {"type": "integer"},
   "data": {"type": "array", "items": {"type": "object", "properties": {"url": {"type": "string", "description": "response_format url: the RGBA PNG - GET it with the token"},
@@ -408,6 +419,8 @@ pub fn result(method: &str) -> Option<String> {
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (image.status {{label}} for the rest)"}}]}}"#),
         "image.svg_fit" | "image.svg_generate" => format!(r#"{{"oneOf": [{{"allOf": [{SVG_FIT}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the SVG, and the job"}},
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (image.status {{label}}: its progress has the step, the loss and the SVG so far)"}}]}}"#),
+        "image.layers" => format!(r#"{{"oneOf": [{{"allOf": [{LAYERS}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the layers, and the job"}},
+  {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (image.status {{label}}: its progress has the step; the layers once done)"}}]}}"#),
         "image.remove_background" => format!(r#"{{"oneOf": [{{"allOf": [{CUT_OUT}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the cut-out picture (and mask), and the job"}},
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (image.status {{label}} for the rest)"}}]}}"#),
         "image.describe" => format!(r#"{{"oneOf": [{{"allOf": [{DESCRIBED}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the prompt, and the job"}},
@@ -592,7 +605,7 @@ pub fn errors(method: &str) -> &'static [(u16, &'static str, &'static str)] {
         "system.models.pull" => &[(404, "not_found", "no model card of that id"), (409, "conflict", "it is downloaded already"),
                                   (503, "no_room", "no models folder has the room for it (with 1% of the drive, at least 4 GiB, kept free)")],
         "system.models.pull.cancel" => &[(409, "conflict", "no download of that model is under way")],
-        "image.generate" | "image.edit" | "image.ocr" | "image.upscale" | "image.vectorize" | "image.svg" | "image.svg_fit" | "image.svg_generate" | "image.remove_background" | "video.upscale" | "video.inpaint" | "audio.generate" | "audio.speak" | "audio.transcribe"
+        "image.generate" | "image.edit" | "image.ocr" | "image.upscale" | "image.vectorize" | "image.svg" | "image.svg_fit" | "image.svg_generate" | "image.remove_background" | "image.layers" | "video.upscale" | "video.inpaint" | "audio.generate" | "audio.speak" | "audio.transcribe"
         | "audio.edit" | "audio.isolate" | "audio.voices.design" | "model3d.generate" | "model3d.rig" =>
             &[(400, "invalid_params", "a value refused, when the job is submitted (wait false too): steps a few-step model does not run, a size, a sampler, a picture that does not decode, a voice or language the speech model does not have, a priority outside -9..9 ..."),
               (404, "not_found", "no such model; a continue_from or upload:<name> that is not here (error.field names which)"), (409, "conflict", "the model is disabled, or none that can do it is enabled (never retry as is)"),
@@ -658,7 +671,7 @@ Every error has retryable: true for no_room, maintenance, unavailable, timeout a
 pub const LABELS: &str = "Video labels: \"<series> NN/MM: text\" (\"Harbour 03/12: the lamp\"). NN orders video.timeline (the edit order); \
 the series (the text before NN) is where the anchors prev / prev_cam / first / first_cam look, and the project when the request names none. \
 video.cancel, video.queue.move and video.queue.remove name clips by label.\n\n\
-Jobs: image.generate, image.edit, image.upscale, image.vectorize, image.svg_fit, image.svg_generate, image.remove_background, image.describe, video.upscale and video.control with control depth (in the image queue), audio.generate, audio.speak and audio.transcribe run as jobs here - the call can drop and the job goes on; \
+Jobs: image.generate, image.edit, image.upscale, image.vectorize, image.svg_fit, image.svg_generate, image.remove_background, image.layers, image.describe, video.upscale and video.control with control depth (in the image queue), audio.generate, audio.speak and audio.transcribe run as jobs here - the call can drop and the job goes on; \
 label one (else its id is its label), read it with <kind>.status {label} (stage and waiting_for say what it waits for), list them with <kind>.jobs, \
 stop it with <kind>.cancel {label}; wait: false answers at once. A kind makes as many jobs at once as it has servers (one a card); the rest wait \
 in a queue as video's: priority, held, project and batch on submit, <kind>.queue.list / move / pause / resume. \

@@ -23,6 +23,8 @@ nextcuda image upscale PICTURE [--model real-esrgan|waifu2x | --dir NCNN_DIR] [-
 nextcuda image upscale-check PICTURE REFERENCE.png [upscale's options]   (against realesrgan- / waifu2x-ncnn-vulkan's output: PSNR, worst pixel)
 nextcuda image upscale-clip IN.mp4 OUT.mp4 [--model flashvsr] [--variant V] [--scale 2] [--start SECONDS] [--frames N] [--seed N] [--set NAME=VALUE]... [--gpu 0,1]
                           (a video super-resolution model over a clip, in this process: the frames streamed, the sound copied)
+nextcuda image layers PICTURE --caption TEXT [--model qwen-image-layered-q4km] [--layers N] [--steps N] [--cfg X] [--resolution 640|1024] [--seed N] [--out DIR] [--gpu N]
+                          (a picture taken apart into RGBA layers, Qwen-Image-Layered: DIR/layer-<i>.png bottom first and DIR/caption.txt, default DIR ./layers)
 nextcuda image inpaint-clip IN.mp4 MASK.mkv OUT.mov [--model propainter] [--size WxH] [--crop X,Y,W,H] [--start SECONDS] [--mask-start SECONDS] [--frames N] [--set NAME=VALUE]... [--gpu N] [--free-cards [--serve-dir DIR]]
                           (a video inpainting model over a clip, in this process: IN scaled to --size, MASK a grey video of that size (non-zero
                            = remove), --crop the region inpainted (the rest of each frame as it was); ProRes 422 HQ out, IN's sound copied)
@@ -44,7 +46,7 @@ nextcuda image engines | selftest [--gpu N]";
 
 /// The image engines this program has (image/<arch>)
 pub fn engines() -> Vec<nextcuda_image::ImageKind> {
-    vec![nextcuda_image_qwenimage21::kind(), nextcuda_image_qwenimage21::kind_2512(), nextcuda_image_unlimitedocr::kind(), nextcuda_image_unlimitedocr::svg_kind(), nextcuda_image_paddleocrvl::kind(),
+    vec![nextcuda_image_qwenimage21::kind(), nextcuda_image_qwenimage21::kind_2512(), nextcuda_image_qwenimage21::kind_layered(), nextcuda_image_unlimitedocr::kind(), nextcuda_image_unlimitedocr::svg_kind(), nextcuda_image_paddleocrvl::kind(),
          nextcuda_image_olmocr2::kind(), nextcuda_image_mingimage::kind(), nextcuda_image_upscale::kind(), nextcuda_image_flashvsr::kind(), nextcuda_image_propainter::kind(), nextcuda_image_rembg::kind(),
          nextcuda_image_starvector::kind(), nextcuda_image_mossimage::kind(), nextcuda_image_ph3image::kind(),
          nextcuda_image_zimage::kind(), nextcuda_image_svgrender::kind(), nextcuda_image_depthanything::kind(),
@@ -526,6 +528,56 @@ fn upscale_clip_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
 /// default bicubic) and the mask video (the same size, frame for frame from the start) read on threads of their own;
 /// the --crop region of each frame and its mask go to the engine and its frames are pasted back into the scaled
 /// frames (outside the dilated mask the engine gives the crop's own pixels back, so the rest of each frame is the
+/// `image layers`: a picture taken apart into RGBA layers by a model that decomposes (Qwen-Image-Layered), in this process:
+/// DIR/layer-<i>.png (RGBA, bottom first) and DIR/caption.txt; the denoising step on stderr
+fn layers_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
+    // the picture comes first
+    let input = args.first().filter(|a| !a.starts_with("--")).ok_or(USAGE)?;
+    let num = |k: &str| -> Result<Option<f64>, String> { opt(args, k).map(|v| v.parse::<f64>().map_err(|_| format!("{k} {v}: a number"))).transpose() };
+    let layers = num("--layers")?.unwrap_or(4.0);
+    if layers.fract() != 0.0 || !(2.0..=10.0).contains(&layers) {
+        return Err(format!("--layers {layers}: a whole number from 2 to 10"));
+    }
+    let caption = opt(args, "--caption").filter(|c| !c.trim().is_empty()).ok_or("--caption: what the picture shows (the server writes one; here it is given)")?;
+    nextcuda_core::use_kind("image");
+    let (m, files) = model(cfg, Some(opt(args, "--model").unwrap_or("qwen-image-layered-q4km")))?;
+    let arch = m["arch"].as_str().unwrap_or("").to_string();
+    let gs = gpus(args)?;
+    let mut log = |s: String| eprintln!("{s}");
+    let kinds = engines();
+    let k = nextcuda_image::kind_for(&kinds, &arch)?;
+    let e = (k.load)(&files, &gs, &Default::default(), &mut log).map_err(|e| e.0)?;
+    if !e.decomposes() {
+        return Err(format!("{} does not decompose pictures into layers (qwen-image-layered-q4km does)", m["id"].as_str().unwrap_or(&arch)));
+    }
+    let pic = nextcuda_image::Picture::decode(&std::fs::read(input).map_err(|e| format!("{input}: {e}"))?)?;
+    let req = nextcuda_image::LayersRequest {
+        picture: pic,
+        caption: Some(caption.to_string()),
+        negative: opt(args, "--negative").map(str::to_string),
+        layers: layers as u32,
+        steps: num("--steps")?.map(|s| s as u32),
+        cfg: num("--cfg")?.map(|c| c as f32),
+        resolution: num("--resolution")?.map(|r| r as u32),
+        seed: num("--seed")?.unwrap_or(0.0) as u64,
+        cfg_normalize: None,
+        extra: Default::default(),
+    };
+    let t0 = std::time::Instant::now();
+    let out = e.decompose(&req, &mut |st| {
+        eprintln!("step {} of {}  {:.1} s", st.at, st.of, st.seconds);
+        Ok(())
+    }).map_err(|e| e.0)?;
+    let dir = PathBuf::from(opt(args, "--out").unwrap_or("layers"));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (i, layer) in out.layers.iter().enumerate() {
+        layer.write_png(&dir.join(format!("layer-{i}.png")), &[("model", arch.clone()), ("layer", i.to_string()), ("prompt", out.caption.clone())])?;
+    }
+    std::fs::write(dir.join("caption.txt"), format!("{}\n", out.caption)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    eprintln!("{} layers at {}x{} in {:.1} s on {}: saved in {}", out.layers.len(), out.width, out.height, t0.elapsed().as_secs_f64(), gs[0].name, dir.display());
+    Ok(())
+}
+
 /// scaled source exactly). Out: ProRes 422 HQ at the source's rate, as many frames as went in, the sound copied.
 fn inpaint_clip_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
     use std::io::{Read, Write};
@@ -1274,6 +1326,7 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
         Some("deblock") => deblock_cmd(rest),
         Some("upscale-clip") => upscale_clip_cmd(cfg, rest),
         Some("inpaint-clip") => inpaint_clip_cmd(cfg, rest),
+        Some("layers") => layers_cmd(cfg, rest),
         Some("vectorize") => vectorize_cmd(cfg, rest),
         Some("describe") => describe_cmd(cfg, rest),
         Some("svg-fit") => svg_fit_cmd(rest),

@@ -848,6 +848,61 @@ pub struct ImageUpscaleBody {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What image.layers takes.
+#[derive(Deserialize, Serialize, Rpc)]
+pub struct ImageLayersReq {
+    #[serde(flatten)]
+    pub job: JobOpts,
+    #[serde(flatten)]
+    pub body: ImageLayersBody,
+}
+
+/// What image.layers makes from: the body its kind's server takes.
+#[derive(Deserialize, Serialize, Rpc)]
+pub struct ImageLayersBody {
+    /// the picture to take apart: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload). Transparency is kept (RGBA)
+    pub image: String,
+    /// how many layers to make: 2 to 10 (default 4; the model was trained on 3 to 8)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 2, max = 10, default = 4)]
+    pub layers: Option<i64>,
+    /// the model's id: an image model that takes pictures apart (qwen-image-layered-q4km); none: the loaded one, else the first enabled
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// what the picture shows (the caption); empty or absent: a describer that reads pictures writes one (image.describe, target qwen-image; the answer's captioned true)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// what not to show (default: a single space, the model's own)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_prompt: Option<String>,
+    /// the denoising steps (default 50; 10 to 100)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 10, max = 100, default = 50)]
+    pub steps: Option<i64>,
+    /// true guidance against the negative prompt (default 4; 1 = off: one pass a step), 1 to 20
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 1, max = 20, default = 4)]
+    pub cfg: Option<f64>,
+    /// true (default): the guided prediction is rescaled to the conditional one's norm (the pipeline's cfg_normalize)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub cfg_normalize: Option<bool>,
+    /// the working size's bucket: the picture is scaled to about resolution x resolution pixels, 640 (default) or 1024
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(default = 640)]
+    pub resolution: Option<i64>,
+    /// the noise's seed (default 0: the same picture and settings give the same layers)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 0)]
+    pub seed: Option<i64>,
+    /// url (default): the server keeps the PNGs and links them; b64_json: the PNGs as base64
+    #[serde(rename = "response_format", default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
 /// What image.remove_background takes.
 #[derive(Deserialize, Serialize, Rpc)]
 pub struct ImageRemoveBackgroundReq {
@@ -3113,6 +3168,12 @@ fn image_svg_generate(h: &Arc<Home>, req: ImageSvgGenerateReq) -> Answer {
     h.legacy("image.svg_generate", req)
 }
 
+/// A picture taken apart into RGBA layers (Qwen-Image-Layered): the picture and an optional caption in, `layers` transparent pictures out - background, objects, text - the bottom one first; with no caption a describer that reads pictures writes one first. A job like the other image methods (wait, reentrant_id, label, image.status)
+#[rpc(name = "image.layers", tags = "image", example = r#"{"image": "upload:up_1792400000_poster.png", "layers": 4, "prompt": "a red house on a green hill under a blue sky, the word HELLO", "resolution": 640}"#)]
+fn image_layers(h: &Arc<Home>, req: ImageLayersReq) -> Answer {
+    h.legacy("image.layers", req)
+}
+
 /// A picture's background removed (BiRefNet, IS-Net general-use): the RGBA picture at its own size - its colours, the mask as straight alpha - and with mask: true the 8-bit mask alone; b64_json (default) or url. A job like image.upscale (wait, reentrant_id, status, cancel)
 #[rpc(name = "image.remove_background", tags = "image", example = r#"{"image": "upload:up_1792400000_chair.png", "mask": true, "model": "birefnet"}"#)]
 fn image_remove_background(h: &Arc<Home>, req: ImageRemoveBackgroundReq) -> Answer {
@@ -3592,7 +3653,7 @@ rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
     system_gpus, system_disable, system_load, system_unload, system_unload_idle, system_pin, system_unpin, system_eta, system_config, system_config_set,
     system_restart, system_maintenance, system_drives, system_drive_measure, system_move, system_move_cancel,
     llm_chat, llm_requests, llm_models, llm_describe_prompt_guide_md, image_generate, image_edit,
-    image_upscale, image_vectorize, image_svg, image_svg_fit, image_svg_generate, image_remove_background, image_describe, image_describers, video_upscale, video_inpaint, image_ocr, image_info, image_status,
+    image_upscale, image_vectorize, image_svg, image_svg_fit, image_svg_generate, image_remove_background, image_layers, image_describe, image_describers, video_upscale, video_inpaint, image_ocr, image_info, image_status,
     image_jobs, image_queue_list, image_queue_move, image_queue_pause, image_queue_resume, image_upload,
     image_cancel, image_canvases_list, image_progress, image_history, image_describe_prompt_guide_md, audio_generate,
     audio_speak, audio_transcribe, audio_edit, audio_isolate, audio_voices_list, audio_voices_add, audio_voices_design, audio_voices_remove,

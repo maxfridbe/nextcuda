@@ -294,6 +294,8 @@ pub(crate) fn capabilities(m: &Value) -> (Vec<&'static str>, Vec<&'static str>) 
         "image" if arch == "starvector" => (vec!["vectorize", "svg"], vec!["image.vectorize"]),
         "image" if arch == "svgrender" => (vec!["svg_fit", "svg", "svg_generate"], vec!["image.svg_fit", "image.svg_generate"]),
         "image" if arch == "birefnet" || arch == "isnet" => (vec!["remove_background", "mask", "rgba"], vec!["image.remove_background"]),
+        // a model that takes a picture apart into RGBA layers (image.layers): it does not draw from a prompt
+        "image" if arch == "qwen-image-layered" => (vec!["layers", "rgba"], vec!["image.layers"]),
         // a depth estimator: video.control's depth control video
         "image" if arch == "depth-anything-v2" => (vec!["depth"], vec!["video.control"]),
         // text to image alone: no edits, references or starting picture (MOSS merges LoRAs at load; a turbo entry's

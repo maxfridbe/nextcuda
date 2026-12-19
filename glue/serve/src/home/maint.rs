@@ -19,7 +19,7 @@ type Fail = (u16, String);
 pub(super) fn starts_work(method: &str) -> bool {
     matches!(method, "system.enable" | "system.load" | "system.pin" | "llm.chat" | "image.generate" | "image.edit" | "image.ocr" | "audio.generate" | "audio.speak"
                      | "audio.transcribe" | "audio.edit" | "audio.isolate" | "audio.voices.design" | "video.generate" | "model3d.generate" | "model3d.rig"
-                     | "image.upscale" | "video.upscale" | "video.inpaint" | "image.vectorize" | "image.svg_fit" | "image.svg_generate" | "image.remove_background" | "image.describe"
+                     | "image.upscale" | "video.upscale" | "video.inpaint" | "image.vectorize" | "image.svg_fit" | "image.svg_generate" | "image.remove_background" | "image.layers" | "image.describe"
                      | "video.control")
 }
 

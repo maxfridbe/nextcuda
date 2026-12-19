@@ -284,6 +284,58 @@ export interface ImageGenerateBody {
   [key: string]: unknown;
 }
 
+/** What image.layers makes from: the body its kind's server takes. */
+export interface ImageLayersBody {
+  /** the picture to take apart: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload). Transparency is kept (RGBA) */
+  image: string;
+  /**
+   * how many layers to make: 2 to 10 (default 4; the model was trained on 3 to 8)
+   * @minimum 2
+   * @maximum 10
+   * @default 4
+   */
+  layers?: number | null;
+  /** the model's id: an image model that takes pictures apart (qwen-image-layered-q4km); none: the loaded one, else the first enabled */
+  model?: string | null;
+  /** what the picture shows (the caption); empty or absent: a describer that reads pictures writes one (image.describe, target qwen-image; the answer's captioned true) */
+  prompt?: string | null;
+  /** what not to show (default: a single space, the model's own) */
+  negative_prompt?: string | null;
+  /**
+   * the denoising steps (default 50; 10 to 100)
+   * @minimum 10
+   * @maximum 100
+   * @default 50
+   */
+  steps?: number | null;
+  /**
+   * true guidance against the negative prompt (default 4; 1 = off: one pass a step), 1 to 20
+   * @minimum 1
+   * @maximum 20
+   * @default 4
+   */
+  cfg?: number | null;
+  /**
+   * true (default): the guided prediction is rescaled to the conditional one's norm (the pipeline's cfg_normalize)
+   * @default true
+   */
+  cfg_normalize?: boolean | null;
+  /**
+   * the working size's bucket: the picture is scaled to about resolution x resolution pixels, 640 (default) or 1024
+   * @default 640
+   */
+  resolution?: number | null;
+  /**
+   * the noise's seed (default 0: the same picture and settings give the same layers)
+   * @minimum 0
+   */
+  seed?: number | null;
+  /** url (default): the server keeps the PNGs and links them; b64_json: the PNGs as base64 */
+  response_format?: ResponseFormat | null;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** What image.ocr takes. */
 export interface ImageOcrReq {
   /** find blocks set side by side (a gutter between) and read each on its own (default true) */
@@ -577,6 +629,47 @@ export interface InpaintedItem {
   name: string;
   url?: string | null;
   b64_json?: string | null;
+}
+
+/** One layer of a decomposition: the RGBA PNG (straight alpha) at the working size */
+export interface LayerItem {
+  /** its place, the bottom layer (the background) 0 */
+  index: number;
+  width: number;
+  height: number;
+  /** a link (response_format url, the default) or base64 (b64_json) */
+  url?: string | null;
+  b64_json?: string | null;
+}
+
+/** A picture taken apart into layers */
+export interface Layers {
+  created: number;
+  model: string;
+  /** the layers, the bottom one first as the model returns them */
+  data: LayerItem[];
+  /** what the layers were made under: the request's prompt, or the one a describer wrote */
+  caption: string;
+  /** a describer wrote the caption (the request gave none) */
+  captioned: boolean;
+  /** the layers asked for */
+  layers: number;
+  width: number;
+  height: number;
+  steps: number;
+  cfg: number;
+  resolution: number;
+  seed: number;
+  nextsycl: LayersRun;
+}
+
+/** How a decomposition went */
+export interface LayersRun {
+  seconds: number;
+  /** the card's energy over the request, watt-hours */
+  wh?: number | null;
+  steps: number;
+  seed: number;
 }
 
 /** A LoRA registered for the model */
@@ -1138,6 +1231,12 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
      * @tags openai
      */
     removeBackground: (req: ImageRemoveBackgroundBody): Promise<CutOut> => r.json("POST", r.url("/internal_api/images/remove-background", req, false), JSON.stringify(req), "application/json", false),
+    /**
+     * A picture taken apart into RGBA layers (Qwen-Image-Layered): each a link, or the PNG as base64; the denoising step is in /internal_api/progress. The public call is image.layers on the front door (which writes the caption when none is given)
+     * @route POST /internal_api/images/layers
+     * @tags internal
+     */
+    layers: (req: ImageLayersBody): Promise<Layers> => r.json("POST", r.url("/internal_api/images/layers", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A clip upscaled frame by frame (ffmpeg decodes and encodes, the audio copied): the MP4 linked, or as base64
      * @route POST /internal_api/videos/upscale

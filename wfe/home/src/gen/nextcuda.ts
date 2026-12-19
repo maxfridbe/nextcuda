@@ -1099,6 +1099,115 @@ export interface ImageJobsReq {
   [key: string]: unknown;
 }
 
+/** What image.layers takes. */
+export interface ImageLayersReq {
+  /**
+   * a group inside the project
+   * @maxLength 60
+   */
+  batch?: string | null;
+  /**
+   * queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
+   * @default false
+   */
+  held?: boolean | null;
+  /**
+   * names the job for <kind>.status and <kind>.cancel (default: its id)
+   * @maxLength 120
+   */
+  label?: string | null;
+  /**
+   * what people call this job: free text, 120 characters, never matched on
+   * @maxLength 120
+   */
+  title?: string | null;
+  /**
+   * a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
+   * @minimum -9
+   * @maximum 9
+   * @default 0
+   */
+  priority?: number | null;
+  /**
+   * a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+   * @maxLength 60
+   */
+  project?: string | null;
+  /**
+   * false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
+   * @default true
+   */
+  queue?: boolean | null;
+  /**
+   * idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)
+   * @maxLength 200
+   */
+  reentrant_id?: string | null;
+  /**
+   * true: answer when it ends (the job goes on if the call drops); false: answer at once with the job
+   * @default true
+   */
+  wait?: boolean | null;
+  /** the picture to take apart: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload). Transparency is kept (RGBA) */
+  image: string;
+  /**
+   * how many layers to make: 2 to 10 (default 4; the model was trained on 3 to 8)
+   * @minimum 2
+   * @maximum 10
+   * @default 4
+   */
+  layers?: number | null;
+  /** the model's id: an image model that takes pictures apart (qwen-image-layered-q4km); none: the loaded one, else the first enabled */
+  model?: string | null;
+  /** what the picture shows (the caption); empty or absent: a describer that reads pictures writes one (image.describe, target qwen-image; the answer's captioned true) */
+  prompt?: string | null;
+  /** what not to show (default: a single space, the model's own) */
+  negative_prompt?: string | null;
+  /**
+   * the denoising steps (default 50; 10 to 100)
+   * @minimum 10
+   * @maximum 100
+   * @default 50
+   */
+  steps?: number | null;
+  /**
+   * true guidance against the negative prompt (default 4; 1 = off: one pass a step), 1 to 20
+   * @minimum 1
+   * @maximum 20
+   * @default 4
+   */
+  cfg?: number | null;
+  /**
+   * true (default): the guided prediction is rescaled to the conditional one's norm (the pipeline's cfg_normalize)
+   * @default true
+   */
+  cfg_normalize?: boolean | null;
+  /**
+   * the working size's bucket: the picture is scaled to about resolution x resolution pixels, 640 (default) or 1024
+   * @default 640
+   */
+  resolution?: number | null;
+  /**
+   * the noise's seed (default 0: the same picture and settings give the same layers)
+   * @minimum 0
+   */
+  seed?: number | null;
+  /** url (default): the server keeps the PNGs and links them; b64_json: the PNGs as base64 */
+  response_format?: ResponseFormat | null;
+  /**
+   * the longest, in seconds, you will wait for this request to START (queue, making room, loading the model; its run time is not counted). If the ETA's wait_s (system.eta) is known and longer, the answer is at once error.code wait_too_long (eta, max_willing_to_wait_s) and nothing is queued, loaded or evicted - send it to another machine. If the ETA is unknown the request goes on but is withdrawn, with the same code (waited_s), when it has not started in time. Absent: the server's own waits
+   * @minimum 0
+   */
+  max_willing_to_wait_s?: number;
+  /**
+   * keep-alive: how many seconds after this request the model that serves it stays loaded (not unloaded when idle, not stopped for another model's room). Clamped to the server's NS_MAX_RSVP_S (default 24 h) - the answer's rsvp_granted_s says what was granted; a later, shorter value never shortens a hold. 0: release - the model goes as soon as it is idle. Absent: the model's normal idle time
+   * @minimum 0
+   */
+  rsvp_s?: number;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** What image.ocr takes. */
 export interface ImageOcrReq {
   /** find blocks set side by side (a gutter between) and read each on its own (default true) */
@@ -3486,6 +3595,12 @@ export interface Methods {
    */
   "image.remove_background": { req: ImageRemoveBackgroundReq; resp: any };
   /**
+   * A picture taken apart into RGBA layers (Qwen-Image-Layered): the picture and an optional caption in, `layers` transparent pictures out - background, objects, text - the bottom one first; with no caption a describer that reads pictures writes one first. A job like the other image methods (wait, reentrant_id, label, image.status)
+   * @tags image
+   * @example {"image":"upload:up_1792400000_poster.png","layers":4,"prompt":"a red house on a green hill under a blue sky, the word HELLO","resolution":640}
+   */
+  "image.layers": { req: ImageLayersReq; resp: any };
+  /**
    * A picture to the prompt that would draw it: a chat model that reads pictures (Qwen3.8-27B's vision tower) writes it for an image model's family (target), without thinking; the answer cut at PROMPT: / NEGATIVE:, with the size to draw it at (suggested_size). A job in the image queue like image.upscale (label, reentrant_id, wait, image.status, image.cancel)
    * @tags image
    * @example {"detail":"medium","image":"upload:up_1792400000_barn.png","label":"barn-prompt","target":"z-image-turbo"}
@@ -4187,6 +4302,12 @@ export function client(post: Post, raw?: PostRaw) {
      * @example {"image":"upload:up_1792400000_chair.png","mask":true,"model":"birefnet"}
      */
     "image.remove_background": (req: ImageRemoveBackgroundReq): Promise<any> => post("image.remove_background", req),
+    /**
+     * A picture taken apart into RGBA layers (Qwen-Image-Layered): the picture and an optional caption in, `layers` transparent pictures out - background, objects, text - the bottom one first; with no caption a describer that reads pictures writes one first. A job like the other image methods (wait, reentrant_id, label, image.status)
+     * @tags image
+     * @example {"image":"upload:up_1792400000_poster.png","layers":4,"prompt":"a red house on a green hill under a blue sky, the word HELLO","resolution":640}
+     */
+    "image.layers": (req: ImageLayersReq): Promise<any> => post("image.layers", req),
     /**
      * A picture to the prompt that would draw it: a chat model that reads pictures (Qwen3.8-27B's vision tower) writes it for an image model's family (target), without thinking; the answer cut at PROMPT: / NEGATIVE:, with the size to draw it at (suggested_size). A job in the image queue like image.upscale (label, reentrant_id, wait, image.status, image.cancel)
      * @tags image

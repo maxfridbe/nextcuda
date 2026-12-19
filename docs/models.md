@@ -20,6 +20,7 @@ with its Download off (`system.models.pull` still fetches it, for bigger cards).
 | image | `qwen-image-2.1-rrq4` | Qwen-Image 2.1, [realrebelai's Q4](https://huggingface.co/realrebelai/Qwen-Image-2.1_GGUFs) | 5.5 GiB | served |
 | image | `qwen-image-2.1-turbo-q8` | Qwen-Image 2.1 with Viggle's 6-step turbo merged (cfg 1, its own sigmas; the Rust engine, the transformer on the card) | 7.2 GiB more | served |
 | image | `qwen-image-2512-q4km` | Qwen-Image 2512 Q4_K_M with Qwen2.5-VL 7B and the Lightning 4-step LoRA | 17.7 GiB | served |
+| image | `qwen-image-layered-q4km` | Qwen-Image-Layered Q4_K_M: one picture into 2-10 RGBA layers (image.layers), Qwen2.5-VL 7B shared with 2512 | 17.8 GiB | served |
 | image | `qwen-image-2.1-q6k` | Qwen-Image 2.1 with a Q6_K transformer | 12.0 GiB | download |
 | image | `ming-image-0.1-design` | Ming-Image-0.1-Design: UI, posters, infographics - text spelled right; over both cards | 16.3 GiB | served |
 | image | `z-image-turbo` | Z-Image-Turbo (Tongyi-MAI): text to image in 8 steps, photoreal, legible text in the picture; the DiT on the 5070, Qwen3-4B on the 3060 | 10.9 GiB | served |

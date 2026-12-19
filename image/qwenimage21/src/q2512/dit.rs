@@ -126,6 +126,8 @@ pub struct Dit {
     t2: (DevBuf, DevBuf),
     norm_out: (DevBuf, DevBuf),
     proj_out: (DevBuf, DevBuf),
+    /// Qwen-Image-Layered's `addition_t_embedding` row 0 ("is RGB" = 0), added to the timestep's embedding
+    add_t: Option<Vec<f32>>,
     pub resident: usize,
 }
 
@@ -152,6 +154,17 @@ impl Dit {
                 GType::BF16 => b.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
                 GType::F32 => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
                 GType::F16 => b.chunks_exact(2).map(|c| nextcuda_gguf::safetensors::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
+                // a quantized small matrix (Qwen-Image-Layered's Q4_K_M file keeps proj_out and the timestep embedder in
+                // Q8_0 / Q4_K): expanded to float32 on the card
+                other if [8, 12, 13, 14].contains(&other.code()) => {
+                    let n = t.shape.iter().product::<u64>() as usize;
+                    let src = DevBuf::new(&gpu, b.len())?;
+                    src.write(0, &b)?;
+                    let out = DevBuf::f32(&gpu, n)?;
+                    nsd.dequant(src.ptr(), other.code(), n, out.ptr(), Dt::F32)?;
+                    nsd.wait()?;
+                    out.to_f32()?
+                }
                 other => return Err(Error(format!("{name}: a {} tensor where a float one was expected", other.name()))),
             })
         };
@@ -250,9 +263,13 @@ impl Dit {
             t2: small("time_text_embed.timestep_embedder.linear_2")?,
             norm_out: small("norm_out.linear")?,
             proj_out: small("proj_out")?,
+            add_t: match f.tensor("time_text_embed.addition_t_embedding.weight") {
+                Some(_) => Some(host_vec("time_text_embed.addition_t_embedding.weight")?[..DIM].to_vec()),
+                None => None,
+            },
             resident,
         };
-        log(format!("qwen-image 2512: {n_blocks} blocks, {resident} on {} ({:.1} GiB), {} streamed from host memory; {:.1} s", gpu.name,
+        log(format!("qwen-image MMDiT: {n_blocks} blocks, {resident} on {} ({:.1} GiB), {} streamed from host memory; {:.1} s", gpu.name,
                     used as f64 / (1u64 << 30) as f64, n_blocks - resident, t0.elapsed().as_secs_f64()));
         Ok(dit)
     }
@@ -318,6 +335,9 @@ impl Dit {
         let te = DevBuf::f32(gpu, DIM)?;
         nsd.linear(h.ptr(), Dt::F32, 1, DIM, self.t2.0.ptr(), DIM, self.t2.1.ptr(), te.ptr(), Dt::F32)?;
         let mut tv = te.to_f32()?;
+        if let Some(a) = &self.add_t {
+            tv.iter_mut().zip(a).for_each(|(x, a)| *x += a);
+        }
         silu(&mut tv);
         let hb = DevBuf::new(gpu, DIM * 2)?;
         hb.write(0, &tv.iter().flat_map(|x| half_bits(*x).to_le_bytes()).collect::<Vec<u8>>())?;
@@ -345,16 +365,25 @@ impl Dit {
     /// The velocity of latents `lat` (float32 [hw.0 * hw.1, 64]) at sigma `t` for each text of `texts` (a guided
     /// step's prompt and negative): float32 [N, 64] each. Each block's weights come to the card once for all the passes.
     pub fn velocity(&self, nsd: &Nsd, texts: &[&Text], lat: &DevBuf, hw: (usize, usize), t: f32) -> Result<Vec<DevBuf>> {
-        let gpu = &self.gpu;
-        let k = ffi::api()?;
-        let n = hw.0 * hw.1;
-        let (temb_h, temb_f) = self.temb(nsd, t)?;
         // the picture's positions: frame 0, rows and columns centred; each text's after max(h, w) / 2 on every axis
         let (hh, ww) = (hw.0 as i64, hw.1 as i64);
-        let start = hh.max(ww) / 2;
+        let n = hw.0 * hw.1;
+        let img: Vec<[i64; 3]> = (0..n as i64).map(|i| [0, i / ww - (hh - hh / 2), i % ww - (ww - ww / 2)]).collect();
+        self.velocity_at(nsd, texts, lat, &img, hh.max(ww) / 2, n, t)
+    }
+
+    /// The velocity of the first `n_out` of the image tokens `lat` (float32 [img.len(), 64]) at sigma `t`, the image
+    /// tokens at RoPE positions `img` (frame, row, column) and each text's tokens from `txt_start` on every axis -
+    /// Qwen-Image-Layered's frames (`layered::positions`): float32 [n_out, 64] for each text of `texts`
+    #[allow(clippy::too_many_arguments)]
+    pub fn velocity_at(&self, nsd: &Nsd, texts: &[&Text], lat: &DevBuf, img: &[[i64; 3]], txt_start: i64, n_out: usize, t: f32) -> Result<Vec<DevBuf>> {
+        let gpu = &self.gpu;
+        let k = ffi::api()?;
+        let n = img.len();
+        let (temb_h, temb_f) = self.temb(nsd, t)?;
         let tmax = texts.iter().map(|x| x.tokens).max().unwrap_or(0);
-        let mut idx: Vec<[i64; 3]> = (0..tmax as i64).map(|j| [start + j, start + j, start + j]).collect();
-        idx.extend((0..n as i64).map(|i| [0, i / ww - (hh - hh / 2), i % ww - (ww - ww / 2)]));
+        let mut idx: Vec<[i64; 3]> = (0..tmax as i64).map(|j| [txt_start + j; 3]).collect();
+        idx.extend_from_slice(img);
         let cs_all = self.rope_table(&idx)?;
         // each pass's two streams, float32
         let mut xs = Vec::with_capacity(texts.len());
@@ -448,6 +477,8 @@ impl Dit {
         nsd.linear(temb_f.ptr(), Dt::F32, 1, DIM, self.norm_out.0.ptr(), 2 * DIM, self.norm_out.1.ptr(), no.ptr(), Dt::F32)?;
         let mut out = Vec::with_capacity(texts.len());
         for (xi, _) in &xs {
+            // the answer's rows only (Layered: the noise frames, not the picture's)
+            let n = n_out;
             // SAFETY: n x 3072 floats in, as many halves out; scale and shift 3072 floats each.
             ffi::check(unsafe { (k.ln_mod_shift)(gpu.raw(), xi.fp(), n as i64, DIM as i64, EPS, no.fp(), no.fp().wrapping_add(DIM), h.ptr()) }, "norm + modulate")?;
             let xf = DevBuf::f32(gpu, n * DIM)?;

@@ -23,6 +23,7 @@ nextsycl's, kept until phase 2 replaces it.)
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
 | `NC_Q2512_RESERVE_GIB` | 3.5 | card memory Qwen-Image 2512 keeps for its activations and VAE when its transformer's blocks are placed; the blocks past it stream from pinned host memory each step (`--opt-reserve`) | image qwenimage21 |
+| `NC_QIL_RESERVE_GIB` | 4.5 | card memory Qwen-Image-Layered keeps for a request's activations and the VAE when its transformer's blocks are placed (640 px with up to 8 layers); the blocks past it stream from pinned host memory each step (`--opt-reserve`) | image qwenimage21 |
 | `NC_FLASHVSR_SPLIT` | 17,13 on two cards, 30 on one | the FlashVSR DiT's 30 blocks over the model's cards, in order (`--opt-split`); the first card also holds the LQ projection | image flashvsr |
 | `NC_PROPAINTER_ARENA` | 1 | ProPainter's arena on its card, in GiB (`--opt-arena_gib`): the small temporaries and the convolutions' columns; the large activations are allocations of their own | image propainter |
 | `NC_PROPAINTER_PRECISION` | half | ProPainter's matrix products: `half` (IEEE half inputs and weights accumulated in float32 on the tensor cores, as the script's --fp16) or `float` (float32 throughout: the script's default, what `image check` compares by default) | image propainter |

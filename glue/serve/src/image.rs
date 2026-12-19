@@ -409,12 +409,12 @@ impl ImageServer {
             None => return self.info_cache.lock().unwrap().clone().unwrap_or_else(|| json!({"model": self.model})),
         };
         let max_pixels = g.as_ref().ok().and_then(|g| g.as_ref().map(|(e, _)| e.max_pixels())).flatten();
-        let able = g.as_ref().ok().and_then(|g| g.as_ref().map(|(e, _)| (e.vectorizes(), e.fits_svg(), e.upscale_variants(), e.inpaints_clips())));
+        let able = g.as_ref().ok().and_then(|g| g.as_ref().map(|(e, _)| (e.vectorizes(), e.fits_svg(), e.upscale_variants(), e.inpaints_clips(), e.decomposes())));
         drop(g);
-        let (vectorizes, fits_svg, upscale_variants, inpaints) = able.unwrap_or((false, false, Vec::new(), false));
+        let (vectorizes, fits_svg, upscale_variants, inpaints, decomposes) = able.unwrap_or((false, false, Vec::new(), false, false));
         let (grid, transparent, shift_on, sizes, negative, steps_free, takes_loras, sides, ocr_takes) = caps;
         let v = json!({
-            "model": self.model, "arch": arch, "edits": edits, "reads": reads, "inpaints_clips": inpaints, "guidance": guidance, "grid": grid, "transparent": transparent, "shift": !shift_on.is_empty(),
+            "model": self.model, "arch": arch, "edits": edits, "reads": reads, "inpaints_clips": inpaints, "layers": decomposes, "guidance": guidance, "grid": grid, "transparent": transparent, "shift": !shift_on.is_empty(),
             "shift_schedules": shift_on.iter().map(|s| s.name()).collect::<Vec<_>>(),
             "sizes": sizes.map(|s| json!({"ratios": s.ratios, "pixels": s.pixels})), "negative": negative, "steps_free": steps_free, "takes_loras": takes_loras,
             "ocr_takes": ocr_takes, "min_side": sides.0, "max_side": sides.1, "max_pixels": max_pixels, "max_pictures": MAX_PICTURES,
@@ -915,6 +915,128 @@ impl ImageServer {
             }
         }
         Ok(json!({"created": now(), "data": [item], "nextsycl": {"seconds": seconds}}))
+    }
+
+    /// POST /internal_api/images/layers: {image, model, prompt, negative_prompt, layers, steps, cfg, resolution, seed, cfg_normalize,
+    /// response_format} - the picture taken apart (Qwen-Image-Layered): the layers as RGBA PNGs at the working size, kept and
+    /// linked (url: <name>-layer<i>.png, the default) or as base64 (b64_json); the denoising step is in the progress. The
+    /// caption (`prompt`) is needed here: image.layers on the front door writes one with a describer when the caller gives none
+    fn layers(&self, b: &Value, base: &str) -> Result<Value, (u16, String)> {
+        let bad = |m: String| (400u16, m);
+        let raw = b["image"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| bad("image: the picture (base64 or a data: URL) is required".into()))?;
+        let pic = init_picture(raw).map_err(bad)?;
+        if let Some(m) = b["model"].as_str().filter(|m| !m.is_empty() && *m != self.model) {
+            return Err((404, format!("model {m} is not served here (this server: {})", self.model)));
+        }
+        let num = |k: &str, lo: u64, hi: u64| -> Result<Option<u64>, (u16, String)> {
+            match &b[k] {
+                Value::Null => Ok(None),
+                v => {
+                    let x = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).ok_or_else(|| bad(format!("{k}: a whole number")))?;
+                    if !(lo..=hi).contains(&x) {
+                        return Err(bad(format!("{k} {x}: from {lo} to {hi}")));
+                    }
+                    Ok(Some(x))
+                }
+            }
+        };
+        let layers = num("layers", 2, 10)?.unwrap_or(4) as u32;
+        let steps = num("steps", 10, 100)?.map(|v| v as u32);
+        let resolution = match num("resolution", 0, u64::MAX)? {
+            Some(r) if r != 640 && r != 1024 => return Err(bad(format!("resolution {r}: 640 or 1024"))),
+            r => r.map(|r| r as u32),
+        };
+        let cfg = match &b["cfg"] {
+            Value::Null => None,
+            v => {
+                let x = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).ok_or_else(|| bad("cfg: a number".into()))?;
+                if !(1.0..=20.0).contains(&x) {
+                    return Err(bad(format!("cfg {x}: from 1 to 20")));
+                }
+                Some(x as f32)
+            }
+        };
+        let seed = num("seed", 0, u64::MAX)?.unwrap_or(0);
+        let caption = b["prompt"].as_str().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string)
+            .ok_or_else(|| bad("prompt: the caption (what the picture shows) is needed here; image.layers writes one when none is given".into()))?;
+        let url = b["response_format"].as_str() != Some("b64_json");
+        if url && self.out_dir.is_none() {
+            return Err(bad("response_format url: this server keeps no files (start it with an output directory, or ask b64_json)".into()));
+        }
+        let req = nextcuda_image::LayersRequest {
+            picture: pic,
+            caption: Some(caption),
+            negative: b["negative_prompt"].as_str().map(str::to_string),
+            layers,
+            steps,
+            cfg,
+            resolution,
+            seed,
+            cfg_normalize: b["cfg_normalize"].as_bool(),
+            extra: Default::default(),
+        };
+        let (pw, ph) = (req.picture.width, req.picture.height);
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let g = self.locked();
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        let (engine, _) = match g.as_ref() {
+            None => return Err((503, "the engine is not loaded".into())),
+            Some((e, _)) if !e.decomposes() => return Err(bad(format!("{} does not decompose pictures into layers (qwen-image-layered-q4km does)", self.model))),
+            Some(x) => x,
+        };
+        let Some(_running) = self.cancel.begin(b["request_id"].as_str()) else {
+            return Err((499, "cancelled".into()));
+        };
+        let j0 = self.tele.joules();
+        let t0 = Instant::now();
+        let what = format!("{layers} layers of a {pw}x{ph} picture");
+        let p = &self.progress;
+        *p.lock().unwrap() = json!({"busy": true, "prompt": what, "at": 0, "of": steps.unwrap_or(50), "phase": "prepare", "seconds": 0.0});
+        let out = engine.decompose(&req, &mut |st| {
+            *p.lock().unwrap() = json!({"busy": true, "prompt": what, "at": st.at, "of": st.of, "phase": if st.at == 0 { "prepare" } else { "layers" },
+                                        "seconds": st.seconds});
+            if self.cancel.stopping() {
+                return Err(nextcuda_core::Error("cancelled".into()));
+            }
+            Ok(())
+        });
+        *p.lock().unwrap() = json!({"busy": false});
+        let out = out.map_err(|e| engine_fail(e, false))?;
+        let seconds = t0.elapsed().as_secs_f64();
+        let wh = match (j0, self.tele.joules()) {
+            (Some(a), Some(b)) if b >= a => Some((b - a) / 3600.0),
+            _ => None,
+        };
+        let model = self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+        let stem = unique();
+        let mut data = Vec::with_capacity(out.layers.len());
+        let mut kept = Vec::new();
+        for (i, layer) in out.layers.iter().enumerate() {
+            let meta = [("prompt", out.caption.clone()), ("model", self.model.clone()), ("seed", seed.to_string()), ("layer", i.to_string()),
+                        ("size", format!("{}x{}", layer.width, layer.height)), ("steps", out.steps.to_string()), ("seconds", format!("{seconds:.2}"))];
+            let png = layer.png_bytes(&meta).map_err(|e| (500u16, e))?;
+            let mut item = json!({"index": i, "width": layer.width, "height": layer.height});
+            match (url, &self.out_dir) {
+                (true, Some(dir)) => {
+                    let f = owned_file(dir, |_| format!("{stem}-{model}-layer{i}.png"), &png)?;
+                    let name = f.name();
+                    item["url"] = json!(format!("{base}/v1/images/files/{name}"));
+                    kept.push(f);
+                    let mut h = self.history.lock().unwrap();
+                    h.push_front(json!({"kind": "layer", "url": format!("/v1/images/files/{name}"), "prompt": out.caption, "seed": seed, "steps": out.steps,
+                                        "width": layer.width, "height": layer.height, "layer": i, "seconds": seconds, "created": now()}));
+                    h.truncate(200);
+                }
+                _ => item["b64_json"] = json!(http::base64(&png)),
+            }
+            data.push(item);
+        }
+        for f in &mut kept {
+            f.keep = true;
+        }
+        Ok(json!({"created": now(), "model": self.model, "data": data, "caption": out.caption, "captioned": false, "layers": layers,
+                  "width": out.width, "height": out.height, "steps": out.steps, "cfg": cfg.unwrap_or(4.0), "resolution": resolution.unwrap_or(640),
+                  "seed": seed, "nextsycl": {"seconds": seconds, "wh": wh, "steps": out.steps, "seed": seed}}))
     }
 
     /// An upscale request's settings (image.upscale and video.upscale share them)

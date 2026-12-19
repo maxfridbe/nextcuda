@@ -39,7 +39,7 @@ const FEATURES: &[&str] = &[
     "video.negative_prompt.ignored", "image.canvases", "image.cancel", "spec.open",
     "image.edit.strength", "audio.speak.continue_from", "video.preview", "system.busy.parallel",
     "errors.retryable", "errors.no_room", "jobs.precheck", "image.info.steps", "image.generate.init_image", "image.edit.reference",
-    "video.failure", "video.gpu", "video.engines.ignored", "audio.speak.precheck.voice", "jobs.cancel.reentrant_id", "rpc.errors.body", "audio.transcribe", "image.upscale", "video.upscale", "image.vectorize", "image.svg_fit", "image.svg_generate", "image.remove_background", "jobs.result_gone",
+    "video.failure", "video.gpu", "video.engines.ignored", "audio.speak.precheck.voice", "jobs.cancel.reentrant_id", "rpc.errors.body", "audio.transcribe", "image.upscale", "video.upscale", "image.vectorize", "image.svg_fit", "image.svg_generate", "image.remove_background", "image.layers", "jobs.result_gone",
     "rpc.http200", "result.run", "models.capabilities", "system.cards", "jobs.list", "jobs.status.one", "jobs.queue", "jobs.priority", "jobs.held",
     "jobs.stage", "uploads", "voices.owner", "voices.ready", "room.free_idle", "room.wait", "llm.no_room", "llm.keep_up_s",
     "system.maintenance", "errors.maintenance", "jobs.model3d", "model3d.generate", "model3d.rig", "model3d.upload.mesh",
@@ -867,7 +867,7 @@ impl Home {
                     self.pick("image", b, &all)?
                 } else {
                     // no model named: the loaded or first enabled one that draws (not a reader, not an upscaler)
-                    let draws = |m: &Value| !s(m, "arch").contains("ocr") && !upscales(m) && !vectorizes(m) && !removes_background(m) && !fits_svg(m)
+                    let draws = |m: &Value| !s(m, "arch").contains("ocr") && !upscales(m) && !vectorizes(m) && !removes_background(m) && !decomposes(m) && !fits_svg(m)
                         && !super::control::estimates_depth(m);
                     let on: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "image" && m["enabled"] != false && draws(m)).collect();
                     self.loaded_of("image").into_iter().find(|l| on.iter().any(|m| m["id"] == l.as_str())).or_else(|| on.first().map(|m| s(m, "id")))
@@ -928,7 +928,7 @@ impl Home {
                 // picture fitted with paths by the fitter - two servers, one after the other, under the one job
                 let fitter = self.svg_fitter(b, &all)?;
                 let draws = |m: &Value| registry::kind_of(m) == "image" && !s(m, "arch").contains("ocr") && !upscales(m) && !vectorizes(m)
-                    && !removes_background(m) && !fits_svg(m) && !super::control::estimates_depth(m);
+                    && !removes_background(m) && !decomposes(m) && !fits_svg(m) && !super::control::estimates_depth(m);
                 let draw = match b["draw_model"].as_str().filter(|x| !x.is_empty()) {
                     Some(d) => {
                         let m = all.iter().find(|m| m["id"] == d).ok_or_else(|| (404, format!("draw_model {d}: no such model")))?;
@@ -989,6 +989,41 @@ impl Home {
             }
             ("image", "describe") => self.describe(b),
             ("image", "describers") => Ok(self.describers_view(&all)),
+            ("image", "layers") => {
+                let id = if b["model"].as_str().is_some_and(|x| !x.is_empty()) {
+                    let id = self.pick("image", b, &all)?;
+                    if all.iter().any(|m| m["id"] == id.as_str() && !decomposes(m)) {
+                        return Err((400, format!("{id} does not decompose pictures into layers (qwen-image-layered-q4km does)")));
+                    }
+                    id
+                } else {
+                    let on: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "image" && m["enabled"] != false && decomposes(m)).collect();
+                    self.loaded_of("image").into_iter().find(|l| on.iter().any(|m| m["id"] == l.as_str())).or_else(|| on.first().map(|m| s(m, "id")))
+                        .ok_or_else(|| (409, "no model that decomposes pictures into layers is enabled (system.enable qwen-image-layered-q4km)".to_string()))?
+                };
+                let job = b["request_id"].as_str();
+                let mut body = b.clone();
+                body["model"] = json!(id);
+                if body.get("response_format").is_none() {
+                    body["response_format"] = json!("url");
+                }
+                // no caption: a describer that reads pictures writes one first (the model's own captioner, Qwen2.5-VL, does not
+                // fit beside its transformer on these cards), as image.describe for the Qwen-Image family
+                let captioned = body["prompt"].as_str().is_none_or(|p| p.trim().is_empty());
+                if captioned {
+                    let d = self.describe(&json!({"image": b["image"], "target": "qwen-image", "detail": "long", "request_id": b["request_id"]}))?;
+                    let p = d["prompt"].as_str().filter(|p| !p.trim().is_empty())
+                        .ok_or_else(|| (500, "the describer wrote no caption for the picture".to_string()))?;
+                    body["prompt"] = json!(p);
+                }
+                let mut out = self.relay_with_room(&id, &|| {
+                    let t = self.ensure_for(&id, job)?;
+                    self.sent(job);
+                    relay(&t, "POST", "/internal_api/images/layers", Some(&body), 7200)
+                })?;
+                out["captioned"] = json!(captioned);
+                Ok(out)
+            }
             ("image", "remove_background") => {
                 let id = if b["model"].as_str().is_some_and(|x| !x.is_empty()) {
                     let id = self.pick("image", b, &all)?;
@@ -1377,7 +1412,7 @@ impl Home {
             "audio.generate" => ("audio", &[("audio", false)]),
             "audio.voices.add" => ("audio", &[("sample", false)]),
             "model3d.generate" => ("model3d", &[("image", false), ("images", true)]),
-            "image.upscale" | "image.vectorize" | "image.remove_background" | "image.svg_fit" | "image.describe" => ("image", &[("image", false)]),
+            "image.upscale" | "image.vectorize" | "image.remove_background" | "image.layers" | "image.svg_fit" | "image.describe" => ("image", &[("image", false)]),
             "model3d.rig" | "model3d.tool" => ("model3d", &[("mesh", false)]),
             _ => ("", &[]),
         }
@@ -1901,6 +1936,11 @@ pub(super) fn upscales(m: &Value) -> bool {
 }
 
 /// A registry entry that writes pictures as SVG (StarVector) rather than draws them
+/// A model that takes a picture apart into RGBA layers (image.layers: Qwen-Image-Layered)
+pub(super) fn decomposes(m: &Value) -> bool {
+    s(m, "arch") == "qwen-image-layered"
+}
+
 /// A background remover (image.remove_background)
 pub(super) fn removes_background(m: &Value) -> bool {
     matches!(s(m, "arch").as_str(), "birefnet" | "isnet")

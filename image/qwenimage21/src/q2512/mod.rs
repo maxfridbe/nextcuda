@@ -35,7 +35,7 @@ use crate::rust::{noise, sched};
 pub const ARCH: &str = "qwen-image-2512";
 
 /// The chat template's system turn and the user turn's opening: their tokens are dropped from the encoding
-const PREFIX: &str = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the \
+pub const PREFIX: &str = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the \
                       objects and background:<|im_end|>\n<|im_start|>user\n";
 
 /// A full run's steps and guidance; the LoRA's; asking for at least `LADDER` steps bypasses the LoRA

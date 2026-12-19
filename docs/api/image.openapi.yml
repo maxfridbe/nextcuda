@@ -275,6 +275,28 @@ paths:
                 $ref: '#/components/schemas/CutOut'
         default:
           description: 'an error: the body''s `error` says what'
+  /internal_api/images/layers:
+    post:
+      operationId: layers
+      summary: 'A picture taken apart into RGBA layers (Qwen-Image-Layered): each a link, or the PNG as base64; the denoising step is in'
+      tags:
+      - internal
+      description: 'A picture taken apart into RGBA layers (Qwen-Image-Layered): each a link, or the PNG as base64; the denoising step is in /internal_api/progress. The public call is image.layers on the front door (which writes the caption when none is given)'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageLayersBody'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Layers'
+        default:
+          description: 'an error: the body''s `error` says what'
   /internal_api/videos/upscale:
     post:
       operationId: upscaleVideo
@@ -945,6 +967,78 @@ components:
       - prompt
       additionalProperties: true
       description: 'What image.generate makes from: the body its kind''s server takes.'
+    ImageLayersBody:
+      type: object
+      properties:
+        image:
+          type: string
+          description: 'the picture to take apart: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload). Transparency is kept (RGBA)'
+        layers:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          minimum: 2
+          maximum: 10
+          default: 4
+          description: 'how many layers to make: 2 to 10 (default 4; the model was trained on 3 to 8)'
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id: an image model that takes pictures apart (qwen-image-layered-q4km); none: the loaded one, else the first enabled'
+        prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'what the picture shows (the caption); empty or absent: a describer that reads pictures writes one (image.describe, target qwen-image; the answer''s captioned true)'
+        negative_prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'what not to show (default: a single space, the model''s own)'
+        steps:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          minimum: 10
+          maximum: 100
+          default: 50
+          description: the denoising steps (default 50; 10 to 100)
+        cfg:
+          anyOf:
+          - type: number
+          - type: 'null'
+          minimum: 1
+          maximum: 20
+          default: 4
+          description: 'true guidance against the negative prompt (default 4; 1 = off: one pass a step), 1 to 20'
+        cfg_normalize:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true (default): the guided prediction is rescaled to the conditional one''s norm (the pipeline''s cfg_normalize)'
+        resolution:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 640
+          description: 'the working size''s bucket: the picture is scaled to about resolution x resolution pixels, 640 (default) or 1024'
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          minimum: 0
+          description: 'the noise''s seed (default 0: the same picture and settings give the same layers)'
+        response_format:
+          anyOf:
+          - $ref: '#/components/schemas/ResponseFormat'
+          - type: 'null'
+          description: 'url (default): the server keeps the PNGs and links them; b64_json: the PNGs as base64'
+      required:
+      - image
+      additionalProperties: true
+      description: 'What image.layers makes from: the body its kind''s server takes.'
     ImageOcrReq:
       type: object
       properties:
@@ -1503,6 +1597,99 @@ components:
       - crop
       - name
       description: 'An inpainted clip: the MP4 (a link or bytes), its size, frames, rate and the region that went through the model'
+    LayerItem:
+      type: object
+      properties:
+        index:
+          type: integer
+          description: its place, the bottom layer (the background) 0
+        width:
+          type: integer
+        height:
+          type: integer
+        url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a link (response_format url, the default) or base64 (b64_json)
+        b64_json:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - index
+      - width
+      - height
+      description: 'One layer of a decomposition: the RGBA PNG (straight alpha) at the working size'
+    Layers:
+      type: object
+      properties:
+        created:
+          type: integer
+        model:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/LayerItem'
+          description: the layers, the bottom one first as the model returns them
+        caption:
+          type: string
+          description: 'what the layers were made under: the request''s prompt, or the one a describer wrote'
+        captioned:
+          type: boolean
+          description: a describer wrote the caption (the request gave none)
+        layers:
+          type: integer
+          description: the layers asked for
+        width:
+          type: integer
+        height:
+          type: integer
+        steps:
+          type: integer
+        cfg:
+          type: number
+        resolution:
+          type: integer
+        seed:
+          type: integer
+        nextsycl:
+          $ref: '#/components/schemas/LayersRun'
+      required:
+      - created
+      - model
+      - data
+      - caption
+      - captioned
+      - layers
+      - width
+      - height
+      - steps
+      - cfg
+      - resolution
+      - seed
+      - nextsycl
+      description: A picture taken apart into layers
+    LayersRun:
+      type: object
+      properties:
+        seconds:
+          type: number
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the card's energy over the request, watt-hours
+        steps:
+          type: integer
+        seed:
+          type: integer
+      required:
+      - seconds
+      - steps
+      - seed
+      description: How a decomposition went
     LoraInfo:
       type: object
       properties:

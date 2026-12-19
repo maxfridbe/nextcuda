@@ -27,7 +27,7 @@ use super::{now, Home};
 use crate::http::{call_for, Target};
 
 /// The methods that run as jobs
-pub const METHODS: [&str; 17] = ["image.generate", "image.edit", "image.upscale", "image.vectorize", "image.svg_fit", "image.svg_generate", "image.remove_background", "image.describe", "video.upscale", "video.inpaint", "audio.generate", "audio.speak",
+pub const METHODS: [&str; 18] = ["image.generate", "image.edit", "image.upscale", "image.vectorize", "image.svg_fit", "image.svg_generate", "image.remove_background", "image.layers", "image.describe", "video.upscale", "video.inpaint", "audio.generate", "audio.speak",
     "audio.transcribe", "audio.edit", "audio.isolate", "model3d.generate", "model3d.rig"];
 
 /// The queue a method's jobs wait in: its prefix, but video.upscale and video.inpaint run on the image servers (an
