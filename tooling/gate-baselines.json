@@ -1,6 +1,6 @@
 {
   "about": "tooling/gate.sh's baselines: each engine's quick run on a fixed seed - `outputs` hashed (exact: a file's bytes, `frames:FILE` a clip's decoded frames, `lines:FILE:REGEX` lines of it) and its throughputs (`speed`: a number read from the run's stderr or stdout by `re`, `better` lower or higher; the best of its runs: two, or `runs` (pictures 3)) - per card, keyed by the card's id (`nextcuda silo`: its name, SM count and memory, rtx-3060-28u-12g; a run over several GPUs: their ids joined by +, in the order the run takes them) with what the card reports (`device`) and the box it was recorded on (`host`). `gpus` are the GPUs (or sets) the run takes on brainiac-nvidia (GPU 0 the RTX 5070, 1 the RTX 3060; NS_GATE_GPUS elsewhere), `run` its paths there (NS_GATE_PATHS maps them elsewhere; {gpu}, {out} the run's directory, {in} the copy's inputs: `setup` makes them), and the shared parts' engines. Recorded with NS_GATE_RECORD=1 on the commit named; a change that moves a number on purpose records it again in its pull request, and a contributor's card gets its own entry recorded on that card.",
-  "recorded": "b79822e (2026-11-30)",
+  "recorded": "cdfc636 (2026-12-19)",
   "tolerance": 0.03,
   "shared": {
     "crates/": [
@@ -147,6 +147,45 @@
           "recorded": "b79822e (2026-11-30)",
           "pp": 114.4,
           "tg": 44.05
+        }
+      }
+    },
+    "llm/nemochonk": {
+      "run": "dist/nextcuda llm generate /home/maxfridbe/nextcuda/models/nemochonk-q3km/NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q3_K_M.gguf --ctx 4096 --max 96 --temp 0 --top 3 --gpu {gpu} --prompt \"Explain, step by step and with a small worked example, how a hash map handles collisions with open addressing and with separate chaining, and when you would pick one over the other.\"",
+      "outputs": [
+        "stdout",
+        "lines:stderr:^\\[top\\]"
+      ],
+      "speed": [
+        {
+          "name": "pp",
+          "re": "^\\[prompt [0-9]+ tokens in [0-9.]+ s \\(([0-9.]+) tok/s\\).*",
+          "better": "higher"
+        },
+        {
+          "name": "tg",
+          "re": "^\\[prompt .* generated in [0-9.]+ s \\(([0-9.]+) tok/s\\).*",
+          "better": "higher"
+        }
+      ],
+      "timeout_s": 900,
+      "gpus": [
+        "0"
+      ],
+      "cards": {
+        "rtx-a5000-laptop-gpu-0u-16g": {
+          "exact": "3a41ae868b61913b",
+          "device": {
+            "name": "NVIDIA RTX A5000 Laptop GPU",
+            "units": 0,
+            "mhz": 0,
+            "vram_mb": 16384,
+            "cc": null
+          },
+          "host": "deepthought",
+          "recorded": "cdfc636 (2026-12-19)",
+          "pp": 27.0,
+          "tg": 42.97
         }
       }
     },
