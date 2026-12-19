@@ -12,6 +12,7 @@ title: 'ProPainter video inpainting (remove what a mask covers from a clip: flow
 about: 'S-Lab''s ProPainter: RAFT optical flow both ways between neighbouring frames, a recurrent network completing the flow under the masks, the masked pixels propagated along it, then a generator - flow-guided feature propagation with deformable alignment and a temporal sparse window transformer over 10 local and up to 7 far reference frames - fills what is left. A clip of any length runs as a stream with the official sub-video schedule (the same frames as the whole-clip script), float32 on the card'
 summary: 'ProPainter removes an object or person from a video: give it the clip and a mask video, and what the mask covers is filled from what the rest of the clip shows, steady from frame to frame. Non-commercial licence.'
 gpus: '0'
+guide: guides/propainter.md
 vram_gib: 10.5                  # the arena takes what the card has free less 1.5 GiB (NC_PROPAINTER_ARENA sets it)
 defaults: {}
 env: {}

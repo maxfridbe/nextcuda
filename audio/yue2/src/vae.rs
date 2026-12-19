@@ -133,7 +133,7 @@ impl Vae {
         let mut l = frames;
         for s in STRIDES {
             let (k, p) = (2 * s, s.div_ceil(2));
-            l = (l - 1) * s - 2 * p + k;
+            l = (l - 1) * s + k - 2 * p; // k first: one frame's (l - 1) * s is 0
         }
         l
     }

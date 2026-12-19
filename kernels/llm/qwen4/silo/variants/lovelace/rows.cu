@@ -163,9 +163,6 @@ Readers* readers() {
 
 extern "C" {
 
-// The variant's marker (variant.yml): Ada Lovelace, compute capability 8.9
-int ns_qw4s_variant_lovelace(void) { return 89; }
-
 // Rows ids[0..n) of a table of `row_bytes`-byte rows that starts at byte `base` of the file `path` (UTF-8), into
 // dst [n][row_bytes]. 0: read; 1: not read (the caller reads them its own way).
 int ns_qw4s_rows_read(const char* path, uint64_t base, uint64_t row_bytes, const uint64_t* ids, int64_t n, uint8_t* dst) {
