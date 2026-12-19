@@ -538,6 +538,11 @@ __global__ void combine_k(const float* y, const int32_t* at, const float* w, flo
     out[i] = acc;
 }
 
+__global__ void i2f_k(const int32_t* x, float* y, int64_t n) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i < n) y[i] = (float) x[i];
+}
+
 __global__ void add2_k(const float* a, const float* b, float* y, int64_t n) {
     const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
     if (i < n) y[i] = __fadd_rn(a[i], b[i]);
@@ -698,6 +703,15 @@ int ns_llm_nemochonk_combine(ns_gpu* g, const float* y, const int32_t* at, const
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (T * C > 0) combine_k<<<blocks(T * C, 256), 256, 0, g->q>>>(y, at, w, out, K, C, T * C);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_i2f(ns_gpu* g, const int32_t* x, float* y, int64_t n) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (n > 0) i2f_k<<<blocks(n, 256), 256, 0, g->q>>>(x, y, n);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

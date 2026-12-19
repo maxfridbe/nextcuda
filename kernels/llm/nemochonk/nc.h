@@ -68,6 +68,8 @@ int ns_llm_nemochonk_xmv(ns_gpu* g, int type, const void* wptrs, const int32_t* 
                          const float* d, float* y, int64_t rows, int64_t cols);
 /* out [T][C] = sum over k < K of w[t K + k] y[at[t K + k]] (rows of C), k in order */
 int ns_llm_nemochonk_combine(ns_gpu* g, const float* y, const int32_t* at, const float* w, float* out, int64_t T, int64_t K, int64_t C);
+/* y [n] = float(x [n]) (an int32 table tapped as floats) */
+int ns_llm_nemochonk_i2f(ns_gpu* g, const int32_t* x, float* y, int64_t n);
 /* y [n] = a [n] + b [n] */
 int ns_llm_nemochonk_add2(ns_gpu* g, const float* a, const float* b, float* y, int64_t n);
 

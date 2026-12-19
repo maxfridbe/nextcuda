@@ -34,6 +34,7 @@ pub struct Api {
     pub xmv: unsafe extern "C" fn(G, c_int, P, I, i64, I, *const i8, F, FM, i64, i64) -> c_int,
     pub combine: unsafe extern "C" fn(G, F, I, F, FM, i64, i64, i64) -> c_int,
     pub add2: unsafe extern "C" fn(G, F, F, FM, i64) -> c_int,
+    pub i2f: unsafe extern "C" fn(G, I, FM, i64) -> c_int,
     // nh.h
     pub embed: unsafe extern "C" fn(G, c_int, P, i64, I, i64, i64, FM) -> c_int,
     pub rms_norm: unsafe extern "C" fn(G, F, F, FM, i64, i64, f32) -> c_int,
@@ -95,6 +96,7 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             xmv: sym!("ns_llm_nemochonk_xmv"),
             combine: sym!("ns_llm_nemochonk_combine"),
             add2: sym!("ns_llm_nemochonk_add2"),
+            i2f: sym!("ns_llm_nemochonk_i2f"),
             embed: sym!("ns_nh_embed"),
             rms_norm: sym!("ns_nh_rms_norm"),
             mmvq_supported: sym!("ns_nh_mmvq_supported"),
