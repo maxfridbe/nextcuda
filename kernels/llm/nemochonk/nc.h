@@ -1,0 +1,77 @@
+/* nc.h: the nemochonk engine's kernels (Mistral NemoChonk: gated delta-product layers, MQA with a lightning indexer,
+ * a latent MoE, three static hyper-connection streams; llama.cpp's src/models/nemochonk.cpp at c6d7b7c1b) and their C ABI,
+ * bound by its crate by name (llm/nemochonk/src/ffi.rs). Plain kernels first: one block a unit of work, no tiling. The
+ * dense products are the nemotronh engine's (nh.h: Q8_1 products, half expansions for cuBLAS); the routed experts are
+ * this file's own int8 products, the host's (llm/nemochonk/src/cpu) bit for bit, so that where an expert is multiplied
+ * does not change the answer. Float32 activations, row-major, queued on the GPU's stream; 0, or -1 with the reason in
+ * ns_last_error. Types are ggml's codes: 11 Q3_K, 12 Q4_K. */
+#ifndef NS_LLM_NEMOCHONK_H
+#define NS_LLM_NEMOCHONK_H
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ns_gpu ns_gpu;
+
+/* ---- hyper-connections: 3 streams, rows x [T][C][3] (a channel's three values together, ggml's layout) ---- */
+/* x[t][c][s] = e[t][c] */
+int ns_llm_nemochonk_hc_init(ns_gpu* g, const float* e, float* x, int64_t T, int64_t C);
+/* y [T][C] = rms_norm(sum_s w_s x[s]) * norm (the sum as ggml's dot of 3: float products, a double sum) */
+int ns_llm_nemochonk_hc_read(ns_gpu* g, const float* x, float w0, float w1, float w2, const float* norm, float* y, int64_t T, int64_t C, float eps);
+/* x[s] = sum_i mix[3 s + i] half(x[i]) + w_s u (mix: the F16 matrix's values; float products, a double sum, as ggml's
+ * F16 product, which rounds its float operand to half) */
+int ns_llm_nemochonk_hc_write(ns_gpu* g, float* x, const float* mix9, float w0, float w1, float w2, const float* u, int64_t T, int64_t C);
+
+/* ---- the gated delta-product layers (H heads, keys of 128, values of 64, 3 updates a token) ---- */
+/* the short conv + silu over the channels of three row sets (xq [T][cq], xk [T][ck], xv [T][cv], one after the other):
+ * y [T][cq+ck+cv] = silu(sum_j w[c][j] in[t + j][c]) after the 3 rows of state [3][C] (oldest first; updated to the last 3) */
+int ns_llm_nemochonk_conv(ns_gpu* g, const float* xq, const float* xk, const float* xv, float* state, const float* w, float* y, int64_t T, int64_t cq,
+                          int64_t ck, int64_t cv);
+/* from the conv's rows y [T][H 128 | 3 H 128 | 3 H 64]: q [T][H][128] and k [T][3][H][128] L2-normalized (eps inside the
+ * root), v [T][3][H][64]; beta [T][3][H] = sigmoid(braw [T][3 H]); gdec [T][H] = softplus(alpha [T][H] + dtb) * a */
+int ns_llm_nemochonk_gdp_prep(ns_gpu* g, const float* y, const float* alpha, const float* braw, const float* dtb, const float* a, float* q, float* k,
+                              float* v, float* beta, float* gdec, int64_t T, int64_t H, float eps);
+/* the scan: S [H][64][128] (a value column's 128 key weights together), per token: S *= exp(gdec); for u < 3:
+ * S_j += k_u ((v_u[j] - S_j . k_u) beta_u); then o [T][H][64] = (S_j . q) / sqrt(128) */
+int ns_llm_nemochonk_gdp_scan(ns_gpu* g, const float* q, const float* k, const float* v, const float* beta, const float* gdec, float* S, float* o,
+                              int64_t T, int64_t H);
+/* y [T][H][D] = rms_norm(o * silu(gate)) over each head's D values * w [H D] */
+int ns_llm_nemochonk_gdp_out(ns_gpu* g, const float* o, const float* gate, const float* w, float* y, int64_t T, int64_t H, int64_t D, float eps);
+
+/* ---- attention (one key / value head, no positions) and the lightning indexer ---- */
+/* rows x [T][D] (xs floats apart) at positions p0.. into the half cache [cap][D] */
+int ns_llm_nemochonk_cache_put(ns_gpu* g, const float* x, int64_t xs, void* cache, int64_t cap, int64_t p0, int64_t T, int64_t D);
+/* out [T][H][D] = softmax(q . k scale) v over the keys row t (position p0 + t) sees: all of 0 .. p0 + t, or (sel not
+ * null) the places sel[t][0 .. K) that are at most p0 + t. Caches half [cap][D]; D 256 */
+int ns_llm_nemochonk_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, const int32_t* sel, int64_t K, float* out, int64_t T, int64_t H,
+                          int64_t D, int64_t p0, float scale);
+/* score [T][n] (rows ld apart) = sum_h max(q[t][h] . key j, 0) (w[t][h] ws) over the half keys [n][D]; -inf past p0 + t */
+int ns_llm_nemochonk_idx_score(ns_gpu* g, const float* q, const float* w, float ws, const void* keys, float* score, int64_t T, int64_t H, int64_t D,
+                               int64_t n, int64_t ld, int64_t p0);
+
+/* ---- the MoE ---- */
+/* logits [T][E] -> ids [T][K], w [T][K]: p = sigmoid(logit); the K largest of p + bias (the lower index on a tie);
+ * w = p / max(sum of the K p, 6.103515625e-5) * scale. E up to 1024, K up to 32 */
+int ns_llm_nemochonk_route(ns_gpu* g, const float* logits, const float* bias, int32_t* ids, float* w, int64_t T, int64_t E, int64_t K, float scale);
+/* x [n] = relu(16 tanh(x / 16))^2 in place, the host's tanh (cpu::act) bit for bit */
+int ns_llm_nemochonk_act(ns_gpu* g, float* x, int64_t n);
+/* rows x [T][n] (n a multiple of 256) as int8 a block of 256: d = amax / 127, q = rint(x 127 / amax) (0 where amax is 0) */
+int ns_llm_nemochonk_q8k(ns_gpu* g, const float* x, int8_t* q, float* d, int64_t T, int64_t n);
+/* the experts' int8 products (types Q3_K, Q4_K): tile i = (first entry, count up to 8) of entries that share a matrix,
+ * read once for them; entry e multiplies the matrix [rows][cols] at wptrs[e] (a device array of addresses) by int8
+ * activation row arow[e] of q / d (rows of cols, cols / 256 scales): y [entries][rows]. A block's sum in integers,
+ * then d_a (d_w isum) for Q3_K, d_a (d_w isc - dmin_w imin) for Q4_K, the blocks added in order: the host's bits */
+int ns_llm_nemochonk_xmv(ns_gpu* g, int type, const void* wptrs, const int32_t* tiles, int64_t ntiles, const int32_t* arow, const int8_t* q,
+                         const float* d, float* y, int64_t rows, int64_t cols);
+/* out [T][C] = sum over k < K of w[t K + k] y[at[t K + k]] (rows of C), k in order */
+int ns_llm_nemochonk_combine(ns_gpu* g, const float* y, const int32_t* at, const float* w, float* out, int64_t T, int64_t K, int64_t C);
+/* y [n] = a [n] + b [n] */
+int ns_llm_nemochonk_add2(ns_gpu* g, const float* a, const float* b, float* y, int64_t n);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

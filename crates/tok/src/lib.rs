@@ -47,6 +47,8 @@ const DEEPSEEK_LLM_SPLITS: [&str; 6] = [
 /// letters, single digits
 /// Mistral's Tekken (llama.cpp's TEKKEN: tokenizer.json's own pattern - no contractions, single digits)
 const TEKKEN_SPLIT: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Mistral's NemoChonk (llama.cpp's TEKKEN_NUM3): tekken's, the numbers in right-aligned groups of three digits
+const TEKKEN_NUM3_SPLIT: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 /// GPT-2's own split (tokenizers' ByteLevel pre-tokenizer with use_regex, no Split of its own: Whisper's tokenizer.json)
 const GPT2_SPLIT: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 /// SmolLM / SmolLM2 (llama.cpp's SMOLLM): every digit on its own (the tokenizer's Digits individual_digits), then GPT-2's
@@ -287,11 +289,12 @@ impl Tokenizer {
             // Nemotron 3.5's
             // pixtral: llama.cpp's name for the same split (Nemotron-Labs-Image's GGUF, whose tokenizer is Mistral's)
             "tekken" | "pixtral" => (TEKKEN_SPLIT, &[]),
+            "tekken-num3" => (TEKKEN_NUM3_SPLIT, &[]),
             // DeepSeek-V4's `joyai-llm`: llama.cpp gives it DeepSeek-V3's three patterns
             "deepseek-v3" | "joyai-llm" => (DEEPSEEK3_SPLITS[2], &DEEPSEEK3_SPLITS[..2]),
             "deepseek-llm" => (DEEPSEEK_LLM_SPLITS[5], &DEEPSEEK_LLM_SPLITS[..5]),
             "smollm" => (SMOLLM_SPLITS[1], &SMOLLM_SPLITS[..1]),
-            _ => return Err(format!("pre-tokenizer {pre:?} is not one this tokenizer has (glm4, qwen2, qwen35, deepseek-v3, deepseek-llm, joyai-llm, llama4, tekken, pixtral, smollm)")),
+            _ => return Err(format!("pre-tokenizer {pre:?} is not one this tokenizer has (glm4, qwen2, qwen35, deepseek-v3, deepseek-llm, joyai-llm, llama4, tekken, tekken-num3, pixtral, smollm)")),
         };
         let tokens = strs(g.meta("tokenizer.ggml.tokens"));
         let types: Vec<u64> = g.meta("tokenizer.ggml.token_type").and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_u64().unwrap_or(1)).collect()).unwrap_or_default();
@@ -328,7 +331,7 @@ impl Tokenizer {
             split: Regex::new(split).map_err(|e| e.to_string())?,
             pre: pre_splits.iter().map(|p| Regex::new(p).map_err(|e| e.to_string())).collect::<Result<_, _>>()?,
             // llama.cpp takes a piece the vocabulary has whole for GLM's (not the old chatglm-bpe); Qwen's merge by rank
-            ignore_merges: matches!(pre, "glm4" | "glm5" | "tekken" | "pixtral"),
+            ignore_merges: matches!(pre, "glm4" | "glm5" | "tekken" | "tekken-num3" | "pixtral"),
             tiktoken: false,
             sentencepiece: false,
             prepend: false,
@@ -832,6 +835,45 @@ pub const SMOLLM_SYSTEM: &str = "You are a helpful AI assistant named SmolLM, tr
 /// SmolLM2's chat template (ChatML as its file's template writes it): a conversation that does not open with a system
 /// message gets SmolLM's; each message `<|im_start|>ROLE\nTEXT<|im_end|>\n` (an assistant turn's thinking left out);
 /// then `<|im_start|>assistant\n` to generate. No BOS (the file adds none)
+/// Mistral NemoChonk's conversation (the GGUF's template): `<s>`, an optional `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, the
+/// effort as `[MODEL_SETTINGS]{"reasoning_effort": "low|high|max"}[/MODEL_SETTINGS]` (anything else low), each user turn
+/// `[INST]...[/INST]`, each assistant turn its text and `</s>` (its thinking, `[THINK]...[/THINK]`, dropped). The model
+/// answers after the last `[/INST]`, thinking first. Tools are not in the template: not written
+pub fn nemochonk_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> String {
+    let effort = match effort {
+        Effort::High | Effort::Medium => "high",
+        Effort::Max => "max",
+        _ => "low",
+    };
+    let mut s = String::from("<s>");
+    let ms = match messages.first() {
+        Some(m) if m.role == "system" || m.role == "developer" => {
+            s += "[SYSTEM_PROMPT]";
+            s += m.content;
+            s += "[/SYSTEM_PROMPT]";
+            &messages[1..]
+        }
+        _ => messages,
+    };
+    s += "[MODEL_SETTINGS]{\"reasoning_effort\": \"";
+    s += effort;
+    s += "\"}[/MODEL_SETTINGS]";
+    for m in ms {
+        match m.role {
+            "assistant" => {
+                s += m.content.rsplit("[/THINK]").next().unwrap_or("").trim_start();
+                s += "</s>";
+            }
+            _ => {
+                s += "[INST]";
+                s += m.content;
+                s += "[/INST]";
+            }
+        }
+    }
+    s
+}
+
 pub fn smollm_chat(messages: &[Message], _effort: Effort, _tools: &[String]) -> String {
     let mut s = String::new();
     if messages.first().is_none_or(|m| m.role != "system") {

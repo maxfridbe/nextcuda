@@ -970,6 +970,7 @@ dependencies = [
  "nextcuda-llm-glm5next",
  "nextcuda-llm-inkling2",
  "nextcuda-llm-llama",
+ "nextcuda-llm-nemochonk",
  "nextcuda-llm-nemotronh",
  "nextcuda-llm-qwen35",
  "nextcuda-llm-qwen35loop",
@@ -1563,6 +1564,16 @@ dependencies = [
 
 [[package]]
 name = "nextcuda-llm-llama"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-gguf",
+ "nextcuda-llm",
+ "nextcuda-tok",
+]
+
+[[package]]
+name = "nextcuda-llm-nemochonk"
 version = "0.0.0"
 dependencies = [
  "nextcuda-core",

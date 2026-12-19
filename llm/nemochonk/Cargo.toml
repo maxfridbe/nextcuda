@@ -1,0 +1,12 @@
+[package]
+name = "nextcuda-llm-nemochonk"
+description = "Mistral NemoChonk (gated delta products, MQA with a lightning indexer, a latent MoE, static hyper-connections) on one CUDA card, its experts in host memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-gguf.workspace = true
+nextcuda-tok.workspace = true
+nextcuda-llm.workspace = true

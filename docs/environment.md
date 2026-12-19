@@ -536,6 +536,15 @@ apply to it as well.
 | `NS_QL_LOOPCD_SPAN` | think | the rows LoopCD changes: think, those of `<think>` spans (the `<think>` row in, the `</think>` row out, a session's span carried across passes; the release's thinking-only LoopCD) or all, every row (--opt-loopcd-span) | llm qwen35loop |
 | `NS_QL_MTP` | gguf (the model's own MTP block) | the draft block: the release's calibrated MTP head (`model-mtp.safetensors`: written once beside it as `model-mtp.nextcuda-q8_0-v1.gguf`, read from the last layer's rows before the output norm) or gguf (--opt-mtp-head) | llm qwen35loop |
 
+### nemochonk
+
+Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the port's log: the worktree's docs/ports or the porter's notes). The dense weights on the card, the routed experts in pinned host memory.
+
+| Variable | Default | What it does | Read by |
+|---|---|---|---|
+| `NS_NC_CHUNK` | 512 | a prompt pass's rows (--opt-chunk; 16 to 2048) | llm nemochonk |
+| `NS_NC_RESERVE_MIB` | 600 | VRAM left free when the load plans the largest context (--opt-reserve-mib) | llm nemochonk |
+
 ### inkling2
 
 Inkling-2-Mini (`llm/inkling2`, its silo `kernels/llm/inkling2/silo`; docs/ports/inkling2.md).

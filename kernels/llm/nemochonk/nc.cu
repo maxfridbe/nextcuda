@@ -1,0 +1,715 @@
+// nc.cu: the nemochonk engine's own kernels (nc.h) - what NemoChonk has that the shared ones do not: its three static
+// hyper-connection streams, the gated delta-product layers (the conv, the three-update delta rule, the gated head norm),
+// the one-head attention without positions and its lightning indexer, the router, and the routed experts' int8
+// products that match the host's bit for bit. After llama.cpp's src/models/nemochonk.cpp and ggml-cpu's ops (c6d7b7c1b).
+// Plain kernels on purpose (a block a unit of work): first it has to be right. The tuned ones go in silo/.
+#include "ns.h"
+#include "ns_internal.hpp"
+#include "nc.h"
+
+#include <cuda_fp16.h>
+#include <cfloat>
+#include <cmath>
+
+namespace {
+
+__device__ inline float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+// a block's double sum, every thread getting it (blockDim.x a multiple of 32)
+__device__ double block_sum_d(double v) {
+    __shared__ double s[32];
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    const int w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) s[w] = v;
+    __syncthreads();
+    double t = 0.0;
+    for (int i = 0; i < nw; ++i) t += s[i];
+    return t;
+}
+
+__device__ float block_max(float v) {
+    __shared__ float s[32];
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    const int w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) s[w] = v;
+    __syncthreads();
+    float t = -FLT_MAX;
+    for (int i = 0; i < nw; ++i) t = fmaxf(t, s[i]);
+    return t;
+}
+
+__device__ float block_sum(float v) {
+    __shared__ float s[32];
+    v = warp_sum(v);
+    const int w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) s[w] = v;
+    __syncthreads();
+    float t = 0.0f;
+    for (int i = 0; i < nw; ++i) t += s[i];
+    return t;
+}
+
+__device__ inline float silu(float x) { return x / (1.0f + expf(-x)); }
+__device__ inline float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+// ---- the activation the host computes the same: relu(16 tanh(u / 16))^2, every step rounded on its own ----
+
+// e^x for -80 <= x <= 0 (Cephes' expf polynomial; 2^n as a float's exponent). x below -80: 0
+__device__ __forceinline__ float nc_exp_neg(float x) {
+    if (x < -80.0f) return 0.0f;
+    const float n = rintf(__fmul_rn(x, 1.44269504088896341f));
+    float r = __fmaf_rn(n, -0.693359375f, x);
+    r = __fmaf_rn(n, 2.12194440e-4f, r);
+    float p = 1.9875691500e-4f;
+    p = __fmaf_rn(p, r, 1.3981999507e-3f);
+    p = __fmaf_rn(p, r, 8.3334519073e-3f);
+    p = __fmaf_rn(p, r, 4.1665795894e-2f);
+    p = __fmaf_rn(p, r, 1.6666665459e-1f);
+    p = __fmaf_rn(p, r, 5.0000001201e-1f);
+    p = __fmaf_rn(__fmul_rn(p, r), r, r);
+    p = __fadd_rn(p, 1.0f);
+    return __fmul_rn(p, __int_as_float(((int) n + 127) << 23));
+}
+
+// tanh(z) for z >= 0: an odd series below 1/4, (1 - e^-2z) / (1 + e^-2z) above
+__device__ __forceinline__ float nc_tanh_pos(float z) {
+    if (z < 0.25f) {
+        const float z2 = __fmul_rn(z, z);
+        float p = -0.053968254f;              // -17/315
+        p = __fmaf_rn(p, z2, 0.13333334f);    // 2/15
+        p = __fmaf_rn(p, z2, -0.33333334f);   // -1/3
+        p = __fmaf_rn(p, z2, 1.0f);
+        return __fmul_rn(z, p);
+    }
+    const float e = nc_exp_neg(__fmul_rn(-2.0f, z));
+    return __fdiv_rn(__fsub_rn(1.0f, e), __fadd_rn(1.0f, e));
+}
+
+__device__ __forceinline__ float nc_act(float u) {
+    if (!(u > 0.0f)) return 0.0f;
+    const float r = __fmul_rn(16.0f, nc_tanh_pos(__fmul_rn(u, 0.0625f)));
+    return __fmul_rn(r, r);
+}
+
+// ---- hyper-connections ----
+
+__global__ void hc_init_k(const float* e, float* x, int64_t n) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float v = e[i];
+        x[3 * i] = v;
+        x[3 * i + 1] = v;
+        x[3 * i + 2] = v;
+    }
+}
+
+// a block a row: the weighted sum (ggml's dot of 3: float products, a double sum), its mean square in double
+__global__ void hc_read_k(const float* x, float w0, float w1, float w2, const float* norm, float* y, int64_t C, float eps) {
+    extern __shared__ float sv[];
+    const int64_t t = blockIdx.x;
+    const float* xr = x + t * C * 3;
+    double ss = 0.0;
+    for (int64_t c = threadIdx.x; c < C; c += blockDim.x) {
+        const double s = (double) __fmul_rn(w0, xr[3 * c]) + (double) __fmul_rn(w1, xr[3 * c + 1]) + (double) __fmul_rn(w2, xr[3 * c + 2]);
+        const float v = (float) s;
+        sv[c] = v;
+        ss += (double) __fmul_rn(v, v);
+    }
+    ss = block_sum_d(ss);
+    const float scale = 1.0f / sqrtf((float) (ss / (double) C) + eps);
+    for (int64_t c = threadIdx.x; c < C; c += blockDim.x) y[t * C + c] = __fmul_rn(__fmul_rn(sv[c], scale), norm[c]);
+}
+
+__global__ void hc_write_k(float* x, float m0, float m1, float m2, float m3, float m4, float m5, float m6, float m7, float m8, float w0, float w1,
+                           float w2, const float* u, int64_t n) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float* p = x + 3 * i;
+    const float h0 = __half2float(__float2half_rn(p[0])), h1 = __half2float(__float2half_rn(p[1])), h2 = __half2float(__float2half_rn(p[2]));
+    const float uu = u[i];
+    const float a = (float) ((double) __fmul_rn(m0, h0) + (double) __fmul_rn(m1, h1) + (double) __fmul_rn(m2, h2));
+    const float b = (float) ((double) __fmul_rn(m3, h0) + (double) __fmul_rn(m4, h1) + (double) __fmul_rn(m5, h2));
+    const float c = (float) ((double) __fmul_rn(m6, h0) + (double) __fmul_rn(m7, h1) + (double) __fmul_rn(m8, h2));
+    p[0] = __fadd_rn(a, __fmul_rn(w0, uu));
+    p[1] = __fadd_rn(b, __fmul_rn(w1, uu));
+    p[2] = __fadd_rn(c, __fmul_rn(w2, uu));
+}
+
+// ---- the delta-product layers ----
+
+// a thread a channel, over the rows in order: ggml's ssm_conv (a float sum over the 4 taps, oldest first), then silu
+__global__ void conv_k(const float* xq, const float* xk, const float* xv, float* state, const float* w, float* y, int64_t T, int64_t cq, int64_t ck,
+                       int64_t cv) {
+    const int64_t C = cq + ck + cv;
+    const int64_t c = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const float* src;
+    int64_t cs, cc;
+    if (c < cq) { src = xq; cs = cq; cc = c; }
+    else if (c < cq + ck) { src = xk; cs = ck; cc = c - cq; }
+    else { src = xv; cs = cv; cc = c - cq - ck; }
+    float s0 = state[c], s1 = state[C + c], s2 = state[2 * C + c];
+    const float w0 = w[4 * c], w1 = w[4 * c + 1], w2 = w[4 * c + 2], w3 = w[4 * c + 3];
+    for (int64_t t = 0; t < T; ++t) {
+        const float in = src[t * cs + cc];
+        float s = 0.0f;
+        s = __fadd_rn(s, __fmul_rn(s0, w0));
+        s = __fadd_rn(s, __fmul_rn(s1, w1));
+        s = __fadd_rn(s, __fmul_rn(s2, w2));
+        s = __fadd_rn(s, __fmul_rn(in, w3));
+        y[t * C + c] = silu(s);
+        s0 = s1;
+        s1 = s2;
+        s2 = in;
+    }
+    state[c] = s0;
+    state[C + c] = s1;
+    state[2 * C + c] = s2;
+}
+
+// block (t, unit): unit < H a q head, else a k head (u, h) with its v head copied; unit 0 also beta and the decays
+__global__ void gdp_prep_k(const float* y, const float* alpha, const float* braw, const float* dtb, const float* a, float* q, float* k, float* v,
+                           float* beta, float* gdec, int64_t H, float eps) {
+    const int64_t t = blockIdx.x;
+    const int unit = blockIdx.y;
+    const int64_t C = H * 128 + 3 * H * 128 + 3 * H * 64;
+    const float* yr = y + t * C;
+    const int i = threadIdx.x;  // 128 threads
+    const float* src;
+    float* dst;
+    if (unit < H) {
+        src = yr + unit * 128;
+        dst = q + (t * H + unit) * 128;
+    } else {
+        const int uh = unit - (int) H;  // u * H + h
+        src = yr + H * 128 + (int64_t) uh * 128;
+        dst = k + (t * 3 * H + uh) * 128;
+        if (i < 64) v[(t * 3 * H + uh) * 64 + i] = yr[H * 128 * 4 + (int64_t) uh * 64 + i];
+    }
+    const float x = src[i];
+    const double ss = block_sum_d((double) __fmul_rn(x, x));
+    // ggml: rms_norm(x, eps / n) then a scale of 1 / sqrt(n)
+    const float rs = 1.0f / sqrtf((float) (ss / 128.0) + eps / 128.0f);
+    dst[i] = __fmul_rn(__fmul_rn(x, rs), 0.088388347648318440f);
+    if (unit == 0) {
+        for (int j = i; j < 3 * H; j += blockDim.x) beta[t * 3 * H + j] = sigm(braw[t * 3 * H + j]);
+        for (int j = i; j < H; j += blockDim.x) {
+            const float z = __fadd_rn(alpha[t * H + j], dtb[j]);
+            const float sp = z > 20.0f ? z : logf(1.0f + expf(z));
+            gdec[t * H + j] = __fmul_rn(sp, a[j]);
+        }
+    }
+}
+
+// a warp a (head, value column): the column's 128 key weights 4 to a lane, the rows in order
+__global__ void gdp_scan_k(const float* q, const float* k, const float* v, const float* beta, const float* gdec, float* S, float* o, int64_t T,
+                           int64_t H) {
+    const int64_t wid = (blockIdx.x * (int64_t) blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (wid >= H * 64) return;
+    const int64_t h = wid / 64, j = wid % 64;
+    float* sp = S + (h * 64 + j) * 128;
+    float s[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) s[r] = sp[lane + 32 * r];
+    for (int64_t t = 0; t < T; ++t) {
+        const float dec = expf(gdec[t * H + h]);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) s[r] *= dec;
+        for (int u = 0; u < 3; ++u) {
+            const float* kk = k + ((t * 3 + u) * H + h) * 128;
+            float kv[4], dot = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                kv[r] = kk[lane + 32 * r];
+                dot += s[r] * kv[r];
+            }
+            dot = warp_sum(dot);
+            const float delta = (v[((t * 3 + u) * H + h) * 64 + j] - dot) * beta[(t * 3 + u) * H + h];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) s[r] += kv[r] * delta;
+        }
+        const float* qq = q + (t * H + h) * 128;
+        float dot = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) dot += s[r] * qq[lane + 32 * r];
+        dot = warp_sum(dot);
+        if (lane == 0) o[(t * H + h) * 64 + j] = dot * 0.088388347648318440f;
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) sp[lane + 32 * r] = s[r];
+}
+
+// a block (D threads) a (row, head): o * silu(gate), its RMS norm over the head, times the weight
+__global__ void gdp_out_k(const float* o, const float* gate, const float* w, float* y, int64_t H, int64_t D, float eps) {
+    const int64_t t = blockIdx.x, h = blockIdx.y;
+    const int i = threadIdx.x;
+    const int64_t at = (t * H + h) * D + i;
+    const float z = __fmul_rn(o[at], silu(gate[at]));
+    const double ss = block_sum_d((double) __fmul_rn(z, z));
+    const float rs = 1.0f / sqrtf((float) (ss / (double) D) + eps);
+    y[at] = __fmul_rn(__fmul_rn(z, rs), w[h * D + i]);
+}
+
+// ---- attention and the indexer ----
+
+__global__ void cache_put_k(const float* x, int64_t xs, __half* c, int64_t p0, int64_t D) {
+    const int64_t t = blockIdx.x;
+    for (int64_t i = threadIdx.x; i < D; i += blockDim.x) c[(p0 + t) * D + i] = __float2half_rn(x[t * xs + i]);
+}
+
+// a block (D = 256 threads) a (row, head): the visible keys in tiles of 256, an online softmax, a thread an output value
+__global__ void attn_k(const float* q, const __half* kc, const __half* vc, const int32_t* sel, int64_t K, float* out, int64_t H, int64_t p0, float scale) {
+    constexpr int D = 256;
+    __shared__ float qs[D];
+    __shared__ float ps[256];
+    __shared__ int ks[256];
+    const int64_t t = blockIdx.x, h = blockIdx.y;
+    const int i = threadIdx.x;
+    const int64_t pos = p0 + t;
+    qs[i] = q[(t * H + h) * D + i];
+    __syncthreads();
+    const int64_t n = sel ? K : pos + 1;
+    float m = -INFINITY, l = 0.0f, acc = 0.0f;
+    for (int64_t base = 0; base < n; base += 256) {
+        int64_t key = -1;
+        if (base + i < n) {
+            key = sel ? (int64_t) sel[t * K + base + i] : base + i;
+            if (key < 0 || key > pos) key = -1;
+        }
+        float sc = -INFINITY;
+        if (key >= 0) {
+            const __half2* kr = (const __half2*) (kc + key * D);
+            float s = 0.0f;
+            for (int d = 0; d < D / 2; ++d) {
+                const float2 kv = __half22float2(kr[d]);
+                s += qs[2 * d] * kv.x + qs[2 * d + 1] * kv.y;
+            }
+            sc = s * scale;
+        }
+        const float tmax = block_max(sc);
+        const float mn = fmaxf(m, tmax);
+        const float p = key >= 0 ? expf(sc - mn) : 0.0f;
+        __syncthreads();
+        ps[i] = p;
+        ks[i] = (int) key;
+        const float psum = block_sum(p);
+        const float corr = m == -INFINITY ? 0.0f : expf(m - mn);
+        l = l * corr + psum;
+        acc *= corr;
+        const int cnt = (int) min((int64_t) 256, n - base);
+        for (int j = 0; j < cnt; ++j) {
+            if (ks[j] >= 0) acc += ps[j] * __half2float(vc[(int64_t) ks[j] * D + i]);
+        }
+        m = mn;
+        __syncthreads();
+    }
+    out[(t * H + h) * D + i] = l > 0.0f ? acc / l : 0.0f;
+}
+
+// a thread a (row, key): ggml's lightning indexer (each head's dot, relu, times its weight, summed over the heads)
+__global__ void idx_score_k(const float* q, const float* w, float ws, const __half* keys, float* score, int64_t H, int64_t D, int64_t n, int64_t ld, int64_t p0) {
+    extern __shared__ float qs[];
+    const int64_t t = blockIdx.y;
+    for (int64_t i = threadIdx.x; i < H * D; i += blockDim.x) qs[i] = q[t * H * D + i];
+    __syncthreads();
+    const int64_t j = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    if (j > p0 + t) {
+        score[t * ld + j] = -INFINITY;
+        return;
+    }
+    const __half* kr = keys + j * D;
+    float s = 0.0f;
+    for (int64_t hh = 0; hh < H; ++hh) {
+        float qk = 0.0f;
+        for (int64_t d = 0; d < D; ++d) qk += qs[hh * D + d] * __half2float(kr[d]);
+        s += fmaxf(qk, 0.0f) * __fmul_rn(w[t * H + hh], ws);
+    }
+    score[t * ld + j] = s;
+}
+
+// ---- the MoE ----
+
+// a block (256 threads) a row: sigmoid, the biased scores, K rounds of the block's largest (the lower index on a tie)
+__global__ void route_k(const float* logits, const float* bias, int32_t* ids, float* w, int64_t E, int64_t K, float scale) {
+    __shared__ float sel_s[256];
+    __shared__ int sel_i[256];
+    __shared__ int picked[32];
+    __shared__ float pw[32];
+    const int64_t t = blockIdx.x;
+    const int i = threadIdx.x;
+    float p[4], s[4];
+    bool taken[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int64_t e = i + 256 * r;
+        taken[r] = e >= E;
+        p[r] = e < E ? sigm(logits[t * E + e]) : 0.0f;
+        s[r] = e < E ? p[r] + bias[e] : -INFINITY;
+    }
+    for (int k = 0; k < K; ++k) {
+        float best = -INFINITY;
+        int bi = 1 << 30;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int e = i + 256 * r;
+            if (!taken[r] && (s[r] > best || (s[r] == best && e < bi))) { best = s[r]; bi = e; }
+        }
+        sel_s[i] = best;
+        sel_i[i] = bi;
+        __syncthreads();
+        for (int st = 128; st > 0; st >>= 1) {
+            if (i < st) {
+                const float o = sel_s[i + st];
+                const int oi = sel_i[i + st];
+                if (o > sel_s[i] || (o == sel_s[i] && oi < sel_i[i])) { sel_s[i] = o; sel_i[i] = oi; }
+            }
+            __syncthreads();
+        }
+        const int win = sel_i[0];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (i + 256 * r == win) {
+                taken[r] = true;
+                picked[k] = win;
+                pw[k] = p[r];
+            }
+        }
+        __syncthreads();
+    }
+    if (i == 0) {
+        double sd = 0.0;
+        for (int k = 0; k < K; ++k) sd += (double) pw[k];
+        const float sum = fmaxf((float) sd, 6.103515625e-5f);
+        for (int k = 0; k < K; ++k) {
+            ids[t * K + k] = picked[k];
+            w[t * K + k] = __fmul_rn(pw[k] / sum, scale);
+        }
+    }
+}
+
+__global__ void act_k(float* x, int64_t n) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i < n) x[i] = nc_act(x[i]);
+}
+
+// a block (256 threads) a block of 256 values
+__global__ void q8k_k(const float* x, int8_t* q, float* d, int64_t n) {
+    const int64_t b = blockIdx.x;  // over T * n / 256
+    const float v = x[b * 256 + threadIdx.x];
+    const float amax = block_max(fabsf(v));
+    if (amax > 0.0f) {
+        const float inv = __fdiv_rn(127.0f, amax);
+        int qi = __float2int_rn(__fmul_rn(v, inv));
+        qi = max(-127, min(127, qi));
+        q[b * 256 + threadIdx.x] = (int8_t) qi;
+        if (threadIdx.x == 0) d[b] = __fdiv_rn(amax, 127.0f);
+    } else {
+        q[b * 256 + threadIdx.x] = 0;
+        if (threadIdx.x == 0) d[b] = 0.0f;
+    }
+}
+
+__device__ __forceinline__ uint32_t u16_at(const uint8_t* p) { return *(const uint16_t*) p; }
+__device__ __forceinline__ uint32_t u32_at(const uint8_t* p) { return u16_at(p) | (u16_at(p + 2) << 16); }
+
+// Q3_K: hmask [32], qs [64], 12 scale bytes (6 bits, minus 32), half d. Sub s (32 values): its two halves' scales
+__device__ __forceinline__ int q3_scale(const uint8_t* sc, int k) {
+    const int lo = k < 8 ? (sc[k] & 15) : (sc[k - 8] >> 4);
+    const int hi = (sc[8 + (k & 3)] >> (2 * (k >> 2))) & 3;
+    return (lo | (hi << 4)) - 32;
+}
+
+// Q4_K's 6-bit scale and min j of 8 from the 12 bytes at q
+__device__ __forceinline__ void scale_min_k4(const uint8_t* q, int j, int& sc, int& m) {
+    if (j < 4) {
+        sc = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        sc = (q[j + 4] & 15) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// The int8 products: grid (rows / 8, tiles), 8 warps a block, a warp a row; lane l of an iteration takes block
+// 4 it + l / 8, sub l % 8; the block's integers summed over its 8 lanes, the floats in order by lane 0
+template<int TYPE>
+__global__ void xmv_k(const void* const* wptrs, const int32_t* tiles, const int32_t* arow, const int8_t* q, const float* d, float* y, int64_t rows,
+                      int64_t cols) {
+    const int64_t row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const int e0 = tiles[2 * blockIdx.y], cnt = tiles[2 * blockIdx.y + 1];
+    constexpr int BB = TYPE == 11 ? 110 : 144;
+    const int nb = (int) (cols / 256);
+    const uint8_t* wr = (const uint8_t*) wptrs[e0] + row * (int64_t) nb * BB;
+    float bv[4][8];
+    const int s = lane & 7;
+    for (int it = 0; it < 4; ++it) {
+        const int blk = it * 4 + (lane >> 3);
+        int vals[8];
+        int sc0 = 0, sc1 = 0, mn = 0;
+        float dw = 0.0f, dmw = 0.0f;
+        if (blk < nb) {
+            const uint8_t* b = wr + blk * BB;
+            if (TYPE == 11) {
+                const int n = s / 4, j = s % 4;
+                sc0 = q3_scale(b + 96, 8 * n + 2 * j);
+                sc1 = q3_scale(b + 96, 8 * n + 2 * j + 1);
+                dw = __half2float(*(const __half*) (b + 108));
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t qq = (u32_at(b + 32 + 32 * n + 4 * i) >> (2 * j)) & 0x03030303u;
+                    const uint32_t hh = (u32_at(b + 4 * i) >> (4 * n + j)) & 0x01010101u;
+                    vals[i] = (int) __vsub4(qq | (hh << 2), 0x04040404u);
+                }
+            } else {
+                scale_min_k4(b + 4, s, sc0, mn);
+                dw = __half2float(*(const __half*) b);
+                dmw = __half2float(*(const __half*) (b + 2));
+#pragma unroll
+                for (int i = 0; i < 8; ++i) vals[i] = (int) ((u32_at(b + 16 + 32 * (s / 2) + 4 * i) >> (4 * (s & 1))) & 0x0f0f0f0fu);
+            }
+        }
+        for (int r = 0; r < 8; ++r) {
+            const bool on = r < cnt && blk < nb;
+            int64_t ar = 0;
+            int isc = 0, imn = 0;
+            if (on) {
+                ar = arow ? arow[e0 + r] : e0 + r;
+                const int* a = (const int*) (q + ar * cols + blk * 256 + s * 32);
+                int i0 = 0, i1 = 0, as = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    i0 = __dp4a(vals[i], a[i], i0);
+                    i1 = __dp4a(vals[i + 4], a[i + 4], i1);
+                }
+                if (TYPE == 11) {
+                    isc = sc0 * i0 + sc1 * i1;
+                } else {
+                    isc = sc0 * (i0 + i1);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) as = __dp4a(0x01010101, a[i], as);
+                    imn = mn * as;
+                }
+            }
+            // (every lane takes part in the shuffles; the integers' sum is the same in any order)
+            isc += __shfl_xor_sync(0xffffffffu, isc, 1);
+            isc += __shfl_xor_sync(0xffffffffu, isc, 2);
+            isc += __shfl_xor_sync(0xffffffffu, isc, 4);
+            imn += __shfl_xor_sync(0xffffffffu, imn, 1);
+            imn += __shfl_xor_sync(0xffffffffu, imn, 2);
+            imn += __shfl_xor_sync(0xffffffffu, imn, 4);
+            float v = 0.0f;
+            if (on) {
+                const float da = d[ar * (cols / 256) + blk];
+                if (TYPE == 11) v = __fmul_rn(__fmul_rn(dw, da), __int2float_rn(isc));
+                else v = __fmul_rn(da, __fsub_rn(__fmul_rn(dw, __int2float_rn(isc)), __fmul_rn(dmw, __int2float_rn(imn))));
+            }
+            bv[it][r] = v;
+        }
+    }
+    for (int r = 0; r < 8; ++r) {
+        float acc = 0.0f;
+        for (int it = 0; it < 4; ++it) {
+#pragma unroll
+            for (int qq = 0; qq < 4; ++qq) {
+                const float v = __shfl_sync(0xffffffffu, bv[it][r], qq * 8);
+                if (it * 4 + qq < nb) acc = __fadd_rn(acc, v);
+            }
+        }
+        if (lane == 0 && r < cnt) y[(int64_t) (e0 + r) * rows + row] = acc;
+    }
+}
+
+__global__ void combine_k(const float* y, const int32_t* at, const float* w, float* out, int64_t K, int64_t C, int64_t n) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t t = i / C, c = i % C;
+    float acc = __fmul_rn(w[t * K], y[(int64_t) at[t * K] * C + c]);
+    for (int64_t k = 1; k < K; ++k) acc = __fadd_rn(acc, __fmul_rn(w[t * K + k], y[(int64_t) at[t * K + k] * C + c]));
+    out[i] = acc;
+}
+
+__global__ void add2_k(const float* a, const float* b, float* y, int64_t n) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __fadd_rn(a[i], b[i]);
+}
+
+unsigned blocks(int64_t n, int t) { return (unsigned) ((n + t - 1) / t); }
+
+}  // namespace
+
+extern "C" {
+
+int ns_llm_nemochonk_hc_init(ns_gpu* g, const float* e, float* x, int64_t T, int64_t C) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T * C > 0) hc_init_k<<<blocks(T * C, 256), 256, 0, g->q>>>(e, x, T * C);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_hc_read(ns_gpu* g, const float* x, float w0, float w1, float w2, const float* norm, float* y, int64_t T, int64_t C, float eps) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (C > 8192) return ns_fail("hc_read: rows of at most 8192");
+    if (T > 0) hc_read_k<<<(unsigned) T, 256, C * sizeof(float), g->q>>>(x, w0, w1, w2, norm, y, C, eps);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_hc_write(ns_gpu* g, float* x, const float* m, float w0, float w1, float w2, const float* u, int64_t T, int64_t C) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T * C > 0) hc_write_k<<<blocks(T * C, 256), 256, 0, g->q>>>(x, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], w0, w1, w2, u, T * C);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_conv(ns_gpu* g, const float* xq, const float* xk, const float* xv, float* state, const float* w, float* y, int64_t T, int64_t cq,
+                          int64_t ck, int64_t cv) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T > 0) conv_k<<<blocks(cq + ck + cv, 128), 128, 0, g->q>>>(xq, xk, xv, state, w, y, T, cq, ck, cv);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_gdp_prep(ns_gpu* g, const float* y, const float* alpha, const float* braw, const float* dtb, const float* a, float* q, float* k,
+                              float* v, float* beta, float* gdec, int64_t T, int64_t H, float eps) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T > 0) gdp_prep_k<<<dim3((unsigned) T, (unsigned) (4 * H)), 128, 0, g->q>>>(y, alpha, braw, dtb, a, q, k, v, beta, gdec, H, eps);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_gdp_scan(ns_gpu* g, const float* q, const float* k, const float* v, const float* beta, const float* gdec, float* S, float* o,
+                              int64_t T, int64_t H) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T > 0) gdp_scan_k<<<blocks(H * 64 * 32, 256), 256, 0, g->q>>>(q, k, v, beta, gdec, S, o, T, H);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_gdp_out(ns_gpu* g, const float* o, const float* gate, const float* w, float* y, int64_t T, int64_t H, int64_t D, float eps) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (D % 32 || D > 1024) return ns_fail("gdp_out: a head of a multiple of 32, at most 1024");
+    if (T > 0) gdp_out_k<<<dim3((unsigned) T, (unsigned) H), (unsigned) D, 0, g->q>>>(o, gate, w, y, H, D, eps);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_cache_put(ns_gpu* g, const float* x, int64_t xs, void* cache, int64_t cap, int64_t p0, int64_t T, int64_t D) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (p0 + T > cap) return ns_fail("cache_put: past the cache");
+    if (T > 0) cache_put_k<<<(unsigned) T, 128, 0, g->q>>>(x, xs, (__half*) cache, p0, D);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, const int32_t* sel, int64_t K, float* out, int64_t T, int64_t H,
+                          int64_t D, int64_t p0, float scale) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (D != 256) return ns_fail("attn: heads of 256");
+    if (T > 0) attn_k<<<dim3((unsigned) T, (unsigned) H), 256, 0, g->q>>>(q, (const __half*) kc, (const __half*) vc, sel, K, out, H, p0, scale);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_idx_score(ns_gpu* g, const float* q, const float* w, float ws, const void* keys, float* score, int64_t T, int64_t H, int64_t D,
+                               int64_t n, int64_t ld, int64_t p0) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (H * D > 4096) return ns_fail("idx_score: H D up to 4096");
+    if (T > 0 && n > 0) idx_score_k<<<dim3(blocks(n, 128), (unsigned) T), 128, H * D * sizeof(float), g->q>>>(q, w, ws, (const __half*) keys, score, H, D, n, ld, p0);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_route(ns_gpu* g, const float* logits, const float* bias, int32_t* ids, float* w, int64_t T, int64_t E, int64_t K, float scale) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (E > 1024 || K > 32) return ns_fail("route: E up to 1024, K up to 32");
+    if (T > 0) route_k<<<(unsigned) T, 256, 0, g->q>>>(logits, bias, ids, w, E, K, scale);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_act(ns_gpu* g, float* x, int64_t n) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (n > 0) act_k<<<blocks(n, 256), 256, 0, g->q>>>(x, n);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_q8k(ns_gpu* g, const float* x, int8_t* q, float* d, int64_t T, int64_t n) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (n % 256) return ns_fail("q8k: rows of a multiple of 256");
+    if (T > 0) q8k_k<<<(unsigned) (T * n / 256), 256, 0, g->q>>>(x, q, d, n);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_xmv(ns_gpu* g, int type, const void* wptrs, const int32_t* tiles, int64_t ntiles, const int32_t* arow, const int8_t* q,
+                         const float* d, float* y, int64_t rows, int64_t cols) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (cols % 256 || cols > 4096) return ns_fail("xmv: columns a multiple of 256, at most 4096");
+    if (ntiles <= 0) return 0;
+    if (ntiles > 65535) return ns_fail("xmv: at most 65535 tiles a launch");
+    const dim3 grid(blocks(rows, 8), (unsigned) ntiles);
+    if (type == 11) xmv_k<11><<<grid, 256, 0, g->q>>>((const void* const*) wptrs, tiles, arow, q, d, y, rows, cols);
+    else if (type == 12) xmv_k<12><<<grid, 256, 0, g->q>>>((const void* const*) wptrs, tiles, arow, q, d, y, rows, cols);
+    else return ns_fail("xmv: Q3_K or Q4_K");
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_combine(ns_gpu* g, const float* y, const int32_t* at, const float* w, float* out, int64_t T, int64_t K, int64_t C) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T * C > 0) combine_k<<<blocks(T * C, 256), 256, 0, g->q>>>(y, at, w, out, K, C, T * C);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_add2(ns_gpu* g, const float* a, const float* b, float* y, int64_t n) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (n > 0) add2_k<<<blocks(n, 256), 256, 0, g->q>>>(a, b, y, n);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+}  // extern "C"
