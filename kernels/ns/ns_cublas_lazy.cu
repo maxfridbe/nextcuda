@@ -78,6 +78,7 @@ NS_FWD(false, cublasCreate_v2, (H* h), (h))
 NS_FWD(false, cublasDestroy_v2, (H h), (h))
 NS_FWD(false, cublasSetStream_v2, (H h, cudaStream_t s), (h, s))
 NS_FWD(false, cublasSetMathMode, (H h, E m), (h, m))
+NS_FWD(false, cublasSetWorkspace_v2, (H h, void* w, size_t n), (h, w, n))
 NS_FWD(false, cublasSgemm_v2,
        (H h, E ta, E tb, int m, int n, int k, const float* al, const float* A, int lda, const float* B, int ldb, const float* be, float* C, int ldc),
        (h, ta, tb, m, n, k, al, A, lda, B, ldb, be, C, ldc))

@@ -12,4 +12,8 @@ podman run --rm --entrypoint /bin/sh -v "$R/lib:/out:z" $IMG -c 'cp -a /app/*.so
 podman run --rm --security-opt label=disable -v "$R:/ref" -v "$H:/src:ro" -v "$L:/ll:ro" docker.io/nvidia/cuda:12.9.1-devel-ubuntu22.04 \
   g++ -O2 -std=c++17 -I/ll/include -I/ll/common -I/ll/ggml/include -I/ll/vendor /src/nc-ref.cpp -o /ref/nc-ref \
       -L/ref/lib -lllama-common -lllama -lggml -lggml-base -Wl,--allow-shlib-undefined -Wl,-rpath,/app
-echo "built $R/nc-ref"
+# the vision tower's reference (nc-vis-ref.cpp): mtmd's pixtral on the CPU
+podman run --rm --security-opt label=disable -v "$R:/ref" -v "$H:/src:ro" -v "$L:/ll:ro" docker.io/nvidia/cuda:12.9.1-devel-ubuntu22.04 \
+  g++ -O2 -std=c++17 -I/ll/include -I/ll/common -I/ll/ggml/include -I/ll/tools/mtmd -I/ll/vendor /src/nc-vis-ref.cpp -o /ref/nc-vis-ref \
+      -L/ref/lib -lmtmd -lllama -lggml -lggml-base -Wl,--allow-shlib-undefined -Wl,-rpath,/app
+echo "built $R/nc-ref, $R/nc-vis-ref"

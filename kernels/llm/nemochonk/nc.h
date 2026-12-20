@@ -85,6 +85,21 @@ int ns_llm_nemochonk_i2f(ns_gpu* g, const int32_t* x, float* y, int64_t n);
 /* y [n] = a [n] + b [n] */
 int ns_llm_nemochonk_add2(ns_gpu* g, const float* a, const float* b, float* y, int64_t n);
 
+/* vision.cu: the vision tower (Pixtral, float32). y [M][N] (rows ldy apart) = alpha x [M][K] . W^T + beta y, W [N][K]
+ * (wt 0) or [K][N] (wt 1); batch b at x + b sx, W + b sw, y + b sy (floats); cuBLAS float32 with the workspace ws */
+int ns_llm_nemochonk_v_gemm(ns_gpu* g, int64_t batch, int64_t M, int64_t N, int64_t K, const float* x, int64_t ldx, int64_t sx, const float* w,
+                            int64_t ldw, int64_t sw, int wt, float* y, int64_t ldy, int64_t sy, float alpha, float beta, void* ws, int64_t ws_bytes);
+/* d [n] = s [n] (bfloat16) as float32 */
+int ns_llm_nemochonk_v_bf16(ns_gpu* g, const void* s, float* d, int64_t n);
+/* y [rows][c] += b (nullable); act 1: GELU (erf), 2: GELU (tanh) */
+int ns_llm_nemochonk_v_bias(ns_gpu* g, float* y, const float* b, int64_t rows, int64_t c, int act);
+/* Pixtral's 2D rotation of q [N][ldq] in place and k [N][ldk] into kc [H][N][128]; patch n at row n / n_w, column n % n_w */
+int ns_llm_nemochonk_v_rope(ns_gpu* g, float* q, int64_t ldq, const float* k, int64_t ldk, float* kc, int64_t N, int64_t H, int64_t n_w, float theta);
+/* s [rows][n] = softmax(s * scale) by row */
+int ns_llm_nemochonk_v_softmax(ns_gpu* g, float* s, int64_t rows, int64_t n, float scale);
+/* gate [n] = silu(gate) * up */
+int ns_llm_nemochonk_v_silu_mul(ns_gpu* g, float* gate, const float* up, int64_t n);
+
 #ifdef __cplusplus
 }
 #endif

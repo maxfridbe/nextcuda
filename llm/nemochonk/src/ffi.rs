@@ -186,3 +186,44 @@ pub fn silo_on(gpu: usize) -> nextcuda_core::Result<Option<&'static Silo>> {
     m.push((key, s));
     Ok(Some(s))
 }
+
+/// The vision tower's kernels (kernels/llm/nemochonk/vision.cu), bound when a picture first comes: an engine without
+/// pictures never needs them
+#[allow(clippy::type_complexity)]
+pub struct Vis {
+    pub gemm: unsafe extern "C" fn(G, i64, i64, i64, i64, F, i64, i64, F, i64, i64, c_int, FM, i64, i64, f32, f32, M, i64) -> c_int,
+    pub bf16: unsafe extern "C" fn(G, P, FM, i64) -> c_int,
+    pub bias: unsafe extern "C" fn(G, FM, F, i64, i64, c_int) -> c_int,
+    pub rope: unsafe extern "C" fn(G, FM, i64, F, i64, FM, i64, i64, i64, f32) -> c_int,
+    pub softmax: unsafe extern "C" fn(G, FM, i64, i64, f32) -> c_int,
+    pub silu_mul: unsafe extern "C" fn(G, FM, F, i64) -> c_int,
+}
+
+// SAFETY: function pointers into the library, which stays loaded for the process.
+unsafe impl Send for Vis {}
+unsafe impl Sync for Vis {}
+
+pub fn vis() -> nextcuda_core::Result<&'static Vis> {
+    static V: OnceLock<std::result::Result<Vis, String>> = OnceLock::new();
+    V.get_or_init(|| {
+        let lib = nextcuda_core::api().map_err(|e| e.0)?;
+        let sym = |name: &str| {
+            let p = lib.symbol(name);
+            if p.is_null() { Err(format!("{name} is not in the kernel library (the llm library, rebuilt: kernels/build.sh)")) } else { Ok(p) }
+        };
+        // SAFETY: each symbol is declared in nc.h with its field's signature.
+        #[allow(clippy::missing_transmute_annotations)]
+        unsafe {
+            Ok(Vis {
+                gemm: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_v_gemm")?),
+                bf16: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_v_bf16")?),
+                bias: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_v_bias")?),
+                rope: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_v_rope")?),
+                softmax: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_v_softmax")?),
+                silu_mul: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_v_silu_mul")?),
+            })
+        }
+    })
+    .as_ref()
+    .map_err(|m| nextcuda_core::Error(m.clone()))
+}

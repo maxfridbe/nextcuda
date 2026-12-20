@@ -703,8 +703,11 @@ fn generate(args: &[String]) -> Result<(), String> {
     dec.set_context(&ids);
     let mut pending: Vec<u8> = Vec::new();
     let mut out = std::io::stdout();
+    // Mistral's bracket tags (NemoChonk's template ends at `[/INST]`): the model opens its thinking itself with `[THINK]`,
+    // shown as `<think>` (and `[/THINK]` as `</think>`)
+    let bracket = ids_file.is_none() && tok.decode(&ids[ids.len().saturating_sub(4)..]).ends_with("[/INST]");
     // the template has opened the thinking in the prompt; with --effort none it is closed there already
-    if effort != nextcuda_tok::Effort::Off {
+    if effort != nextcuda_tok::Effort::Off && !bracket {
         print!("<think>");
     }
     let t1 = std::time::Instant::now();
@@ -724,7 +727,12 @@ fn generate(args: &[String]) -> Result<(), String> {
                 Ok(s) => s.len(),
                 Err(err) => err.valid_up_to(),
             };
-            print!("{}", String::from_utf8_lossy(&pending[..valid]));
+            let shown = String::from_utf8_lossy(&pending[..valid]);
+            if bracket {
+                print!("{}", shown.replace("[THINK]", "<think>").replace("[/THINK]", "</think>"));
+            } else {
+                print!("{shown}");
+            }
             pending.drain(..valid);
             let _ = out.flush();
         }

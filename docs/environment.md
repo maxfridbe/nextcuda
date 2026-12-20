@@ -158,6 +158,7 @@ Settings the program turns into the chat server's flags and container; a registr
 | `NS_HOST` | 127.0.0.1 | the chat server's address (0.0.0.0: the network) (--host) | cli (llm start) |
 | `NS_KEEP_REQUESTS` | 100 | ended requests kept for ps and inspect (--keep-requests) | cli (llm start) |
 | `NS_MAX_TOKENS` | to the context's end | tokens a request without max_tokens may make (--max-tokens) | cli (llm start) |
+| `NS_THINK_LOGPROBS` | 0 | 1: a stream's thinking tokens carry their logprobs too (benches that hash every token id of a model that always thinks) | cli (llm serve) |
 | `NS_MODEL` | /models/glm53-iq2/GLM-5.3-Flash-Uncensored-IQ2-imatrix-MTP-ds4.gguf | the model file when no registry entry names one (--model) | cli (llm start) |
 | `NS_NAME` | glm-5.3-flash-uncensored | the model name the chat server answers as (--name) | cli (llm start) |
 | `NS_NO_MTP` | off | 1: decode without the draft block (--no-mtp) | cli (llm start) |
@@ -557,6 +558,9 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 | `NS_NC_FUSE` | on | 0: decode's products of one input one at a time (on: q with k, gate with alpha and beta, k with the indexer's k - grouped by the product's shape, the same bits) | llm nemochonk |
 | `NS_NC_PREDICT` | 0 | decode: the next MoE layer's router on this layer's input, its top N picks' experts uploaded ahead (measured slower at 10: off) | llm nemochonk |
 | `NS_NC_TRACE` | off | Debug: a file each MoE layer's picks are written to, a line a layer of a pass | llm nemochonk |
+| `NS_NC_VISION` | unset | the vision projector (AtomicChat's `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`, pixtral): pictures in prompts (`[IMG]`; OpenAI image_url, Anthropic image, a message's images). A bare name: beside the model | llm nemochonk |
+| `NS_NC_VISION_IDLE_S` | 300 | seconds the vision tower's weights stay in host memory after a picture (0: read for each picture) | llm nemochonk |
+| `NS_NC_VISION_DUMP` | unset | PREFIX: each picture's patches, ViT output, merger input and rows written as raw float32 (a check against reference/nemochonk/nc-vis-ref.cpp) | llm nemochonk |
 | `NS_NC_PROFILE` | off | Debug: 1 drains the stream at each phase of a pass and prints the phases' wall time every 64 passes | llm nemochonk |
 
 ### inkling2

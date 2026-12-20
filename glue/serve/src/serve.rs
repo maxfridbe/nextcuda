@@ -540,11 +540,15 @@ fn message_json(text: &str, reasoning: &str, calls: &[Value]) -> Value {
 /// `<|image_pad|>` is replaced by the picture's tokens once the prompt is tokenized
 const PICTURE_MARK: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
-/// A content part's picture source (OpenAI's image_url as an object or a string; `image` / `input_image` forms)
+/// A content part's picture source (OpenAI's image_url as an object or a string; `image` / `input_image` forms;
+/// Anthropic's `image` part with a base64 `source`)
 fn picture_source(p: &Value) -> Option<String> {
     let t = p["type"].as_str().unwrap_or("");
     if !matches!(t, "image_url" | "image" | "input_image") {
         return None;
+    }
+    if let Some(data) = p["source"]["data"].as_str() {
+        return Some(format!("data:{};base64,{data}", p["source"]["media_type"].as_str().unwrap_or("image/png")));
     }
     let v = if p["image_url"].is_null() { &p["image"] } else { &p["image_url"] };
     v.as_str().or_else(|| v["url"].as_str()).map(str::to_string)
@@ -837,8 +841,13 @@ impl Server {
         let thinking_key = if api == Api::Lines { "thinking" } else { "reasoning_content" };
         let mut pictures = Vec::new();
         let messages = req["messages"].as_array().ok_or("messages are required")?.iter().map(|m| {
-            let (content, pics) = content_of(&m["content"]);
+            let (mut content, pics) = content_of(&m["content"]);
             pictures.extend(pics);
+            // a message's `images` (base64, Ollama's /api/chat form): after its text
+            for im in m["images"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                content += PICTURE_MARK;
+                pictures.push(im.to_string());
+            }
             Msg { role: m["role"].as_str().unwrap_or("user").to_string(), content, reasoning: m[thinking_key].as_str().map(str::to_string),
                   calls: calls_of(&m["tool_calls"]) }
         }).collect();
@@ -883,8 +892,9 @@ impl Server {
         if !self.engine.sees() {
             return Err(format!("{} takes no pictures (no vision tower loaded)", self.name));
         }
-        let pad = self.tok.encode("<|image_pad|>");
-        let [pad] = pad[..] else { return Err("the tokenizer has no <|image_pad|> token".into()) };
+        let mark = self.engine.picture_marker().unwrap_or("<|image_pad|>");
+        let pad = self.tok.encode(mark);
+        let [pad] = pad[..] else { return Err(format!("the tokenizer has no {mark} token")) };
         let n_marks = ids.iter().filter(|t| **t == pad).count();
         if n_marks != sources.len() {
             return Err(format!("{} pictures and {n_marks} picture marks in the prompt (a message's text holds <|image_pad|>?)", sources.len()));
@@ -1399,6 +1409,10 @@ impl Server {
         };
         // the answer starts in its thinking when the prompt opens it (a template's non-thinking mode closes it there)
         let opens_thinking = !raw_prompt && text.trim_end().ends_with("<think>");
+        // Mistral's bracket tags (NemoChonk): the model opens its own thinking with `[THINK]` (at every effort) and
+        // closes it with `[/THINK]` - its reasoning, as `<think>` is
+        let bracket = !raw_prompt && text.contains("[MODEL_SETTINGS]") && text.trim_end().ends_with("[/INST]");
+        let (think_open, think_close) = if bracket { ("[THINK]", "[/THINK]") } else { ("<think>", "</think>") };
         // Muse Glimmer's channels: the answer after `<|start|>assistant` is a to=self message, then the to=user one
         let channels = !raw_prompt && text.ends_with("<|start|>assistant");
         // Inkling 2's messages: the model opens its own turn, its thinking and answer each a message of its own kind
@@ -1406,6 +1420,11 @@ impl Server {
         // Ergo's: its reasoning ends at <ctrl2>, its tool calls are <ctrl3>json<ctrl4>
         let ergo = !raw_prompt && nextcuda_tok::is_ergo_prompt(&text);
         let ergo_thinks = ergo && !text.ends_with("<ctrl2>");
+        // a model's own picture marker in place of Qwen-VL's (DeepSeek-V4.1's <｜deepseek_image｜>)
+        let text = match self.engine.picture_marker() {
+            Some(m) if !ask.pictures.is_empty() => text.replace(PICTURE_MARK, m),
+            _ => text,
+        };
         let ids = self.tok.encode(&text);
         // the pictures through the vision tower (before the prompt is queued: its time is not in read_seconds)
         let t_see = Instant::now();
@@ -1498,6 +1517,8 @@ impl Server {
         let _ = &send;
         let (mut reasoning, mut content) = (String::new(), String::new());
         let mut thinking = opens_thinking || channels || ink || ergo_thinks;
+        let mut lead_open = bracket;
+        let think_lps = std::env::var("NS_THINK_LOGPROBS").is_ok_and(|v| v == "1");
         // the channel model's text so far, and how much of each part has gone out
         let (mut raw, mut sent_r, mut sent_c) = (String::new(), 0usize, 0usize);
         let mut pending: Vec<u8> = Vec::new();
@@ -1520,8 +1541,9 @@ impl Server {
             if gone {
                 continue; // drain until the engine ends it
             }
-            // the thinking's tokens carry none (as OpenAI's reasoning models)
-            if let Some(e) = lp.filter(|_| !thinking) {
+            // the thinking's tokens carry none (as OpenAI's reasoning models; NS_THINK_LOGPROBS=1: they do, a bench's token ids
+            // whole when the model always thinks)
+            if let Some(e) = lp.filter(|_| !thinking || think_lps) {
                 lp_all.push(e.clone());
                 lp_pending.push(e);
             }
@@ -1557,9 +1579,9 @@ impl Server {
             } else if thinking {
                 // the thinking ends at </think> (one token or several pieces)
                 let joined = format!("{reasoning}{piece}");
-                if let Some(i) = joined.find("</think>") {
+                if let Some(i) = joined.find(think_close) {
                     let before = joined[reasoning.len().min(i)..i].to_string();
-                    let after = joined[i + "</think>".len()..].trim_start().to_string();
+                    let after = joined[i + think_close.len()..].trim_start().to_string();
                     reasoning = joined[..i].to_string();
                     thinking = false;
                     parts.push((true, before));
@@ -1568,6 +1590,32 @@ impl Server {
                 } else {
                     reasoning.push_str(&piece);
                     parts.push((true, piece));
+                }
+            } else if lead_open {
+                // the reply's first characters while they may still be `[THINK]`: held back (in content, not sent)
+                // until they are - the thinking then starts - or are not - the answer then starts with them
+                content.push_str(&piece);
+                let lead = content.trim_start().to_string();
+                if let Some(rest) = lead.strip_prefix(think_open) {
+                    lead_open = false;
+                    content.clear();
+                    match rest.find(think_close) {
+                        Some(i) => {
+                            reasoning = rest[..i].to_string();
+                            parts.push((true, reasoning.clone()));
+                            content = rest[i + think_close.len()..].trim_start().to_string();
+                            parts.push((false, content.clone()));
+                        }
+                        None => {
+                            reasoning = rest.to_string();
+                            thinking = true;
+                            parts.push((true, reasoning.clone()));
+                        }
+                    }
+                } else if !think_open.starts_with(lead.as_str()) {
+                    lead_open = false;
+                    content = lead;
+                    parts.push((false, content.clone()));
                 }
             } else {
                 // the answer starts at its first visible character (the blank line after </think> is not part of it,
@@ -1586,15 +1634,23 @@ impl Server {
                 }
             }
             if stream {
-                for (is_r, p) in parts {
-                    let l = if is_r { Vec::new() } else { std::mem::take(&mut lp_pending) };
-                    if !p.is_empty() && !emit(s, is_r, p, l) {
+                // (an empty part takes no logprobs: they go with the next text)
+                for (is_r, p) in parts.into_iter().filter(|p| !p.1.is_empty()) {
+                    let l = if is_r && !think_lps { Vec::new() } else { std::mem::take(&mut lp_pending) };
+                    if !emit(s, is_r, p, l) {
                         gone = true;
                         cancel.store(true, Ordering::Relaxed);
                     }
                 }
             }
         };
+        // a reply that ended while its first characters were held back (a few, `[THINK]`'s start): the answer
+        if lead_open {
+            content = content.trim_start().to_string();
+            if stream && !content.is_empty() && !gone {
+                let _ = emit(s, false, content.clone(), std::mem::take(&mut lp_pending));
+            }
+        }
         let dt = t1.elapsed().as_secs_f64();
         // (the checkpoints' times are part of the reading's: the one mounted, the ones saved)
         let mounted = if source == "disk" || source == "cache" { format!(" in {:.1} s", saved.mount) } else { String::new() };

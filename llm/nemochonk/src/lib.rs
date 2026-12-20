@@ -15,6 +15,8 @@ mod cpu;
 mod ffi;
 mod pool;
 pub mod selftest;
+mod vision;
+mod vision_run;
 
 use std::any::Any;
 use std::ffi::c_int;
@@ -464,6 +466,8 @@ pub struct Nc {
     cio_half: usize,
     /// the host's scratch: the middle rows, their int8 form, scales, sums
     cpu_mid: Mutex<(Vec<f32>, Vec<i8>, Vec<f32>, Vec<i32>)>,
+    /// the vision projector (NS_NC_VISION)
+    vision: Option<vision::Vision>,
 }
 
 /// Per layer of a conversation: a delta-product layer's conv rows [3][channels] and state [heads][64][128]; an
@@ -918,6 +922,7 @@ impl Nc {
         if want != usize::MAX && want > fit {
             log(format!("nemochonk: the sessions asked for {want} tokens, the card holds {fit}"));
         }
+        let g_embd = g.n_embd;
         Ok(Nc { g, gpu, k, _slab: slab, embd, layers, head_read, out_norm, out, arena, arena_home, borrow_bytes, resident, arena_row: per_row, arena_fixed, chunk, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(),
                 load_bytes: (total + host_bytes) as u64, fit, cache: Mutex::new(cache), prof: Prof::new(), silo, io: Mutex::new(io), io_dev, io_half, io_meta,
                 prompt_moe_rows: match std::env::var("NS_NC_PROMPT_MOE").ok().as_deref() { Some("0") => usize::MAX, Some(v) => v.trim().parse().unwrap_or(64), None => 64 },
@@ -932,7 +937,17 @@ impl Nc {
                 predict_k: env_usize("NS_NC_PREDICT").unwrap_or(0).min(32), pio: Mutex::new(pio), pio_dev,
                 trace: std::env::var("NS_NC_TRACE").ok().and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new),
                 cpu, cpu_upload: env_usize("NS_NC_CPU_UPLOAD").unwrap_or(4), cio: Mutex::new(cio), cio_dev, cio_half,
-                cpu_mid: Mutex::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) })
+                cpu_mid: Mutex::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())),
+                vision: match f.paths.first().and_then(|p| vision::path_of(p)) {
+                    // NS_NC_VISION: the projector (opt-in; the card names it)
+                    Some(vp) => {
+                        let v = vision::Vision::open(&vp, g_embd)?;
+                        log(format!("nemochonk vision: {} ({} blocks of {}, rows of {}; the tower's weights read when a picture comes)", vp.display(),
+                                    v.cfg.layers, v.cfg.dim, v.cfg.out));
+                        Some(v)
+                    }
+                    None => None,
+                } })
     }
 
     fn raw(&self) -> *mut std::ffi::c_void {
@@ -1013,8 +1028,12 @@ impl Nc {
     }
 
     fn rms(&self, x: &DevBuf, w: &DevBuf, y: &DevBuf, rows: usize, c: usize) -> Result<()> {
+        self.rms_eps(x, w, y, rows, c, self.g.eps)
+    }
+
+    fn rms_eps(&self, x: &DevBuf, w: &DevBuf, y: &DevBuf, rows: usize, c: usize, eps: f32) -> Result<()> {
         // SAFETY: x and y [rows][c], w c floats.
-        ffi::check(unsafe { (self.k.rms_norm)(self.raw(), x.fp(), w.fp(), y.fp(), rows as i64, c as i64, self.g.eps) }, "rms norm")
+        ffi::check(unsafe { (self.k.rms_norm)(self.raw(), x.fp(), w.fp(), y.fp(), rows as i64, c as i64, eps) }, "rms norm")
     }
 
     fn hc_read(&self, x: &DevBuf, w: &[f32; 3], norm: &DevBuf, y: &DevBuf, t: usize) -> Result<()> {
@@ -1031,23 +1050,33 @@ impl Nc {
     /// Token rows [t][n_embd] in the arena
     fn embed(&self, tokens: &[u32]) -> Result<DevBuf> {
         let (g, k, a) = (&self.g, self.k, &self.arena);
-        if let Some(bad) = tokens.iter().find(|x| **x as usize >= g.vocab) {
+        let pictures = tokens.iter().any(|&x| vision::is_image(x));
+        // a picture's positions: their token rows first (its [IMG_END] the model's own), then written over
+        let toks: Vec<u32> = if pictures { tokens.iter().map(|&x| self.token_of(x)).collect::<Result<_>>()? } else { tokens.to_vec() };
+        if let Some(bad) = toks.iter().find(|x| **x as usize >= g.vocab) {
             return Err(e(format!("token {bad} past the vocabulary ({})", g.vocab)));
         }
         let t = tokens.len();
         let ids = a.bytes(t * 4)?;
-        ids.write(0, &i32_bytes(&tokens.iter().map(|x| *x as i32).collect::<Vec<_>>()))?;
+        ids.write(0, &i32_bytes(&toks.iter().map(|x| *x as i32).collect::<Vec<_>>()))?;
         let x = a.f32(t * g.n_embd)?;
         let row_bytes = self.embd.ty.bytes(g.n_embd as u64).ok_or_else(|| e("the embedding's row size"))? as i64;
         // SAFETY: the table [vocab][n_embd] in its blocks, t token ids on the GPU, x [t][n_embd].
         ffi::check(unsafe { (k.embed)(self.raw(), self.embd.ty.code() as c_int, self.embd.buf.ptr(), row_bytes, ids.ptr().cast(), t as i64, g.n_embd as i64, x.fp()) },
                    "token rows")?;
+        if pictures {
+            self.image_spans(tokens, &x)?;
+        }
         Ok(x)
     }
 
     /// One forward pass of `tokens` at the session's position: the last `n_out` rows' logits
     fn pass(&self, s: &mut NSession, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         let _w = self.work.lock().unwrap();
+        // a picture's rows made before the pass takes the arena (the tower runs in it)
+        if tokens.iter().any(|&x| vision::is_image(x)) {
+            self.images_ready(tokens)?;
+        }
         let big = tokens.len() > self.resident && self.borrow_bytes > 0;
         if big {
             // what this pass's rows take (the rest of the cache keeps its experts)
@@ -2191,6 +2220,17 @@ impl Engine for Nc {
             Some(c) => nextcuda_llm::ExpertStats { vram_hits: c.hits, swapped_in: c.swapped, from_host: c.swapped, read_direct: c.direct, prefetched: c.prefetched, prefetch_used: 0 },
             None => nextcuda_llm::ExpertStats::default(),
         }
+    }
+    fn sees(&self) -> bool {
+        self.vision.is_some()
+    }
+    /// A picture's span: (positions, 1), its ids `key | i` for i in the span (crate::vision)
+    fn add_picture(&self, key: u32, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize)> {
+        let v = self.vision.as_ref().ok_or_else(|| e("this model takes no pictures (NS_NC_VISION: the projector)"))?;
+        Ok((v.add(key, rgb, w, h)?, 1))
+    }
+    fn picture_marker(&self) -> Option<&'static str> {
+        self.vision.as_ref().map(|_| vision::MARKER)
     }
     fn gpu_info(&self) -> Vec<GpuInfo> {
         let (total, free) = self.gpu.memory().unwrap_or((0, None));
