@@ -119,6 +119,21 @@ int ns_llm_nemochonk_v_softmax(ns_gpu* g, float* s, int64_t rows, int64_t n, flo
 /* gate [n] = silu(gate) * up */
 int ns_llm_nemochonk_v_silu_mul(ns_gpu* g, float* gate, const float* up, int64_t n);
 
+/* the DFlash2 drafter (dflash.cu): drafts only */
+/* y [T][C] = w0 x[..][0] + w1 x[..][1] + w2 x[..][2] of the streams x [T][C][3] */
+int ns_llm_nemochonk_df_tap(ns_gpu* g, const float* x, float w0, float w1, float w2, float* y, int64_t T, int64_t C);
+/* out[t][c] = sum over taps k < K, k <= t of (base[side][k][c] + dyn[t][side][k][c / G]) * in[t - k][c] (one block of T rows) */
+int ns_llm_nemochonk_df_conv(ns_gpu* g, const float* in, const float* dyn, int64_t dld, const float* base, int side, float* out, int64_t T, int64_t C,
+                             int64_t G, int64_t K);
+/* NeoX rotation of x [T][H][D] in place at positions p0 + t */
+int ns_llm_nemochonk_df_rope(ns_gpu* g, float* x, int64_t T, int64_t H, int64_t D, int64_t p0, float theta);
+/* rows x [T][D] into the half ring cache [cap][D] at (p0 + t) % cap */
+int ns_llm_nemochonk_df_put(ns_gpu* g, const float* x, void* cache, int64_t cap, int64_t p0, int64_t T, int64_t D);
+int64_t ns_llm_nemochonk_df_attn_scratch(int64_t T, int64_t H, int64_t KVH, int64_t nctx, int64_t chunk);
+/* q [T][H][128] against the cache's rows lo..hi (ring of cap, [cap][KVH][128] half) and the block's own kb, vb [T][KVH][128], not causal */
+int ns_llm_nemochonk_df_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, int64_t cap, int64_t lo, int64_t hi, const float* kb,
+                             const float* vb, float* out, int64_t T, int64_t H, int64_t KVH, float scale, float* scratch, int64_t chunk);
+
 #ifdef __cplusplus
 }
 #endif

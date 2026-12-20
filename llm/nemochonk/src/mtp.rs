@@ -163,7 +163,7 @@ impl Nc {
         let (kc, vc, ik) = (DevBuf::new(&self.gpu, own * g.head * 2)?, DevBuf::new(&self.gpu, own * g.head * 2)?, DevBuf::new(&self.gpu, own * g.idx_dim * 2)?);
         let pending = DevBuf::new(&self.gpu, g.n_embd * 4)?;
         pending.fill(0)?;
-        let s = NSession { pos: 0, max_ctx: own, st: vec![LState::Mqa { k: kc, v: vc, ik }], last_rows: 0, own, long: false, host: None, view: None, mtp: None, snaps: None,
+        let s = NSession { pos: 0, max_ctx: own, st: vec![LState::Mqa { k: kc, v: vc, ik }], last_rows: 0, own, long: false, host: None, view: None, mtp: None, snaps: None, df: None,
                            id: 0, gen: 0 };
         Ok(MtpSess { s, pending, last_hn: DevBuf::new(&self.gpu, 8 * g.n_embd * 4)?, preds: Vec::new(), lag: Vec::new(), skip: 0,
                      lag_h: DevBuf::new(&self.gpu, 16 * g.n_embd * 4)? })
@@ -341,7 +341,7 @@ impl Nc {
 }
 
 /// floats -> Q8_0 blocks (32 values: a half scale, 32 int8), as ggml quantizes them
-fn q8_0(x: &[f32]) -> Vec<u8> {
+pub(crate) fn q8_0(x: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(x.len() / 32 * 34);
     for b in x.chunks_exact(32) {
         let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));

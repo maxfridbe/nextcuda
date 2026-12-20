@@ -245,3 +245,45 @@ pub fn vis() -> nextcuda_core::Result<&'static Vis> {
     .as_ref()
     .map_err(|m| nextcuda_core::Error(m.clone()))
 }
+
+/// The DFlash2 drafter's kernels (kernels/llm/nemochonk/dflash.cu), bound when the drafter loads
+#[allow(clippy::type_complexity)]
+pub struct Dfk {
+    pub tap: unsafe extern "C" fn(G, F, f32, f32, f32, FM, i64, i64) -> c_int,
+    pub conv: unsafe extern "C" fn(G, F, F, i64, F, c_int, FM, i64, i64, i64, i64) -> c_int,
+    pub rope: unsafe extern "C" fn(G, FM, i64, i64, i64, i64, f32) -> c_int,
+    pub put: unsafe extern "C" fn(G, F, M, i64, i64, i64, i64) -> c_int,
+    pub attn_scratch: unsafe extern "C" fn(i64, i64, i64, i64, i64) -> i64,
+    pub attn: unsafe extern "C" fn(G, F, P, P, i64, i64, i64, F, F, FM, i64, i64, i64, f32, FM, i64) -> c_int,
+    pub silu_mul: unsafe extern "C" fn(G, FM, F, i64) -> c_int,
+}
+
+// SAFETY: function pointers into the library, which stays loaded for the process.
+unsafe impl Send for Dfk {}
+unsafe impl Sync for Dfk {}
+
+pub fn dfk() -> nextcuda_core::Result<&'static Dfk> {
+    static V: OnceLock<std::result::Result<Dfk, String>> = OnceLock::new();
+    V.get_or_init(|| {
+        let lib = nextcuda_core::api().map_err(|e| e.0)?;
+        let sym = |name: &str| {
+            let p = lib.symbol(name);
+            if p.is_null() { Err(format!("{name} is not in the kernel library (the llm library, rebuilt: kernels/build.sh)")) } else { Ok(p) }
+        };
+        // SAFETY: each symbol is declared in nc.h with its field's signature.
+        #[allow(clippy::missing_transmute_annotations)]
+        unsafe {
+            Ok(Dfk {
+                tap: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_df_tap")?),
+                conv: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_df_conv")?),
+                rope: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_df_rope")?),
+                put: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_df_put")?),
+                attn_scratch: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_df_attn_scratch")?),
+                attn: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_df_attn")?),
+                silu_mul: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_v_silu_mul")?),
+            })
+        }
+    })
+    .as_ref()
+    .map_err(|m| nextcuda_core::Error(m.clone()))
+}

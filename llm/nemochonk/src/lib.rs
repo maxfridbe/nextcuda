@@ -17,6 +17,7 @@ mod pool;
 pub mod selftest;
 mod long;
 mod mtp;
+mod dflash;
 mod vision;
 mod vision_run;
 
@@ -522,6 +523,11 @@ pub struct Nc {
     /// the MTP block (NS_NC_MTP: its side file), its draft statistics, the drafts' depth measured in decode
     /// (NS_NC_MTP_MEASURE)
     mtp: Option<mtp::Mtp>,
+    /// the DFlash2 drafter (NS_NC_DFLASH: its directory); NS_NC_DRAFT=mtp prefers the MTP block when both are loaded
+    df: Option<dflash::Df>,
+    draft_mtp: bool,
+    /// decode steps, drafts, kept; steps by drafts kept (NS_NC_TIMES prints them every 64 steps)
+    draft_stats: Mutex<(u64, u64, u64, [u64; 8], [u64; 8])>,
     mtp_stats: Mutex<mtp::MtpStats>,
     mtp_measure: usize,
     /// the MTP block's drafts a decode step (NS_NC_MTP_DRAFTS, 1)
@@ -576,6 +582,8 @@ pub struct NSession {
     /// a verify pass's delta-layer states after each row but the last ([row][2 x delta layer + 0 conv / 1 state]), for
     /// a rollback
     snaps: Option<Vec<Vec<DevBuf>>>,
+    /// with the DFlash2 drafter (NS_NC_DFLASH): its rows for this session
+    df: Option<Box<dflash::DfSess>>,
 }
 
 static SESSION_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -946,6 +954,10 @@ impl Nc {
             None => None,
         };
         let key_layers = g.layers + mtp.is_some() as usize;
+        let df = match std::env::var("NS_NC_DFLASH").ok().filter(|v| !v.is_empty()) {
+            Some(p) => Some(dflash::Df::load(std::path::Path::new(&p), &gpu, k, &g, log)?),
+            None => None,
+        };
         // SAFETY: the GPU's handle.
         ffi::check(unsafe { (k.mmq_reserve)(gpu.raw()) }, "the prompt products' room")?;
         // a prompt's passes: NS_NC_CHUNK rows (4096) in an arena borrowed from the expert cache's tail; passes of up to
@@ -1065,6 +1077,7 @@ impl Nc {
                     None => None,
                 },
                 pred_last: Mutex::new((usize::MAX, Vec::new(), Vec::new(), [0; 4])), predict_up: env_usize("NS_NC_PREDICT_UP").unwrap_or(8),
+                draft_stats: Mutex::new((0, 0, 0, [0; 8], [0; 8])), df, draft_mtp: std::env::var("NS_NC_DRAFT").is_ok_and(|v| v == "mtp"),
                 mtp, mtp_stats: Mutex::new(Default::default()), mtp_measure: env_usize("NS_NC_MTP_MEASURE").unwrap_or(0),
                 mtp_drafts: env_usize("NS_NC_MTP_DRAFTS").unwrap_or(1).min(7),
                 mtp_vocab: env_usize("NS_NC_MTP_VOCAB").unwrap_or(65536).max(1024),
@@ -1337,6 +1350,14 @@ impl Nc {
         let x = a.f32(t * ne * 3)?;
         // SAFETY: e0 [t][C] into the three streams x [t][C][3].
         ffi::check(unsafe { (k.hc_init)(self.raw(), e0.fp(), x.fp(), t as i64, ne as i64) }, "hc init")?;
+        // with the drafter: fc's sums of its taps, a row a token
+        let df_acc = if s.df.is_some() {
+            let b = a.f32(t * ne)?;
+            b.fill(0)?;
+            Some(b)
+        } else {
+            None
+        };
         let mark = a.mark();
         for (l, ly) in self.layers.iter().enumerate() {
             a.rewind(mark);
@@ -1393,10 +1414,17 @@ impl Nc {
                 self.hc_write(&x, &ly.hc_ffn, &y, t)?;
             }
             tap(&format!("l_out-{l}"), &x)?;
+            if let Some(acc) = &df_acc {
+                self.df_tap(l, &x, t, acc)?;
+            }
         }
         a.rewind(mark);
         s.pos += t;
         s.last_rows = t;
+        if let Some(acc) = &df_acc {
+            let p0 = s.pos - t;
+            self.df_after(s, acc, t, p0)?;
+        }
         self.prof.mark(&self.gpu, "writes");
         // the last n_out rows through the head read and the head, 64 rows a product (with the MTP block: every row's
         // head read, its rows' input)
@@ -2483,7 +2511,11 @@ impl Nc {
             Some(_) => Some(Box::new(self.mtp_session(own)?)),
             None => None,
         };
-        Ok(NSession { pos: 0, max_ctx, st, last_rows: 0, own, long: false, host: None, view: None, mtp, snaps: None,
+        let df = match &self.df {
+            Some(_) => Some(Box::new(self.df_session(own)?)),
+            None => None,
+        };
+        Ok(NSession { pos: 0, max_ctx, st, last_rows: 0, own, long: false, host: None, view: None, mtp, snaps: None, df,
                       id: SESSION_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), gen: 0 })
     }
 
@@ -2513,6 +2545,9 @@ impl Nc {
             m.preds.clear();
             let n = m.lag.len().saturating_sub(gone);
             m.lag.truncate(n);
+        }
+        if let Some(d) = s.df.as_mut() {
+            d.lag = d.lag.saturating_sub(gone);
         }
         Ok(())
     }
@@ -2560,7 +2595,7 @@ impl Engine for Nc {
         self.load_bytes
     }
     fn has_draft(&self) -> bool {
-        self.mtp.is_some()
+        self.mtp.is_some() || self.df.is_some()
     }
     fn prefill_chunk(&self) -> usize {
         self.chunk
@@ -2597,6 +2632,10 @@ impl Engine for Nc {
             m.preds.clear();
             m.lag.clear();
             m.skip = 0;
+        }
+        if let Some(d) = s.df.as_mut() {
+            d.lag = 0;
+            d.done = 0;
         }
         self.drop_mirror(Some(s.id))?;
         Ok(())
@@ -2672,10 +2711,10 @@ impl Engine for Nc {
         Ok(out)
     }
     fn decoder(&self, logits: Vec<f32>, _draft: bool) -> Decoder {
-        Decoder::new(NDecoder { logits: Some(logits), next: None, draft: _draft && self.mtp_drafts > 0 && self.mtp.is_some(), made: 0, took: 0 })
+        Decoder::new(NDecoder { logits: Some(logits), next: None, draft: _draft && (self.mtp_drafts > 0 && self.mtp.is_some() || self.df.is_some()), made: 0, took: 0 })
     }
     fn decoder_after(&self, next: u32, _draft: bool) -> Decoder {
-        Decoder::new(NDecoder { logits: None, next: Some(next), draft: _draft && self.mtp_drafts > 0 && self.mtp.is_some(), made: 0, took: 0 })
+        Decoder::new(NDecoder { logits: None, next: Some(next), draft: _draft && (self.mtp_drafts > 0 && self.mtp.is_some() || self.df.is_some()), made: 0, took: 0 })
     }
     fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let d = d.get_mut::<NDecoder>().ok_or_else(|| e("a decoder of another engine"))?;
@@ -2685,7 +2724,23 @@ impl Engine for Nc {
                 // the MTP block's drafts after x, one verify pass of x and them, the picks while they match (each pick
                 // from its own row's logits: the same tokens a pass at a time gives); the pass rolled back to the rows kept
                 let s = sess_mut(s)?;
-                let drafts = self.mtp_draft(s, x, self.mtp_drafts)?;
+                let drafts = if self.df.is_some() && !(self.draft_mtp && self.mtp.is_some()) {
+                    // the drafter's picks while their running product of probabilities stays above NS_NC_DF_TAU
+                    let (toks, probs) = self.df_draft(s, x)?;
+                    let tau = self.df.as_ref().unwrap().tau;
+                    let mut cum = 1.0f32;
+                    let mut k = 0;
+                    for p in &probs {
+                        cum *= p;
+                        if cum < tau {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    toks[..k].to_vec()
+                } else {
+                    self.mtp_draft(s, x, self.mtp_drafts)?
+                };
                 let rows = self.pass(s, &[&[x][..], &drafts[..]].concat(), drafts.len() + 1, tap)?;
                 let mut out = Vec::with_capacity(rows.len());
                 for (i, l) in rows.iter().enumerate() {
@@ -2697,6 +2752,7 @@ impl Engine for Nc {
                 }
                 d.made += drafts.len() as u64;
                 d.took += (out.len() - 1) as u64;
+                self.draft_stat(drafts.len(), out.len() - 1);
                 self.roll_back(s, out.len())?;
                 d.next = out.last().copied();
                 return Ok(out);

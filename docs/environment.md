@@ -564,6 +564,13 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 | `NS_NC_MTP_VOCAB` | 65536 | with NS_NC_MTP: the drafts' head reads the vocabulary's first rows only (a draft past them is turned down by the verify pass) | llm nemochonk |
 | `NS_NC_MTP_MEASURE` | 0 | Debug, with NS_NC_MTP and NS_NC_TIMES: no drafting; the block's next N drafts made after each decode pass and their hit rate per depth printed | llm nemochonk |
 | `NS_NC_SPLIT` | 250,120 | PCIE_US,HOST_US (0: off): a verify pass's misses of a layer split - some uploaded and multiplied on the card in the same pass while the host does the rest, as many as finish soonest by these costs an expert (one-token passes: measured no gain, not split) | llm nemochonk |
+| `NS_NC_DFLASH` | unset | the DFlash2 drafter's directory (TensorFold/NemoChonk-Nano-95B-A7B-DFlash2: model.safetensors; 798 MiB of Q8_0 on the card, made at load): drafts a block of 15 from the trunk's readouts after blocks 0/10/19/29/39; preferred over NS_NC_MTP when both load (measured slower than MTP here) | llm nemochonk |
+| `NS_NC_DRAFT` | unset | mtp: the MTP block drafts when both it and DFlash2 are loaded | llm nemochonk |
+| `NS_NC_DF_TAU` | 0.3 | with NS_NC_DFLASH: drafts kept while the running product of their probabilities stays at least this (0: all NS_NC_DF_MAX) | llm nemochonk |
+| `NS_NC_DF_MAX` | 4 | with NS_NC_DFLASH: drafts a step at most (1..7) | llm nemochonk |
+| `NS_NC_DF_TAP` | norm | with NS_NC_DFLASH: the trunk readout fed to it - norm (the head's stream read and norm), head (the head's read), mean (the streams' mean); measured alike | llm nemochonk |
+| `NS_NC_DF_SEL` | 1 | with NS_NC_DFLASH: 0 picks each position's best logit instead of the candidate selector's walk | llm nemochonk |
+| `NS_NC_DF_NOCTX` | 0 | Debug, with NS_NC_DFLASH: 1 drafts without the context rows (a check of the injection) | llm nemochonk |
 | `NS_NC_TRACE` | off | Debug: a file each MoE layer's picks are written to, a line a layer of a pass | llm nemochonk |
 | `NS_NC_VISION` | unset | the vision projector (AtomicChat's `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`, pixtral): pictures in prompts (`[IMG]`; OpenAI image_url, Anthropic image, a message's images). A bare name: beside the model | llm nemochonk |
 | `NS_NC_VISION_IDLE_S` | 300 | seconds the vision tower's weights stay in host memory after a picture (0: read for each picture) | llm nemochonk |
