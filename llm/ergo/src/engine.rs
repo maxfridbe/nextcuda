@@ -26,6 +26,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "profile", env: "NS_ERGO_PROFILE", value: "FILE", help: "the routing counts of earlier runs, read at the start and written at the end: which experts are held from the start", at: At::Load },
     EngineOption { name: "kv", env: "NS_ERGO_KV", value: "f16|q8|turbo6|turbo5|turbo4|turbo3|kXvY", help: "the global layers' and the drafter's key / value cache: f16 (default), q8 (q8_0, 0.53 of f16), turbo6 / 5 / 4 / 3 (a random Walsh-Hadamard rotation, then 6 / 5 / 4 / 3 bits a value: 0.39 / 0.33 / 0.27 / 0.20), kXvY keys and values apart (X, Y: 16, 8, 6, 5, 4, 3 bits; k8v4: keys q8, values turbo4); the sliding layers' rings stay f16", at: At::Load },
     EngineOption { name: "kv-draft", env: "NS_ERGO_KV_DRAFT", value: "f16|q8|turbo6|turbo5|turbo4|turbo3|kXvY", help: "the drafter's cache form (default: --opt-kv's); it changes how many drafts are taken, never the text", at: At::Load },
+    EngineOption { name: "host-small", env: "NS_ERGO_HOST_SMALL", value: "0|1", help: "1: a dense matrix that finds no room in VRAM is made as --opt-dense says all the same, in pinned memory (default 0: kept as the file has it, Q8_0: twice the bytes over PCIe a token)", at: At::Load },
     EngineOption { name: "group", env: "NS_ERGO_GROUP", value: "ROWS", help: "rows of a prompt each layer goes over before the next: an expert is brought once for all of them (default 2048)", at: At::Load },
     EngineOption { name: "ahead", env: "NS_ERGO_AHEAD", value: "0..3", help: "layers ahead whose routers guess which experts to read from the file early (default 1)", at: At::Load },
     EngineOption { name: "drafter", env: "NS_ERGO_DRAFTER", value: "FILE", help: "the DSpark drafter's GGUF (default: Ergo-dspark-Q8_0.gguf beside the model; none: no drafts)", at: At::Load },
@@ -92,6 +93,7 @@ impl Options {
             serial: var("NS_ERGO_SERIAL").is_some_and(|v| v == "1"),
             fixed_sum: var("NS_ERGO_FIXED_SUM").is_some_and(|v| v == "1"),
             kv_draft: var("NS_ERGO_KV_DRAFT").and_then(|v| KvForm::parse(&v).map_err(|x| eprintln!("ergo: {x}; the drafter's cache takes NS_ERGO_KV's form")).ok()),
+            host_small: var("NS_ERGO_HOST_SMALL").is_some_and(|v| v == "1"),
             kv: var("NS_ERGO_KV").map_or(Ok(KvForm::HALF), |v| KvForm::parse(&v)).unwrap_or_else(|x| {
                 eprintln!("ergo: {x}; the cache stays f16");
                 KvForm::HALF

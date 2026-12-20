@@ -364,6 +364,9 @@ pub struct Options {
     pub serial: bool,
     /// the global layers' (and the drafter's) cache form
     pub kv: KvForm,
+    /// a dense matrix with no room in VRAM is still made as the dense spec says, in pinned memory (false: kept as the file has it,
+    /// Q8_0, twice the bytes over PCIe each token)
+    pub host_small: bool,
     /// the drafter's own (None: `kv`); it changes how many drafts are taken, never the text
     pub kv_draft: Option<KvForm>,
     /// a long pass's routed experts summed in fixed point, so that it repeats bit for bit whatever order the store hands them
@@ -455,6 +458,9 @@ struct Placer {
     room: u64,
     vram: u64,
     host: u64,
+    /// a matrix the dense spec makes smaller that finds no room in VRAM is made so all the same and kept in pinned memory
+    /// (`Options::host_small`)
+    host_small: bool,
 }
 
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
@@ -496,7 +502,7 @@ impl Ergo {
             return Err(e(format!("ergo: {:.1} GiB free on {}; a context of {ctx} needs {:.1} beside the weights", gib(free), gpu.name, gib(taken + small))));
         }
         let maker = dense::Maker::open(dense::Spec::parse(&o.dense).map_err(e)?, path, o.imatrix.clone(), log)?;
-        let mut pl = Placer { dense: maker, room: free - taken - small, vram: 0, host: 0 };
+        let mut pl = Placer { dense: maker, room: free - taken - small, vram: 0, host: 0, host_small: o.host_small };
         log(format!("ergo: {} layers, {} experts ({} a token) of {:.1} GiB, {:.1} GiB dense; {:.1} GiB free on {}: {:.1} for caches and buffers ({:.2} the {} cache of {ctx}), {:.1} for matrices",
                     g.layers, g.expert_count(), g.used, gib(exps), gib(dense), gib(free), gpu.name, gib(taken), gib(kv), o.kv.name(), gib(pl.room)));
         // the head first (read once a token, all of it), then the layers in order
@@ -1523,6 +1529,14 @@ fn mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, name: &str, pl: &mut Placer) -> R
             pl.room -= n;
             pl.vram += n;
             return Ok(Mat { buf: pl.dense.make(gpu, k, f, t, &raw, ty)?, _host: None, ty, rows: rows as usize, cols: cols as usize });
+        }
+        if pl.host_small {
+            // (made on the card, which has room for it and the file's copy while loading: the caches come later)
+            let made = pl.dense.make(gpu, k, f, t, &raw, ty)?;
+            let mut h = HostBuf::new(gpu, n as usize)?;
+            made.read(0, h.as_mut_slice())?;
+            pl.host += n;
+            return Ok(Mat { buf: h.device_view(0, n as usize)?, _host: Some(h), ty, rows: rows as usize, cols: cols as usize });
         }
     }
     let n = raw.len() as u64;
