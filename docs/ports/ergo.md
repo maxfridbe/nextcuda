@@ -110,7 +110,15 @@ experts' count and types of each layer from the tensors, not from the metadata.
   never changes a result.
 - **Long passes** (prompts): every layer goes over the whole group of rows (`NS_ERGO_GROUP`) before the next one starts, so an
   expert is read and copied up once for all of them; the GPU makes all products.
-- **Caches**: half precision; a global layer has a row for every position, a sliding one a ring of window + chunk + 64.
+- **Caches**: half precision by default; a global layer has a row for every position, a sliding one a ring of window + chunk + 64.
+  `NS_ERGO_KV` stores the global layers' (and the drafter's) rows smaller, the sliding ones stay half: q8 (q8_0), turbo6 / 5 / 4 / 3
+  (a fixed random sign flip and Walsh-Hadamard rotation of each row, every coordinate one of 64 / 32 / 16 / 8 Lloyd-Max points for a
+  coordinate of a random unit vector, one float that keeps the row's norm; the queries turn the same way, the weighted values turn
+  back), or kXvY for keys and values apart. Quantized keys are stored less the mean of the conversation's first pass (softmax does not
+  see a constant logit; it halves the keys' error, Ergo's no-rope keys being 53-76 % mean). `NS_ERGO_KV_DRAFT` sets the drafter's
+  apart (its half cache is 40 KiB a token). See `~/models/nextcuda/ergo/KV.md` on the build machine for the measurements.
+- **Dense matrices without room** (`NS_ERGO_HOST_SMALL=1`): made Q4_K all the same and kept in pinned memory, half the PCIe bytes of
+  keeping the file's Q8_0; with a long context's caches this is most of the speed back (q8 at 32K: 1.64 -> 2.09 tok/s).
 - **Drafts**: the DSpark drafter (`src/dspark.rs`, made Q4_K at load) proposes up to 7 tokens, cut where its own confidence falls
   under `NS_ERGO_DRAFT_FLOOR`; one pass verifies them and the sampler picks every token from the model's logits.
 - **RAM**: the experts' cache is page-locked, at most 70.6 % of the machine's RAM and 26 GiB less than what is available, and it pauses
