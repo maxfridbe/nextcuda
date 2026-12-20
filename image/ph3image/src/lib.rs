@@ -363,6 +363,15 @@ fn float_table(path: &Path, prefix: &str) -> nextcuda_h3::Result<nextcuda_gguf::
     nextcuda_gguf::safetensors::SafeTensors::from_tensors(path, tensors).map_err(|e| nextcuda_h3::Error(e.0))
 }
 
+/// H3's silo on the cards about to be opened: this engine runs H3's denoiser, so H3's silo is its own
+/// (`kernels/video/h3/silo`; none with NS_SILO=0)
+pub(crate) fn bind_silo(gpus: &[usize]) -> nextcuda_h3::Result<()> {
+    for i in gpus {
+        nextcuda_h3::silo::bind(*i, nextcuda_core::silo_for(nextcuda_h3::silo::NAME, *i).map_err(|e| nextcuda_h3::Error(e.0))?)?;
+    }
+    Ok(())
+}
+
 impl PH3Image {
     /// The text encoder, its connector and the decoder on the last card, then the denoiser's blocks over all of them
     /// (`reserve` bytes kept on each beside its blocks for a picture's buffers)
@@ -370,6 +379,7 @@ impl PH3Image {
         let t0 = Instant::now();
         nextcuda_core::use_kind("image");
         let idx: Vec<usize> = if gpus.is_empty() { vec![0] } else { gpus.iter().map(|g| g.index).collect() };
+        bind_silo(&idx)?;
         let devs = idx.iter().map(|i| Device::open_index(*i)).collect::<nextcuda_h3::Result<Vec<_>>>()?;
         let te_dev = devs.last().cloned().ok_or("no card")?;
         let te_path = role(files, "text-encoder")?.to_path_buf();
@@ -404,6 +414,8 @@ impl PH3Image {
         let turbo = files.get(TURBO).map(|p| Checkpoint::open(p)).transpose()?;
         if let Some(ck) = &turbo {
             e.side = (0..e.cfg.blocks).map(|i| lora::block_bytes(ck, "blocks", i)).collect();
+            // (one card: its blocks were placed by now, without the LoRA beside them)
+            e.release();
         }
         let t1 = Instant::now();
         let b = e.blocks()?;
@@ -519,6 +531,7 @@ impl PH3Image {
             log(format!("{ARCH}: the pictures as kept from the last request"));
             return Ok(s.clone());
         }
+        self.e.room_to_encode(log)?;
         let set = Arc::new(match condition {
             true => {
                 let (refs, mut pieces, canvas) = self.edit_inputs(pics, size, log)?;
@@ -570,8 +583,13 @@ impl PH3Image {
     fn picture(&self, cond: &Cond, refs: &[Encoded], (w, h): (usize, usize), seed: u64, sig: &[f32], start: Option<&[f32]>,
                (eta, s_noise): (f32, f32), tick: &mut dyn FnMut(Option<usize>) -> Result<()>) -> nextcuda_h3::Result<Vec<f32>> {
         let e = &self.e;
-        let model = e.blocks()?;
         let l = cond.ctx.len() / self.connector.out;
+        let shape = Shape { t: 1, h: h / 16, w: w / 16, audio_t: AUDIO_T };
+        // on one card: as many of the blocks on it as leave the picture its buffers
+        let sizes = Conditions { refs: refs.iter().map(|r| RefIn::Image { latent: Vec::new(), h: r.h, w: r.w }).collect(), ..Conditions::default() };
+        let tokens = denoiser::layout_of(l, shape, &sizes)?.tokens();
+        let refiner = denoiser::refiner_room(&e.ck, &e.cfg, l);
+        let model = e.blocks_beside(&|b| refiner.max(denoiser::clip_room(&e.cfg, tokens, b)), &mut |m| eprintln!("{m}"))?;
         let refined = cond.refined.lock().unwrap().clone();
         let text = match refined {
             Some(b) => Tensor::from_bytes(&e.dev, DType::BF16, &[l, e.cfg.hidden], &b)?,
@@ -593,7 +611,6 @@ impl PH3Image {
             let latent = r.latent.iter().zip(&n).map(|(z, n)| NOISE_AUG * z + (1.0 - NOISE_AUG) * n).collect();
             c.refs.push(RefIn::Image { latent, h: r.h, w: r.w });
         }
-        let shape = Shape { t: 1, h: h / 16, w: w / 16, audio_t: AUDIO_T };
         let noise_v = g.randn(24 * shape.h * shape.w);
         // diffusers draws the audio rows as [channel-major rows, 32 features]: here [32 features, 2 channels, frames]
         let rows = g.randn(2 * AUDIO_T * e.outer.audio_c);

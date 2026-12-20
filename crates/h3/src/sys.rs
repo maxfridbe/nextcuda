@@ -155,9 +155,43 @@ pub struct Api {
         *mut c_void,    // out
         c_int,          // out_dt
     ) -> c_int,
+    /// ctx, q, Sq, qs, k, v, Skv, kvs, dt, H, D, out, out_dt
+    #[allow(clippy::type_complexity)]
+    pub attention_qk: unsafe extern "C" fn(*mut c_void, *const c_void, i64, i64, *const c_void, *const c_void, i64, i64, c_int, i64, i64, *mut c_void, c_int) -> c_int,
+    /// ctx, x, x_dt, M, H, D, stride, cs, rot_dim
+    pub rope: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, i64, i64, i64, i64, *const f32, c_int) -> c_int,
     /// The MoE experts' kernels (`nsd_moe_*`); `None` in a kernel library built before them - everything else still
     /// loads, and only an engine given an experts file fails (at load, with the rebuild named)
     pub moe: Option<Moe>,
+    /// uploads ordered against the kernels on the card (`nsd_feed`, `nsd_fed`, `nsd_fed_done`): what streams a denoiser's
+    /// blocks; `None` in a kernel library built before them - every block on the card then
+    pub feed: Option<Feed>,
+    /// the bare int8 product and its buffers (`nsd_int8_mma`, `nsd_scratch`), between the silo's kernels; `None` in a
+    /// kernel library built before them - the shared int8 product whole then
+    pub int8: Option<Int8>,
+    /// ctx, out card, out stream (`nsd_gpu_stream`): what the silo's kernels queue on; `None` in a kernel library built
+    /// before it - the shared kernels then
+    pub gpu_stream: Option<unsafe extern "C" fn(*mut c_void, *mut c_int, *mut *mut c_void) -> c_int>,
+}
+
+/// `nsd_int8_mma`, `nsd_scratch` (nsd.h)
+#[derive(Clone, Copy)]
+pub struct Int8 {
+    /// ctx, xq, M, K, w, N, acc
+    pub mma: unsafe extern "C" fn(*mut c_void, *const i8, i64, i64, *const i8, i64, *mut i32) -> c_int,
+    /// ctx, slot, bytes
+    pub scratch: unsafe extern "C" fn(*mut c_void, c_int, u64) -> *mut c_void,
+}
+
+/// `nsd_feed`, `nsd_fed`, `nsd_fed_done` (nsd.h)
+#[derive(Clone, Copy)]
+pub struct Feed {
+    /// ctx, slot, dst, pinned src, bytes
+    pub feed: unsafe extern "C" fn(*mut c_void, c_int, *mut c_void, *const c_void, u64) -> c_int,
+    /// ctx, slot
+    pub fed: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    /// ctx, slot
+    pub done: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
 }
 
 /// `nsd_moe_route`, `nsd_moe_gather_rows`, `nsd_moe_scatter_add_rows` (nsd.h)
@@ -244,6 +278,24 @@ impl Api {
             gate_add: sym!("nsd_gate_add"),
             attention: sym!("nsd_attention"),
             attention_batch: sym!("nsd_attention_batch"),
+            attention_qk: sym!("nsd_attention_qk"),
+            rope: sym!("nsd_rope"),
+            feed: {
+                let (f, w, d) = (find("nsd_feed"), find("nsd_fed"), find("nsd_fed_done"));
+                // SAFETY: the symbols' types are the ones declared in nsd.h.
+                (!f.is_null() && !w.is_null() && !d.is_null())
+                    .then(|| unsafe { Feed { feed: std::mem::transmute(f), fed: std::mem::transmute(w), done: std::mem::transmute(d) } })
+            },
+            int8: {
+                let (m, s) = (find("nsd_int8_mma"), find("nsd_scratch"));
+                // SAFETY: the symbols' types are the ones declared in nsd.h.
+                (!m.is_null() && !s.is_null()).then(|| unsafe { Int8 { mma: std::mem::transmute(m), scratch: std::mem::transmute(s) } })
+            },
+            gpu_stream: {
+                let p = find("nsd_gpu_stream");
+                // SAFETY: the symbol's type is the one declared in nsd.h.
+                (!p.is_null()).then(|| unsafe { std::mem::transmute(p) })
+            },
             moe: {
                 let (r, g, a) = (find("nsd_moe_route"), find("nsd_moe_gather_rows"), find("nsd_moe_scatter_add_rows"));
                 if r.is_null() || g.is_null() || a.is_null() {

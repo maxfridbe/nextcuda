@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use crate::device::{Buf, Device, Pinned, Tensor};
 use crate::dtype::DType;
 use crate::dit::{Config, Scratch};
+use crate::ops::{int8_silo, Int8Call};
 use crate::reference;
 use crate::safetensors::Checkpoint;
 use crate::{Ctx, Error, Result};
@@ -650,6 +651,8 @@ struct CardState {
     /// int32 [tokens] each: the router's choices, and the tokens grouped by expert
     idx: Option<Tensor>,
     perm: Option<Tensor>,
+    /// the last `mlp`'s block and its tokens' experts
+    chosen: (usize, Vec<i32>),
 }
 
 /// The experts on the cards, and the forward through them.
@@ -791,6 +794,14 @@ impl Moe {
         self.card_of.contains_key(&layer)
     }
 
+    /// The experts the tokens of block `layer`'s last pass took, when it was this card's last MoE block (a long
+    /// sequence's: the last chunk's)
+    pub fn chosen(&self, layer: usize) -> Option<Vec<i32>> {
+        let c = self.cards.get(*self.card_of.get(&layer)?)?.as_ref()?;
+        let st = c.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.chosen.0 == layer).then(|| st.chosen.1.clone())
+    }
+
     /// Called as block `layer` starts (any block, MoE or not): queues the copies of the next streamed blocks' experts
     /// into the staging buffers that hold nothing wanted, so they land while the blocks before them run - what starts a
     /// step (the buffers still hold the last step's final blocks), and what a one-buffer card relies on. The device is
@@ -847,8 +858,8 @@ impl Moe {
     }
 
     /// `out = shared(h) + experts[route(h)](h)` for `h` [tokens, hidden] on block `layer`'s card. Uses the block scratch's
-    /// buffers that are idle in the MLP half: `att` and `qkv` hold the tokens grouped by expert and their results,
-    /// `fc1` and `act` the experts' middle.
+    /// buffers that are idle in the MLP half: `att` holds the tokens grouped by expert, `fc1` and `act` the experts' middle,
+    /// `fc1`'s unused end their results. (A long sequence comes a chunk at a time: the choice is each token's own.)
     pub fn mlp(&self, layer: usize, card: usize, h: &Tensor, out: &Tensor, s: &Scratch) -> Result<()> {
         let c = self.cards.get(card).and_then(Option::as_ref).filter(|c| c.layers.contains(&layer)).ok_or_else(|| Error(format!("block {layer}'s experts are not on card {card}")))?;
         let (hidden, e_n) = (self.spec.hidden, self.spec.experts);
@@ -858,11 +869,11 @@ impl Moe {
         let dt = h.dtype;
         let code = dt.kernel_code()?;
         let es = dt.size();
-        if h.elements() != m * hidden || out.elements() != m * hidden || out.dtype != dt || s.att.elements() < m * hidden || s.qkv.elements() < m * hidden
-            || s.att.dtype != dt || s.qkv.dtype != dt || s.fc1.dtype != dt || s.act.dtype != dt
-            || s.fc1.elements() < m * 2 * self.spec.shared_w.max(self.spec.private_w) || s.act.elements() < m * self.spec.shared_w.max(self.spec.private_w)
+        if h.elements() != m * hidden || out.elements() != m * hidden || out.dtype != dt || s.att.elements() < m * hidden
+            || s.att.dtype != dt || s.fc1.dtype != dt || s.act.dtype != dt
+            || s.fc1.elements() < m * (2 * self.spec.shared_w.max(self.spec.private_w) + hidden) || s.act.elements() < m * self.spec.shared_w.max(self.spec.private_w)
         {
-            return Err(Error(format!("moe: h {:?}, out {:?} and the scratch (att {:?}, qkv {:?}, fc1 {:?}, act {:?}) do not fit {m} tokens of {hidden}", h.shape, out.shape, s.att.shape, s.qkv.shape, s.fc1.shape, s.act.shape)));
+            return Err(Error(format!("moe: h {:?}, out {:?} and the scratch (att {:?}, fc1 {:?}, act {:?}) do not fit {m} tokens of {hidden}", h.shape, out.shape, s.att.shape, s.fc1.shape, s.act.shape)));
         }
         // 1. the router, and what it chose (read back: the grouping is made on the host - which also waits for everything
         //    queued, the previous block's experts included, so the staging buffers are free for the next copies)
@@ -887,6 +898,7 @@ impl Moe {
         dev.check(rd)?;
         let chosen: Vec<i32> = chosen.chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         let plan = RoutePlan::new(&chosen, e_n)?;
+        c.state.lock().unwrap_or_else(|e| e.into_inner()).chosen = (layer, chosen);
         let pb: Vec<u8> = plan.perm.iter().flat_map(|v| v.to_le_bytes()).collect();
         let wr = unsafe { (dev.api.write)(dev.ctx, perm, pb.as_ptr().cast(), pb.len() as u64) };
         dev.check(wr)?;
@@ -902,7 +914,9 @@ impl Moe {
         self.expert(dev, code, hidden, &self.layout.parts[0], at, (h.buf.ptr().cast_const(), m), s, out.buf.ptr())?;
         // 3. the tokens grouped by expert, each expert on its group, the results added back where the tokens were
         let grouped = s.att.buf.ptr();
-        let results = s.qkv.buf.ptr();
+        // (behind the experts' middle in `fc1`, which is wider than it needs: a long sequence's `fc1` and `act` are the qkv
+        // buffer again)
+        let results = s.fc1.view(m * 2 * self.spec.shared_w.max(self.spec.private_w), &[m, hidden])?.buf.ptr();
         let rc = unsafe { (api.gather_rows)(dev.ctx, h.buf.ptr().cast_const(), code, perm.cast_const().cast(), m as i64, hidden as i64, grouped) };
         dev.check(rc)?;
         for e in 0..e_n {
@@ -925,16 +939,18 @@ impl Moe {
         let w = p.width;
         // SAFETY: as in `mlp`: this expert's weights and scales are inside the block's bytes, the activations inside the
         // scratch, with the sizes `mlp` checked (n rows of at most the widest expert).
-        let rc = unsafe {
-            (dev.api.int8_linear)(dev.ctx, x, code, n as i64, hidden as i64, at(p.fc1_w).cast(), (2 * w) as i64, at(p.fc1_s).cast(), std::ptr::null(), s.fc1.buf.ptr(), code, GROUP as i32, 0)
-        };
-        dev.check(rc)?;
-        let rc = unsafe { (dev.api.swiglu)(dev.ctx, s.fc1.buf.ptr().cast_const(), code, n as i64, w as i64, s.act.buf.ptr(), code) };
-        dev.check(rc)?;
-        let rc = unsafe {
-            (dev.api.int8_linear)(dev.ctx, s.act.buf.ptr().cast_const(), code, n as i64, w as i64, at(p.fc2_w).cast(), hidden as i64, at(p.fc2_s).cast(), std::ptr::null(), y, code, GROUP as i32, 0)
-        };
-        dev.check(rc)
+        unsafe {
+            let product = |x, out, k: usize, outs: usize, weight: usize, scale: usize| -> Result<()> {
+                let c = Int8Call { x, out, code, m: n, k, n: outs, weight: at(weight).cast(), scale: at(scale).cast(), group: GROUP };
+                if code != DType::F32.kernel_code()? && int8_silo(dev, &c)? {
+                    return Ok(());
+                }
+                dev.check((dev.api.int8_linear)(dev.ctx, c.x, code, n as i64, k as i64, c.weight, outs as i64, c.scale, std::ptr::null(), c.out, code, GROUP as i32, 0))
+            };
+            product(x, s.fc1.buf.ptr(), hidden, 2 * w, p.fc1_w, p.fc1_s)?;
+            dev.check((dev.api.swiglu)(dev.ctx, s.fc1.buf.ptr().cast_const(), code, n as i64, w as i64, s.act.buf.ptr(), code))?;
+            product(s.act.buf.ptr().cast_const(), y, w, hidden, p.fc2_w, p.fc2_s)
+        }
     }
 }
 
@@ -1444,7 +1460,7 @@ mod tests {
         let devs = Device::list().unwrap().iter().map(|g| Device::open_index(g.index).unwrap()).collect::<Vec<_>>();
         let mut log = |l: String| eprintln!("{l}");
         let moe = crate::jobs::MoeOptions { file: ex.into(), force: false, resident: std::env::var("H3_RESIDENT").ok().and_then(|v| v.parse().ok()) };
-        let e = crate::jobs::Engine::load_cards_moe(devs, Path::new(&base), None, 8, Some(moe), &mut log).unwrap();
+        let e = crate::jobs::Engine::load_cards_with(devs, Path::new(&base), None, 8, crate::jobs::Extras { moe: Some(moe), adapter: None }, &mut log).unwrap();
         let model = e.blocks().unwrap();
         // bench_blocks keeps its stream on the first card: only the blocks that sit there
         let on_first = model.dev_of.iter().take_while(|d| **d == 0).count().min(std::env::var("H3_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX));
@@ -1469,7 +1485,7 @@ mod tests {
         let devs = Device::list().unwrap().iter().map(|g| Device::open_index(g.index).unwrap()).collect::<Vec<_>>();
         let mut log = |l: String| eprintln!("{l}");
         let moe = (std::env::var("H3_NO_EXPERTS").is_err()).then(|| crate::jobs::MoeOptions { file: var("H3_EXPERTS").into(), force: false, resident: None });
-        let e = crate::jobs::Engine::load_cards_moe(devs, Path::new(&var("H3_BASE")), None, 8, moe, &mut log).unwrap();
+        let e = crate::jobs::Engine::load_cards_with(devs, Path::new(&var("H3_BASE")), None, 8, crate::jobs::Extras { moe, adapter: None }, &mut log).unwrap();
         let spec = serde_json::json!({"kind": "generate", "prompt": var("H3_PROMPT"), "out": var("H3_OUT"), "width": 384, "height": 288, "seconds": 1.0,
             "steps": var("H3_STEPS").parse::<u64>().unwrap(), "seed": 7, "te": var("H3_TE"), "tokenizer": var("H3_TOKENIZER"), "vae": var("H3_VAE"),
             "audio_vae": var("H3_AUDIO_VAE")});

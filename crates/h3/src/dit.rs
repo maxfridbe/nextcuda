@@ -28,6 +28,7 @@ use crate::dtype::{bytes_to_f32, DType};
 use crate::gguf::GType;
 use crate::ops::{self, Int8Linear, KLinear, Mod, Rows};
 use crate::safetensors::Checkpoint;
+use crate::stream::{self, HostCache, Parts, Stream};
 use crate::{load, Ctx, Error, Result};
 
 /// The sizes of the denoiser, read from a checkpoint's shapes.
@@ -110,7 +111,7 @@ pub struct Block {
     norm1: Tensor,
     norm2: Tensor,
     q_norm: Tensor,
-    k_norm: Tensor,
+    pub(crate) k_norm: Tensor,
     qkv: Weight,
     out_proj: Weight,
     /// the dense FFN; `None` in a block that runs the MoE experts (`Config::moe`)
@@ -248,15 +249,22 @@ impl Step {
         let row_bytes: Vec<u8> = rows.iter().flat_map(|x| x.to_le_bytes()).collect();
         // a model on one card is on `dev`; split, each block's tables go to its own card
         let devs: Vec<Arc<Device>> = if model.devs.len() > 1 { model.devs.clone() } else { vec![dev.clone()] };
-        let mut tables = Vec::with_capacity(model.blocks.len());
-        for (i, b) in model.blocks.iter().enumerate() {
+        // a block's six tables in one piece, the blocks over a few threads: one after the other on one thread they were a
+        // quarter of a second of every step
+        let one = r * cfg.hidden * 4;
+        let n = model.blocks.len();
+        let each = n.div_ceil(8).max(1);
+        let bytes: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let parts: Vec<_> = model.blocks.chunks(each).map(|bs| s.spawn(|| bs.iter().map(|b| b.tables(cfg, t_emb).iter().flat_map(|v| f32_bytes(v)).collect()).collect::<Vec<Vec<u8>>>())).collect();
+            parts.into_iter().flat_map(|p| p.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        });
+        let mut tables = Vec::with_capacity(n);
+        for (i, t) in bytes.iter().enumerate() {
             let on = &devs[model.dev_of.get(i).copied().unwrap_or(0).min(devs.len() - 1)];
-            let t = b.tables(cfg, t_emb);
-            let mut dev_t = Vec::with_capacity(6);
-            for v in &t {
-                dev_t.push(Tensor::from_bytes(on, DType::F32, &[r, cfg.hidden], &f32_bytes(v))?);
-            }
-            tables.push(dev_t.try_into().map_err(|_| Error("six tables per block".into()))?);
+            let all = Arc::new(on.alloc(t.len())?);
+            all.write(0, t)?;
+            let six = (0..6).map(|k| Ok(Tensor { buf: all.part(k * one, one)?, dtype: DType::F32, shape: vec![r, cfg.hidden] })).collect::<Result<Vec<_>>>()?;
+            tables.push(six.try_into().map_err(|_| Error("six tables per block".into()))?);
         }
         let cs_bytes = f32_bytes(&cs);
         Ok(Step {
@@ -268,7 +276,20 @@ impl Step {
     }
 }
 
+/// An attention that is not one over every row of the sequence (MPEG-Diffusion's two tracks, mpeg.rs): told the qkv
+/// rows before and after their norms and rotations
+pub trait SplitAttention {
+    /// qkv [S, 3 H D] as the qkv linear wrote it (k_norm: this block's per-head key norm)
+    fn before_rope(&self, index: usize, qkv: &Tensor, k_norm: &Tensor) -> Result<()>;
+    /// q and k rotated in qkv; write every row's attention output into att [S, H D]
+    fn attend(&self, index: usize, qkv: &Tensor, att: &Tensor) -> Result<()>;
+}
+
 /// The buffers a block writes between its kernels; one set serves every block.
+///
+/// Up to `WHOLE` tokens every buffer holds all of them. A longer sequence goes through the linears `chunk` rows at a time
+/// - only the attention needs every token at once - and the MLP's two wide buffers are the qkv buffer again, which is free
+/// by then: 57 KB a token instead of 166 (a 1344x768 clip of 10 s, 73,494 tokens: 4.0 GiB, not 11.3).
 pub struct Scratch {
     pub(crate) h: Tensor,
     pub(crate) qkv: Tensor,
@@ -276,25 +297,71 @@ pub struct Scratch {
     pub(crate) proj: Tensor,
     pub(crate) fc1: Tensor,
     pub(crate) act: Tensor,
-    /// a LoRA's middle product [tokens, rank]
+    /// a LoRA's middle product [chunk, rank]
     pub(crate) lora: Tensor,
+    /// the rows the linears take at a time: the tokens, or fewer (h, proj, fc1, act, lora are this long)
+    pub(crate) chunk: usize,
 }
 
 /// The widest LoRA the scratch has room for.
 pub const MAX_LORA_RANK: usize = 384;
+/// The longest sequence whose linears run in one piece, and the most rows of a piece in a longer one
+const WHOLE: usize = 4096;
+const CHUNK: usize = 8192;
 
 impl Scratch {
+    /// The rows the linears take at a time over `tokens`. The MLP's buffers (3 ffn a row) must fit in the qkv's.
+    fn chunk_of(cfg: &Config, tokens: usize) -> usize {
+        if tokens <= WHOLE {
+            return tokens;
+        }
+        (tokens * 3 * cfg.heads * cfg.head_dim / (3 * cfg.ffn)).min(CHUNK)
+    }
+
+    /// The bytes `new` allocates for `tokens` (16-bit values)
+    pub fn bytes(cfg: &Config, tokens: usize) -> u64 {
+        let (w, c) = (cfg.heads * cfg.head_dim, Self::chunk_of(cfg, tokens));
+        let wide = if c == tokens { 3 * cfg.ffn * c } else { 0 };
+        2 * (tokens * 4 * w + c * (2 * cfg.hidden + MAX_LORA_RANK) + wide) as u64
+    }
+
     pub fn new(dev: &Arc<Device>, cfg: &Config, tokens: usize, dtype: DType) -> Result<Scratch> {
+        Self::with_chunk(dev, cfg, tokens, Self::chunk_of(cfg, tokens), dtype)
+    }
+
+    /// Every buffer for every token, however many (a comparison of whole tensors)
+    pub fn whole(dev: &Arc<Device>, cfg: &Config, tokens: usize, dtype: DType) -> Result<Scratch> {
+        Self::with_chunk(dev, cfg, tokens, tokens, dtype)
+    }
+
+    fn with_chunk(dev: &Arc<Device>, cfg: &Config, tokens: usize, c: usize, dtype: DType) -> Result<Scratch> {
         let w = cfg.heads * cfg.head_dim;
+        let (wide, narrow) = ([c, 2 * cfg.ffn], [c, cfg.ffn]);
+        let (qkv, fc1, act) = if c == tokens {
+            (Tensor::new(dev, dtype, &[tokens, 3 * w])?, Tensor::new(dev, dtype, &wide)?, Tensor::new(dev, dtype, &narrow)?)
+        } else {
+            let es = dtype.size();
+            let all = Arc::new(dev.alloc(tokens * 3 * w * es)?);
+            let part = |at: usize, shape: &[usize]| -> Result<Tensor> {
+                Ok(Tensor { buf: all.part(at * es, shape.iter().product::<usize>() * es)?, dtype, shape: shape.to_vec() })
+            };
+            (part(0, &[tokens, 3 * w])?, part(0, &wide)?, part(c * 2 * cfg.ffn, &narrow)?)
+        };
         Ok(Scratch {
-            h: Tensor::new(dev, dtype, &[tokens, cfg.hidden])?,
-            qkv: Tensor::new(dev, dtype, &[tokens, 3 * w])?,
+            h: Tensor::new(dev, dtype, &[c, cfg.hidden])?,
+            qkv,
             att: Tensor::new(dev, dtype, &[tokens, w])?,
-            proj: Tensor::new(dev, dtype, &[tokens, cfg.hidden])?,
-            fc1: Tensor::new(dev, dtype, &[tokens, 2 * cfg.ffn])?,
-            act: Tensor::new(dev, dtype, &[tokens, cfg.ffn])?,
-            lora: Tensor::new(dev, dtype, &[tokens, MAX_LORA_RANK])?,
+            proj: Tensor::new(dev, dtype, &[c, cfg.hidden])?,
+            fc1,
+            act,
+            lora: Tensor::new(dev, dtype, &[c, MAX_LORA_RANK])?,
+            chunk: c,
         })
+    }
+
+    /// A buffer of the stream's size that is free between blocks (a ControlNet's additions)
+    pub(crate) fn between(&self, hidden: usize) -> Result<crate::device::View<'_>> {
+        self.qkv.view(0, &[self.qkv.shape[0], hidden])
     }
 }
 
@@ -327,6 +394,8 @@ pub struct Blocks {
     pub warm: std::sync::Mutex<Option<Vec<u64>>>,
     /// the MoE experts of the blocks `cfg.moe` names, once attached (`Blocks::with_moe`)
     pub moe: Option<crate::moe::Moe>,
+    /// the blocks whose matrices do not stay on the card (`stream.rs`; one card only)
+    pub stream: Option<Stream>,
 }
 
 impl Blocks {
@@ -335,6 +404,108 @@ impl Blocks {
         let mut cfg = Config::from_checkpoint(ck)?;
         cfg.blocks = count.unwrap_or(cfg.blocks).min(cfg.blocks);
         Self::load_from(dev, ck, "blocks", cfg, threads)
+    }
+
+    /// Block `i`'s matrices as they stream: where each is in the file and in a slot, and the bytes of a slot
+    fn parts(&self, ck: &Checkpoint, i: usize) -> Result<(Parts, usize)> {
+        let mut p: Parts = linears_of(self.cfg.routed("blocks", i)).iter().map(|l| {
+            let e = ck.get(&format!("blocks.{i}.{l}.weight"))?;
+            Ok((e.name.clone(), e.bytes, 0))
+        }).collect::<Result<_>>()?;
+        let n = stream::lay_out(&mut p);
+        Ok((p, n))
+    }
+
+    /// The denoiser's blocks on one card with `room` bytes for their matrices: all of them when they fit, else the rest
+    /// streamed from pinned host memory (`stream.rs`; `cache` keeps the copies between loads)
+    pub fn load_room(dev: &Arc<Device>, ck: &Checkpoint, cfg: Config, room: u64, threads: usize, cache: &mut HostCache) -> Result<Blocks> {
+        let mut none = cfg;
+        none.blocks = 0;
+        let mut b = Self::load_from(dev, ck, "blocks", none, threads)?;
+        b.cfg = cfg;
+        b.dev_of = vec![0; cfg.blocks];
+        b.kquant = ck.kquant_of("blocks.0.mlp.fc1.weight");
+        if b.kquant.is_some() {
+            let most = LINEARS.iter().map(|l| ck.get(&format!("blocks.0.{l}.weight")).map(|e| e.shape.iter().product::<usize>())).collect::<Result<Vec<_>>>()?.into_iter().max().unwrap_or(0);
+            b.wbuf = vec![Some(Tensor::new(dev, DType::BF16, &[most]).ctx("the buffer the k-quant matrices expand into")?)];
+        }
+        let room = room.saturating_sub(b.wbuf[0].as_ref().map_or(0, |w| w.buf.len() as u64));
+        b.place(ck, (0..cfg.blocks).map(|_| None).collect(), room, threads, cache)?;
+        Ok(b)
+    }
+
+    /// Where the blocks are, for a log
+    pub fn placed(&self) -> String {
+        match &self.stream {
+            None => format!("{} loaded", self.blocks.len()),
+            Some(s) => format!("{} on the card, {} streamed from host memory ({:.2} GiB a step)", self.blocks.len() - s.blocks.len(), s.blocks.len(), s.bytes() as f64 / 1073741824.0),
+        }
+    }
+
+    /// The bytes of the matrices (and the streamed ones' slots) on the card
+    pub fn on_card(&self, ck: &Checkpoint) -> Result<u64> {
+        let mut n = 0;
+        for i in 0..self.blocks.len() {
+            if self.stream.as_ref().and_then(|s| s.slot_of(i)).is_none() {
+                n += self.parts(ck, i)?.1 as u64;
+            }
+        }
+        Ok(n + self.stream.as_ref().map_or(0, |s| s.slot_bytes()))
+    }
+
+    /// The same blocks within `room` bytes for their matrices, what is on the card already counted in: when they take
+    /// more, some move to host memory. Whether any did.
+    pub fn refit(&mut self, ck: &Checkpoint, room: u64, threads: usize, cache: &mut HostCache) -> Result<bool> {
+        if self.on_card(ck)? <= room {
+            return Ok(false);
+        }
+        let blocks = std::mem::take(&mut self.blocks).into_iter().map(Some).collect();
+        self.place(ck, blocks, room, threads, cache)?;
+        Ok(true)
+    }
+
+    /// Puts the blocks where `room` has them: `have` are the ones already assembled
+    fn place(&mut self, ck: &Checkpoint, mut have: Vec<Option<Block>>, room: u64, threads: usize, cache: &mut HostCache) -> Result<()> {
+        let n = self.cfg.blocks;
+        let dev = self.devs[0].clone();
+        let t0 = std::time::Instant::now();
+        let mut parts = (0..n).map(|i| self.parts(ck, i)).collect::<Result<Vec<_>>>()?;
+        let bytes: Vec<u64> = parts.iter().map(|p| p.1 as u64).collect();
+        let g = |b: u64| b as f64 / 1073741824.0;
+        let out = stream::plan(&bytes, room).map_err(|least| {
+            Error(format!("{} has {:.1} GiB for the denoiser's blocks ({:.1} GiB), and streaming them needs {:.1}: a shorter clip or a smaller canvas", dev.name(), g(room),
+                          g(bytes.iter().sum()), g(least)))
+        })?;
+        let want: Vec<(usize, Parts, usize)> = out.iter().map(|i| { let p = std::mem::take(&mut parts[*i]); (*i, p.0, p.1) }).collect();
+        let mut read = cache.fill(&dev, ck, &want, threads)?;
+        // whatever was or will be in a slot is assembled again, and leaves the card before anything new comes
+        let was = self.stream.take().map(|s| s.blocks.clone()).unwrap_or_default();
+        for i in was.iter().chain(&out) {
+            have[*i] = None;
+        }
+        self.stream = if want.is_empty() { None } else { Some(Stream::new(&dev, &want, cache)?) };
+        let new: Vec<usize> = (0..n).filter(|i| have[*i].is_none()).collect();
+        let cfg = self.cfg;
+        let wanted = |name: &str| -> bool {
+            let Some((idx, tail)) = name.strip_prefix("blocks.").and_then(|r| r.split_once('.')) else { return false };
+            idx.parse::<usize>().is_ok_and(|i| new.binary_search(&i).is_ok()
+                && linears_of(cfg.routed("blocks", i)).iter().any(|l| (tail == format!("{l}.weight") && out.binary_search(&i).is_err()) || tail == format!("{l}.weight_scale")))
+        };
+        let mut loaded = load::load(&dev, ck, threads, wanted).ctx("loading the denoiser's weights")?;
+        read += loaded.bytes;
+        for (i, p, _) in &want {
+            let slot = self.stream.as_ref().and_then(|s| s.slot_of(*i)).ok_or("a streamed block without a slot")?;
+            for (name, n, at) in p {
+                let e = ck.get(name)?;
+                loaded.tensors.insert(name.clone(), Tensor { buf: slot.part(*at, *n)?, dtype: e.dtype, shape: e.stored_shape() });
+            }
+        }
+        for i in new {
+            have[i] = Some(Block::assemble(&dev, ck, "blocks", i, cfg.routed("blocks", i), &mut loaded.tensors).ctx(format!("block {i}"))?);
+        }
+        self.blocks = have.into_iter().map(|b| b.ok_or("a block was not placed")).collect::<std::result::Result<_, _>>()?;
+        (self.load_seconds, self.load_bytes) = (t0.elapsed().as_secs_f64(), read);
+        Ok(())
     }
 
     /// `cfg.blocks` blocks under `prefix` (`blocks`; a ControlNet's `control_blocks`), shaped as `cfg` says
@@ -359,7 +530,7 @@ impl Blocks {
             }
             None => None,
         };
-        Ok(Blocks { cfg, blocks, load_seconds: loaded.seconds, load_bytes: loaded.bytes, kquant, wbuf: vec![wbuf], devs: vec![dev.clone()], dev_of: vec![0; n], warm: Default::default(), moe: None })
+        Ok(Blocks { cfg, blocks, load_seconds: loaded.seconds, load_bytes: loaded.bytes, kquant, wbuf: vec![wbuf], devs: vec![dev.clone()], dev_of: vec![0; n], warm: Default::default(), moe: None, stream: None })
     }
 
     /// The bytes of block `i`'s matrices in the checkpoint
@@ -462,7 +633,7 @@ impl Blocks {
                 _ => Ok(None),
             }
         }).collect::<Result<Vec<_>>>()?;
-        Ok(Blocks { cfg, blocks, load_seconds: seconds, load_bytes: bytes, kquant, wbuf, devs: devs.to_vec(), dev_of, warm: Default::default(), moe: None })
+        Ok(Blocks { cfg, blocks, load_seconds: seconds, load_bytes: bytes, kquant, wbuf, devs: devs.to_vec(), dev_of, warm: Default::default(), moe: None, stream: None })
     }
 
     /// Places the experts of `file` beside the blocks (`cfg.moe` must be what `file` covers): see `moe::Moe::load`. `room[d]`:
@@ -479,22 +650,65 @@ impl Blocks {
         Ok(self)
     }
 
+    /// The first block's card
+    pub fn device(&self) -> Option<Arc<Device>> {
+        self.devs.first().cloned()
+    }
+
     /// Block `i`'s card (an index into `devs`)
     pub fn card_of(&self, i: usize) -> usize {
         self.dev_of.get(i).copied().unwrap_or(0)
     }
 
-    /// `out = linear(x)` with one of the blocks' matrices.
-    fn mm(&self, w: &Weight, x: &Tensor, out: &Tensor, card: usize) -> Result<()> {
+    /// One of the blocks' matrices made ready for `mul` (a k-quant expanded into its card's buffer)
+    fn ready(&self, w: &Weight, card: usize) -> Result<()> {
         match w {
-            Weight::I8(l) => l.forward(x, out),
-            Weight::K(l) => l.forward(x, out, self.wbuf.get(card).and_then(Option::as_ref).ok_or("a k-quant matrix without its expansion buffer")?),
+            Weight::I8(_) => Ok(()),
+            Weight::K(l) => l.expand(self.wbuf(card)?),
         }
     }
 
+    fn wbuf(&self, card: usize) -> Result<&Tensor> {
+        self.wbuf.get(card).and_then(Option::as_ref).ok_or_else(|| Error("a k-quant matrix without its expansion buffer".into()))
+    }
+
+    /// `out = linear(x)` with the matrix last made `ready`
+    fn mul(&self, w: &Weight, x: &Tensor, out: &Tensor, card: usize) -> Result<()> {
+        match w {
+            Weight::I8(l) => l.forward(x, out),
+            Weight::K(l) => l.multiply(x, out, self.wbuf(card)?),
+        }
+    }
+
+    /// `out = linear(x)` with one of the blocks' matrices.
+    fn mm(&self, w: &Weight, x: &Tensor, out: &Tensor, card: usize) -> Result<()> {
+        self.ready(w, card)?;
+        self.mul(w, x, out, card)
+    }
+
     /// Runs block `index` on the stream `x` [S, hidden], in place.
-    /// `lora`: this block's LoRAs, if any.
-    pub fn block(&self, index: usize, x: &Tensor, step: &Step, s: &Scratch, lora: Option<&crate::lora::BlockLora>, mut tap: Option<Tap>) -> Result<()> {
+    /// `lora`: this block's LoRAs, if any. `tap` sees each stage's result: the whole sequence's up to 4,096 tokens, a
+    /// longer one's a chunk at a time.
+    pub fn block(&self, index: usize, x: &Tensor, step: &Step, s: &Scratch, lora: Option<&crate::lora::BlockLora>, tap: Option<Tap>) -> Result<()> {
+        self.block_split(index, x, step, s, lora, tap, None)
+    }
+
+    /// `block`, with an attention of its own (`SplitAttention`) in place of the one over every row
+    #[allow(clippy::too_many_arguments)]
+    pub fn block_split(&self, index: usize, x: &Tensor, step: &Step, s: &Scratch, lora: Option<&crate::lora::BlockLora>, tap: Option<Tap>,
+                       split: Option<&dyn SplitAttention>) -> Result<()> {
+        if let Some(st) = &self.stream {
+            st.begin(index)?;
+        }
+        self.run(index, x, step, s, lora, tap, split)?;
+        match &self.stream {
+            Some(st) => st.end(index),
+            None => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(&self, index: usize, x: &Tensor, step: &Step, s: &Scratch, lora: Option<&crate::lora::BlockLora>, mut tap: Option<Tap>, split: Option<&dyn SplitAttention>) -> Result<()> {
         let cfg = &self.cfg;
         let b = &self.blocks[index];
         let card = self.card_of(index);
@@ -509,41 +723,146 @@ impl Blocks {
                 None => Ok(()),
             }
         };
+        // the rows (first, how many) the linears take at a time
+        let chunks = || (0..step.tokens).step_by(s.chunk.max(1)).map(|r| (r, s.chunk.min(step.tokens - r)));
         // attention half
-        ops::rms_norm_mod(x, &b.norm1, cfg.norm_eps, Some(&Mod { rows: rows, scale: scale_a, shift: shift_a }), &s.h)?;
-        tap("h1", &s.h)?;
-        self.mm(&b.qkv, &s.h, &s.qkv, card)?;
-        side(lora, 0, &s.h, &s.qkv, &s.lora)?;
+        self.ready(&b.qkv, card)?;
+        for (r, n) in chunks() {
+            let (h, qkv) = (s.h.rows(0, n)?, s.qkv.rows(r, n)?);
+            ops::rms_norm_mod(&*x.rows(r, n)?, &b.norm1, cfg.norm_eps, Some(&Mod { rows: &*rows.rows(r, n)?, scale: scale_a, shift: shift_a }), &h)?;
+            tap("h1", &h)?;
+            self.mul(&b.qkv, &h, &qkv, card)?;
+            side(lora, 0, &h, &qkv, &s.lora)?;
+        }
         tap("qkv", &s.qkv)?;
         let w = cfg.heads * cfg.head_dim;
         let part = |i: usize| Rows { t: &s.qkv, offset: i * w, stride: 3 * w, tokens: step.tokens, heads: cfg.heads, dim: cfg.head_dim };
+        if let Some(sp) = split {
+            sp.before_rope(index, &s.qkv, &b.k_norm)?;
+        }
         ops::rms_rope(part(0), &b.q_norm, cfg.qk_eps, cs, cfg.rot_dim)?;
         ops::rms_rope(part(1), &b.k_norm, cfg.qk_eps, cs, cfg.rot_dim)?;
         tap("qkv_rotated", &s.qkv)?;
-        ops::attention(part(0), part(1), part(2), &s.att)?;
+        match split {
+            Some(sp) => sp.attend(index, &s.qkv, &s.att)?,
+            None => ops::attention(part(0), part(1), part(2), &s.att)?,
+        }
         tap("att", &s.att)?;
-        self.mm(&b.out_proj, &s.att, &s.proj, card)?;
-        side(lora, 1, &s.att, &s.proj, &s.lora)?;
-        tap("attn_out", &s.proj)?;
-        ops::gate_add(x, &s.proj, rows, gate_a)?;
+        self.ready(&b.out_proj, card)?;
+        for (r, n) in chunks() {
+            let (att, proj) = (s.att.rows(r, n)?, s.proj.rows(0, n)?);
+            self.mul(&b.out_proj, &att, &proj, card)?;
+            side(lora, 1, &att, &proj, &s.lora)?;
+            tap("attn_out", &proj)?;
+            ops::gate_add(&*x.rows(r, n)?, &proj, &*rows.rows(r, n)?, gate_a)?;
+        }
         tap("x1", x)?;
         // MLP half
-        ops::rms_norm_mod(x, &b.norm2, cfg.norm_eps, Some(&Mod { rows: rows, scale: scale_m, shift: shift_m }), &s.h)?;
-        tap("h2", &s.h)?;
-        match (&b.fc1, &b.fc2) {
-            (Some(fc1), Some(fc2)) => {
-                self.mm(fc1, &s.h, &s.fc1, card)?;
-                side(lora, 2, &s.h, &s.fc1, &s.lora)?;
-                tap("fc1", &s.fc1)?;
-                ops::swiglu(&s.fc1, &s.act)?;
-                self.mm(fc2, &s.act, &s.proj, card)?;
-                side(lora, 3, &s.act, &s.proj, &s.lora)?;
+        for (r, n) in chunks() {
+            let (xr, rr) = (x.rows(r, n)?, rows.rows(r, n)?);
+            let (h, proj) = (s.h.rows(0, n)?, s.proj.rows(0, n)?);
+            ops::rms_norm_mod(&xr, &b.norm2, cfg.norm_eps, Some(&Mod { rows: &rr, scale: scale_m, shift: shift_m }), &h)?;
+            tap("h2", &h)?;
+            match (&b.fc1, &b.fc2) {
+                (Some(fc1), Some(fc2)) => {
+                    let (f, act) = (s.fc1.rows(0, n)?, s.act.rows(0, n)?);
+                    self.mm(fc1, &h, &f, card)?;
+                    side(lora, 2, &h, &f, &s.lora)?;
+                    tap("fc1", &f)?;
+                    ops::swiglu(&f, &act)?;
+                    tap("act", &act)?;
+                    self.mm(fc2, &act, &proj, card)?;
+                    side(lora, 3, &act, &proj, &s.lora)?;
+                }
+                // the MoE experts in the FFN's place (a LoRA's FFN layers have nothing to patch here)
+                _ => self.moe.as_ref().ok_or_else(|| Error(format!("block {index} runs the MoE experts, and none are loaded")))?.mlp(index, card, &h, &proj, s)?,
             }
-            // the MoE experts in the FFN's place (a LoRA's FFN layers have nothing to patch here)
-            _ => self.moe.as_ref().ok_or_else(|| Error(format!("block {index} runs the MoE experts, and none are loaded")))?.mlp(index, card, &s.h, &s.proj, s)?,
+            tap("mlp", &proj)?;
+            ops::gate_add(&xr, &proj, &rr, gate_m)?;
         }
-        tap("mlp", &s.proj)?;
-        ops::gate_add(x, &s.proj, rows, gate_m)?;
         tap("x2", x)
+    }
+
+    /// The silo's kernels against the shared ones, each on the same inputs (block `index` on the stream `x`, the shared
+    /// result going on to the next): per kernel the RMS of the difference over the result's RMS, its largest value over
+    /// the same, and whether every bit is equal.
+    pub fn silo_apart(&self, index: usize, x: &Tensor, step: &Step, s: &Scratch) -> Result<Vec<(String, f64, f64, bool)>> {
+        let cfg = &self.cfg;
+        let b = &self.blocks[index];
+        let dev = x.buf.device().clone();
+        let card = self.card_of(index);
+        let (rows, cs) = (&step.rows[card.min(step.rows.len() - 1)], &step.cs[card.min(step.cs.len() - 1)]);
+        let [shift_a, scale_a, gate_a, shift_m, scale_m, gate_m] = &step.tables[index];
+        let mut out = Vec::new();
+        let mut both = |name: &str, t: &Tensor, f: &dyn Fn() -> Result<()>| -> Result<()> {
+            let before = t.to_bytes()?;
+            dev.use_silo(true);
+            let r = f().and_then(|()| t.to_bytes());
+            dev.use_silo(false);
+            let silo = r?;
+            t.buf.write(0, &before)?;
+            f()?;
+            let shared = t.to_bytes()?;
+            let (a, w) = (bytes_to_f32(&silo, t.dtype)?, bytes_to_f32(&shared, t.dtype)?);
+            let (mut dd, mut ww, mut most) = (0f64, 0f64, 0f64);
+            for (a, w) in a.iter().zip(&w) {
+                let d = (*a as f64 - *w as f64).abs();
+                dd += d * d;
+                ww += (*w as f64).powi(2);
+                most = most.max(d);
+            }
+            let rms = (ww / w.len() as f64).sqrt().max(1e-30);
+            out.push((name.to_string(), (dd / w.len() as f64).sqrt() / rms, most / rms, silo == shared));
+            Ok(())
+        };
+        if let Some(st) = &self.stream {
+            st.begin(index)?;
+        }
+        let r = (|| -> Result<()> {
+            let w = cfg.heads * cfg.head_dim;
+            let part = |i: usize| Rows { t: &s.qkv, offset: i * w, stride: 3 * w, tokens: step.tokens, heads: cfg.heads, dim: cfg.head_dim };
+            if let (Weight::K(l), Some(Some(buf))) = (&b.qkv, self.wbuf.get(card)) {
+                both("expand (qkv)", buf, &|| ops::expand_into(&l.blocks, l.kind, l.n * l.k, buf))?;
+            }
+            dev.use_silo(false);
+            ops::rms_norm_mod(x, &b.norm1, cfg.norm_eps, Some(&Mod { rows, scale: scale_a, shift: shift_a }), &s.h)?;
+            both("linear qkv", &s.qkv, &|| self.mm(&b.qkv, &s.h, &s.qkv, card))?;
+            ops::rms_rope(part(0), &b.q_norm, cfg.qk_eps, cs, cfg.rot_dim)?;
+            ops::rms_rope(part(1), &b.k_norm, cfg.qk_eps, cs, cfg.rot_dim)?;
+            both("attention", &s.att, &|| ops::attention(part(0), part(1), part(2), &s.att))?;
+            both("linear out", &s.proj, &|| self.mm(&b.out_proj, &s.att, &s.proj, card))?;
+            ops::gate_add(x, &s.proj, rows, gate_a)?;
+            ops::rms_norm_mod(x, &b.norm2, cfg.norm_eps, Some(&Mod { rows, scale: scale_m, shift: shift_m }), &s.h)?;
+            if let (Some(fc1), Some(fc2)) = (&b.fc1, &b.fc2) {
+                both("linear fc1", &s.fc1, &|| self.mm(fc1, &s.h, &s.fc1, card))?;
+                ops::swiglu(&s.fc1, &s.act)?;
+                both("linear fc2", &s.proj, &|| self.mm(fc2, &s.act, &s.proj, card))?;
+                ops::gate_add(x, &s.proj, rows, gate_m)?;
+            }
+            Ok(())
+        })();
+        dev.use_silo(true);
+        r.map(|()| out)
+    }
+
+    /// Seconds to expand block `index`'s k-quant matrices `times` times over (0 without any): the part of the linears
+    /// that does not grow with the tokens
+    pub fn expand_seconds(&self, index: usize, times: usize) -> Result<f64> {
+        let Some(Some(buf)) = self.wbuf.get(self.card_of(index)) else { return Ok(0.0) };
+        if let Some(st) = &self.stream {
+            st.begin(index)?;
+        }
+        let dev = buf.buf.device();
+        dev.wait()?;
+        let t = std::time::Instant::now();
+        for _ in 0..times {
+            for w in self.blocks[index].weights() {
+                if let Weight::K(l) = w {
+                    ops::expand_into(&l.blocks, l.kind, l.n * l.k, buf)?;
+                }
+            }
+        }
+        dev.wait()?;
+        Ok(t.elapsed().as_secs_f64())
     }
 }

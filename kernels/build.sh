@@ -35,7 +35,7 @@ if [ -n "$WIN" ]; then HOSTF=(-Xcompiler -MD -Xcompiler -Zc:__cplusplus -Xcompil
 FLAGS=(-std=c++17 -O3 --use_fast_math "${HOSTF[@]}" -lineinfo "${GEN[@]}" -Ins -Ins -Idiffusion -Illm/nemotronh -Illm/qwen35)
 # --use_fast_math is not on for the numerics that must match a reference: a source names its own flags below
 # (MOSS-Image's silo too: it was built a card at a time without it until 2026-11-22, and its outputs stay as they were)
-precise() { case "$1" in diffusion/*|llm/*|audio/*|model3d/skintokens/*|model3d/unimate/*|video/ltx2/*|image/rembg/*|image/propainter/*|image/mossimage/silo/*) return 0 ;; esac; return 1; }
+precise() { case "$1" in diffusion/*|llm/*|audio/*|model3d/skintokens/*|model3d/unimate/*|video/ltx2/*|image/rembg/*|image/propainter/*|image/mossimage/silo/*|video/h3/silo/*) return 0 ;; esac; return 1; }
 
 KINDS=${KINDS:-"llm image video audio model3d"}
 # SILOS: the architectures whose silos are built (a single-model build: its model's)

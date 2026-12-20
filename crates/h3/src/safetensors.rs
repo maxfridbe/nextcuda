@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::dtype::DType;
 use crate::gguf::{GType, Gguf};
@@ -23,6 +24,8 @@ pub struct Entry {
     /// A llama.cpp k-quant (a GGUF file's Q4_K / Q6_K matrix): `bytes` of its blocks, `dtype` U8, `shape` the
     /// matrix's own.
     pub kquant: Option<GType>,
+    /// The file it is in, when that is not the checkpoint's own (`Checkpoint::overlay`)
+    pub file: Option<Arc<Path>>,
 }
 
 impl Entry {
@@ -87,7 +90,7 @@ impl Checkpoint {
             if bytes != shape.iter().product::<usize>() * dtype.size() || base + b > file_bytes {
                 return Err(Error(format!("header entry {name}: byte range does not match its shape")));
             }
-            entries.insert(name.clone(), Entry { name: name.clone(), dtype, shape, offset: base + a, bytes, kquant: None });
+            entries.insert(name.clone(), Entry { name: name.clone(), dtype, shape, offset: base + a, bytes, kquant: None, file: None });
         }
         Ok(Checkpoint { path: path.to_path_buf(), entries, metadata, file_bytes })
     }
@@ -106,7 +109,7 @@ impl Checkpoint {
                 };
                 // a GGUF converted from a ComfyUI checkpoint keeps its `model.diffusion_model.` in front of every name
                 let name = e.name.strip_prefix("model.diffusion_model.").unwrap_or(&e.name).to_string();
-                (name.clone(), Entry { name, dtype, shape: e.shape, offset: e.offset, bytes: e.bytes, kquant })
+                (name.clone(), Entry { name, dtype, shape: e.shape, offset: e.offset, bytes: e.bytes, kquant, file: None })
             })
             .collect();
         Ok(Checkpoint { path: path.to_path_buf(), entries, metadata: BTreeMap::new(), file_bytes })
@@ -123,11 +126,40 @@ impl Checkpoint {
 
     /// One tensor's bytes, read from the file.
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
-        let e = self.get(name)?;
-        let f = File::open(&self.path)?;
-        let mut v = vec![0u8; e.bytes];
-        f.read_exact_at(&mut v, e.offset).ctx(format!("reading {name}"))?;
+        let mut v = vec![0u8; self.get(name)?.bytes];
+        self.read_into(name, &mut v)?;
         Ok(v)
+    }
+
+    /// The same into `to`, which is as long as the tensor
+    pub fn read_into(&self, name: &str, to: &mut [u8]) -> Result<()> {
+        let e = self.get(name)?;
+        if to.len() != e.bytes {
+            return Err(Error(format!("{name}: {} bytes read into {}", e.bytes, to.len())));
+        }
+        File::open(self.file_of(e))?.read_exact_at(to, e.offset).ctx(format!("reading {name}"))
+    }
+
+    /// The file a tensor is in
+    pub fn file_of<'a>(&'a self, e: &'a Entry) -> &'a Path {
+        e.file.as_deref().unwrap_or(&self.path)
+    }
+
+    /// Takes the tensors of `other` that `take` accepts in place of this checkpoint's own of the same name (an adapter
+    /// that holds whole matrices): everything that reads this checkpoint then reads those from the other file. A tensor
+    /// this checkpoint does not have, or has in another shape, is an error. How many were replaced.
+    pub fn overlay(&mut self, other: &Checkpoint, take: impl Fn(&str) -> bool) -> Result<usize> {
+        let mut n = 0;
+        let from: Arc<Path> = other.path.as_path().into();
+        for e in other.entries.values().filter(|e| take(&e.name)) {
+            let own = self.get(&e.name).ctx(format!("{} has {}", other.path.display(), e.name))?;
+            if own.shape.iter().product::<usize>() != e.shape.iter().product::<usize>() || own.kquant != e.kquant {
+                return Err(Error(format!("{}: {} is {:?} {:?}, the model's {:?} {:?}", other.path.display(), e.name, e.dtype, e.shape, own.dtype, own.shape)));
+            }
+            self.entries.insert(e.name.clone(), Entry { file: Some(from.clone()), ..e.clone() });
+            n += 1;
+        }
+        Ok(n)
     }
 
     /// The per-layer quantization record ComfyUI stores beside a quantized weight (`<layer>.comfy_quant`: JSON as

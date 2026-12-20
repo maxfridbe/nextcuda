@@ -95,13 +95,15 @@ impl LoraSet {
     pub fn load_placed(devs: &[Arc<Device>], card_of: &dyn Fn(usize) -> usize, ck: &Checkpoint, strength: f32, blocks: usize, refiner: usize) -> Result<LoraSet> {
         let mut max_rank = 0;
         let mut layers = 0;
+        // (a pi-H3 adapter names the model's own tensors, without ComfyUI's prefix)
+        let lead = if ck.entries.keys().any(|k| k.starts_with("diffusion_model.")) { "diffusion_model." } else { "" };
         let mut side = |prefix: &str, n: usize, placed: bool| -> Result<Vec<BlockLora>> {
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 let dev = &devs[if placed { card_of(i).min(devs.len() - 1) } else { 0 }];
                 let mut bl: BlockLora = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
                 for (j, l) in LINEARS.iter().enumerate() {
-                    let p = format!("diffusion_model.{prefix}.{i}.{l}");
+                    let p = format!("{lead}{prefix}.{i}.{l}");
                     let (ka, kb) = (format!("{p}.lora_A.weight"), format!("{p}.lora_B.weight"));
                     if !ck.entries.contains_key(&ka) {
                         continue;

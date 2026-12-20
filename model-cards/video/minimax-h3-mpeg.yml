@@ -1,0 +1,40 @@
+# MiniMax H3 with MPEG-Diffusion's two-track sampler over the int8 FL2VA denoiser (docs/ports/mpeg-diffusion.md)
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets
+id: minimax-h3-mpeg
+kind: video
+arch: minimax-h3
+license: minimax-h3-community
+commercial: true
+license_note: 'MiniMax H3''s denoiser, VAEs and the Qwen3-VL-32B text encoder as MiniMax ships it (Comfy-Org''s repack; the GGUFs unsloth''s), and MPEG-Diffusion''s fitted K/V up-maps and region head v3 (johndpope/MiniMax-H3-MPEG-Diffusion, derived from H3): the MiniMax H3 Community License (not licensed in the European Union, the United Kingdom, the Republic of Korea or the United States of America; written authorization from MiniMax above US$20 million yearly revenue; products show "Powered by MiniMax H3"; its Acceptable Use Policy; outputs may not improve another model). The encoder underneath is Qwen3-VL-32B (Apache-2.0); the Qwen2.5 tokenizer files come from ComfyUI''s GPL-3.0 repository; the method''s code (scrya-com/mpeg-diffusion lot/) is Apache-2.0, ported here, not copied. Not an official MiniMax product, nor the paper authors'' release.'
+title: 'MiniMax H3 MPEG-Diffusion (int8; two tracks: half resolution, full resolution on the subject)'
+about: 'the minimax-h3 card''s int8 denoiser with MPEG-Diffusion''s two-track sampler (scrya-com''s port; johndpope''s fitted K/V maps and region head v3): 16 of 20 steps at half resolution, then 6 with full-resolution tokens on the region the model picks (people, faces); the rest of the frame is the half-resolution clip enlarged. Text to video with sound, a first and a last frame, guide clips and a soundtrack as a keyframe; sides multiples of 64; no reference pictures, ControlNet or masked runs'
+summary: 'MiniMax H3 that works at half resolution for most steps, then at full resolution on the part that matters, such as people and faces. Faster than the full model, but softer, and it takes no reference pictures.'
+gpus: '0'
+defaults:
+  steps: 20
+  seconds: 5.0
+  size: 832x448
+env:
+  H3_MPEG: '1'
+files:
+  denoiser: h3-denoiser-int8
+  text-encoder: h3-te-32b-q4km
+  tokenizer: h3-tokenizer-vocab
+  tokenizer-merges: h3-tokenizer-merges
+  tokenizer-config: h3-tokenizer-config
+  vae: h3-vae
+  audio-vae: h3-audio-vae
+  vision: h3-te-visual
+  mpeg-maps:
+    key: h3-mpeg-kv-maps
+    url: https://huggingface.co/johndpope/MiniMax-H3-MPEG-Diffusion/resolve/e2cc71831ff468374024d78e2b53d6607daab84d/kv_maps/up_maps_tt.safetensors
+    size: 32784896
+    sha256: a105eae0aa4f30d9a4cf1c861e7d78e8efd6393957ed6cfde09e34378984c648
+    path: minimax-h3-mpeg/kv_maps/up_maps_tt.safetensors
+  region-head:
+    key: h3-mpeg-region-head-v3
+    url: https://huggingface.co/johndpope/MiniMax-H3-MPEG-Diffusion/resolve/e2cc71831ff468374024d78e2b53d6607daab84d/region_head_v3/region_head_tt.safetensors
+    size: 21780
+    sha256: 9a43b94c84b12c422cbf0d303c2145c87f0ed11d7ecd0e74b8bd5fa3a9715984
+    path: minimax-h3-mpeg/region_head_v3/region_head_tt.safetensors
+guide: guides/minimax-h3.md

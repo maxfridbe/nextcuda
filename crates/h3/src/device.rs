@@ -1,6 +1,7 @@
 //! The GPU and its memory: a context of `libh3sycl`, buffers that free themselves, tensors with a type and a shape.
 
 use std::ffi::{c_void, CStr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::sys::Api;
@@ -25,6 +26,18 @@ pub struct Device {
     pub(crate) ctx: *mut c_void,
     /// the GPU's index in `list()` (the vision tower opens the same card in a context of its own)
     pub index: usize,
+    /// H3's silo on this card (`silo::bind`), with the card and the stream its kernels queue on
+    silo: Option<SiloAt>,
+    /// the shared kernels instead of the silo's, for now (`use_silo`: a comparison of the two in one process)
+    silo_off: AtomicBool,
+}
+
+/// The silo's kernels and where they queue: this context's card and work stream
+#[derive(Clone, Copy)]
+pub(crate) struct SiloAt {
+    pub k: crate::silo::Kernels,
+    pub dev: i32,
+    pub stream: *mut c_void,
 }
 
 // SAFETY: the context is a SYCL queue plus state guarded inside the library (h3sycl.h: the copy and allocation
@@ -62,7 +75,8 @@ impl Device {
         if ctx.is_null() {
             return Err(Error(format!("GPU {index}: {}", api.error())));
         }
-        Ok(Arc::new(Device { api, ctx, index }))
+        let silo = silo_at(&api, ctx, index);
+        Ok(Arc::new(Device { api, ctx, index, silo, silo_off: AtomicBool::new(false) }))
     }
 
     /// Opens the first GPU.
@@ -73,7 +87,33 @@ impl Device {
         if ctx.is_null() {
             return Err(Error(format!("no usable GPU: {}", api.error())));
         }
-        Ok(Arc::new(Device { api, ctx, index: 0 }))
+        let silo = silo_at(&api, ctx, 0);
+        Ok(Arc::new(Device { api, ctx, index: 0, silo, silo_off: AtomicBool::new(false) }))
+    }
+
+    /// The silo's kernels for a call on this card (None: the shared kernels)
+    pub(crate) fn silo(&self) -> Option<&SiloAt> {
+        self.silo.as_ref().filter(|_| !self.silo_off.load(Ordering::Relaxed))
+    }
+
+    /// Whether this card has the silo at all (`use_silo` aside)
+    pub fn has_silo(&self) -> bool {
+        self.silo.is_some()
+    }
+
+    /// The silo's kernels (as opened) or, with `on` false, the shared ones from the next call: the two compared in one
+    /// process (`jobs::bench_silo`)
+    pub fn use_silo(&self, on: bool) {
+        self.silo_off.store(!on, Ordering::Relaxed);
+    }
+
+    /// A silo call's return code: whether it took the call (false: the caller runs the shared kernel)
+    pub(crate) fn silo_took(&self, rc: i32) -> Result<bool> {
+        match rc {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(Error(nextcuda_core::api().map(|a| a.error()).unwrap_or_else(|e| e.0))),
+        }
     }
 
     pub fn name(&self) -> String {
@@ -110,7 +150,7 @@ impl Device {
         if ptr.is_null() {
             return Err(Error(self.api.error()));
         }
-        Ok(Buf { dev: self.clone(), ptr, bytes })
+        Ok(Buf { dev: self.clone(), ptr, bytes, parent: Parent::None })
     }
 
     /// What this card's link takes from pinned host memory, GB/s (three copies of 64 MiB, timed): a card on a narrow
@@ -154,6 +194,25 @@ impl Device {
         std::ptr::eq(self.ctx, other.ctx)
     }
 
+    /// Whether the kernel library can stream blocks (`Buf::feed`)
+    pub fn can_feed(&self) -> bool {
+        self.api.feed.is_some()
+    }
+
+    /// The kernels queued from here on wait (on the card) for slot `slot`'s copy
+    pub fn fed(&self, slot: usize) -> Result<()> {
+        let f = self.api.feed.ok_or("no nsd_fed")?;
+        // SAFETY: plain call on this context.
+        self.check(unsafe { (f.fed)(self.ctx, slot as i32) })
+    }
+
+    /// The kernels queued so far are the last that read slot `slot`'s contents
+    pub fn fed_done(&self, slot: usize) -> Result<()> {
+        let f = self.api.feed.ok_or("no nsd_fed_done")?;
+        // SAFETY: plain call on this context.
+        self.check(unsafe { (f.done)(self.ctx, slot as i32) })
+    }
+
     pub(crate) fn check(&self, rc: i32) -> Result<()> {
         if rc == 0 {
             Ok(())
@@ -161,6 +220,15 @@ impl Device {
             Err(Error(self.api.error()))
         }
     }
+}
+
+/// The silo bound for card `index` (`silo::bind`), on this context's stream; None without one, or with a kernel library
+/// that does not name its stream
+fn silo_at(api: &Api, ctx: *mut c_void, index: usize) -> Option<SiloAt> {
+    let k = crate::silo::bound(index)?;
+    let (mut dev, mut stream) = (0i32, std::ptr::null_mut());
+    // SAFETY: the context was just opened; the two out pointers are valid for the call.
+    (unsafe { (api.gpu_stream?)(ctx, &mut dev, &mut stream) } == 0).then_some(SiloAt { k, dev, stream })
 }
 
 impl Drop for Device {
@@ -175,6 +243,15 @@ pub struct Buf {
     dev: Arc<Device>,
     ptr: *mut c_void,
     bytes: usize,
+    parent: Parent,
+}
+
+/// Whose memory a `Buf` is: its own (freed on drop), a part of a shared one (kept alive by it), or borrowed (`View`: the
+/// borrow keeps it)
+enum Parent {
+    None,
+    Shared(#[allow(dead_code)] Arc<Buf>),
+    Borrowed,
 }
 
 // SAFETY: a device pointer is only dereferenced by the library, on the queue.
@@ -222,12 +299,35 @@ impl Buf {
 
 impl Drop for Buf {
     fn drop(&mut self) {
-        // SAFETY: allocated by this device; freed once.
-        unsafe { (self.dev.api.free)(self.dev.ctx, self.ptr) }
+        if matches!(self.parent, Parent::None) {
+            // SAFETY: allocated by this device; freed once.
+            unsafe { (self.dev.api.free)(self.dev.ctx, self.ptr) }
+        }
     }
 }
 
 impl Buf {
+    /// Bytes `[offset, offset + n)` of a shared buffer as a buffer of their own (the whole lives as long as its parts)
+    pub fn part(self: &Arc<Self>, offset: usize, n: usize) -> Result<Buf> {
+        if offset + n > self.bytes {
+            return Err(Error(format!("{n} bytes at {offset} pass a {}-byte buffer", self.bytes)));
+        }
+        // SAFETY: in bounds, checked above.
+        Ok(Buf { dev: self.dev.clone(), ptr: unsafe { self.ptr.cast::<u8>().add(offset).cast() }, bytes: n, parent: Parent::Shared(self.clone()) })
+    }
+
+    /// Copies all of `src` to the front of this buffer on the copy queue, in turn `slot`: after the kernels that read the
+    /// slot's last contents, beside the rest (`nsd_feed`). `fed` before the first kernel that reads it, `fed_done` after
+    /// the last.
+    pub fn feed(&self, slot: usize, src: &Pinned) -> Result<()> {
+        if src.bytes > self.bytes {
+            return Err(Error(format!("{} bytes fed into a {}-byte buffer", src.bytes, self.bytes)));
+        }
+        let f = self.dev.api.feed.ok_or("this kernel library has no nsd_feed (kernels/build.sh)")?;
+        // SAFETY: sizes checked above; both belong to this device's context (the library checks the kinds).
+        self.dev.check(unsafe { (f.feed)(self.dev.ctx, slot as i32, self.ptr, src.ptr.cast_const().cast(), src.bytes as u64) })
+    }
+
     /// Queues a copy of `src[src_off .. src_off + n]` to `offset` on the copy queue, beside the kernels; it lands only
     /// after `Device::upload_wait`, and `src` must not be written before that.
     pub fn upload(&self, offset: usize, src: &Pinned, src_off: usize, n: usize) -> Result<()> {
@@ -310,6 +410,26 @@ impl Tensor {
         self.shape.iter().product()
     }
 
+    /// Values `[at, at + shape's)` of this tensor as a tensor of `shape` (a run of rows, or a buffer used again under
+    /// another shape)
+    pub fn view(&self, at: usize, shape: &[usize]) -> Result<View<'_>> {
+        let (n, es) = (shape.iter().product::<usize>(), self.dtype.size());
+        if at + n > self.buf.bytes / es {
+            return Err(Error(format!("a view of {shape:?} at {at} of {:?}", self.shape)));
+        }
+        // SAFETY: in bounds, checked above; the view's lifetime keeps this tensor.
+        let buf = Buf { dev: self.buf.dev.clone(), ptr: unsafe { self.buf.ptr.cast::<u8>().add(at * es).cast() }, bytes: n * es, parent: Parent::Borrowed };
+        Ok(View { t: Tensor { buf, dtype: self.dtype, shape: shape.to_vec() }, of: std::marker::PhantomData })
+    }
+
+    /// Rows `[first, first + n)`
+    pub fn rows(&self, first: usize, n: usize) -> Result<View<'_>> {
+        let w: usize = self.shape.iter().skip(1).product();
+        let mut shape = self.shape.clone();
+        shape[0] = n;
+        self.view(first * w, &shape)
+    }
+
     /// Bytes per row (the product of every dimension but the first).
     pub fn row_bytes(&self) -> usize {
         self.shape.iter().skip(1).product::<usize>() * self.dtype.size()
@@ -342,6 +462,19 @@ impl Tensor {
     /// The tensor's values as float32, read back from the device.
     pub fn to_f32(&self) -> Result<Vec<f32>> {
         crate::dtype::bytes_to_f32(&self.to_bytes()?, self.dtype)
+    }
+}
+
+/// Part of a tensor, as a tensor (`Tensor::view`)
+pub struct View<'a> {
+    t: Tensor,
+    of: std::marker::PhantomData<&'a Tensor>,
+}
+
+impl std::ops::Deref for View<'_> {
+    type Target = Tensor;
+    fn deref(&self) -> &Tensor {
+        &self.t
     }
 }
 

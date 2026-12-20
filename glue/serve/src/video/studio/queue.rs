@@ -199,6 +199,53 @@ fn ignored_keys() -> Vec<String> {
     IGNORED.iter().map(|k| k.to_string()).chain(["chain.pin_renorm".to_string()]).collect()
 }
 
+/// pi-H3's engines (PI2, PI4): the steps the adapter was distilled for, which it runs whatever a request asks
+pub fn pi_steps(engine: &str) -> Option<i64> {
+    match engine {
+        "PI2" => Some(2),
+        "PI4" => Some(4),
+        _ => None,
+    }
+}
+
+/// What pi-H3's engines do not take, of H3's own keys (crates/h3/src/jobs.rs `generate` refuses the same)
+const PI_NOT: [&str; 18] = ["ref_audios", "sampler", "schedule", "knots", "speed", "shift_video", "shift_audio", "source", "regen", "regen_box", "ref_images", "ref_videos",
+                            "control_video", "control_mask", "control_source", "control_strength", "control_start", "control_end"];
+
+/// A pi-H3 item (PI2, PI4): a prompt, a first and a last frame, its own steps; anything else refused here rather than when
+/// the clip starts
+fn pi_check(p: &Value, engine: &str) -> Result<(), RpcError> {
+    let set = |k: &&&str| p.get(**k).is_some_and(|v| !v.is_null() && v.as_str() != Some("") && !v.as_array().is_some_and(|a| a.is_empty()));
+    let own = |k: &&&str| matches!((**k, p[**k].as_str()), ("sampler", Some("euler")) | ("schedule", Some("shift")) | ("speed", Some("standard")))
+        || k.starts_with("control_st") || **k == "control_end";
+    match PI_NOT.iter().filter(set).find(|k| !own(k)) {
+        Some(k) => Err(RpcError::param(&format!("engine {engine} (pi-H3: H3 distilled to its own few steps) takes a prompt, a first and a last frame, not {k}"))),
+        None => Ok(()),
+    }
+}
+
+/// What MPEG-Diffusion (engine MPEG) does not take, of H3's own keys (crates/h3/src/jobs.rs `mpeg_takes` refuses the same)
+const MPEG_NOT: [&str; 17] = ["ref_images", "ref_videos", "ref_audios", "sampler", "schedule", "knots", "speed", "source", "regen", "regen_box", "first_latent",
+                              "control_video", "control_mask", "control_source", "control_strength", "control_start", "control_end"];
+
+/// An MPEG item: text, keyframes, guides and sound, at sides that are multiples of 64; anything else refused here rather
+/// than when the clip starts
+fn mpeg_check(p: &Value, (w, h): (i64, i64)) -> Result<(), RpcError> {
+    if w % 64 != 0 || h % 64 != 0 {
+        return Err(RpcError::param(&format!("engine MPEG: width and height must be multiples of 64, got {w}x{h} (832x448, 1344x768)")));
+    }
+    let set = |k: &&&str| p.get(**k).is_some_and(|v| !v.is_null() && v.as_str() != Some("") && !v.as_array().is_some_and(|a| a.is_empty()));
+    let own = |k: &&&str| matches!((**k, p[**k].as_str()), ("sampler", Some("euler")) | ("schedule", Some("shift")) | ("speed", Some("standard")))
+        || k.starts_with("control_st") || **k == "control_end";
+    if let Some(k) = MPEG_NOT.iter().filter(set).find(|k| !own(k)) {
+        return Err(RpcError::param(&format!("engine MPEG (MPEG-Diffusion's two tracks) takes a prompt, keyframes, guides and sound, not {k}")));
+    }
+    match p.get("soundtrack_hold").and_then(Value::as_str) {
+        Some("keep") => Err(RpcError::param("engine MPEG takes a soundtrack as a keyframe (soundtrack_hold keyframe), not kept")),
+        _ => Ok(()),
+    }
+}
+
 /// The six-step mode of MiniMax H3 (Pika H3 Flex): the adapter on the box (model-cards/lora/pika-h3-flex-fl2va.yml) and the
 /// noise levels it was post-trained on. The file is looked for beside the denoisers (`<minimax-h3>/loras/`), where the
 /// box keeps its models: a path in a container's view (/models/...) is not one the box's own worker can open
@@ -212,6 +259,12 @@ pub fn inputs_of(quant: &str) -> Value {
         json!({"takes": common.iter().chain(["ref_images", "ref_videos", "ref_image_size", "ref_video_sound", "te_pictures"].iter()).collect::<Vec<_>>(),
                "not": ["control_video", "control_mask", "control_source", "control_strength", "control_start", "control_end"],
                "chosen": "by itself when ref_images or ref_videos are given", "ignored": ignored_keys()})
+    } else if let Some(n) = pi_steps(quant) {
+        json!({"takes": common.iter().filter(|k| !PI_NOT.contains(k)).collect::<Vec<_>>(), "not": PI_NOT,
+               "chosen": format!("by engine: H3 in {n} steps (pi-H3), whatever steps is"), "ignored": ignored_keys()})
+    } else if quant == "MPEG" {
+        json!({"takes": common.iter().filter(|k| !MPEG_NOT.contains(k)).collect::<Vec<_>>(), "not": MPEG_NOT,
+               "chosen": "by engine: most steps at half resolution, then full resolution on the region the model picks; sides multiples of 64", "ignored": ignored_keys()})
     } else {
         json!({"takes": common.iter().chain(["control_video", "control_mask", "control_source", "control_strength", "control_start", "control_end"].iter()).collect::<Vec<_>>(),
                "not": ["ref_images", "ref_videos"], "chosen": if quant == "INT8" { "by default" } else { "by engine" }, "ignored": ignored_keys()})
@@ -289,7 +342,7 @@ fn engine_pairs() -> Vec<(String, String)> {
 }
 
 /// The front end's name for a model id: by its suffix (minimax-h3 -> INT8, -q6k -> Q6_K, -q4km -> Q4_K_M, -q8 -> Q8_0,
-/// -ref2va -> REF2VA); LTX-2.5's models (ltx-2.5, ltx-2.5-fast) are the one engine `ltx2`
+/// -ref2va -> REF2VA, -pi-2step -> PI2, -pi-4step -> PI4, -moe -> MOE, -mpeg -> MPEG); LTX-2.5's models (ltx-2.5, ltx-2.5-fast) are the one engine `ltx2`
 pub fn quant_of(id: &str) -> &'static str {
     if id.starts_with("ltx") {
         return LTX;
@@ -299,6 +352,10 @@ pub fn quant_of(id: &str) -> &'static str {
         "q4km" => "Q4_K_M",
         "q8" => "Q8_0",
         "ref2va" => "REF2VA",
+        "2step" => "PI2",
+        "4step" => "PI4",
+        "moe" => "MOE",
+        "mpeg" => "MPEG",
         _ => "INT8",
     }
 }
@@ -549,6 +606,16 @@ impl Studio {
             let _ = self.engines(); // the daemon's list (a model added since the studio started)
             if !engine_known(&engine) {
                 return Err(RpcError::param(&format!("engine {engine}? (video.engines.list: {})", engine_names().join(", "))));
+            }
+        }
+        if let Some(n) = pi_steps(&engine) {
+            pi_check(p, &engine)?;
+            it.insert("steps".into(), json!(n));
+        }
+        if engine == "MPEG" {
+            mpeg_check(p, (width.as_i64().unwrap_or(0), height.as_i64().unwrap_or(0)))?;
+            if p.get("steps").is_none_or(Value::is_null) {
+                it.insert("steps".into(), json!(20));
             }
         }
         it.insert("engine".into(), json!(engine));
@@ -906,10 +973,35 @@ mod tests {
     }
 
     #[test]
+    fn pi_h3_takes_a_prompt_and_frames() {
+        for ok in [json!({"prompt": "x", "first_frame": "a.png", "last_frame": "b.png", "loras": ["l"], "sampler": "euler", "ref_images": []}), json!({"schedule": "shift", "speed": "standard"})] {
+            assert!(pi_check(&ok, "PI2").is_ok(), "{ok}");
+        }
+        for no in [json!({"ref_images": ["a.png"]}), json!({"sampler": "lcm"}), json!({"control_video": "c.mp4"}), json!({"knots": "1000,0"}), json!({"source": "c.mp4"})] {
+            assert!(pi_check(&no, "PI4").is_err(), "{no}");
+        }
+        let i = inputs_of("PI2");
+        assert!(i["takes"].as_array().unwrap().contains(&json!("first_frame")) && !i["takes"].as_array().unwrap().contains(&json!("ref_audios")));
+        assert_eq!((pi_steps("PI2"), pi_steps("PI4"), pi_steps("INT8")), (Some(2), Some(4), None));
+    }
+
+    #[test]
+    fn mpeg_takes_keyframes_at_multiples_of_64() {
+        assert!(mpeg_check(&json!({"first_frame": "a.png", "last_frame": "b.png", "sampler": "euler", "ref_images": []}), (832, 448)).is_ok());
+        assert!(mpeg_check(&json!({}), (832, 480)).unwrap_err().message.contains("multiples of 64"));
+        for no in [json!({"ref_images": ["a.png"]}), json!({"knots": "1000,0"}), json!({"source": "c.mp4"}), json!({"soundtrack_hold": "keep"})] {
+            assert!(mpeg_check(&no, (1344, 768)).is_err(), "{no}");
+        }
+        assert_eq!(quant_of("minimax-h3-mpeg"), "MPEG");
+        assert!(inputs_of("MPEG")["takes"].as_array().unwrap().contains(&json!("last_frame")));
+    }
+
+    #[test]
     fn ltx_models_are_the_engine_ltx2() {
         assert_eq!(quant_of("ltx-2.5"), "ltx2");
         assert_eq!(quant_of("ltx-2.5-fast"), "ltx2");
         assert_eq!(quant_of("minimax-h3-q4km"), "Q4_K_M");
+        assert_eq!(["minimax-h3-pi-2step", "minimax-h3-pi-4step", "minimax-h3-moe"].map(quant_of), ["PI2", "PI4", "MOE"]);
         // the engine names a client may send, in any case, and the registry's own
         for e in ["ltx2", "LTX2", " ltx-2.5 ", "ltx-2.5-fast"] {
             assert_eq!(engine_name(Some(e)), "ltx2", "{e}");

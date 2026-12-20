@@ -537,7 +537,7 @@ pub fn result(method: &str) -> Option<String> {
   "model": {"type": "string", "description": "depth: the depth model that made it"}, "range": {"type": "array", "items": {"type": "number"}, "description": "depth: the clip's relative inverse depth made black to white (the 0.5th and 99.5th percentiles of every frame's values; one range for the clip, so the grey does not pump)"},
   "frame_seconds": {"type": "number", "description": "depth: the model's seconds a frame"}, "job": {"type": "object", "description": "depth: the image-queue job it ran as"}}}"#.into(),
         "video.engines.list" => r#"{"type": "object", "properties": {"engines": {"type": "array", "items": {"type": "object", "properties": {
-  "quant": {"type": "string", "description": "the name video.generate's engine takes: INT8, Q6_K, Q4_K_M, REF2VA (H3), ltx2, ltx2_upscale (LTX-2.5)"},
+  "quant": {"type": "string", "description": "the name video.generate's engine takes: INT8, Q6_K, Q4_K_M, REF2VA, PI2, PI4, MOE, MPEG (H3), ltx2, ltx2_upscale (LTX-2.5)"},
   "engine": {"type": "string", "description": "which engine the row is: minimax_h3, ltx2 or ltx2_upscale"}, "stage": {"type": "string", "description": "shots (a clip from a prompt) or upscale (a finished clip, bigger)"},
   "models": {"type": "array", "items": {"type": "string"}, "description": "ltx2 rows: the registry models behind it (ltx-2.5, ltx-2.5-fast)"},
   "file": {"type": "string"}, "path": {"type": "string"},
