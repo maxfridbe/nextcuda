@@ -291,6 +291,134 @@ impl Times {
     }
 }
 
+/// NS_NC_GAPS (measurement, decode passes): 1 stamps the card at each segment's start (the pass's start, a MoE
+/// layer's experts issued) and end (the next MoE layer's picks, the head's read) - the card's time a segment as the
+/// host issues it; 2 also holds the card at each start until the host has issued the whole segment - the card's
+/// time with every launch queued (what a graph of the segment would come near)
+struct Gaps {
+    mode: u8,
+    flag: Mutex<HostBuf>,
+    flag_dev: u64,
+    seq: std::sync::atomic::AtomicU32,
+    open: Mutex<Option<(i64, Instant)>>,
+    pairs: Mutex<Vec<(i64, i64)>>,
+    /// card ms, host issue ms, segments, passes
+    acc: Mutex<(f64, f64, u64, u64)>,
+    /// a MoE layer's tail on the card (from the host's rows put to the next segment's start): its stamps, card ms
+    mid: Mutex<Option<i64>>,
+    tails: Mutex<(Vec<(i64, i64)>, f64)>,
+    /// from a MoE layer's picks to its experts' start on the card (after its stream waits for slot uploads)
+    last_r: Mutex<Option<i64>>,
+    ups: Mutex<(Vec<(i64, i64)>, f64)>,
+    /// the host's time from a layer's picks read to its experts issued (s)
+    woke: Mutex<Option<Instant>>,
+    plan: Mutex<f64>,
+}
+
+impl Gaps {
+    fn new(gpu: &Arc<Gpu>) -> Result<Option<Gaps>> {
+        let mode = env_usize("NS_NC_GAPS").unwrap_or(0) as u8;
+        if mode == 0 {
+            return Ok(None);
+        }
+        let mut flag = HostBuf::new(gpu, 64)?;
+        flag.as_mut_slice().fill(0);
+        let flag_dev = flag.device_view(0, 64)?.ptr() as u64;
+        Ok(Some(Gaps { mode, flag: Mutex::new(flag), flag_dev, seq: 0.into(), open: Mutex::new(None), pairs: Mutex::new(Vec::new()),
+                       acc: Mutex::new((0.0, 0.0, 0, 0)), mid: Mutex::new(None), tails: Mutex::new((Vec::new(), 0.0)),
+                       last_r: Mutex::new(None), ups: Mutex::new((Vec::new(), 0.0)),
+                       woke: Mutex::new(None), plan: Mutex::new(0.0) }))
+    }
+    fn stamp(gpu: &Gpu) -> Result<i64> {
+        let mut t = 0i64;
+        // SAFETY: a timing event on the GPU's stream.
+        ffi::check(unsafe { (nextcuda_core::api()?.stamp)(gpu.raw(), &mut t) }, "stamp")?;
+        Ok(t)
+    }
+    fn begin(&self, gpu: &Gpu) -> Result<()> {
+        if self.mode >= 2 {
+            let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            // SAFETY: the mapped word's device view, the stream held until the host writes seq there.
+            ffi::check(unsafe { (ffi::dfk()?.gate)(gpu.raw(), self.flag_dev as *const std::ffi::c_void, seq) }, "gate")?;
+        }
+        let t0 = Self::stamp(gpu)?;
+        if let Some(m) = self.mid.lock().unwrap().take() {
+            self.tails.lock().unwrap().0.push((m, t0));
+        }
+        *self.open.lock().unwrap() = Some((t0, Instant::now()));
+        Ok(())
+    }
+    /// the layer's slot uploads awaited on the card
+    fn upl(&self, gpu: &Gpu) -> Result<()> {
+        if let Some(r) = self.last_r.lock().unwrap().take() {
+            let t = Self::stamp(gpu)?;
+            self.ups.lock().unwrap().0.push((r, t));
+            if let Some(w) = self.woke.lock().unwrap().take() {
+                *self.plan.lock().unwrap() += w.elapsed().as_secs_f64();
+            }
+        }
+        Ok(())
+    }
+    /// the host's expert rows done: the tail's start
+    fn tail(&self, gpu: &Gpu) -> Result<()> {
+        *self.mid.lock().unwrap() = Some(Self::stamp(gpu)?);
+        Ok(())
+    }
+    fn end(&self, gpu: &Gpu) -> Result<()> {
+        let Some((t0, h0)) = self.open.lock().unwrap().take() else { return Ok(()) };
+        let t1 = Self::stamp(gpu)?;
+        *self.last_r.lock().unwrap() = Some(t1);
+        self.acc.lock().unwrap().1 += h0.elapsed().as_secs_f64();
+        if self.mode >= 2 {
+            let seq = self.seq.load(std::sync::atomic::Ordering::Relaxed);
+            let mut f = self.flag.lock().unwrap();
+            // SAFETY: the mapped word, 4 aligned bytes the gate kernel polls.
+            unsafe { std::ptr::write_volatile(f.as_mut_slice().as_mut_ptr() as *mut u32, seq) };
+        }
+        self.pairs.lock().unwrap().push((t0, t1));
+        Ok(())
+    }
+    /// after the pass's last read (its events done)
+    fn pass_done(&self, gpu: &Gpu) -> Result<()> {
+        let pairs = std::mem::take(&mut *self.pairs.lock().unwrap());
+        let mut a = self.acc.lock().unwrap();
+        for (t0, t1) in pairs {
+            let mut ns = 0f64;
+            // SAFETY: two completed events of this stream.
+            ffi::check(unsafe { (nextcuda_core::api()?.elapsed)(gpu.raw(), t0, t1, &mut ns) }, "elapsed")?;
+            a.0 += ns * 1e-6;
+            a.2 += 1;
+        }
+        let mut tl = self.tails.lock().unwrap();
+        for (t0, t1) in std::mem::take(&mut tl.0) {
+            let mut ns = 0f64;
+            // SAFETY: as above.
+            ffi::check(unsafe { (nextcuda_core::api()?.elapsed)(gpu.raw(), t0, t1, &mut ns) }, "elapsed")?;
+            tl.1 += ns * 1e-6;
+        }
+        let mut up = self.ups.lock().unwrap();
+        for (t0, t1) in std::mem::take(&mut up.0) {
+            let mut ns = 0f64;
+            // SAFETY: as above.
+            ffi::check(unsafe { (nextcuda_core::api()?.elapsed)(gpu.raw(), t0, t1, &mut ns) }, "elapsed")?;
+            up.1 += ns * 1e-6;
+        }
+        a.3 += 1;
+        if a.3 == 64 {
+            let n = a.3 as f64;
+            eprintln!("[nc gaps (mode {}): 64 passes, {} segments a pass: card {:.2} ms a pass in them, the host issuing them {:.2} ms; \
+                       the MoE tails after the host's rows {:.2} ms; picks to the experts' start (slot uploads awaited) {:.2} ms, \
+                       of it the host's planning {:.2} ms]",
+                      self.mode, a.2 / 64, a.0 / n, 1e3 * a.1 / n, tl.1 / n, up.1 / n, 1e3 * *self.plan.lock().unwrap() / n);
+            *self.plan.lock().unwrap() = 0.0;
+            *a = (0.0, 0.0, 0, 0);
+            tl.1 = 0.0;
+            up.1 = 0.0;
+        }
+        Ok(())
+    }
+}
+
 /// NS_NC_ROUTE_TRACE=FILE: a 32-byte record a routed row of each MoE layer (see trace_route)
 struct RouteTrace {
     f: Mutex<std::io::BufWriter<std::fs::File>>,
@@ -301,16 +429,32 @@ struct RouteTrace {
 /// NS_NC_PROFILE=1: wall time by phase (the stream drained at each boundary), printed every 64 passes
 struct Prof {
     on: bool,
+    /// NS_NC_PROFILE=gpu: the card's time between the marks from timing events (no syncs; needs NS_PROFILE=gpu)
+    ev: bool,
+    evs: Mutex<Vec<(&'static str, i64, Instant)>>,
+    /// (ev) the host's time by section
+    host: Mutex<Vec<(&'static str, f64)>>,
     t: std::cell::Cell<Option<Instant>>,
     acc: Mutex<(Vec<(&'static str, f64, u64)>, u64)>,
 }
 
 impl Prof {
     fn new() -> Prof {
-        Prof { on: std::env::var("NS_NC_PROFILE").is_ok_and(|v| v == "1"), t: std::cell::Cell::new(None), acc: Mutex::new((Vec::new(), 0)) }
+        let v = std::env::var("NS_NC_PROFILE").unwrap_or_default();
+        Prof { on: v == "1" || v == "gpu", ev: v == "gpu", evs: Mutex::new(Vec::new()), host: Mutex::new(Vec::new()), t: std::cell::Cell::new(None), acc: Mutex::new((Vec::new(), 0)) }
     }
     fn mark(&self, gpu: &Gpu, name: &'static str) {
         if !self.on {
+            return;
+        }
+        if self.ev {
+            let mut t = 0i64;
+            // SAFETY: a timing event on the GPU's stream.
+            if let Ok(a) = nextcuda_core::api() {
+                if unsafe { (a.stamp)(gpu.raw(), &mut t) } == 0 {
+                    self.evs.lock().unwrap().push((name, t, Instant::now()));
+                }
+            }
             return;
         }
         let _ = gpu.sync();
@@ -328,16 +472,45 @@ impl Prof {
         }
         self.t.set(Some(now));
     }
-    fn pass_done(&self, rows: usize) {
+    fn pass_done(&self, gpu: &Gpu, rows: usize) {
         if !self.on {
             return;
         }
         self.t.set(None);
         let mut a = self.acc.lock().unwrap();
+        let evs = std::mem::take(&mut *self.evs.lock().unwrap());
+        if let Ok(api) = nextcuda_core::api() {
+            for w in evs.windows(2) {
+                let mut ns = 0f64;
+                // SAFETY: two events of this stream (the later waited for).
+                if unsafe { (api.elapsed)(gpu.raw(), w[0].1, w[1].1, &mut ns) } != 0 {
+                    continue;
+                }
+                let (name, dt) = (w[1].0, ns * 1e-9);
+                let hd = w[1].2.duration_since(w[0].2).as_secs_f64();
+                let mut h = self.host.lock().unwrap();
+                match h.iter_mut().find(|x| x.0 == name) {
+                    Some(x) => x.1 += hd,
+                    None => h.push((name, hd)),
+                }
+                match a.0.iter_mut().find(|x| x.0 == name) {
+                    Some(x) => {
+                        x.1 += dt;
+                        x.2 += 1;
+                    }
+                    None => a.0.push((name, dt, 1)),
+                }
+            }
+        }
         a.1 += 1;
         if a.1 % 64 == 0 || rows > 8 {
             let tot: f64 = a.0.iter().map(|x| x.1).sum();
-            let line: Vec<String> = a.0.iter().map(|x| format!("{} {:.2} ms ({:.0}%)", x.0, 1e3 * x.1 / a.1 as f64, 100.0 * x.1 / tot)).collect();
+            let mut h = self.host.lock().unwrap();
+            let line: Vec<String> = a.0.iter().map(|x| match h.iter().find(|y| y.0 == x.0) {
+                Some(y) => format!("{} {:.2} ms (host {:.2})", x.0, 1e3 * x.1 / a.1 as f64, 1e3 * y.1 / a.1 as f64),
+                None => format!("{} {:.2} ms ({:.0}%)", x.0, 1e3 * x.1 / a.1 as f64, 100.0 * x.1 / tot),
+            }).collect();
+            h.clear();
             eprintln!("[nc profile: {} passes (last {rows} rows), {:.2} ms a pass: {}]", a.1, 1e3 * tot / a.1 as f64, line.join(", "));
             a.0.clear();
             a.1 = 0;
@@ -518,6 +691,9 @@ pub struct Nc {
     /// the vision projector (NS_NC_VISION)
     vision: Option<vision::Vision>,
     times: Times,
+    gaps: Option<Gaps>,
+    /// the host's entries sharing an expert done by the same parts (NS_NC_CPU_GROUP=1; measured no faster)
+    cpu_group: bool,
     /// decode: the host's threads woken before each MoE layer's picks are waited for (NS_NC_CPU_WAKE, on)
     cpu_wake: bool,
     /// the MTP block (NS_NC_MTP: its side file), its draft statistics, the drafts' depth measured in decode
@@ -534,6 +710,8 @@ pub struct Nc {
     mtp_drafts: usize,
     /// the drafts' head: the vocabulary's first rows (NS_NC_MTP_VOCAB, 65536)
     mtp_vocab: usize,
+    /// the MTP drafts' running probability threshold (NS_NC_MTP_TAU, 0: always NS_NC_MTP_DRAFTS)
+    mtp_tau: f32,
     /// NS_NC_SPLIT=PCIE_US,HOST_US (250,120; 0: off): an expert's copy and host product in microseconds; a verify pass's
     /// misses split between them
     split: Option<(f64, f64)>,
@@ -1002,6 +1180,7 @@ impl Nc {
             let simd = "scalar";
             log(format!("nemochonk: decode multiplies the experts not on the card on {} host threads ({simd})", p.threads()));
         }
+        let gaps = Gaps::new(&gpu)?;
         let mut pio = HostBuf::new(&gpu, 8192)?;
         let pio_dev = pio.device_view(0, 8192)?.ptr() as u64;
         let reserve = env_usize("NS_NC_RESERVE_MIB").unwrap_or(600) << 20;
@@ -1064,7 +1243,7 @@ impl Nc {
                 fuse: std::env::var("NS_NC_FUSE").map_or(true, |v| v != "0"),
                 predict_k: env_usize("NS_NC_PREDICT").unwrap_or(0).min(32), pio: Mutex::new(pio), pio_dev,
                 trace: std::env::var("NS_NC_TRACE").ok().and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new),
-                cpu, cpu_upload: env_usize("NS_NC_CPU_UPLOAD").unwrap_or(4), cio: Mutex::new(cio), cio_dev, cio_half,
+                cpu, cpu_upload: env_usize("NS_NC_CPU_UPLOAD").unwrap_or(1), cio: Mutex::new(cio), cio_dev, cio_half,
                 cpu_mid: Mutex::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())),
                 vision: match f.paths.first().and_then(|p| vision::path_of(p)) {
                     // NS_NC_VISION: the projector (opt-in; the card names it)
@@ -1081,12 +1260,15 @@ impl Nc {
                 mtp, mtp_stats: Mutex::new(Default::default()), mtp_measure: env_usize("NS_NC_MTP_MEASURE").unwrap_or(0),
                 mtp_drafts: env_usize("NS_NC_MTP_DRAFTS").unwrap_or(1).min(7),
                 mtp_vocab: env_usize("NS_NC_MTP_VOCAB").unwrap_or(65536).max(1024),
+                mtp_tau: std::env::var("NS_NC_MTP_TAU").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
                 split: std::env::var("NS_NC_SPLIT").ok().or_else(|| Some("250,120".into())).and_then(|v| {
                     let (a, b) = v.split_once(',')?;
                     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
                 }),
                 cpu_wake: std::env::var("NS_NC_CPU_WAKE").map_or(true, |v| v != "0"),
                 times: Times { on: std::env::var("NS_NC_TIMES").is_ok_and(|v| v != "0"), acc: Mutex::new((0.0, 0.0, 0.0, 0)) },
+                gaps,
+                cpu_group: std::env::var("NS_NC_CPU_GROUP").is_ok_and(|v| v == "1"),
                 route_trace: std::env::var("NS_NC_ROUTE_TRACE").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
                     .map(|f| RouteTrace { f: Mutex::new(std::io::BufWriter::new(f)), pass: Default::default(), pos: Default::default() }),
                 kv_vram, kvm: Mutex::new(None), ring_dec: env_usize("NS_NC_KV_RING").unwrap_or(65536),
@@ -1346,6 +1528,10 @@ impl Nc {
         self.arena.reset();
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let ne = g.n_embd;
+        let gaps = self.gaps.as_ref().filter(|_| t <= 8);
+        if let Some(gp) = gaps {
+            gp.begin(&self.gpu)?;
+        }
         let e0 = self.embed(tokens)?;
         let x = a.f32(t * ne * 3)?;
         // SAFETY: e0 [t][C] into the three streams x [t][C][3].
@@ -1401,7 +1587,10 @@ impl Nc {
                         self.shared(m, &fx, t, &y)?;
                         self.prof.mark(&self.gpu, "shared");
                         if t <= 8 && self.cpu.is_some() {
-                            self.moe_experts_cpu(l, m, routed.as_ref().unwrap(), t, &y)?
+                            self.moe_experts_cpu(l, m, routed.as_ref().unwrap(), t, &y)?;
+                            if let Some(gp) = gaps {
+                                gp.begin(&self.gpu)?;
+                            }
                         } else {
                             self.moe_experts(l, m, routed.as_ref().unwrap(), t, &y)?
                         }
@@ -1451,8 +1640,14 @@ impl Nc {
             if r + m == n_out {
                 tap("result_output", &logits.view((m - 1) * g.vocab * 4, g.vocab * 4)?)?;
             }
+            if let Some(gp) = gaps {
+                gp.end(&self.gpu)?;
+            }
             let t_rb = Instant::now();
             let all = logits.to_f32()?;
+            if let Some(gp) = gaps {
+                gp.pass_done(&self.gpu)?;
+            }
             if t <= 8 {
                 self.times.add(1, t_rb.elapsed().as_secs_f64());
             }
@@ -1461,7 +1656,7 @@ impl Nc {
             r += m;
         }
         self.prof.mark(&self.gpu, "head");
-        self.prof.pass_done(t);
+        self.prof.pass_done(&self.gpu, t);
         if t <= 8 {
             self.times.pass(t_pass.elapsed().as_secs_f64());
         }
@@ -1823,6 +2018,9 @@ impl Nc {
                 pred = Some((l2, t * pk));
             }
         }
+        if let Some(gp) = self.gaps.as_ref().filter(|_| t <= 8) {
+            gp.end(&self.gpu)?;
+        }
         let ticket = self.gpu.ticket()?.unwrap_or(0);
         let idf = a.f32(t * kk)?;
         // SAFETY: the picks (device view of the mapped host memory) into floats for the tap.
@@ -2154,6 +2352,9 @@ impl Nc {
         }
         let t_rb = Instant::now();
         self.gpu.wait_ticket(rt.ticket)?;
+        if let Some(gp) = self.gaps.as_ref() {
+            *gp.woke.lock().unwrap() = Some(Instant::now());
+        }
         self.times.add(1, t_rb.elapsed().as_secs_f64());
         self.prof.mark(&self.gpu, "route wait");
         let idv: Vec<i32> = {
@@ -2339,6 +2540,9 @@ impl Nc {
             (base, base.add(ne_ * 8), base.add(ne_ * 16).cast::<i32>(), base.add(ne_ * 20).cast::<i32>(), base.add(ne_ * 24).cast::<i32>())
         };
         self.await_pending_of(Some(&read_slots))?;
+        if let Some(gp) = self.gaps.as_ref() {
+            gp.upl(&self.gpu)?;
+        }
         self.prof.mark(&self.gpu, "plan+upload issue");
         let (yu, uq, ud) = (a.f32(ne_ * ef)?, a.bytes(ne_ * ef)?, a.f32(ne_ * ef / 256)?);
         let yd = a.f32(ne_ * lat)?;
@@ -2355,6 +2559,9 @@ impl Nc {
             let t_he = Instant::now();
             self.host_experts(l, m, rt, &host)?;
             self.times.add(2, t_he.elapsed().as_secs_f64());
+            if let Some(gp) = self.gaps.as_ref() {
+                gp.tail(&self.gpu)?;
+            }
             self.prof.mark(&self.gpu, "host experts");
             let cb = (self.cio_dev + rt_cio(rt, self.cio_half) as u64) as *const u8;
             // SAFETY: the host's rows [n][latent] then their places, in the mapped half written by host_experts.
@@ -2363,6 +2570,7 @@ impl Nc {
                 let pos = rows.add(8 * kk * lat * 4);
                 ffi::check((k.rows_put)(self.raw(), rows.cast(), pos.cast(), host.len() as i64, lat as i64, yd.fp()), "host rows")?;
             }
+            self.prof.mark(&self.gpu, "rows put");
         }
         // SAFETY: the weighted sum of the entries' rows into the latent rows.
         ffi::check(unsafe { (k.combine)(self.raw(), yd.fp(), p_at, rt.wts.fp(), rt.latent.fp(), t as i64, kk as i64, lat as i64) }, "combine")?;
@@ -2402,10 +2610,21 @@ impl Nc {
         let (ub, db) = (m.up_bytes, m.down_bytes);
         // up: 256 rows a part (a block of the middle row: its act, int8 form and sums done by the same part - each is
         // a 256-value block's own, so no step waits for the whole row)
+        // (entries sharing an expert - adjacent, the list is by expert - in one part each: the part's weights read from
+        // memory once, the later rows' from the cache; each row's numbers as alone)
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        for (j, h) in host.iter().enumerate() {
+            match groups.last_mut() {
+                Some(gr) if self.cpu_group && host[gr.0].1 == h.1 => gr.1 = j + 1,
+                _ => groups.push((j, j + 1)),
+            }
+        }
+        let ng = groups.len();
         let upp = ef.div_ceil(256);
         let (mu_p, mq_p, md_p, ms_p) = (mu.as_mut_ptr() as usize, mq.as_mut_ptr() as usize, md.as_mut_ptr() as usize, ms.as_mut_ptr() as usize);
-        pool.run(n * upp, &|part| {
-            let (j, c) = (part / upp, part % upp);
+        pool.run(ng * upp, &|part| {
+            let (gi, c) = (part / upp, part % upp);
+            for j in groups[gi].0..groups[gi].1 {
             let (i, ex, _) = host[j];
             let r = i / kk;
             let (r0, r1) = (c * 256, ((c + 1) * 256).min(ef));
@@ -2423,20 +2642,23 @@ impl Nc {
             }
             cpu::q8k(y, q, d);
             cpu::sums16(q, sm);
+            }
         });
         // down: 32 rows a part (more parts than threads when a layer has one or two of the host's experts), into the
         // mapped rows
         let dnp = lat.div_ceil(32);
         let rows_p = rows_b.as_mut_ptr() as usize;
         let (mq, md, ms) = (&*mq, &*md, &*ms);
-        pool.run(n * dnp, &|part| {
-            let (j, c) = (part / dnp, part % dnp);
+        pool.run(ng * dnp, &|part| {
+            let (gi, c) = (part / dnp, part % dnp);
+            for j in groups[gi].0..groups[gi].1 {
             let ex = host[j].1;
             let (r0, r1) = (c * 32, ((c + 1) * 32).min(lat));
             // SAFETY: part (j, c) writes rows r0..r1 of host row j only (the mapped buffer is 4-aligned).
             let y = unsafe { std::slice::from_raw_parts_mut((rows_p as *mut f32).add(j * lat + r0), r1 - r0) };
             cpu::rows_fast(m.down_ty, &down[ex * db..(ex + 1) * db], ef, &mq[j * ef..(j + 1) * ef], &md[j * ef / 256..(j + 1) * ef / 256],
                            &ms[j * ef / 16..(j + 1) * ef / 16], r0, r1, y);
+            }
         });
         for (j, h) in host.iter().enumerate() {
             pos_b[j * 4..j * 4 + 4].copy_from_slice(&(h.2 as i32).to_le_bytes());

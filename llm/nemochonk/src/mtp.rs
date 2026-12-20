@@ -216,6 +216,11 @@ impl Nc {
 
     /// The head's best token for one normed row
     pub(crate) fn head_best(&self, row: &DevBuf) -> Result<u32> {
+        Ok(self.head_best_p(row)?.0)
+    }
+
+    /// The head's best token for one normed row and its probability (over the rows the head reads)
+    pub(crate) fn head_best_p(&self, row: &DevBuf) -> Result<(u32, f32)> {
         let a = &self.arena;
         let mk = a.mark();
         // (a draft's head: the first NS_NC_MTP_VOCAB rows of the vocabulary, its most common tokens - a draft past them
@@ -233,7 +238,13 @@ impl Nc {
                 best = i;
             }
         }
-        Ok(best as u32)
+        let p = if self.mtp_tau > 0.0 {
+            let m = v[best];
+            1.0 / v.iter().map(|&x| (x - m).exp()).sum::<f32>()
+        } else {
+            1.0
+        };
+        Ok((best as u32, p))
     }
 
     /// After a trunk pass of `tokens` at p0 (its normed rows `hn` [t][n_embd]): the MTP block's rows for them (each token
@@ -422,12 +433,24 @@ impl Nc {
         toks.push(x);
         let rows = self.mtp_rows(ms, &toks, &h, p - n)?;
         let mut row = rows.view(n * ne * 4, ne * 4)?;
+        // drafts while the running product of their probabilities stays at least NS_NC_MTP_TAU (0: k of them)
         let mut out = Vec::with_capacity(k);
-        let mut d = self.head_best(&row)?;
-        out.push(d);
+        let (mut d, pr) = self.head_best_p(&row)?;
+        let mut cum = pr;
+        if cum >= self.mtp_tau {
+            out.push(d);
+        }
         for i in 1..k {
+            if cum < self.mtp_tau {
+                break;
+            }
             row = self.mtp_rows(ms, &[d], &row, p + i)?;
-            d = self.head_best(&row)?;
+            let (d2, pr) = self.head_best_p(&row)?;
+            cum *= pr;
+            if cum < self.mtp_tau {
+                break;
+            }
+            d = d2;
             out.push(d);
         }
         // (x's row is made: the verify pass's first row leaves no row waiting)

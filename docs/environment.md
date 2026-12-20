@@ -553,14 +553,16 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 | `NS_NC_CACHE_MIB` | what is free less the context and the reserve | VRAM for routed experts (slots of an expert's up and down blocks, least recently used out) (--opt-cache-mib) | llm nemochonk |
 | `NS_NC_CACHE_CTX` | 32768 (or the sessions asked for) | the context the default expert cache leaves room for (--opt-cache-ctx) | llm nemochonk |
 | `NS_NC_CPU` | 8 with AVX-512 VNNI, else 0 | decode: the experts not on the card multiplied by this many host threads (AVX-512 VNNI, the same bits as the card's) instead of uploaded and waited for (--opt-cpu; 0: uploaded) | llm nemochonk |
-| `NS_NC_CPU_UPLOAD` | 4 | with NS_NC_CPU: how many of a layer's host experts are also uploaded to the cache for later passes (not waited for) | llm nemochonk |
+| `NS_NC_CPU_UPLOAD` | 1 | with NS_NC_CPU: how many of a layer's host experts are also uploaded to the cache for later passes (not waited for; the uploads slow the card's own work, so 1 beat 2/3/4 by 1-8 %) | llm nemochonk |
 | `NS_NC_POOL_SPIN` | 200 | with NS_NC_CPU: microseconds the host threads spin after a run before they sleep | llm nemochonk |
+| `NS_NC_CPU_GROUP` | off | with NS_NC_CPU: 1 has the host's entries that share an expert done by the same parts (weights read once; measured no faster) | llm nemochonk |
 | `NS_NC_CPU_WAKE` | 1 | with NS_NC_CPU: the host threads woken before each MoE layer's picks are awaited (0: woken by the run) | llm nemochonk |
 | `NS_NC_FUSE` | on | 0: decode's products of one input one at a time (on: q with k, gate with alpha and beta, k with the indexer's k - grouped by the product's shape, the same bits) | llm nemochonk |
 | `NS_NC_PREDICT` | 0 | decode: the next MoE layer's router on this layer's input, its top N picks' experts uploaded ahead (measured slower at 10: off) | llm nemochonk |
 | `NS_NC_PREDICT_UP` | 8 | with NS_NC_PREDICT and NS_NC_CPU: the most predicted misses of the next MoE layer uploaded a layer (with NS_NC_TIMES: the prediction accuracy printed; measured slower: the uploads hold up the card) | llm nemochonk |
 | `NS_NC_MTP` | unset | the MTP block's side file (nemochonk-mtp.gguf, blk.40: 85 MiB on the card, 1.5 GiB of experts pinned, its experts in the expert cache as one more layer); with it decode steps draft and verify (exact: the same ids) | llm nemochonk |
-| `NS_NC_MTP_DRAFTS` | 1 | with NS_NC_MTP: drafts a decode step (one verify pass of 1 + them; 2 and 3 measured slower) | llm nemochonk |
+| `NS_NC_MTP_DRAFTS` | 1 | with NS_NC_MTP: drafts a decode step (one verify pass of 1 + them; 2 and 3 measured slower); with NS_NC_MTP_TAU the most | llm nemochonk |
+| `NS_NC_MTP_TAU` | 0 | with NS_NC_MTP: drafts kept while the running product of their probabilities (over the head's rows read) stays at least this (0: always NS_NC_MTP_DRAFTS); 3 at 0.3-0.85 and 2 at 0.8 measured within 2 % of 1 draft | llm nemochonk |
 | `NS_NC_MTP_VOCAB` | 65536 | with NS_NC_MTP: the drafts' head reads the vocabulary's first rows only (a draft past them is turned down by the verify pass) | llm nemochonk |
 | `NS_NC_MTP_MEASURE` | 0 | Debug, with NS_NC_MTP and NS_NC_TIMES: no drafting; the block's next N drafts made after each decode pass and their hit rate per depth printed | llm nemochonk |
 | `NS_NC_SPLIT` | 250,120 | PCIE_US,HOST_US (0: off): a verify pass's misses of a layer split - some uploaded and multiplied on the card in the same pass while the host does the rest, as many as finish soonest by these costs an expert (one-token passes: measured no gain, not split) | llm nemochonk |
@@ -583,7 +585,8 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 | `NS_NC_TOPK_BIG` | 32768 | a decode step's indexer top-k over more keys than this with a row's work over many blocks (three radix passes, then each block's share in place order: the same places as the one-block kernel) | llm nemochonk |
 | `NS_NC_TIMES` | off | 1: every 64 decode passes, their wall time split without draining the stream: the host waiting for the card (picks, logits), the host's expert products, the host's other time | llm nemochonk |
 | `NS_NC_ROUTE_TRACE` | unset | FILE: appended, a 32-byte record a routed row of each MoE layer (u32 pass, u32 position, u8 layer, u8 flags: bit 0 decode, bit 1 the pass's first row; u16 mask of picks already on the card; u16 x 10 picks) | llm nemochonk |
-| `NS_NC_PROFILE` | off | Debug: 1 drains the stream at each phase of a pass and prints the phases' wall time every 64 passes | llm nemochonk |
+| `NS_NC_PROFILE` | off | Debug: 1 drains the stream at each phase of a pass and prints the phases' wall time every 64 passes; gpu (with NS_PROFILE=gpu) times the card between the phases from events instead, no drains, with the host's time beside each | llm nemochonk |
+| `NS_NC_GAPS` | off | Debug (needs NS_PROFILE=gpu): 1 times the card in each decode segment (pass start or a MoE layer's experts issued, to the next picks), the MoE tails and picks-to-experts spans; 2 also holds the card at each segment's start until the host has issued all of it (the card's time with every launch queued) | llm nemochonk |
 
 ### inkling2
 

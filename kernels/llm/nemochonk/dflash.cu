@@ -201,3 +201,23 @@ int ns_llm_nemochonk_df_attn(ns_gpu* g, const float* q, const void* kc, const vo
 }
 
 }  // extern "C"
+
+// (measurement, NS_NC_GAPS) the stream held until the host writes seq into the mapped word
+__global__ void gate_k(const volatile uint32_t* flag, uint32_t seq) {
+    uint64_t t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    while (*flag != seq) {   // (at most 50 ms: a host that waits on the card inside a segment)
+        __nanosleep(200);
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        if (t - t0 > 50000000ull) break;
+    }
+}
+
+int ns_llm_nemochonk_gate(ns_gpu* g, const void* flag, uint32_t seq) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    gate_k<<<1, 1, 0, g->q>>>((const volatile uint32_t*) flag, seq);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}

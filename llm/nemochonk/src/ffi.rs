@@ -256,6 +256,7 @@ pub struct Dfk {
     pub attn_scratch: unsafe extern "C" fn(i64, i64, i64, i64, i64) -> i64,
     pub attn: unsafe extern "C" fn(G, F, P, P, i64, i64, i64, F, F, FM, i64, i64, i64, f32, FM, i64) -> c_int,
     pub silu_mul: unsafe extern "C" fn(G, FM, F, i64) -> c_int,
+    pub gate: unsafe extern "C" fn(G, *const c_void, u32) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -281,6 +282,7 @@ pub fn dfk() -> nextcuda_core::Result<&'static Dfk> {
                 attn_scratch: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_df_attn_scratch")?),
                 attn: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_df_attn")?),
                 silu_mul: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_v_silu_mul")?),
+                gate: std::mem::transmute::<*mut c_void, _>(sym("ns_llm_nemochonk_gate")?),
             })
         }
     })

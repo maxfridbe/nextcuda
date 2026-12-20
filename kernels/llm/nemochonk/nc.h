@@ -133,6 +133,8 @@ int64_t ns_llm_nemochonk_df_attn_scratch(int64_t T, int64_t H, int64_t KVH, int6
 /* q [T][H][128] against the cache's rows lo..hi (ring of cap, [cap][KVH][128] half) and the block's own kb, vb [T][KVH][128], not causal */
 int ns_llm_nemochonk_df_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, int64_t cap, int64_t lo, int64_t hi, const float* kb,
                              const float* vb, float* out, int64_t T, int64_t H, int64_t KVH, float scale, float* scratch, int64_t chunk);
+/* (measurement) the stream waits until the mapped host word flag (device view) holds seq */
+int ns_llm_nemochonk_gate(ns_gpu* g, const void* flag, uint32_t seq);
 
 #ifdef __cplusplus
 }
