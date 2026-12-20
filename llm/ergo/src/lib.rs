@@ -318,6 +318,9 @@ pub struct Options {
     pub serial: bool,
     /// the global layers' (and the drafter's) cache form
     pub kv: KvForm,
+    /// a long pass's routed experts summed in fixed point, so that it repeats bit for bit whatever order the store hands them
+    /// over in (for measurements: two runs differ only by what they change)
+    pub fixed_sum: bool,
 }
 
 /// Where the experts' bytes come from
@@ -359,6 +362,7 @@ pub struct Ergo {
     pub g: Geometry,
     /// the global layers' and the drafter's cache form
     pub kv_form: KvForm,
+    fixed_sum: bool,
     /// rows of a pass at most
     pub group: usize,
     ahead: usize,
@@ -434,7 +438,7 @@ impl Ergo {
         let max_stride = |s: &str| f.tensors.iter().filter(|t| t.name.ends_with(s)).map(|t| t.bytes / t.shape[0].max(1)).max().unwrap_or(0);
         let stage_need = g.used as u64 * (max_stride(".ffn_up_exps.weight") + max_stride(".ffn_down_exps.weight"));
         let group = o.group.max(1);
-        let arena_need = Self::arena_bytes(&g, group);
+        let arena_need = Self::arena_bytes(&g, group) + if o.fixed_sum { (group * g.n_embd * 8) as u64 } else { 0 };
         let rope_need = (ctx * g.head * 4) as u64;
         // what is not a matrix of blocks stays in VRAM whatever the room: the kernels read it word by word
         let small: u64 = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && t.name != "token_embd.weight" && !t.name.ends_with("ffn_post_exp_norm.weight") && plain(t.ty)).map(|t| t.bytes).sum();
@@ -536,7 +540,7 @@ impl Ergo {
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("ergo: loaded in {load_s:.0} s"));
         let guesses = Mutex::new(vec![Default::default(); g.layers]);
-        let mut m = Ergo { kv_form: o.kv, g, group, ahead: o.ahead.min(LEADS), serial: o.serial, sharing: o.split, keeping: o.keep, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
+        let mut m = Ergo { kv_form: o.kv, fixed_sum: o.fixed_sum, g, group, ahead: o.ahead.min(LEADS), serial: o.serial, sharing: o.split, keeping: o.keep, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
         if matches!(&m.source, Source::Store { store, .. } if store.gpu_readable()) {
             // (the fill's reads and their decryption would be timed with them: none starts meanwhile, those under way end)
             let hold = |on: bool| if let Source::Store { store, .. } = &m.source { store.hold_fill(on) };
@@ -763,6 +767,14 @@ impl Ergo {
             let a = ent.partition_point(|v| v.1 < x);
             a..a + ent[a..].iter().take_while(|v| v.1 == x).count()
         };
+        // (NS_ERGO_FIXED_SUM: the batches' sums in integers, added to out at the end)
+        let acc = if self.fixed_sum {
+            let a = self.arena.bytes(t * g.n_embd * 8)?;
+            a.fill(0)?;
+            Some(a)
+        } else {
+            None
+        };
         let mut held = next()?;
         while held.is_some() {
             let (mut xs, mut bt): (Vec<(usize, u64, u64)>, Vec<Entry>) = (Vec::new(), Vec::new());
@@ -823,10 +835,18 @@ impl Ergo {
                     ffi::check((k.experts_many)(self.raw(), m.down.ty.code() as i32, downs.as_ptr(), first.as_ptr(), std::ptr::null(), uq.ptr(), dn.fp(), g.n_ff_exp as i64, g.n_embd as i64, xs.len() as i64), "experts down")?;
                 }
                 ffi::check((k.unlevel)(self.raw(), dn.fp(), rest.fp(), level.fp(), n as i64, g.n_embd as i64), "the experts' outputs")?;
-                ffi::check((k.moe_combine)(self.raw(), out.fp(), dn.fp(), pt.ptr().cast(), pi.ptr().cast(), px.ptr().cast(), pw.fp(), en.fp(), t as i64, g.n_embd as i64, g.eps, 1),
-                           "combining the experts")?;
+                match &acc {
+                    Some(a) => ffi::check((k.moe_combine_fixed)(self.raw(), a.ptr(), dn.fp(), pt.ptr().cast(), pi.ptr().cast(), px.ptr().cast(), pw.fp(), en.fp(), t as i64, g.n_embd as i64, g.eps),
+                                          "combining the experts")?,
+                    None => ffi::check((k.moe_combine)(self.raw(), out.fp(), dn.fp(), pt.ptr().cast(), pi.ptr().cast(), px.ptr().cast(), pw.fp(), en.fp(), t as i64, g.n_embd as i64, g.eps, 1),
+                                       "combining the experts")?,
+                }
             }
             self.arena.rewind(mark);
+        }
+        if let Some(a) = &acc {
+            // SAFETY: out [t][n_embd] and the sums of the same size.
+            ffi::check(unsafe { (k.fixed_add)(self.raw(), out.fp(), a.ptr(), (t * g.n_embd) as i64) }, "the experts' fixed-point sums")?;
         }
         Ok(())
     }

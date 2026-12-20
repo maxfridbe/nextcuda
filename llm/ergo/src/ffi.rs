@@ -33,6 +33,8 @@ pub struct Api {
     pub kv_row_bytes: unsafe extern "C" fn(c_int, i64) -> i64,
     pub kv_store_q: unsafe extern "C" fn(G, c_int, c_int, F, i64, F, i64, i64, i64, i64, i64, i64, M, M) -> c_int,
     pub attn_q: unsafe extern "C" fn(G, c_int, c_int, F, P, P, i64, i64, i64, i64, i64, i64, i64, FM) -> c_int,
+    pub moe_combine_fixed: unsafe extern "C" fn(G, M, F, *const i32, *const i32, *const i32, F, F, i64, i64, f32) -> c_int,
+    pub fixed_add: unsafe extern "C" fn(G, FM, P, i64) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -79,6 +81,8 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             kv_row_bytes: sym!("ns_llm_ergo_kv_row_bytes"),
             kv_store_q: sym!("ns_llm_ergo_kv_store_q"),
             attn_q: sym!("ns_llm_ergo_attn_q"),
+            moe_combine_fixed: sym!("ns_llm_ergo_moe_combine_fixed"),
+            fixed_add: sym!("ns_llm_ergo_fixed_add"),
         })
     })
     .as_ref()

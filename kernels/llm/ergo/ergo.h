@@ -41,6 +41,11 @@ int ns_llm_ergo_resid(ns_gpu* g, const float* a, const float* w, const float* h,
  * expert's output normalized on its own, times its norm's row (en [experts][C]), then its routing weight */
 int ns_llm_ergo_moe_combine(ns_gpu* g, float* out, const float* dn, const int32_t* tp, const int32_t* ids, const int32_t* xs, const float* w, const float* en,
                             int64_t T, int64_t C, float eps, int add);
+/* ns_llm_ergo_moe_combine's sum (always added) into acc [T][C], int64 in units of 2^-32: the same bits in any order of calls;
+ * ns_llm_ergo_fixed_add then out [n] += acc as floats */
+int ns_llm_ergo_moe_combine_fixed(ns_gpu* g, int64_t* acc, const float* dn, const int32_t* tp, const int32_t* ids, const int32_t* xs, const float* w,
+                                  const float* en, int64_t T, int64_t C, float eps);
+int ns_llm_ergo_fixed_add(ns_gpu* g, float* out, const int64_t* acc, int64_t n);
 /* The products of a layer's experts, each read once for all the rows that take it: group e's matrix [n_out][n_in] of
  * `type` (a GGUF type ns_nh_mmvq takes) at wptrs[e], on the device, times rows xrow[first[e]] .. xrow[first[e + 1] - 1]
  * of xq (Q8_1, ns_nh_quantize; xrow null: row j for entry j, as for a middle vector an entry): y [entries][n_out].

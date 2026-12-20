@@ -89,6 +89,7 @@ impl Options {
             group: var("NS_ERGO_GROUP").and_then(|v| v.parse().ok()).unwrap_or(2048),
             ahead: var("NS_ERGO_AHEAD").and_then(|v| v.parse().ok()).unwrap_or(1),
             serial: var("NS_ERGO_SERIAL").is_some_and(|v| v == "1"),
+            fixed_sum: var("NS_ERGO_FIXED_SUM").is_some_and(|v| v == "1"),
             kv: var("NS_ERGO_KV").map_or(Ok(KvForm::HALF), |v| KvForm::parse(&v)).unwrap_or_else(|x| {
                 eprintln!("ergo: {x}; the cache stays f16");
                 KvForm::HALF
