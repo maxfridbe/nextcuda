@@ -88,16 +88,30 @@ int main() {
     const char* name[] = {"half", "q8_0", "turbo4", "turbo3"};
     struct F { int kt, vt; } fs[] = {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {1, 2}, {0, 2}, {2, 0}};
     struct A { int T, p0, cap, window; } as[] = {{1, 0, 64, 0}, {5, 0, 64, 512}, {1, 700, 1024, 0}, {4, 700, 520, 512}, {8, 2000, 519, 512}, {1, 3000, 4096, 0}, {3, 3000, 4096, 512}, {40, 260, 300, 0}};
+    for (int center = 0; center < 2; ++center)
     for (auto f : fs) {
-        printf("== keys %s, values %s: %d / %d bytes a row\n", name[f.kt], name[f.vt], rb(f.kt), rb(f.vt));
+        if (center && f.kt == 0) continue;
+        printf("== keys %s, values %s: %d / %d bytes a row%s\n", name[f.kt], name[f.vt], rb(f.kt), rb(f.vt),
+               center ? "; keys with a common part (60 % of their mean square), stored less the mean of the first 64 rows" : "");
         for (auto& a : as) {
             const int N = a.p0 + a.T;
             // keys as the model's (RMS-normed rows with a few large coordinates), values plain
             V k = randn((size_t) N * Hkv * D), v = randn(k.size(), 0.5f), q = randn((size_t) a.T * Hq * D, 2.f);
             for (size_t i = 0; i < k.size(); i += 37) k[i] *= 4.f;
+            V off = randn((size_t) Hkv * D, 1.3f);
+            if (center) for (size_t i = 0; i < k.size(); ++i) k[i] += off[i % (Hkv * D)];
             void *kc = dev((size_t) Hkv * a.cap * rb(f.kt)), *vc = dev((size_t) Hkv * a.cap * rb(f.vt));
-            float *dk = up(k), *dv = up(v), *dq = up(q), *o = (float*) dev(q.size() * 4);
-            for (int p = 0; p < N; p += 64) OK(ns_llm_ergo_kv_store_q(g, f.kt, f.vt, dk + (size_t) p * Hkv * D, Hkv * D, dv + (size_t) p * Hkv * D, Hkv * D, N - p < 64 ? N - p : 64, Hkv, D, a.cap, p, kc, vc));
+            float *dk = up(k), *dv = up(v), *dq = up(q), *o = (float*) dev(q.size() * 4), *mu = nullptr;
+            V hmu((size_t) Hkv * D, 0.f);
+            if (center) {
+                const int n0 = N < 64 ? N : 64;
+                mu = (float*) dev(hmu.size() * 4);
+                OK(ns_llm_ergo_kv_mean(g, dk, Hkv * D, n0, Hkv, D, mu));
+                hmu = down(mu, hmu.size());
+                W m(hmu.size()); for (int t = 0; t < n0; ++t) for (size_t i = 0; i < m.size(); ++i) m[i] += k[t * m.size() + i] / (double) n0;
+                const double em = rel(hmu, m); if (em > 1e-5) { printf("  kv_mean %.2e BAD\n", em); ++bad; }
+            }
+            for (int p = 0; p < N; p += 64) OK(ns_llm_ergo_kv_store_q(g, f.kt, f.vt, dk + (size_t) p * Hkv * D, Hkv * D, dv + (size_t) p * Hkv * D, Hkv * D, N - p < 64 ? N - p : 64, Hkv, D, a.cap, p, kc, vc, mu));
             OK(ns_llm_ergo_attn_q(g, f.kt, f.vt, dq, kc, vc, a.T, Hq, Hkv, D, a.cap, a.p0, a.window, o));
             const auto kb = bytes(kc, (size_t) Hkv * a.cap * rb(f.kt)), vb = bytes(vc, (size_t) Hkv * a.cap * rb(f.vt));
             // the rows still in the ring, decoded
@@ -107,10 +121,12 @@ int main() {
             for (int j = lo0; j < N; ++j) for (int h = 0; h < Hkv; ++h) {
                 const size_t at = (size_t) (j * Hkv + h) * D, slot = (size_t) h * a.cap + j % a.cap;
                 int gi[D], hi[D]; double sc[4];
+                float xc[D]; for (int i = 0; i < D; ++i) xc[i] = k[at + i] - hmu[h * D + i];   // what the card rounds
                 for (int c = 0; c < 2; ++c) {
                     const int t = c ? f.vt : f.kt; const float* x = (c ? v : k).data() + at; double* out = (c ? vd : kd).data() + at;
                     decode(t, (c ? vb : kb).data() + slot * rb(t), out, gi);
-                    if (t) { encode(t, x, hi, sc); for (int i = 0; i < D; ++i) diff += gi[i] != hi[i]; all += D; }
+                    if (!c) for (int i = 0; i < D; ++i) out[i] += hmu[h * D + i];   // (the attention below sees the keys less mu: the same softmax)
+                    if (t) { encode(t, c ? x : xc, hi, sc); for (int i = 0; i < D; ++i) diff += gi[i] != hi[i]; all += D; }
                     for (int i = 0; i < D; ++i) { const double e = out[i] - x[i]; (c ? ev : ek) += e * e; (c ? nv : nk) += (double) x[i] * x[i]; }
                 }
             }
@@ -135,7 +151,7 @@ int main() {
             const bool ok = e < 2e-5;
             bad += !ok;
             // the rows rounded to half (kv_store's) must give attn's values exactly
-            if (f.kt == 0 && f.vt == 0) {
+            if (f.kt == 0 && f.vt == 0 && !center) {
                 void *kh = dev((size_t) Hkv * a.cap * 256), *vh = dev((size_t) Hkv * a.cap * 256); float* o2 = (float*) dev(q.size() * 4);
                 for (int p = 0; p < N; p += 64) OK(ns_llm_ergo_kv_store(g, dk + (size_t) p * Hkv * D, Hkv * D, dv + (size_t) p * Hkv * D, Hkv * D, N - p < 64 ? N - p : 64, Hkv, D, a.cap, p, kh, vh));
                 OK(ns_llm_ergo_attn(g, dq, kh, vh, a.T, Hq, Hkv, D, a.cap, a.p0, a.window, o2));
@@ -151,6 +167,7 @@ int main() {
             printf("  T %2d at %4d, %4d slots, window %3d: attention %.2e %s; rows' squared error keys %.2e values %.2e; codes differing %zu of %zu; "
                    "attention against unrounded rows %.2e%s\n", a.T, a.p0, a.cap, a.window, e, ok ? "ok" : "BAD", ek / nk, ev / nv, diff, all, e0, alone ? "; ROWS ALONE DIFFER" : "");
             for (void* p : {kc, vc, (void*) dk, (void*) dv, (void*) dq, (void*) o}) ns_free(g, p);
+            if (mu) ns_free(g, mu);
         }
     }
     printf(bad ? "%d BAD\n" : "all ok\n", bad);

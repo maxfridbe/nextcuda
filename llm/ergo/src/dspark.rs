@@ -206,16 +206,16 @@ impl Drafter {
     /// VRAM of a conversation's caches
     pub fn state_bytes(&self, g: &Geometry, max_ctx: usize, form: KvForm) -> u64 {
         let (kr, vr) = form.rows(g.head);
-        (self.layers.len() * g.heads_kv * (max_ctx + self.block) * (kr + vr)) as u64
+        (self.layers.len() * (g.heads_kv * (max_ctx + self.block) * (kr + vr) + form.mu_bytes(g.heads_kv, g.head))) as u64
     }
 }
 
 impl Ergo {
     pub fn draft_state(&self, d: &Drafter, max_ctx: usize) -> Result<DraftState> {
         let cap = max_ctx + d.block;
-        let form = self.kv_form;
+        let form = self.kv_draft;
         let (kr, vr) = form.rows(self.g.head);
-        let (kb, vb) = (self.g.heads_kv * cap * kr, self.g.heads_kv * cap * vr);
+        let (kb, vb) = (self.g.heads_kv * cap * kr + form.mu_bytes(self.g.heads_kv, self.g.head), self.g.heads_kv * cap * vr);
         let kv = d.layers.iter().map(|_| Ok((DevBuf::new(&self.gpu, kb)?, DevBuf::new(&self.gpu, vb)?))).collect::<Result<_>>()?;
         Ok(DraftState { kv, cap, form, pos: 0 })
     }
@@ -260,7 +260,8 @@ impl Ergo {
             if st.form == KvForm::HALF {
                 ffi::check((k.kv_store)(self.raw(), kr.fp(), w, v.fp(), w, t as i64, hk, dh, st.cap as i64, pos as i64, st.kv[l].0.ptr(), st.kv[l].1.ptr()), "the drafter's cache")
             } else {
-                ffi::check((k.kv_store_q)(self.raw(), st.form.k, st.form.v, kr.fp(), w, v.fp(), w, t as i64, hk, dh, st.cap as i64, pos as i64, st.kv[l].0.ptr(), st.kv[l].1.ptr()), "the drafter's cache")
+                let mu = kv_mu(k, self.raw(), st.form, &st.kv[l].0, st.cap, g, kr.fp(), w, t, pos)?;
+                ffi::check((k.kv_store_q)(self.raw(), st.form.k, st.form.v, kr.fp(), w, v.fp(), w, t as i64, hk, dh, st.cap as i64, pos as i64, st.kv[l].0.ptr(), st.kv[l].1.ptr(), mu), "the drafter's cache")
             }
         }
     }

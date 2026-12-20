@@ -32,7 +32,12 @@ int ns_llm_ergo_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, 
  * ns_llm_ergo_kv_row_bytes(form, D) bytes (-1: no such form); otherwise as ns_llm_ergo_kv_store and ns_llm_ergo_attn (D 128) */
 int64_t ns_llm_ergo_kv_row_bytes(int type, int64_t D);
 int ns_llm_ergo_kv_store_q(ns_gpu* g, int kt, int vt, const float* k, int64_t ks, const float* v, int64_t vs, int64_t T, int64_t Hkv, int64_t D, int64_t cap,
-                           int64_t p0, void* kc, void* vc);
+                           int64_t p0, void* kc, void* vc, const float* kmu);
+/* kmu [Hkv][D] (null: none): the keys are stored less it. Attention needs nothing back: q . (k - mu) moves every score of a row
+ * by the same q . mu, which the softmax does not see; the keys of a conversation share a large part (in Ergo's global layers
+ * 53-76 % of their mean square), which the rounding then does not have to carry. ns_llm_ergo_kv_mean: mu = the mean of T
+ * rows of k (ks floats apart) */
+int ns_llm_ergo_kv_mean(ns_gpu* g, const float* k, int64_t ks, int64_t T, int64_t Hkv, int64_t D, float* mu);
 int ns_llm_ergo_attn_q(ns_gpu* g, int kt, int vt, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap,
                        int64_t p0, int64_t window, float* out);
 /* out [T][C] = w * a / sqrt(mean(a^2) + eps) + s * h; out may be a or h */

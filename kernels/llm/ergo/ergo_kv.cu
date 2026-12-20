@@ -109,12 +109,13 @@ __device__ void put_row(float x, uint8_t* row, float* sh, int* ix) {
 }
 
 template<int KT, int VT>
-__global__ void __launch_bounds__(D) store_k(const float* k, int64_t ks, const float* v, int64_t vs, int Hkv, int64_t cap, int64_t p0, uint8_t* ko, uint8_t* vo) {
+__global__ void __launch_bounds__(D) store_k(const float* k, int64_t ks, const float* v, int64_t vs, int Hkv, int64_t cap, int64_t p0, uint8_t* ko, uint8_t* vo,
+                                             const float* kmu) {
     __shared__ float sh[D + 8];
     __shared__ int ix[D];
     const int64_t t = blockIdx.x / Hkv, h = blockIdx.x % Hkv;
     const int64_t slot = h * cap + (p0 + t) % cap;
-    put_row<KT>(k[t * ks + h * D + threadIdx.x], ko + slot * row_bytes(KT), sh, ix);
+    put_row<KT>(k[t * ks + h * D + threadIdx.x] - (kmu ? kmu[h * D + threadIdx.x] : 0.f), ko + slot * row_bytes(KT), sh, ix);
     __syncthreads();
     put_row<VT>(v[t * vs + h * D + threadIdx.x], vo + slot * row_bytes(VT), sh, ix);
 }
@@ -299,13 +300,23 @@ __global__ void __launch_bounds__(CH) attn_q(const float* __restrict__ q, const 
 unsigned blocks(int64_t n) { return (unsigned) n; }
 
 template<int KT>
-void store_v(int vt, dim3 gr, cudaStream_t s, const float* k, int64_t ks, const float* v, int64_t vs, int Hkv, int64_t cap, int64_t p0, uint8_t* ko, uint8_t* vo) {
+void store_v(int vt, dim3 gr, cudaStream_t s, const float* k, int64_t ks, const float* v, int64_t vs, int Hkv, int64_t cap, int64_t p0, uint8_t* ko, uint8_t* vo,
+             const float* mu) {
     switch (vt) {
-        case F16: store_k<KT, F16><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo); break;
-        case Q8: store_k<KT, Q8><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo); break;
-        case T4: store_k<KT, T4><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo); break;
-        default: store_k<KT, T3><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo); break;
+        case F16: store_k<KT, F16><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo, mu); break;
+        case Q8: store_k<KT, Q8><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo, mu); break;
+        case T4: store_k<KT, T4><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo, mu); break;
+        default: store_k<KT, T3><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo, mu); break;
     }
+}
+
+// mu [h][c] = the mean over the T rows of k [t][h][c] (ks floats apart)
+__global__ void mean_k(const float* k, int64_t ks, int64_t T, int Hkv, float* mu) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= Hkv * D) return;
+    float s = 0.f;
+    for (int64_t t = 0; t < T; ++t) s += k[t * ks + i];
+    mu[i] = s / (float) T;
 }
 
 template<int KT>
@@ -328,7 +339,7 @@ int64_t ns_llm_ergo_kv_row_bytes(int type, int64_t d) {
 }
 
 int ns_llm_ergo_kv_store_q(ns_gpu* g, int kt, int vt, const float* k, int64_t ks, const float* v, int64_t vs, int64_t T, int64_t Hkv, int64_t d, int64_t cap,
-                           int64_t p0, void* kc, void* vc) {
+                           int64_t p0, void* kc, void* vc, const float* kmu) {
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (T <= 0) return 0;
@@ -338,11 +349,21 @@ int ns_llm_ergo_kv_store_q(ns_gpu* g, int kt, int vt, const float* k, int64_t ks
     auto* ko = (uint8_t*) kc;
     auto* vo = (uint8_t*) vc;
     switch (kt) {
-        case F16: store_v<F16>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo); break;
-        case Q8: store_v<Q8>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo); break;
-        case T4: store_v<T4>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo); break;
-        default: store_v<T3>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo); break;
+        case F16: store_v<F16>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo, kmu); break;
+        case Q8: store_v<Q8>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo, kmu); break;
+        case T4: store_v<T4>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo, kmu); break;
+        default: store_v<T3>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo, kmu); break;
     }
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_ergo_kv_mean(ns_gpu* g, const float* k, int64_t ks, int64_t T, int64_t Hkv, int64_t d, float* mu) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (d != D || T <= 0) return ns_fail("ns_llm_ergo_kv_mean: heads of 128, a row at least");
+    mean_k<<<(unsigned) ((Hkv * D + 127) / 128), 128, 0, g->q>>>(k, ks, T, (int) Hkv, mu);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
