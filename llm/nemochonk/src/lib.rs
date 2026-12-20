@@ -516,6 +516,11 @@ pub struct Nc {
     times: Times,
     /// decode: the host's threads woken before each MoE layer's picks are waited for (NS_NC_CPU_WAKE, on)
     cpu_wake: bool,
+    /// decode with NS_NC_PREDICT: the last predicted picks (layer, experts, the ones uploaded for it) and the counts
+    /// (rows' picks, of them predicted, uploads, of them used)
+    pred_last: Mutex<(usize, Vec<usize>, Vec<usize>, [u64; 4])>,
+    /// the most predicted misses uploaded a layer (NS_NC_PREDICT_UP)
+    predict_up: usize,
     route_trace: Option<RouteTrace>,
     /// a session's rows on the card of its own (NS_NC_KV_VRAM); a longer context's in host memory and a mirror
     kv_vram: usize,
@@ -1022,6 +1027,7 @@ impl Nc {
                     }
                     None => None,
                 },
+                pred_last: Mutex::new((usize::MAX, Vec::new(), Vec::new(), [0; 4])), predict_up: env_usize("NS_NC_PREDICT_UP").unwrap_or(8),
                 cpu_wake: std::env::var("NS_NC_CPU_WAKE").map_or(true, |v| v != "0"),
                 times: Times { on: std::env::var("NS_NC_TIMES").is_ok_and(|v| v != "0"), acc: Mutex::new((0.0, 0.0, 0.0, 0)) },
                 route_trace: std::env::var("NS_NC_ROUTE_TRACE").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
@@ -2032,6 +2038,22 @@ impl Nc {
             use std::io::Write;
             let _ = writeln!(tr.lock().unwrap(), "{l} {t} {}", idv.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","));
         }
+        if self.predict_k > 0 {
+            let mut pl = self.pred_last.lock().unwrap();
+            if pl.0 == l {
+                let (hit, used) = (idv.iter().filter(|&&x| pl.1.contains(&(x as usize))).count(), pl.2.iter().filter(|&&x| idv.contains(&(x as i32))).count());
+                pl.3[0] += idv.len() as u64;
+                pl.3[1] += hit as u64;
+                pl.3[2] += pl.2.len() as u64;
+                pl.3[3] += used as u64;
+                if self.times.on && pl.3[0] >= 64 * 28 * 10 {
+                    eprintln!("[nc predict: {:.1} % of the picks predicted a layer ahead; {} uploads ahead, {:.1} % used]", 100.0 * pl.3[1] as f64 / pl.3[0] as f64,
+                              pl.3[2], 100.0 * pl.3[3] as f64 / pl.3[2].max(1) as f64);
+                    pl.3 = [0; 4];
+                }
+            }
+            pl.0 = usize::MAX;
+        }
         let mut order: Vec<usize> = (0..t * kk).collect();
         order.sort_by_key(|&i| (idv[i], i));
         let ne_ = order.len();
@@ -2079,6 +2101,36 @@ impl Nc {
                     }
                 }
             }
+        }
+        // NS_NC_PREDICT: the next MoE layer's predicted picks not on the card go up now (not waited for: that layer's
+        // products wait for their copies)
+        if let Some((l2, np)) = rt.pred {
+            let pids: Vec<usize> = {
+                let pio = self.pio.lock().unwrap();
+                pio.as_slice()[(l & 1) * 4096..(l & 1) * 4096 + np * 4].chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize).collect()
+            };
+            let mut ups = Vec::new();
+            if let (Some(c), Ffn::Moe(m2)) = (self.cache.lock().unwrap().as_mut(), &self.layers[l2].ffn) {
+                for &ex in &pids {
+                    if ex >= g.experts || ups.len() >= self.predict_up {
+                        continue;
+                    }
+                    let key = l2 * g.experts + ex;
+                    if c.map[key] >= 0 {
+                        continue;
+                    }
+                    let Some(v) = c.victim() else { break };
+                    c.upload(v, key, m2, ex, &mut jobs);
+                    c.stamp[v] = c.clock;
+                    c.prefetched += 1;
+                    up_slots.push(v);
+                    ups.push(ex);
+                }
+            }
+            let mut pl = self.pred_last.lock().unwrap();
+            pl.0 = l2;
+            pl.1 = pids;
+            pl.2 = ups;
         }
         if let Some(tk) = self.send(jobs)? {
             if let Some(c) = self.cache.lock().unwrap().as_mut() {

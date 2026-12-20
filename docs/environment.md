@@ -555,8 +555,10 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 | `NS_NC_CPU` | 8 with AVX-512 VNNI, else 0 | decode: the experts not on the card multiplied by this many host threads (AVX-512 VNNI, the same bits as the card's) instead of uploaded and waited for (--opt-cpu; 0: uploaded) | llm nemochonk |
 | `NS_NC_CPU_UPLOAD` | 4 | with NS_NC_CPU: how many of a layer's host experts are also uploaded to the cache for later passes (not waited for) | llm nemochonk |
 | `NS_NC_POOL_SPIN` | 200 | with NS_NC_CPU: microseconds the host threads spin after a run before they sleep | llm nemochonk |
+| `NS_NC_CPU_WAKE` | 1 | with NS_NC_CPU: the host threads woken before each MoE layer's picks are awaited (0: woken by the run) | llm nemochonk |
 | `NS_NC_FUSE` | on | 0: decode's products of one input one at a time (on: q with k, gate with alpha and beta, k with the indexer's k - grouped by the product's shape, the same bits) | llm nemochonk |
 | `NS_NC_PREDICT` | 0 | decode: the next MoE layer's router on this layer's input, its top N picks' experts uploaded ahead (measured slower at 10: off) | llm nemochonk |
+| `NS_NC_PREDICT_UP` | 8 | with NS_NC_PREDICT and NS_NC_CPU: the most predicted misses of the next MoE layer uploaded a layer (with NS_NC_TIMES: the prediction accuracy printed; measured slower: the uploads hold up the card) | llm nemochonk |
 | `NS_NC_TRACE` | off | Debug: a file each MoE layer's picks are written to, a line a layer of a pass | llm nemochonk |
 | `NS_NC_VISION` | unset | the vision projector (AtomicChat's `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`, pixtral): pictures in prompts (`[IMG]`; OpenAI image_url, Anthropic image, a message's images). A bare name: beside the model | llm nemochonk |
 | `NS_NC_VISION_IDLE_S` | 300 | seconds the vision tower's weights stay in host memory after a picture (0: read for each picture) | llm nemochonk |
