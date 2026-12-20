@@ -567,6 +567,8 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 | `NS_NC_KV_LOG` | off | 1: a line each time a long context's mirror is built or resized | llm nemochonk |
 | `NS_NC_SPARSE_AT` | 32768 | a prompt pass's attention past this many keys over each row's selected keys alone (a block a row, all heads), not the products over every key | llm nemochonk |
 | `NS_NC_TOPK_BIG` | 32768 | a decode step's indexer top-k over more keys than this with a row's work over many blocks (three radix passes, then each block's share in place order: the same places as the one-block kernel) | llm nemochonk |
+| `NS_NC_TIMES` | off | 1: every 64 decode passes, their wall time split without draining the stream: the host waiting for the card (picks, logits), the host's expert products, the host's other time | llm nemochonk |
+| `NS_NC_ROUTE_TRACE` | unset | FILE: appended, a 32-byte record a routed row of each MoE layer (u32 pass, u32 position, u8 layer, u8 flags: bit 0 decode, bit 1 the pass's first row; u16 mask of picks already on the card; u16 x 10 picks) | llm nemochonk |
 | `NS_NC_PROFILE` | off | Debug: 1 drains the stream at each phase of a pass and prints the phases' wall time every 64 passes | llm nemochonk |
 
 ### inkling2
