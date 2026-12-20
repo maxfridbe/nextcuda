@@ -17,12 +17,94 @@ pub mod blocks;
 pub mod grids;
 mod pool;
 #[cfg(target_arch = "x86_64")]
+mod silo;
+#[cfg(target_arch = "x86_64")]
 mod x86;
 
 pub use pool::{Lead, Pool};
 
+/// NS_DS41_HOST_TIMES=1: one-row calls' host experts in pieces (ns): the activations' int8, gate and up, the middle,
+/// down; and (the caller's) their outputs put back in entry order
+pub static PIECES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+pub fn piece_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_HOST_TIMES").as_deref() == Ok("1"))
+}
+
+/// NS_DS41_HOST_MID on one-row calls: `1` a job's middle (and its int8 activation for down) made by the worker that
+/// finishes the job's last gate/up part (a countdown a group); `caller` made by the caller after gate/up, not as a pool
+/// run. The same values either way
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mid {
+    Run,
+    Last,
+    Caller,
+}
+pub fn host_mid() -> Mid {
+    static ON: std::sync::OnceLock<Mid> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("NS_DS41_HOST_MID").as_deref() {
+        Ok("1") => Mid::Last,
+        Ok("caller") => Mid::Caller,
+        _ => Mid::Run,
+    })
+}
+
+/// NS_DS41_HOST_INLINE=1: a one-row call's int8 activations made by the caller while the workers wake (no run of one part), and its
+/// jobs left in the caller's order (no sort, no reorder: each expert once in a row); the same products
+pub fn host_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_HOST_INLINE").as_deref() == Ok("1"))
+}
+
+/// NS_DS41_DOWN_SPIN=US: how long the workers spin after an expert call's last products (the down matrices) before they
+/// sleep, in place of NS_DS41_POOL_SPIN (that stays between the call's own runs): the next call is a layer away
+fn down_spin() -> Option<u64> {
+    static N: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_DOWN_SPIN").ok().and_then(|v| v.parse().ok()).map(|v: u64| v.min(5000)))
+}
+
+/// NS_DS41_EARLY_WAKE=1: a one-row pass wakes the host's workers as soon as the router readback is back (before the
+/// routing, the placement, the prefetch and the card's launches), so that they are up when the host call comes
+pub fn early_wake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_EARLY_WAKE").as_deref() == Ok("1"))
+}
+
+static WOKE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn since_start() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
+}
+
+/// The early wake: the workers woken now (they spin for NS_DS41_POOL_SPIN after it)
+pub fn wake_early(pool: &Pool) {
+    pool.wake();
+    WOKE_AT.store(since_start(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether an early wake was recent enough that the workers still spin (within 3/4 of their spin)
+fn woken_recently() -> bool {
+    let at = WOKE_AT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    at != 0 && since_start().saturating_sub(at) < pool::spin_us() * 750
+}
+
+/// adds the time since `t` to piece k, and returns now
+pub fn piece(k: usize, t: std::time::Instant) -> std::time::Instant {
+    let n = std::time::Instant::now();
+    PIECES[k].fetch_add(n.duration_since(t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    n
+}
+
 /// Rows of a matrix a part of the work takes
 const ROWS: usize = 256;
+
+/// NS_DS41_CPU_TILE=R: rows of a matrix a part of a one-row call's work takes (default ROWS; a divisor of both widths,
+/// else ROWS): more, smaller parts for the workers when a call has only one or two experts. The same products
+pub fn cpu_tile() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_CPU_TILE").ok().and_then(|v| v.parse().ok()).filter(|r: &usize| *r >= 16 && r.is_multiple_of(16)).unwrap_or(ROWS))
+}
 /// Activation rows one read of a matrix serves at most
 pub const MAX_ROWS: usize = 8;
 
@@ -224,7 +306,7 @@ pub unsafe fn rows(ty: i32, w: *const u8, n: usize, cols: usize, x: &[&Act], out
     for (x, out) in x.chunks(MAX_ROWS).zip(out.chunks(MAX_ROWS)) {
         #[cfg(target_arch = "x86_64")]
         if vector() {
-            if let Some(k) = x86::kernel(ty, x.len()) {
+            if let Some(k) = silo::kernel(ty, x.len()).filter(|_| silo::on()).or_else(|| x86::kernel(ty, x.len())) {
                 // SAFETY: vector() found the features; the rows and outputs are the caller's.
                 k(w, rb, n, cols, x, out);
                 continue;
@@ -368,18 +450,52 @@ pub unsafe fn experts(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], out: &mu
 /// # Safety
 /// Every job's pointers hold whole matrices of this layout for the length of the call.
 pub unsafe fn expert_rows(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &mut [f32]) {
+    let tile = if x.len() == l.d { cpu_tile() } else { ROWS };
+    // SAFETY: the caller's word
+    unsafe { expert_rows_tiled(pool, jobs, l, x, y, host_mid(), tile) }
+}
+
+/// expert_rows_tiled with ROWS-row parts
+///
+/// # Safety
+/// As expert_rows.
+pub(crate) unsafe fn expert_rows_with(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &mut [f32], how: Mid) {
+    // SAFETY: the caller's word
+    unsafe { expert_rows_tiled(pool, jobs, l, x, y, how, ROWS) }
+}
+
+/// expert_rows with the one-row calls' middle made as `how` says (others' always as Mid::Run)
+///
+/// # Safety
+/// As expert_rows.
+pub(crate) unsafe fn expert_rows_tiled(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &mut [f32], how: Mid, tile: usize) {
     let (d, n_ff) = (l.d, l.n_ff);
     assert!(x.len().is_multiple_of(d) && jobs.iter().all(|j| (j.row + 1) * d <= x.len()) && y.len() == jobs.len() * d);
     assert!(n_ff.is_multiple_of(ROWS) && d.is_multiple_of(ROWS));
+    let tr = if n_ff.is_multiple_of(tile) && d.is_multiple_of(tile) { tile } else { ROWS };
     if jobs.is_empty() {
         return;
     }
+    let timed = piece_times() && x.len() == d;
+    let mut tp = std::time::Instant::now();
     let mut used = vec![false; x.len() / d];
     jobs.iter().for_each(|j| used[j.row] = true);
     let mut xq: Vec<Option<Act>> = used.iter().map(|_| None).collect();
     let xo = Out(xq.as_mut_ptr());
     // SAFETY: entry r is part r's alone
-    pool.run(used.len(), &|r| if used[r] { unsafe { *xo.at(r) = Some(Act::new(l.gu, &x[r * d..(r + 1) * d], LOSS)) } });
+    if used.len() == 1 && host_inline() {
+        // (one row: made here, the workers woken first so that they are up for the products - unless an early wake
+        // (NS_DS41_EARLY_WAKE) has them spinning still)
+        if !woken_recently() {
+            pool.wake();
+        }
+        xq[0] = Some(Act::new(l.gu, &x[..d], LOSS));
+    } else {
+        pool.run(used.len(), &|r| if used[r] { unsafe { *xo.at(r) = Some(Act::new(l.gu, &x[r * d..(r + 1) * d], LOSS)) } });
+    }
+    if timed {
+        tp = piece(0, tp);
+    }
     // the uses of one expert that share a read of it
     let mut groups: Vec<&[Job]> = Vec::new();
     for g in jobs.chunk_by(|a, b| a.gate == b.gate) {
@@ -395,33 +511,58 @@ pub unsafe fn expert_rows(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &
         for i in 0..js.len() {
             // SAFETY: as above
             a[i] = unsafe { &*acts(first[g] + i) };
-            o[i] = y.at((first[g] + i) * n + c * ROWS);
+            o[i] = y.at((first[g] + i) * n + c * tr);
         }
         // SAFETY: chunk c of the group's matrix; the outputs [job][chunk] are this part's
         let w = [js[0].gate, js[0].up, js[0].down][m];
         // SAFETY: as above
-        unsafe { rows(ty, w.add(c * ROWS * rb), ROWS, cols, &a[..js.len()], &o[..js.len()]) };
+        unsafe { rows(ty, w.add(c * tr * rb), tr, cols, &a[..js.len()], &o[..js.len()]) };
     };
     let (mut gate, mut up) = (vec![0f32; jobs.len() * n_ff], vec![0f32; jobs.len() * n_ff]);
-    let (go, uo, uc) = (Out(gate.as_mut_ptr()), Out(up.as_mut_ptr()), n_ff / ROWS);
+    let (go, uo, uc) = (Out(gate.as_mut_ptr()), Out(up.as_mut_ptr()), n_ff / tr);
     let xr = &xq;
     let of_x = |j: usize| xr[jobs[j].row].as_ref().expect("a row some job takes") as *const Act;
-    pool.run(groups.len() * uc * 2, &|i| {
-        let (g, c) = (i / (2 * uc), i % (2 * uc));
-        if c < uc { product(l.gu, 0, d, g, c, &of_x, go, n_ff) } else { product(l.gu, 1, d, g, c - uc, &of_x, uo, n_ff) }
-    });
     let mut h: Vec<Option<Act>> = jobs.iter().map(|_| None).collect();
     let ho = Out(h.as_mut_ptr());
-    pool.run(jobs.len(), &|j| {
-        // SAFETY: job j's rows and entry
+    let mid = |j: usize| {
+        // SAFETY: job j's rows and entry, whose gate and up parts are all done
         let (g, u) = unsafe { (std::slice::from_raw_parts_mut(go.at(j * n_ff), n_ff), std::slice::from_raw_parts(uo.at(j * n_ff), n_ff)) };
         middle(g, u, l.clamp);
         // SAFETY: as above
         unsafe { *ho.at(j) = Some(Act::new(l.down, g, LOSS_MIDDLE)) };
+    };
+    let how = if x.len() == d { how } else { Mid::Run };
+    // (Mid::Last: a group's gate/up parts left; the one that takes it to 0 sees every other part's writes)
+    let left: Vec<std::sync::atomic::AtomicUsize> =
+        if how == Mid::Last { groups.iter().map(|_| std::sync::atomic::AtomicUsize::new(2 * uc)).collect() } else { Vec::new() };
+    pool.run(groups.len() * uc * 2, &|i| {
+        let (g, c) = (i / (2 * uc), i % (2 * uc));
+        if c < uc { product(l.gu, 0, d, g, c, &of_x, go, n_ff) } else { product(l.gu, 1, d, g, c - uc, &of_x, uo, n_ff) }
+        if how == Mid::Last && left[g].fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            (first[g]..first[g] + groups[g].len()).for_each(mid);
+        }
     });
-    let (yo, dc, hr) = (Out(y.as_mut_ptr()), d / ROWS, &h);
+    if timed {
+        tp = piece(1, tp);
+    }
+    match how {
+        Mid::Run => pool.run(jobs.len(), &mid),
+        Mid::Caller => (0..jobs.len()).for_each(mid),
+        Mid::Last => {}
+    }
+    if timed {
+        tp = piece(2, tp);
+    }
+    let (yo, dc, hr) = (Out(y.as_mut_ptr()), d / tr, &h);
     let of_h = |j: usize| hr[j].as_ref().expect("made above") as *const Act;
-    pool.run(groups.len() * dc, &|i| product(l.down, 2, n_ff, i / dc, i % dc, &of_h, yo, d));
+    let down = |i: usize| product(l.down, 2, n_ff, i / dc, i % dc, &of_h, yo, d);
+    match down_spin() {
+        Some(us) => pool.run_spin(groups.len() * dc, &down, us),
+        None => pool.run(groups.len() * dc, &down),
+    }
+    if timed {
+        piece(3, tp);
+    }
 }
 
 #[cfg(test)]

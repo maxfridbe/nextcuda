@@ -57,7 +57,7 @@ fn main() {
     let text = if a.iter().any(|x| x == "--raw") {
         prompt.clone()
     } else {
-        nemotron_chat(&[Message { role: "user", content: &prompt, reasoning: None, calls: &[] }], Effort::Low, &[])
+        nemotron_chat(&[Message { role: "user", content: &prompt, reasoning: None, calls: &[], ..Default::default() }], Effort::Low, &[])
     };
     let ids = tok.encode(&text);
     eprintln!("prompt: {} tokens", ids.len());

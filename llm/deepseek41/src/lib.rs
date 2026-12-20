@@ -12,6 +12,7 @@ pub mod forward;
 pub mod model;
 pub mod plan;
 pub mod store;
+pub mod vision;
 
 pub use engine::kind;
 pub use nextcuda_core::Error;

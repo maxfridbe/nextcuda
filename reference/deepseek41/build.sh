@@ -11,4 +11,8 @@ podman run --rm --entrypoint /bin/sh -v "$R/lib:/out:z" $IMG -c 'cp -a /app/*.so
 podman run --rm --security-opt label=disable -v "$R:/ref" -v "$H:/src:ro" -v "$L:/ll:ro" docker.io/nvidia/cuda:12.9.1-devel-ubuntu22.04 \
   g++ -O2 -std=c++17 -I/ll/include -I/ll/common -I/ll/ggml/include -I/ll/vendor /src/ds41-ref.cpp -o /ref/ds41-ref \
       -L/ref/lib -lllama-common -lllama -lggml -lggml-base -Wl,--allow-shlib-undefined -Wl,-rpath,/app
-echo "built $R/ds41-ref"
+# the vision tower's reference (ds41-vis-ref.cpp): mtmd's deepseek41v on the CPU
+podman run --rm --security-opt label=disable -v "$R:/ref" -v "$H:/src:ro" -v "$L:/ll:ro" docker.io/nvidia/cuda:12.9.1-devel-ubuntu22.04 \
+  g++ -O2 -std=c++17 -I/ll/include -I/ll/common -I/ll/ggml/include -I/ll/tools/mtmd -I/ll/vendor /src/ds41-vis-ref.cpp -o /ref/ds41-vis-ref \
+      -L/ref/lib -lmtmd -lllama -lggml -lggml-base -Wl,--allow-shlib-undefined -Wl,-rpath,/app
+echo "built $R/ds41-ref, $R/ds41-vis-ref"

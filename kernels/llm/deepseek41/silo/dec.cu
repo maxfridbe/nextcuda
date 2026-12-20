@@ -125,7 +125,124 @@ __global__ void __launch_bounds__(32 * WARPS) mv1_k(const Many m) {
     if (lane == 0) m.y[e][r] = s;
 }
 
+// Q8_0 staged through shared memory: the piece's 272 bytes (16-byte aligned in its row) read as 17 uint4 by the warp,
+// then each lane its block's scale and 8 quants as halves from there, the same values as Raw<T_Q8_0>
+struct RawQ8s {
+    uint32_t d, q[4];
+    __device__ __forceinline__ void from(const uint8_t* sm, int g) {
+        const uint16_t* b = reinterpret_cast<const uint16_t*>(sm + (g >> 2) * 34);
+        d = b[0];
+        const int o = 1 + (g & 3) * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) q[j] = b[o + j];
+    }
+    __device__ __forceinline__ void make(int g, float* w) const {
+        Raw<T_Q8_0> r;
+        r.d = d;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) r.q[j] = q[j];
+        r.make(g, w);
+    }
+};
+
+// mv1_k's sums, bit for bit, with more of the matrix in flight: a warp R rows side by side (each its own sum in the same
+// order), U pieces of each loaded before any of them is used, W warps a block. S (Q8_0 only): the pieces staged through
+// shared memory in whole words
+template <int T, int U, int R, int W, bool S>
+__global__ void __launch_bounds__(32 * W) mvx_k(const Many m) {
+    constexpr int SB = sb_bytes(T);
+    __shared__ __align__(16) uint8_t stage[S ? W * R * U * 272 : 16];
+    int e = 0;
+    while (e + 1 < m.n && (int) blockIdx.x >= m.first[e + 1]) ++e;
+    const int64_t r0 = ((int64_t) (blockIdx.x - m.first[e]) * W + threadIdx.y) * R;
+    if (r0 >= m.rows[e]) return;
+    const int lane = threadIdx.x;
+    const float* x = m.x[e];
+    const int64_t nb = m.nb[e], rows = m.rows[e];
+    const uint8_t* row[R];
+#pragma unroll
+    for (int i = 0; i < R; ++i) row[i] = m.w[e] + (r0 + i < rows ? r0 + i : r0) * m.rowb[e];
+    float acc[R];
+#pragma unroll
+    for (int i = 0; i < R; ++i) acc[i] = 0.f;
+    uint8_t* sm = stage + threadIdx.y * (S ? R * U * 272 : 0);
+    for (int64_t k0 = 0; k0 < nb; k0 += U) {
+        Raw<T> raw[R][U];
+        if constexpr (S) {
+            // R x U pieces of 17 words, the warp's lanes in turn
+            for (int i = lane; i < R * U * 17; i += 32) {
+                const int p = i / 17, wd = i % 17, ri = p / U, u = p % U;
+                if (k0 + u < nb) reinterpret_cast<uint4*>(sm + p * 272)[wd] = __ldg(reinterpret_cast<const uint4*>(row[ri] + (k0 + u) * SB) + wd);
+            }
+            __syncwarp();
+        } else {
+#pragma unroll
+            for (int u = 0; u < U; ++u)
+#pragma unroll
+                for (int i = 0; i < R; ++i)
+                    if (k0 + u < nb) raw[i][u].load(row[i] + (k0 + u) * SB, lane);
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            if (k0 + u >= nb) break;
+            const float4* xv = reinterpret_cast<const float4*>(x + (k0 + u) * 256 + lane * 8);
+            const float4 a = xv[0], b = xv[1];
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                float wv[8];
+                if constexpr (S) {
+                    RawQ8s q;
+                    q.from(sm + (i * U + u) * 272, lane);
+                    q.make(lane, wv);
+                } else {
+                    raw[i][u].make(lane, wv);
+                }
+                float s = acc[i];
+                s = fmaf(wv[0], a.x, s); s = fmaf(wv[1], a.y, s); s = fmaf(wv[2], a.z, s); s = fmaf(wv[3], a.w, s);
+                s = fmaf(wv[4], b.x, s); s = fmaf(wv[5], b.y, s); s = fmaf(wv[6], b.z, s); s = fmaf(wv[7], b.w, s);
+                acc[i] = s;
+            }
+        }
+        if constexpr (S) __syncwarp();
+    }
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+        const float s = warp_sum(acc[i]);
+        if (lane == 0 && r0 + i < rows) m.y[e][r0 + i] = s;
+    }
+}
+
 }  // namespace
+
+// a variant's launch: cfg = U | R << 4 | W << 8 | S << 12 (the ones built below); 0 is mv1_k
+template <int T, int U, int R, int W, bool S>
+static void mvx_launch(ns_gpu* g, Many& m, const int64_t* rows, int n) {
+    int blocks = 0;
+    for (int i = 0; i < n; ++i) {
+        m.first[i] = blocks;
+        blocks += (int) ((rows[i] + W * R - 1) / (W * R));
+    }
+    m.first[n] = blocks;
+    if (blocks > 0) mvx_k<T, U, R, W, S><<<blocks, dim3(32, W), 0, g->q>>>(m);
+}
+
+template <int T>
+static int mvx_pick(ns_gpu* g, int cfg, Many& m, const int64_t* rows, int n) {
+    switch (cfg) {
+#define C(U, R, W) case (U | R << 4 | W << 8): mvx_launch<T, U, R, W, false>(g, m, rows, n); return 0;
+        C(1, 1, 4) C(2, 1, 4) C(4, 1, 4) C(1, 2, 4) C(2, 2, 4) C(4, 2, 4) C(1, 4, 4) C(2, 4, 4)
+        C(1, 1, 8) C(2, 1, 8) C(4, 1, 8) C(1, 2, 8) C(2, 2, 8) C(1, 1, 2) C(2, 1, 2) C(4, 1, 2)
+#undef C
+    }
+    if constexpr (T == T_Q8_0) {
+        switch (cfg) {
+#define C(U, R, W) case (U | R << 4 | W << 8 | 1 << 12): mvx_launch<T, U, R, W, true>(g, m, rows, n); return 0;
+            C(1, 1, 4) C(2, 1, 4) C(4, 1, 4) C(1, 2, 4) C(2, 2, 4) C(1, 1, 8) C(2, 1, 8)
+#undef C
+        }
+    }
+    return ns_fail("ns_ds41s_mv1_cfg: no variant " + std::to_string(cfg));
+}
 
 static int many(ns_gpu* g, int type, int n, const void* const* w, const int64_t* rowb, const float* const* x, float* const* y, const int64_t* rows, int64_t cols) {
     if (n < 1 || n > NS_DS41S_MANY) return ns_fail("ns_ds41s_mv1_many: 1 to 8 products");
@@ -175,6 +292,30 @@ int ns_ds41s_mv1(ns_gpu* g, int type, const void* w, int64_t rowb, const float* 
 int ns_ds41s_mv1_many(ns_gpu* g, int type, int n, const void* const* w, const int64_t* rowb, const float* const* x, float* const* y, const int64_t* rows, int64_t cols) {
     NS_TRY
     return many(g, type, n, w, rowb, x, y, rows, cols);
+    NS_CATCH
+}
+
+int ns_ds41s_mv1_cfg(ns_gpu* g, int cfg, int type, int n, const void* const* w, const int64_t* rowb, const float* const* x, float* const* y, const int64_t* rows, int64_t cols) {
+    NS_TRY
+    if (cfg == 0) return many(g, type, n, w, rowb, x, y, rows, cols);
+    if (n < 1 || n > NS_DS41S_MANY) return ns_fail("ns_ds41s_mv1_cfg: 1 to 8 products");
+    if (!ns_ds41s_mv1_supported(type, cols)) return ns_fail("ns_ds41s_mv1_cfg: type or columns");
+    Many m{};
+    m.n = n;
+    for (int i = 0; i < n; ++i) {
+        if (((uintptr_t) x[i] & 15) || ((uintptr_t) w[i] & 15) || rowb[i] != cols / 256 * sb_bytes(type)) return ns_fail("ns_ds41s_mv1_cfg: alignment or rows");
+        m.w[i] = reinterpret_cast<const uint8_t*>(w[i]);
+        m.x[i] = x[i];
+        m.y[i] = y[i];
+        m.rowb[i] = rowb[i];
+        m.rows[i] = rows[i];
+        m.nb[i] = cols / 256;
+    }
+    NS_CU(cudaSetDevice(g->dev));
+    int r = type == T_Q8_0 ? mvx_pick<T_Q8_0>(g, cfg, m, rows, n) : type == T_Q5_K ? mvx_pick<T_Q5_K>(g, cfg, m, rows, n) : ns_fail("ns_ds41s_mv1_cfg: Q8_0 or Q5_K");
+    if (r) return r;
+    NS_LAUNCH_CHECK();
+    return 0;
     NS_CATCH
 }
 

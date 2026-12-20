@@ -11,12 +11,12 @@ license: mit
 commercial: true
 license_note: 'DeepSeek-V4.1-Flash is MIT; the uncensored 1214 weights and this GGUF of them (AtomicChat) are MIT too.'
 title: DeepSeek-V4.1-Flash 1214 Uncensored IQ2_XXS (one 16 GB card, experts streamed)
-about: 'DeepSeek''s V4.1-Flash mixture of experts whole (384 experts a layer, none pruned) at about 2 bits (223 GB: IQ1_M / IQ2_XXS / IQ2_XS experts, Q5_K / Q8_0 dense, an 84 GB Engram n-gram table in Q3_K), with its DSpark drafter (off: slower here). From the "Uncensored" 1214 weights: their makers removed the refusals. Needs about 128 GB of RAM and a fast NVMe drive. On an RTX 3080 Ti laptop card with 96 GiB page-locked: about 12 tokens a second written, prompts read at 42 to 55 tokens a second. Text only'
-summary: 'DeepSeek''s V4.1-Flash whole, none of its experts pruned, in a 2-bit quant (223 GB) of the uncensored 1214 weights, on one 16 GB card with 128 GB of RAM and a fast NVMe drive. It writes about 12 tokens a second and reads a prompt at 42 to 55 tokens a second; text only.'
+about: 'DeepSeek''s V4.1-Flash mixture of experts whole (384 experts a layer, none pruned) at about 2 bits (223 GB: IQ1_M / IQ2_XXS / IQ2_XS experts, Q5_K / Q8_0 dense, an 84 GB Engram n-gram table in Q3_K), with its DSpark drafter (off: slower here). From the "Uncensored" 1214 weights: their makers removed the refusals. Needs about 128 GB of RAM and a fast NVMe drive. On an RTX 3080 Ti laptop card with 96 GiB page-locked: about 12 tokens a second written, prompts read at 42 to 55 tokens a second. Pictures in (the mmproj)'
+summary: 'DeepSeek''s V4.1-Flash whole, none of its experts pruned, in a 2-bit quant (223 GB) of the uncensored 1214 weights, on one 16 GB card with 128 GB of RAM and a fast NVMe drive. It writes about 12 tokens a second and reads a prompt at 42 to 55 tokens a second; it reads pictures too.'
 gpus: '0'
 vram_gib: 15.0
 ctx: '32768'
-tools: false
+tools: true
 tasks: false
 env:
   NS_DS41_DRAFTER: none          # the drafter (files.drafter) slows decode here (6.2 against 7.6 tok/s): off
@@ -26,6 +26,38 @@ env:
   NS_DS41_RAM_CLASSES: '3'       # RAM slots in 3 sizes, not all the largest layer's: 10,657 experts in 96 GiB, not 9,290
                                  # (decode +4-9%, 10K prompt -4%, 25% fewer reads)
   NS_DS41_SCAN_COLD: '1'         # a prompt's copies to the card evicted first: they are almost never used again
+  NS_DS41_RECENT8: '1'           # decode uploads only for experts a decode step used within the last 8 sweeps, with
+                                 # at least 2 misses in the call (CPU experts a token -9 to -12%, decode +2 to +8%)
+  NS_DS41_SMALL_PINNED: '2'      # prompt passes: the experts' small arrays read in place from pinned memory, so the
+                                 # products no longer queue behind the expert uploads on the copy engine
+  NS_DS41_GROUP: '32'            # prompt passes: the card's expert products in groups of 32 copied experts, each group
+                                 # starting once its own copies land (with the two above and below: 10K prompt -18%)
+  NS_DS41_SHARED_FIRST: '1'      # prompt passes: the shared expert queued before the routed experts wait for copies
+  NS_DS41_GROUP_CHUNKS: '5'      # prompts: 5 full 1024-row chunks at a time, layer by layer, so a layer's experts come
+                                 # to the card once for all 5 (10K prompt 137.8 s against 141.5; uploads -58%). Costs
+                                 # ~750 MiB of VRAM (675 expert slots, not 751): CPU experts a decode token +4-5%
+  NS_DS41_GROUP_LEND: '1'        # that VRAM lent back to the experts' cache between prompts (751 slots for decode): CPU
+                                 # experts a decode token back to K=1's, decode +1.0-1.8%; identical token IDs
+  NS_DS41_CPU_SILO: '1'          # the host's IQ1_M experts with the block delta in the codebook (cpu/silo.rs): same bits,
+                                 # decode +0.5-0.8% (r4q)
+  NS_DS41_HOST_INLINE: '1'       # decode: the host's activation made inline while the CPU pool wakes, no reorder: same
+                                 # products, decode +0.1-0.3% (r4w)
+  NS_DS41_IDX_SILO: '1'          # decode: the indexer's scores on the silo (a warp a key, a lane a head): same bits,
+                                 # decode +1.6% short, +3.2% at 10K (r6i)
+  NS_DS41_QKV_SILO: '1'          # decode: the attention's norms, ropes and window copy in 2 silo launches, not 5: same
+                                 # bits, decode +0.3-0.7% on every row (r6q)
+  NS_DS41_ATT_PAIR: '1'          # decode: the attention two heads a block (each key row read once for both): same bits,
+                                 # decode +0.8-2.2% on every row (r7p)
+  NS_DS41_ATT_ROPE: '1'          # decode: the attention output's inverse rope in the attention's launch: same bits,
+                                 # decode +0.1%, never slower (r9r)
+  NS_DS41_ROUTE_SELECT: '1'      # decode: the router's top-k by selection, then sorted (not a full sort): same IDs and
+                                 # weight bits (test selection_is_the_sort); with DOWN_SPIN decode +2.4% (r11c)
+  NS_DS41_DOWN_SPIN: '30'        # decode: the host pool spins 30 us after the down run before sleeping: ~1 ms less CPU
+                                 # a host call, more power to the card; with ROUTE_SELECT decode +2.4% on 27/27 (r11c)
+  NS_DS41_CPU_TILE: '64'         # host experts in 64-row parts (not 256): the 14 threads finish together, same bits;
+                                 # host time -4%, decode +0.65-1.0% (r15, r17)
+  NS_DS41_VISION: '{mmproj}'     # pictures: the projector (ViT + aligner, float32 on the card in the prompt arena, its
+                                 # weights never kept there); unset or 0: text only
 silo:                            # its tuned kernels: kernels/llm/deepseek41/silo (dist/silo/libnextcuda-deepseek41.so)
   name: deepseek41
   required: false                # its own kernels run it too (prompts and decode slower; NS_SILO=0)
@@ -72,6 +104,12 @@ files:
     size: 26039645760
     sha256: 5b00bbff550918c9e641b0260678b601293c1c344ab7e3bb3cc1fe261d45f50e
     path: deepseek41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00007-of-00007.gguf
+  mmproj:                        # AtomicChat's vision projector (llama.cpp's clip, deepseek41v; tested by them on AD-MXFP4 only)
+    key: dsv41-1214-mmproj-bf16
+    url: https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/resolve/29306510efd110595bb3d1648d33802568b10389/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf
+    size: 972208064
+    sha256: f64f55130b490ef480df81e86a6cfcdc03e644e0213168428633bc1cca7d1437
+    path: deepseek41/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf
   drafter:
     key: dsv41-1214-dspark
     url: https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/resolve/29306510efd110595bb3d1648d33802568b10389/DeepSeek-V4.1-Flash-1214-DSpark.gguf

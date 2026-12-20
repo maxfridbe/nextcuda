@@ -63,6 +63,22 @@ impl<'g> Table<'g> {
         }
         Ok(())
     }
+    /// `read`, each row timed: the rows that took longer than `slow` (not in the page cache, by their wait), and their
+    /// seconds
+    pub fn read_timed(&self, ids: &[i32], dst: &mut [u8], slow: std::time::Duration) -> Result<(usize, f64)> {
+        let (mut n, mut secs) = (0, 0.0);
+        for (i, &r) in ids.iter().enumerate() {
+            let at = r as u64 * self.row_bytes as u64;
+            let t0 = std::time::Instant::now();
+            self.f.read_into(self.t, at, &mut dst[i * self.row_bytes..(i + 1) * self.row_bytes]).map_err(|x| e(x.0))?;
+            let dt = t0.elapsed();
+            if dt > slow {
+                n += 1;
+                secs += dt.as_secs_f64();
+            }
+        }
+        Ok((n, secs))
+    }
 }
 
 #[cfg(test)]

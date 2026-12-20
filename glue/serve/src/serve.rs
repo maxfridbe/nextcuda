@@ -133,6 +133,8 @@ struct Msg {
     content: String,
     reasoning: Option<String>,
     calls: Vec<ToolCall>,
+    /// a tool result's `tool_call_id`
+    call_id: String,
 }
 
 struct Ask {
@@ -476,14 +478,16 @@ fn calls_of(v: &Value) -> Vec<ToolCall> {
     v.as_array().map_or_else(Vec::new, |a| a.iter().filter_map(|c| {
         let f = if c["function"].is_object() { &c["function"] } else { c };
         let name = f["name"].as_str()?.to_string();
-        let args = match &f["arguments"] {
-            Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
-            x => x.clone(),
+        // (the arguments as given too: Mistral's template writes a string back as it is, an object as tojson does)
+        let (args, raw) = match &f["arguments"] {
+            Value::String(s) => (serde_json::from_str::<Value>(s).unwrap_or(Value::Null), s.clone()),
+            Value::Null => (Value::Null, String::new()),
+            x => (x.clone(), py_json(x)),
         };
         let args = args.as_object().map_or_else(Vec::new, |o| o.iter().map(|(k, v)| {
             (k.clone(), match v { Value::String(s) => s.clone(), x => py_json(x) })
         }).collect());
-        Some(ToolCall { name, args })
+        Some(ToolCall { name, args, id: c["id"].as_str().unwrap_or_default().to_string(), raw: Some(raw) })
     }).collect())
 }
 
@@ -493,6 +497,15 @@ fn py_json(v: &Value) -> String {
         Value::Array(a) => format!("[{}]", a.iter().map(py_json).collect::<Vec<_>>().join(", ")),
         Value::Object(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}: {}", Value::String(k.clone()), py_json(v))).collect::<Vec<_>>().join(", ")),
         x => x.to_string(),
+    }
+}
+
+/// An answer's call's arguments (OpenAI's string): the JSON object the model wrote, when it wrote one (Mistral's
+/// `[ARGS]{...}`), else the values typed by the tool's schema
+fn answer_args(tools: &[Value], c: &ToolCall) -> String {
+    match c.raw.as_deref().and_then(|r| serde_json::from_str::<Value>(r).ok()).filter(Value::is_object) {
+        Some(v) => v.to_string(),
+        None => typed_args(tools, c).to_string(),
     }
 }
 
@@ -513,17 +526,27 @@ fn typed_args(tools: &[Value], c: &ToolCall) -> Value {
 /// The end of `text` that can go out now (from `sent`): up to a "<tool_call>", short of any tail that could be its
 /// start, and short of trailing whitespace (the blank line before a call is not the answer's)
 fn safe_end(text: &str, sent: usize) -> usize {
-    const MARK: &str = "<tool_call>";
-    let mut end = text.find(MARK).unwrap_or(text.len());
+    let mut end = call_start(text).unwrap_or(text.len());
     if end == text.len() {
-        for k in (1..MARK.len()).rev() {
-            if text.len() >= k && text.is_char_boundary(text.len() - k) && MARK.starts_with(&text[text.len() - k..]) {
+        // the longest tail that some mark starts with
+        let longest = CALL_MARKS.iter().map(|m| m.len()).max().unwrap_or(0);
+        for k in (1..longest).rev() {
+            if text.len() >= k && text.is_char_boundary(text.len() - k)
+                && CALL_MARKS.iter().any(|m| m.len() > k && m.starts_with(&text[text.len() - k..])) {
                 end = text.len() - k;
                 break;
             }
         }
     }
     text[..end].trim_end().len().max(sent)
+}
+
+/// The marks a tool call starts with: Qwen's, Mistral's token (NemoChonk), DeepSeek-V4.1's DSML block (and V4's)
+const CALL_MARKS: [&str; 4] = ["<tool_call>", "[TOOL_CALLS]", "<\u{ff5c}DSML\u{ff5c} calls>", "<\u{ff5c}DSML\u{ff5c}tool_calls>"];
+
+/// Where the answer's first tool call starts (any template's mark), if it has one
+fn call_start(text: &str) -> Option<usize> {
+    CALL_MARKS.iter().filter_map(|m| text.find(m)).min()
 }
 
 /// The assistant message of a non-streamed answer: its text (null when it is only tool calls), its thinking, its calls
@@ -540,11 +563,15 @@ fn message_json(text: &str, reasoning: &str, calls: &[Value]) -> Value {
 /// `<|image_pad|>` is replaced by the picture's tokens once the prompt is tokenized
 const PICTURE_MARK: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
-/// A content part's picture source (OpenAI's image_url as an object or a string; `image` / `input_image` forms)
+/// A content part's picture source (OpenAI's image_url as an object or a string; `image` / `input_image` forms;
+/// Anthropic's `image` part with a base64 `source`)
 fn picture_source(p: &Value) -> Option<String> {
     let t = p["type"].as_str().unwrap_or("");
     if !matches!(t, "image_url" | "image" | "input_image") {
         return None;
+    }
+    if let Some(data) = p["source"]["data"].as_str() {
+        return Some(format!("data:{};base64,{data}", p["source"]["media_type"].as_str().unwrap_or("image/png")));
     }
     let v = if p["image_url"].is_null() { &p["image"] } else { &p["image_url"] };
     v.as_str().or_else(|| v["url"].as_str()).map(str::to_string)
@@ -785,13 +812,14 @@ impl Server {
         ask.max = ask.max.or(Some(16));
         let mut rid = 0;
         let via = cx.s.kind();
-        let r = self.chat(&mut cx.s, &ask, Api::Completions, &cx.cors, via, &mut rid);
+        let mut streamed = false;
+        let r = self.chat(&mut cx.s, &ask, Api::Completions, &cx.cors, via, &mut rid, &mut streamed);
         if let Some(mut row) = self.running.lock().unwrap().remove(&rid) {
             row["state"] = json!("failed");
             row["error"] = json!(r.as_ref().err());
             self.remember(row);
         }
-        if let Err(e) = r {
+        if let Err(e) = (if streamed { Ok(()) } else { r }) {
             cx.json(500, &routes::fail(e));
         }
         Ok(rpcgen::Sent::new())
@@ -804,14 +832,15 @@ impl Server {
         let ask = self.ask(&b, api).map_err(|e| (400, e))?;
         let via = if api == Api::Lines { "web" } else { cx.s.kind() };
         let mut rid = 0;
-        let r = self.chat(&mut cx.s, &ask, api, &cx.cors, via, &mut rid);
+        let mut streamed = false;
+        let r = self.chat(&mut cx.s, &ask, api, &cx.cors, via, &mut rid, &mut streamed);
         // a request that ended on an error is still recorded
         if let Some(mut row) = self.running.lock().unwrap().remove(&rid) {
             row["state"] = json!("failed");
             row["error"] = json!(r.as_ref().err());
             self.remember(row);
         }
-        if let Err(e) = r {
+        if let Err(e) = (if streamed { Ok(()) } else { r }) {
             cx.json(500, &routes::fail(e));
         }
         Ok(rpcgen::Sent::new())
@@ -837,10 +866,15 @@ impl Server {
         let thinking_key = if api == Api::Lines { "thinking" } else { "reasoning_content" };
         let mut pictures = Vec::new();
         let messages = req["messages"].as_array().ok_or("messages are required")?.iter().map(|m| {
-            let (content, pics) = content_of(&m["content"]);
+            let (mut content, pics) = content_of(&m["content"]);
             pictures.extend(pics);
+            // a message's `images` (base64, Ollama's /api/chat form): after its text
+            for im in m["images"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                content += PICTURE_MARK;
+                pictures.push(im.to_string());
+            }
             Msg { role: m["role"].as_str().unwrap_or("user").to_string(), content, reasoning: m[thinking_key].as_str().map(str::to_string),
-                  calls: calls_of(&m["tool_calls"]) }
+                  calls: calls_of(&m["tool_calls"]), call_id: m["tool_call_id"].as_str().unwrap_or_default().to_string() }
         }).collect();
         let tools = match (api, req["tool_choice"].as_str()) {
             (Api::OpenAi, Some("none")) | (Api::Lines, _) | (Api::Completions, _) => Vec::new(),
@@ -883,8 +917,9 @@ impl Server {
         if !self.engine.sees() {
             return Err(format!("{} takes no pictures (no vision tower loaded)", self.name));
         }
-        let pad = self.tok.encode("<|image_pad|>");
-        let [pad] = pad[..] else { return Err("the tokenizer has no <|image_pad|> token".into()) };
+        let mark = self.engine.picture_marker().unwrap_or("<|image_pad|>");
+        let pad = self.tok.encode(mark);
+        let [pad] = pad[..] else { return Err(format!("the tokenizer has no {mark} token")) };
         let n_marks = ids.iter().filter(|t| **t == pad).count();
         if n_marks != sources.len() {
             return Err(format!("{} pictures and {n_marks} picture marks in the prompt (a message's text holds <|image_pad|>?)", sources.len()));
@@ -1150,12 +1185,12 @@ impl Server {
             return;
         }
         let tools: Vec<String> = ask.tools.iter().map(py_json).collect();
-        let reply = Msg { role: "assistant".into(), content: text.to_string(), reasoning: None, calls: Vec::new() };
+        let reply = Msg { role: "assistant".into(), content: text.to_string(), reasoning: None, calls: Vec::new(), call_id: String::new() };
         let mut prefix: Option<Vec<u32>> = None;
         for next in ["A", "B"] {
-            let user = Msg { role: "user".into(), content: next.into(), reasoning: None, calls: Vec::new() };
+            let user = Msg { role: "user".into(), content: next.into(), reasoning: None, calls: Vec::new(), call_id: String::new() };
             let messages: Vec<Message> = ask.messages.iter().chain([&reply, &user])
-                .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls }).collect();
+                .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls, call_id: &m.call_id }).collect();
             let ids = self.tok.encode(&(self.chat)(&messages, ask.effort, &tools));
             prefix = Some(match prefix {
                 None => ids,
@@ -1388,9 +1423,11 @@ impl Server {
 
     // ------------------------------------------------------------------ a request's thread
 
-    fn chat(&self, s: &mut Conn, ask: &Ask, api: Api, cors: &str, via: &str, rid_out: &mut u64) -> Result<(), String> {
+    /// `streamed`: set once a streamed answer's headers are out; an error after that is sent in the stream (`stream_error`),
+    /// not as a response of its own
+    fn chat(&self, s: &mut Conn, ask: &Ask, api: Api, cors: &str, via: &str, rid_out: &mut u64, streamed: &mut bool) -> Result<(), String> {
         let messages: Vec<Message> = ask.messages.iter()
-            .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls }).collect();
+            .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls, call_id: &m.call_id }).collect();
         let tools: Vec<String> = ask.tools.iter().map(py_json).collect();
         let raw_prompt = ask.raw.is_some();
         let text = match &ask.raw {
@@ -1399,6 +1436,11 @@ impl Server {
         };
         // the answer starts in its thinking when the prompt opens it (a template's non-thinking mode closes it there)
         let opens_thinking = !raw_prompt && text.trim_end().ends_with("<think>");
+        // Mistral's bracket tags (NemoChonk): the model opens its own thinking with `[THINK]` (at every effort) and
+        // closes it with `[/THINK]` - its reasoning, as `<think>` is; after a user turn or after tool results
+        let bracket = !raw_prompt && text.contains("[MODEL_SETTINGS]")
+            && (text.trim_end().ends_with("[/INST]") || text.trim_end().ends_with("[/TOOL_RESULTS]"));
+        let (think_open, think_close) = if bracket { ("[THINK]", "[/THINK]") } else { ("<think>", "</think>") };
         // Muse Glimmer's channels: the answer after `<|start|>assistant` is a to=self message, then the to=user one
         let channels = !raw_prompt && text.ends_with("<|start|>assistant");
         // Inkling 2's messages: the model opens its own turn, its thinking and answer each a message of its own kind
@@ -1406,6 +1448,11 @@ impl Server {
         // Ergo's: its reasoning ends at <ctrl2>, its tool calls are <ctrl3>json<ctrl4>
         let ergo = !raw_prompt && nextcuda_tok::is_ergo_prompt(&text);
         let ergo_thinks = ergo && !text.ends_with("<ctrl2>");
+        // a model's own picture marker in place of Qwen-VL's (DeepSeek-V4.1's <｜deepseek_image｜>)
+        let text = match self.engine.picture_marker() {
+            Some(m) if !ask.pictures.is_empty() => text.replace(PICTURE_MARK, m),
+            _ => text,
+        };
         let ids = self.tok.encode(&text);
         // the pictures through the vision tower (before the prompt is queued: its time is not in read_seconds)
         let t_see = Instant::now();
@@ -1458,7 +1505,15 @@ impl Server {
         if stream {
             let kind = if api == Api::Lines { "application/x-ndjson" } else { "text/event-stream" };
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nCache-Control: no-cache\r\n{cors}Connection: close\r\n\r\n");
+            *streamed = true;
         }
+        // an engine error after the headers: an error event closes the stream (with finish_reason "error")
+        let fail = |s: &mut Conn, e: String| -> String {
+            if stream {
+                let _ = write!(s, "{}", stream_error(api, &id, &self.name, &e)).and_then(|_| s.flush());
+            }
+            e
+        };
         let send = |s: &mut Conn, delta: Value, finish: Option<&str>| -> bool {
             let chunk = json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": self.name,
                                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
@@ -1498,6 +1553,8 @@ impl Server {
         let _ = &send;
         let (mut reasoning, mut content) = (String::new(), String::new());
         let mut thinking = opens_thinking || channels || ink || ergo_thinks;
+        let mut lead_open = bracket;
+        let think_lps = std::env::var("NS_THINK_LOGPROBS").is_ok_and(|v| v == "1");
         // the channel model's text so far, and how much of each part has gone out
         let (mut raw, mut sent_r, mut sent_c) = (String::new(), 0usize, 0usize);
         let mut pending: Vec<u8> = Vec::new();
@@ -1513,15 +1570,16 @@ impl Server {
             let (next, lp) = match rx.recv() {
                 Ok(Ev::Tok(y, lp)) => (y, lp),
                 Ok(Ev::End { finish, accepted, drafted }) => break (finish, accepted, drafted),
-                Ok(Ev::Fail(e)) => return Err(e),
+                Ok(Ev::Fail(e)) => return Err(fail(s, e)),
                 Ok(Ev::Read { .. }) => continue,
-                Err(_) => return Err("the engine ended the request".into()),
+                Err(_) => return Err(fail(s, "the engine ended the request".into())),
             };
             if gone {
                 continue; // drain until the engine ends it
             }
-            // the thinking's tokens carry none (as OpenAI's reasoning models)
-            if let Some(e) = lp.filter(|_| !thinking) {
+            // the thinking's tokens carry none (as OpenAI's reasoning models; NS_THINK_LOGPROBS=1: they do, a bench's token ids
+            // whole when the model always thinks)
+            if let Some(e) = lp.filter(|_| !thinking || think_lps) {
                 lp_all.push(e.clone());
                 lp_pending.push(e);
             }
@@ -1557,9 +1615,9 @@ impl Server {
             } else if thinking {
                 // the thinking ends at </think> (one token or several pieces)
                 let joined = format!("{reasoning}{piece}");
-                if let Some(i) = joined.find("</think>") {
+                if let Some(i) = joined.find(think_close) {
                     let before = joined[reasoning.len().min(i)..i].to_string();
-                    let after = joined[i + "</think>".len()..].trim_start().to_string();
+                    let after = joined[i + think_close.len()..].trim_start().to_string();
                     reasoning = joined[..i].to_string();
                     thinking = false;
                     parts.push((true, before));
@@ -1568,6 +1626,32 @@ impl Server {
                 } else {
                     reasoning.push_str(&piece);
                     parts.push((true, piece));
+                }
+            } else if lead_open {
+                // the reply's first characters while they may still be `[THINK]`: held back (in content, not sent)
+                // until they are - the thinking then starts - or are not - the answer then starts with them
+                content.push_str(&piece);
+                let lead = content.trim_start().to_string();
+                if let Some(rest) = lead.strip_prefix(think_open) {
+                    lead_open = false;
+                    content.clear();
+                    match rest.find(think_close) {
+                        Some(i) => {
+                            reasoning = rest[..i].to_string();
+                            parts.push((true, reasoning.clone()));
+                            content = rest[i + think_close.len()..].trim_start().to_string();
+                            parts.push((false, content.clone()));
+                        }
+                        None => {
+                            reasoning = rest.to_string();
+                            thinking = true;
+                            parts.push((true, reasoning.clone()));
+                        }
+                    }
+                } else if !think_open.starts_with(lead.as_str()) {
+                    lead_open = false;
+                    content = lead;
+                    parts.push((false, content.clone()));
                 }
             } else {
                 // the answer starts at its first visible character (the blank line after </think> is not part of it,
@@ -1579,22 +1663,32 @@ impl Server {
             if tools_on {
                 // the content parts: only what is certainly not a tool call
                 parts.retain(|p| p.0);
-                let safe = safe_end(&content, sent);
+                // (not while the reply's first characters may still be `[THINK]`: they are not the answer yet)
+                let safe = if lead_open { sent } else { safe_end(&content, sent) };
                 if safe > sent {
                     parts.push((false, content[sent..safe].to_string()));
                     sent = safe;
                 }
             }
             if stream {
-                for (is_r, p) in parts {
-                    let l = if is_r { Vec::new() } else { std::mem::take(&mut lp_pending) };
-                    if !p.is_empty() && !emit(s, is_r, p, l) {
+                // (an empty part takes no logprobs: they go with the next text)
+                for (is_r, p) in parts.into_iter().filter(|p| !p.1.is_empty()) {
+                    let l = if is_r && !think_lps { Vec::new() } else { std::mem::take(&mut lp_pending) };
+                    if !emit(s, is_r, p, l) {
                         gone = true;
                         cancel.store(true, Ordering::Relaxed);
                     }
                 }
             }
         };
+        // a reply that ended while its first characters were held back (a few, `[THINK]`'s start): the answer
+        if lead_open {
+            content = content.trim_start().to_string();
+            // (with tools what is left of the answer goes out below, short of any call)
+            if stream && !content.is_empty() && !gone && !tools_on {
+                let _ = emit(s, false, content.clone(), std::mem::take(&mut lp_pending));
+            }
+        }
         let dt = t1.elapsed().as_secs_f64();
         // (the checkpoints' times are part of the reading's: the one mounted, the ones saved)
         let mounted = if source == "disk" || source == "cache" { format!(" in {:.1} s", saved.mount) } else { String::new() };
@@ -1628,15 +1722,15 @@ impl Server {
             self.remember(row);
         }
         let finish = if finish == "client gone" { "stop" } else { finish };
-        // the answer's tool calls (Qwen's <tool_call> blocks), as OpenAI's tool_calls
-        let (text, calls) = if tools_on { nextcuda_tok::qwen_tool_calls(content.trim()) } else { (content.trim().to_string(), Vec::new()) };
+        // the answer's tool calls (Qwen's <tool_call> blocks, DeepSeek's DSML), as OpenAI's tool_calls
+        let (text, calls) = if tools_on { nextcuda_tok::tool_calls(content.trim()) } else { (content.trim().to_string(), Vec::new()) };
         let tool_calls: Vec<Value> = calls.iter().enumerate().map(|(i, c)| json!({
             "index": i, "id": format!("call_{rid}_{i}"), "type": "function",
-            "function": {"name": c.name, "arguments": typed_args(&ask.tools, c).to_string()}})).collect();
+            "function": {"name": c.name, "arguments": answer_args(&ask.tools, c)}})).collect();
         let finish = if tool_calls.is_empty() { finish } else { "tool_calls" };
         if tools_on && stream && api == Api::OpenAi {
             // what was held back of the text before the calls (or all of it, when there were none)
-            let rest_end = if tool_calls.is_empty() { content.len() } else { content.find("<tool_call>").unwrap_or(content.len()) };
+            let rest_end = if tool_calls.is_empty() { content.len() } else { call_start(&content).unwrap_or(content.len()) };
             let rest = if rest_end > sent { content[sent..rest_end].trim_end().to_string() } else { String::new() };
             if !rest.is_empty() {
                 emit(s, false, rest, std::mem::take(&mut lp_pending));
@@ -1701,11 +1795,40 @@ impl Server {
     }
 }
 
+/// A streamed answer's end after an engine error: an OpenAI-style error object in a last chunk whose finish_reason is
+/// "error", then [DONE] (the NDJSON lines API: one {"error": ...} line)
+fn stream_error(api: Api, id: &str, model: &str, e: &str) -> String {
+    let err = json!({"message": e, "type": "server_error"});
+    match api {
+        Api::Lines => format!("{}\n", json!({"error": e})),
+        Api::OpenAi => format!("data: {}\n\ndata: [DONE]\n\n", json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": model,
+                                                                      "choices": [{"index": 0, "delta": {}, "finish_reason": "error"}], "error": err})),
+        Api::Completions => format!("data: {}\n\ndata: [DONE]\n\n", json!({"id": id, "object": "text_completion", "created": now(), "model": model,
+                                                                           "choices": [{"index": 0, "text": "", "logprobs": null, "finish_reason": "error"}], "error": err})),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::cors_headers;
-    use super::{calls_of, py_json, safe_end, typed_args};
+    use super::{stream_error, Api};
+    use super::{answer_args, call_start, calls_of, py_json, safe_end, typed_args};
     use serde_json::json;
+
+    #[test]
+    fn a_stream_ends_on_an_error_event() {
+        for api in [Api::OpenAi, Api::Completions] {
+            let t = stream_error(api, "chatcmpl-1", "m", "test fault");
+            let mut lines = t.split("\n\n").filter(|l| !l.is_empty());
+            let first: serde_json::Value = serde_json::from_str(lines.next().unwrap().strip_prefix("data: ").unwrap()).unwrap();
+            assert_eq!(first["choices"][0]["finish_reason"], "error");
+            assert_eq!(first["error"]["message"], "test fault");
+            assert_eq!(lines.next(), Some("data: [DONE]"));
+            assert_eq!(lines.next(), None);
+        }
+        let l: serde_json::Value = serde_json::from_str(stream_error(Api::Lines, "x", "m", "e").trim_end()).unwrap();
+        assert_eq!(l["error"], "e");
+    }
 
     #[test]
     fn tool_call_text_is_held_back() {
@@ -1723,8 +1846,57 @@ mod tests {
         let tools = [json!({"type": "function", "function": {"name": "f", "parameters": {"properties": {
             "city": {"type": "string"}, "days": {"type": "integer"}, "opts": {"type": "object"}}}}})];
         let c = nextcuda_tok::ToolCall { name: "f".into(), args: vec![("city".into(), "42".into()), ("days".into(), "3".into()),
-                                                                   ("opts".into(), "{\"a\": 1}".into()), ("other".into(), "x".into())] };
+                                                                   ("opts".into(), "{\"a\": 1}".into()), ("other".into(), "x".into())], ..Default::default() };
         assert_eq!(typed_args(&tools, &c), json!({"city": "42", "days": 3, "opts": {"a": 1}, "other": "x"}));
+    }
+
+    #[test]
+    fn deepseek_dsml_tool_calls_are_held_back_and_come_out_as_openai_calls() {
+        let d = "\u{ff5c}DSML\u{ff5c}";
+        // the block's mark opens a call (V4.1's spaced tag, V4's), and its start is held back while it could still be one
+        assert_eq!(call_start(&format!("Sure.\n\n<{d} calls>\n<{d} invoke")), Some(7));
+        assert_eq!(safe_end(&format!("Sure.\n\n<{d} cal"), 0), 5);
+        assert_eq!(call_start(&format!("x<{d}tool_calls>")), Some(1));
+        assert_eq!(safe_end("plain <tool_ca", 0), 5);
+        // two calls in one block, the second's number typed by the tool's schema
+        let answer = format!("<{d} calls>\n<{d} invoke name=\"weather\">\n<{d} parameter name=\"city\" string=\"true\">Paris</{d} parameter>\n<{d} parameter name=\"days\" string=\"false\">3</{d} parameter>\n</{d} invoke>\n<{d} invoke name=\"now\">\n\n</{d} invoke>\n</{d} calls>");
+        let (text, calls) = nextcuda_tok::tool_calls(&answer);
+        assert_eq!((text.as_str(), calls.len()), ("", 2));
+        let tools = [json!({"type": "function", "function": {"name": "weather", "parameters": {"properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}})];
+        assert_eq!(typed_args(&tools, &calls[0]), json!({"city": "Paris", "days": 3}));
+        assert_eq!(calls[1].name, "now");
+    }
+
+    #[test]
+    fn mistral_tool_calls_come_out_as_openai_calls() {
+        // NemoChonk's [TOOL_CALLS]name[ARGS]{json}: held back from its first character, a plain "[" too until it parts
+        assert_eq!(safe_end("Let me look.[TOOL_CALLS]weather[ARGS]{\"city\"", 0), 12);
+        assert_eq!(safe_end("Let me look. [TOOL", 0), 12);
+        assert_eq!(safe_end("a [b]", 0), 5);
+        assert_eq!(safe_end("[TOOL_CALLS]f[ARGS]{}", 0), 0);
+        assert_eq!(call_start("x [TOOL_CALLS]f"), Some(2));
+        let content = "Checking both.[TOOL_CALLS]weather[ARGS]{\"city\": \"Paris\", \"days\": 3}[TOOL_CALLS]time[ARGS]{}";
+        let (text, calls) = nextcuda_tok::tool_calls(content);
+        assert_eq!((text.as_str(), calls.len()), ("Checking both.", 2));
+        // the arguments as the model wrote them (types kept), compact
+        let tools = [json!({"type": "function", "function": {"name": "weather", "parameters": {"properties": {"city": {"type": "string"}}}}})];
+        assert_eq!(answer_args(&tools, &calls[0]), "{\"city\":\"Paris\",\"days\":3}");
+        assert_eq!(answer_args(&tools, &calls[1]), "{}");
+        // streamed: what went out before the calls is the text, nothing of the mark
+        let (mut sent, mut out, mut so_far) = (0, String::new(), String::new());
+        for piece in ["Checking", " both.", "[TOOL_CALLS]", "weather", "[ARGS]", "{\"city\": \"Paris\", \"days\": 3}"] {
+            so_far.push_str(piece);
+            let safe = safe_end(&so_far, sent);
+            out.push_str(&so_far[sent..safe]);
+            sent = safe;
+        }
+        assert_eq!(out, "Checking both.");
+        // a request's calls keep their ids and their arguments as given (Mistral's template writes them back so)
+        let v = json!([{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"a\":1}"}},
+                       {"id": "c2", "type": "function", "function": {"name": "g", "arguments": {"b": [1, 2]}}}]);
+        let c = calls_of(&v);
+        assert_eq!((c[0].id.as_str(), c[0].raw.as_deref()), ("c1", Some("{\"a\":1}")));
+        assert_eq!((c[1].id.as_str(), c[1].raw.as_deref()), ("c2", Some("{\"b\": [1, 2]}")));
     }
 
     #[test]

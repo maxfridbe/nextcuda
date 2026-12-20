@@ -26,7 +26,7 @@ pub fn available() -> bool {
 }
 
 #[repr(align(64))]
-struct A64<T>(T);
+pub(super) struct A64<T>(pub(super) T);
 
 /// IQ2_XXS's codebook as codes of the magnitudes 8 / 25 / 43 (0 / 1 / 2), a nibble a value: table k has values 2 k (bits 0
 /// and 1) and 2 k + 1 (bits 4 and 5) of every entry. Bits 2 and 6 are left for the signs; 3 and 7 stay 0
@@ -139,21 +139,25 @@ static SMALL: A64<[f32; 16]> = A64({
 });
 
 // (The helpers below carry no target features of their own: they are always inlined into `rows`, which has them.)
+//
+// The prefetches' addresses are made with wrapping_add: they run past the matrix (its last rows) or past a row's 112-byte
+// stack copy of its tail, where `add` would leave the allocation; a prefetch of any address is harmless, the pointer
+// arithmetic is not
 
 #[inline(always)]
-unsafe fn half(h: u16) -> f32 {
+pub(super) unsafe fn half(h: u16) -> f32 {
     _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)))
 }
 
 #[inline(always)]
-unsafe fn z(p: *const u8) -> __m512i {
+pub(super) unsafe fn z(p: *const u8) -> __m512i {
     _mm512_loadu_si512(p.cast())
 }
 
 /// The sum of the 16 lanes in a fixed order, one a card's kernel can follow: lanes i and i + 8, then those i and i + 4, i and
 /// i + 2, 0 and 1
 #[inline(always)]
-unsafe fn hsum(v: __m512) -> f32 {
+pub(super) unsafe fn hsum(v: __m512) -> f32 {
     let a = _mm512_add_ps(v, _mm512_shuffle_f32x4::<0b1110_1110>(v, v));
     let a = _mm512_castps512_ps256(a);
     let b = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a));
@@ -190,8 +194,8 @@ unsafe fn iq2xxs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: u
         for p in 0..np {
             let b = if p < full { row.add(p * 132) } else { tail.as_ptr() };
             // the lines ahead: the matrix is read straight through
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1088).cast());
             let (lo, hi) = (z(b.add(2)), z(b.add(68)));
             let idx = _mm512_permutex2var_epi32(lo, ev, hi);
             let aux = _mm512_permutex2var_epi32(lo, od, hi);
@@ -266,9 +270,9 @@ unsafe fn iq2xs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: us
         let mut acc = [_mm512_setzero_ps(); R];
         for p in 0..np {
             let b = if p < full { row.add(p * 148) } else { tail.as_ptr() };
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1152).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1152).cast());
             let (lo, hi) = (z(b.add(2)), z(b.add(76)));
             let idx = _mm512_permutex2var_epi8(lo, even, hi);
             let hb = _mm512_permutex2var_epi8(lo, odd, hi);
@@ -357,10 +361,10 @@ unsafe fn mxfp4_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: us
         let mut acc = [_mm512_setzero_ps(); R];
         for p in 0..np {
             let b = if p < full { row.add(p * 272) } else { tail.as_ptr() };
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1152).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1216).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1152).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1216).cast());
             let q: [__m512i; 4] = std::array::from_fn(|m| {
                 let l = |k: usize| _mm_loadu_si128(b.add(17 * (4 * m + k) + 1).cast());
                 let v = _mm512_castsi128_si512(l(0));
@@ -413,8 +417,8 @@ unsafe fn q2k_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usiz
         let mut acc = [_mm512_setzero_ps(); R];
         for b in 0..nb {
             let p = row.add(84 * b);
-            _mm_prefetch::<_MM_HINT_T0>(p.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(p.add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(1088).cast());
             let s = _mm512_cvtepu8_epi32(_mm_loadu_si128(p.cast()));
             let (sc, mins) = (_mm512_and_si512(s, _mm512_set1_epi32(15)), _mm512_srli_epi32::<4>(s));
             let q = z(p.add(16));
@@ -450,7 +454,7 @@ unsafe fn q2k_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usiz
 }
 
 /// IQ1_M's ternary codebook times 8, plus UP1: with the block's delta (+-1/8) as +-1 a weight is an unsigned byte
-static GRID8: A64<[u64; 2048]> = {
+pub(super) static GRID8: A64<[u64; 2048]> = {
     let mut t = [0u64; 2048];
     let mut i = 0;
     while i < 2048 {
@@ -466,7 +470,7 @@ static GRID8: A64<[u64; 2048]> = {
 };
 
 /// bit offsets of the 16 3-bit scales in IQ1_M's 4 words of 4 (moved up by one: a scale n stands for 2n + 1)
-static SCALE3: A64<[u8; 64]> = A64({
+pub(super) static SCALE3: A64<[u8; 64]> = A64({
     let mut t = [0u8; 64];
     let mut i = 0;
     while i < 64 {
@@ -493,11 +497,11 @@ const fn spread(of: usize, step: usize, at: usize) -> A64<[[u8; 64]; 4]> {
 /// each group of 8: the high byte of its 16-bit entry
 static GROUP: A64<[[u8; 64]; 4]> = spread(8, 2, 1);
 /// each 4 (a lane): the byte of its 16
-static FIRST16: A64<[[u8; 64]; 4]> = spread(16, 1, 0);
+pub(super) static FIRST16: A64<[[u8; 64]; 4]> = spread(16, 1, 0);
 
 /// An IQ1_M block's 32 nibbles (3 high index bits, the delta's sign), each in bits 8-11 of 16
 #[inline(always)]
-unsafe fn iq1m_nibbles(p: *const u8) -> __m512i {
+pub(super) unsafe fn iq1m_nibbles(p: *const u8) -> __m512i {
     let h = _mm512_cvtepu8_epi32(_mm_loadu_si128(p.add(32).cast()));
     _mm512_or_si512(_mm512_slli_epi32::<8>(h), _mm512_slli_epi32::<20>(h))
 }
@@ -546,8 +550,8 @@ unsafe fn iq1m_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usi
         let mut acc = [_mm512_setzero_ps(); R];
         for p in 0..np {
             let b = at(p);
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1088).cast());
             let mut u = [_mm512_setzero_si512(); 8];
             let mut ls = [_mm512_setzero_si512(); 8];
             let mut d = [0f32; 2];
@@ -591,7 +595,7 @@ unsafe fn iq1m_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usi
     }
 }
 
-type Rows = unsafe fn(*const u8, usize, usize, usize, &[&Act], &[*mut f32]);
+pub(super) type Rows = unsafe fn(*const u8, usize, usize, usize, &[&Act], &[*mut f32]);
 
 /// The product of `r` (1 to 8) activation rows with a matrix of `ty`
 pub fn kernel(ty: i32, r: usize) -> Option<Rows> {
