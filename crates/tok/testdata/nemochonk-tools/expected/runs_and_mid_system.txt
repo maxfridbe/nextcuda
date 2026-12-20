@@ -1,0 +1,6 @@
+<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "noop", "description": "", "parameters": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]one
+
+two[/INST][SYSTEM_PROMPT]mid[/SYSTEM_PROMPT][INST]three[/INST]a1
+
+a2[TOOL_CALLS]noop[ARGS]{}</s>[TOOL_RESULTS]done[/TOOL_RESULTS][INST]"quoted"
+line	tab[/INST]

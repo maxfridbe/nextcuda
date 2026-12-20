@@ -133,7 +133,7 @@ mod tests {
     fn the_template() {
         let m = [Message { role: "system", content: "S", ..Default::default() }, Message { role: "user", content: "Hi", ..Default::default() }];
         assert_eq!(ergo_chat(&m, Effort::Off, &[]), "System<ctrl0>S<ctrl100>\nUser<ctrl0>Hi<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>");
-        let calls = [ToolCall { name: "f".into(), args: vec![("a".into(), "x".into()), ("n".into(), "3".into())] }];
+        let calls = [ToolCall { name: "f".into(), args: vec![("a".into(), "x".into()), ("n".into(), "3".into())], ..Default::default() }];
         let m = [Message { role: "user", content: "Hi", ..Default::default() }, Message { role: "assistant", calls: &calls, ..Default::default() },
                  Message { role: "tool", content: "ok", ..Default::default() }];
         let s = ergo_chat(&m, Effort::High, &["{\"type\":\"function\",\"function\":{\"name\":\"f\"}}".into()]);
@@ -162,6 +162,6 @@ mod tests {
         assert_eq!(ergo_channels("think<ctrl2>a < b", true), ("think".into(), "a < b".into(), true));
         assert_eq!(ergo_channels("plain<ctrl100>", false), (String::new(), "plain".into(), true));
         let (_, c, _) = ergo_channels("t<ctrl2>Ok.<ctrl3>{\"name\":\"f\",\"arguments\":{\"a\":1}}<ctrl4>", true);
-        assert_eq!(qwen_tool_calls(&c).1, vec![ToolCall { name: "f".into(), args: vec![("a".into(), "1".into())] }]);
+        assert_eq!(qwen_tool_calls(&c).1, vec![ToolCall { name: "f".into(), args: vec![("a".into(), "1".into())], ..Default::default() }]);
     }
 }

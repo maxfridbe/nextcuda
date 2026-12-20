@@ -11,12 +11,12 @@ license: other
 commercial: false
 license_note: 'Mistral 5 Ecosystem Open-Weight License: MIT-like, but a Model-as-a-Service business or one with more than $1B yearly revenue needs a separate commercial license from Mistral.'
 title: NemoChonk-Nano-95B-A7B Uncensored Q3_K_M (one 16 GB card, experts in host RAM)
-about: 'Mistral''s NemoChonk Nano (Mistral 5 Nano Preview, 95.2B mixture of experts, 6.7B active: 32 gated-delta layers, 8 MQA attention layers with a DSA indexer, a latent MoE of 512 experts) in aimlapi''s Q3_K_M of an uncensored edit (47.6 GB). Needs about 64 GB of RAM (42 GiB page-locked). On an RTX A5000 laptop card: 43-49 tokens a second written, 50-56 with its MTP head as a drafter (same tokens), prompts at ~900 tokens a second at 10K. Context to 700K tokens (keys past 32K in host RAM, the 2048 the indexer picks gathered per token). Pictures in (the pixtral mmproj). It thinks before it answers ([THINK], given as reasoning).'
+about: 'Mistral''s NemoChonk Nano (Mistral 5 Nano Preview, 95.2B mixture of experts, 6.7B active: 32 gated-delta layers, 8 MQA attention layers with a DSA indexer, a latent MoE of 512 experts) in aimlapi''s Q3_K_M of an uncensored edit (47.6 GB). Needs about 64 GB of RAM (42 GiB page-locked). On an RTX A5000 laptop card: 43-49 tokens a second written, 50-56 with its MTP head as a drafter (same tokens), prompts at ~900 tokens a second at 10K. Context to 700K tokens (keys past 32K in host RAM, the 2048 the indexer picks gathered per token). Pictures in (the pixtral mmproj). It thinks before it answers ([THINK], given as reasoning). Tool calls (OpenAI tools, parallel, streamed) in the template's [TOOL_CALLS] form.'
 summary: 'Mistral 5 Nano (NemoChonk, 95B/7B active) in an uncensored 3-bit quant (47.6 GB) on one 16 GB card with 64 GB of RAM: 43-56 tokens a second, 700K context, reads pictures.'
 gpus: '0'
 vram_gib: 15.0
 ctx: '716800'
-tools: false
+tools: true
 tasks: false
 env:
   NS_NC_VISION: '{mmproj}'       # pictures: the pixtral tower in float32 on the card in the engine's arena, its weights
