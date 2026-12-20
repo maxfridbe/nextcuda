@@ -261,6 +261,9 @@ struct Times {
     on: bool,
     /// wall, readback, host experts, passes
     acc: Mutex<(f64, f64, f64, u64)>,
+    /// decode: distinct experts found on the card, not
+    hits: std::sync::atomic::AtomicU64,
+    miss: std::sync::atomic::AtomicU64,
 }
 
 impl Times {
@@ -283,9 +286,11 @@ impl Times {
         if a.3 == 64 {
             let n = a.3 as f64;
             let calls = ffi::CALLS.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let (h, m) = (self.hits.swap(0, std::sync::atomic::Ordering::Relaxed), self.miss.swap(0, std::sync::atomic::Ordering::Relaxed));
             eprintln!("[nc times: 64 decode passes, {:.2} ms a pass: readback waits {:.2} ms, host experts {:.2} ms, the host's other time {:.2} ms; \
-                       {:.0} checked calls a pass]",
-                      1e3 * a.0 / n, 1e3 * a.1 / n, 1e3 * a.2 / n, 1e3 * (a.0 - a.1 - a.2) / n, calls as f64 / n);
+                       {:.0} checked calls a pass; card hits {:.1} % of {:.0} experts a pass]",
+                      1e3 * a.0 / n, 1e3 * a.1 / n, 1e3 * a.2 / n, 1e3 * (a.0 - a.1 - a.2) / n, calls as f64 / n, 100.0 * h as f64 / (h + m).max(1) as f64,
+                      (h + m) as f64 / n);
             *a = (0.0, 0.0, 0.0, 0);
         }
     }
@@ -1230,6 +1235,14 @@ impl Nc {
         }
         let g_embd = g.n_embd;
         let g_idx_top = g.idx_top;
+        let split: Option<(f64, f64)> = std::env::var("NS_NC_SPLIT").ok().or_else(|| Some("250,120".into())).and_then(|v| {
+            let (a, b) = v.split_once(',')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        });
+        // the host's experts also uploaded for later passes, a layer: none with the drafts (their verify passes' split
+        // uploads keep the cache fresh: 0 matched or beat 1 on the whole gate), else 2 (plain: 2 vs 1 m750 +5 %, chat1
+        // -1.4 %; 4 slower - the uploads slow the card's own work)
+        let cpu_upload = env_usize("NS_NC_CPU_UPLOAD").unwrap_or(if mtp.is_some() && split.is_some() { 0 } else { 2 });
         Ok(Nc { g, gpu, k, _slab: slab, embd, layers, head_read, out_norm, out, arena, arena_home, borrow_bytes, resident, arena_row: per_row, arena_fixed, chunk, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(),
                 load_bytes: (total + host_bytes) as u64, fit, cache: Mutex::new(cache), prof: Prof::new(), silo, io: Mutex::new(io), io_dev, io_half, io_meta,
                 prompt_moe_rows: match std::env::var("NS_NC_PROMPT_MOE").ok().as_deref() { Some("0") => usize::MAX, Some(v) => v.trim().parse().unwrap_or(64), None => 64 },
@@ -1243,7 +1256,7 @@ impl Nc {
                 fuse: std::env::var("NS_NC_FUSE").map_or(true, |v| v != "0"),
                 predict_k: env_usize("NS_NC_PREDICT").unwrap_or(0).min(32), pio: Mutex::new(pio), pio_dev,
                 trace: std::env::var("NS_NC_TRACE").ok().and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new),
-                cpu, cpu_upload: env_usize("NS_NC_CPU_UPLOAD").unwrap_or(1), cio: Mutex::new(cio), cio_dev, cio_half,
+                cpu, cpu_upload, cio: Mutex::new(cio), cio_dev, cio_half,
                 cpu_mid: Mutex::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())),
                 vision: match f.paths.first().and_then(|p| vision::path_of(p)) {
                     // NS_NC_VISION: the projector (opt-in; the card names it)
@@ -1261,12 +1274,9 @@ impl Nc {
                 mtp_drafts: env_usize("NS_NC_MTP_DRAFTS").unwrap_or(1).min(7),
                 mtp_vocab: env_usize("NS_NC_MTP_VOCAB").unwrap_or(65536).max(1024),
                 mtp_tau: std::env::var("NS_NC_MTP_TAU").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                split: std::env::var("NS_NC_SPLIT").ok().or_else(|| Some("250,120".into())).and_then(|v| {
-                    let (a, b) = v.split_once(',')?;
-                    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
-                }),
+                split,
                 cpu_wake: std::env::var("NS_NC_CPU_WAKE").map_or(true, |v| v != "0"),
-                times: Times { on: std::env::var("NS_NC_TIMES").is_ok_and(|v| v != "0"), acc: Mutex::new((0.0, 0.0, 0.0, 0)) },
+                times: Times { on: std::env::var("NS_NC_TIMES").is_ok_and(|v| v != "0"), acc: Mutex::new((0.0, 0.0, 0.0, 0)), hits: 0.into(), miss: 0.into() },
                 gaps,
                 cpu_group: std::env::var("NS_NC_CPU_GROUP").is_ok_and(|v| v == "1"),
                 route_trace: std::env::var("NS_NC_ROUTE_TRACE").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
@@ -2411,6 +2421,7 @@ impl Nc {
                 let key = l * g.experts + ex;
                 if c.map[key] >= 0 {
                     c.hits += 1;
+                    self.times.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let slot = c.map[key] as usize;
                     c.stamp[slot] = c.clock;
                     read_slots.push(slot);
@@ -2418,6 +2429,7 @@ impl Nc {
                     place.insert(ex, Some((at, at + c.down_at as u64)));
                 } else {
                     c.direct += 1;
+                    self.times.miss.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     place.insert(ex, None);
                     misses.push(ex);
                 }

@@ -553,7 +553,7 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 | `NS_NC_CACHE_MIB` | what is free less the context and the reserve | VRAM for routed experts (slots of an expert's up and down blocks, least recently used out) (--opt-cache-mib) | llm nemochonk |
 | `NS_NC_CACHE_CTX` | 32768 (or the sessions asked for) | the context the default expert cache leaves room for (--opt-cache-ctx) | llm nemochonk |
 | `NS_NC_CPU` | 8 with AVX-512 VNNI, else 0 | decode: the experts not on the card multiplied by this many host threads (AVX-512 VNNI, the same bits as the card's) instead of uploaded and waited for (--opt-cpu; 0: uploaded) | llm nemochonk |
-| `NS_NC_CPU_UPLOAD` | 1 | with NS_NC_CPU: how many of a layer's host experts are also uploaded to the cache for later passes (not waited for; the uploads slow the card's own work, so 1 beat 2/3/4 by 1-8 %) | llm nemochonk |
+| `NS_NC_CPU_UPLOAD` | 0 with NS_NC_MTP, else 2 | with NS_NC_CPU: how many of a layer's host experts are also uploaded to the cache for later passes (not waited for; the uploads slow the card's own work; with drafts the verify passes' split uploads keep the cache fresh) | llm nemochonk |
 | `NS_NC_POOL_SPIN` | 200 | with NS_NC_CPU: microseconds the host threads spin after a run before they sleep | llm nemochonk |
 | `NS_NC_CPU_GROUP` | off | with NS_NC_CPU: 1 has the host's entries that share an expert done by the same parts (weights read once; measured no faster) | llm nemochonk |
 | `NS_NC_CPU_WAKE` | 1 | with NS_NC_CPU: the host threads woken before each MoE layer's picks are awaited (0: woken by the run) | llm nemochonk |
