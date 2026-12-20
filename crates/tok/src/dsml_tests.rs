@@ -93,11 +93,11 @@ fn replies_parse_into_parallel_tool_calls_in_both_dialects() {
     let v41 = format!("Let me check.\n\n<{d} calls>\n<{d} invoke name=\"get_weather\">\n<{d} parameter name=\"location\" string=\"true\">Beijing</{d} parameter>\n<{d} parameter name=\"days\" string=\"false\">3</{d} parameter>\n</{d} invoke>\n<{d} invoke name=\"now\">\n\n</{d} invoke>\n</{d} calls>");
     let (text, calls) = dsml_tool_calls(&v41);
     assert_eq!(text, "Let me check.");
-    assert_eq!(calls, vec![ToolCall { name: "get_weather".into(), args: vec![("location".into(), "Beijing".into()), ("days".into(), "3".into())] },
-                           ToolCall { name: "now".into(), args: vec![] }]);
+    assert_eq!(calls, vec![ToolCall { name: "get_weather".into(), args: vec![("location".into(), "Beijing".into()), ("days".into(), "3".into())], ..Default::default() },
+                           ToolCall { name: "now".into(), args: vec![], ..Default::default() }]);
     assert!(has_dsml_calls(&v41) && crate::tool_calls(&v41).1 == calls);
     let v4 = format!("<{d}tool_calls>\n<{d}invoke name=\"f\">\n<{d}parameter name=\"q\" string=\"true\">a\nb</{d}parameter>\n</{d}invoke>\n</{d}tool_calls>");
-    assert_eq!(dsml_tool_calls(&v4), (String::new(), vec![ToolCall { name: "f".into(), args: vec![("q".into(), "a\nb".into())] }]));
+    assert_eq!(dsml_tool_calls(&v4), (String::new(), vec![ToolCall { name: "f".into(), args: vec![("q".into(), "a\nb".into())], ..Default::default() }]));
     // a call cut off before its closing tag is not a call
     let cut = format!("<{d} calls>\n<{d} invoke name=\"f\">\n<{d} parameter name=\"q\" string=\"true\">x</{d} parameter>");
     assert!(dsml_tool_calls(&cut).1.is_empty());
@@ -113,14 +113,14 @@ fn what_the_reference_writes_for_a_call_parses_back() {
     let end = want[start..].find("<\u{ff5c}end").unwrap() + start;
     let (text, calls) = dsml_tool_calls(&want[start..end]);
     assert_eq!(text, "");
-    assert_eq!(calls, vec![ToolCall { name: "get_weather".into(), args: vec![("location".into(), "Beijing".into()), ("unit".into(), "celsius".into())] }]);
+    assert_eq!(calls, vec![ToolCall { name: "get_weather".into(), args: vec![("location".into(), "Beijing".into()), ("unit".into(), "celsius".into())], ..Default::default() }]);
 }
 
 /// DeepSeek-V4.1's prompt without tools is the tool-free one as it was (deepseek4_chat), byte for byte; with tools,
 /// tool calls or tool results it is the reference encoder
 #[test]
 fn deepseek41_chat_is_the_old_prompt_without_tools() {
-    let calls = [ToolCall { name: "f".into(), args: vec![("a".into(), "1".into())] }];
+    let calls = [ToolCall { name: "f".into(), args: vec![("a".into(), "1".into())], ..Default::default() }];
     let convs: Vec<Vec<Message>> = vec![
         vec![Message { role: "user", content: "hi", ..Default::default() }],
         vec![Message { role: "system", content: "S", ..Default::default() }, Message { role: "user", content: "q1", ..Default::default() },
@@ -145,11 +145,11 @@ fn deepseek41_chat_is_the_old_prompt_without_tools() {
 #[test]
 fn tool_conversations_keep_a_stable_prefix_across_turns() {
     let tool = "{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}}}}".to_string();
-    let calls = [ToolCall { name: "weather".into(), args: vec![("city".into(), "Paris".into())] }];
+    let calls = [ToolCall { name: "weather".into(), args: vec![("city".into(), "Paris".into())], ..Default::default() }];
     let u = |c| Message { role: "user", content: c, ..Default::default() };
     let t1 = vec![Message { role: "system", content: "Be brief.", ..Default::default() }, u("Weather?")];
     let mut t2 = t1.iter().map(|m| Message { role: m.role, content: m.content, ..Default::default() }).collect::<Vec<_>>();
-    t2.push(Message { role: "assistant", content: "", reasoning: Some("call it"), calls: &calls });
+    t2.push(Message { role: "assistant", content: "", reasoning: Some("call it"), calls: &calls, ..Default::default() });
     t2.push(Message { role: "tool", content: "sunny", ..Default::default() });
     t2.push(Message { role: "assistant", content: "Sunny.", reasoning: Some("done"), ..Default::default() });
     t2.push(u("And Rome?"));

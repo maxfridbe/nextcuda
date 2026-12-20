@@ -1029,7 +1029,7 @@ pub fn dsml_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
                 b = &v[close + par_close.len()..];
             }
             if !name.is_empty() {
-                calls.push(ToolCall { name, args });
+                calls.push(ToolCall { name, args, ..Default::default() });
             }
             rest = &body[end + inv_close.len()..];
         }
@@ -1046,6 +1046,6 @@ pub fn has_dsml_calls(answer: &str) -> bool {
 /// A call's arguments as the JSON text a tool-call history writes (OpenAI's `arguments`): the pairs in order, a value that
 /// is JSON as that JSON, any other as a string
 pub fn args_json(args: &[(String, String)]) -> String {
-    let c = call_of(&ToolCall { name: String::new(), args: args.to_vec() }, &[]);
+    let c = call_of(&ToolCall { name: String::new(), args: args.to_vec(), ..Default::default() }, &[]);
     dump_json(&c.args)
 }

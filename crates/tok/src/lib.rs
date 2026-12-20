@@ -714,6 +714,8 @@ pub struct Message<'a> {
     pub reasoning: Option<&'a str>,
     /// an assistant turn's tool calls
     pub calls: &'a [ToolCall],
+    /// a tool result's `tool_call_id` (the call it answers; empty when none)
+    pub call_id: &'a str,
 }
 
 /// A tool call of an assistant turn: the function and its arguments, each value as the template writes it (a string
@@ -722,6 +724,11 @@ pub struct Message<'a> {
 pub struct ToolCall {
     pub name: String,
     pub args: Vec<(String, String)>,
+    /// the call's `id` (empty when none)
+    pub id: String,
+    /// the arguments as the request or the answer wrote them (a request's `arguments` string as given, an object as
+    /// `tojson` writes it), for the templates that write them back as they are (Mistral's)
+    pub raw: Option<String>,
 }
 
 /// GLM-5.3's chat template (`tokenizer.chat_template`), text only: `[gMASK]<sop>`, the effort line, with `tools` a system
@@ -841,13 +848,13 @@ pub const SMOLLM_SYSTEM: &str = "You are a helpful AI assistant named SmolLM, tr
 /// Mistral NemoChonk's conversation (the GGUF's template): `<s>`, an optional `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, the
 /// effort as `[MODEL_SETTINGS]{"reasoning_effort": "low|high|max"}[/MODEL_SETTINGS]` (anything else low), each user turn
 /// `[INST]...[/INST]`, each assistant turn its text and `</s>` (its thinking, `[THINK]...[/THINK]`, dropped). The model
-/// answers after the last `[/INST]`, thinking first. Tools are not in the template: not written
-pub fn nemochonk_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> String {
-    let effort = match effort {
-        Effort::High | Effort::Medium => "high",
-        Effort::Max => "max",
-        _ => "low",
-    };
+/// answers after the last `[/INST]`, thinking first. A conversation with tools, tool calls or tool results is
+/// `nemochonk_tools`' (the full template's); one without stays this, byte for byte.
+pub fn nemochonk_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    if !tools.is_empty() || messages.iter().any(|m| !m.calls.is_empty() || m.role == "tool") {
+        return nemochonk_tools(messages, effort, tools);
+    }
+    let effort = nemochonk_effort(effort);
     let mut s = String::from("<s>");
     let ms = match messages.first() {
         Some(m) if m.role == "system" || m.role == "developer" => {
@@ -875,6 +882,193 @@ pub fn nemochonk_chat(messages: &[Message], effort: Effort, _tools: &[String]) -
         }
     }
     s
+}
+
+/// NemoChonk's reasoning_effort: low, high (medium too) or max
+fn nemochonk_effort(effort: Effort) -> &'static str {
+    match effort {
+        Effort::High | Effort::Medium => "high",
+        Effort::Max => "max",
+        _ => "low",
+    }
+}
+
+/// JSON as the templates' `tojson` writes it (Python's json.dumps: ", " and ": ", non-ASCII as is, keys in order)
+fn tojson(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::Array(a) => format!("[{}]", a.iter().map(tojson).collect::<Vec<_>>().join(", ")),
+        Value::Object(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v))).collect::<Vec<_>>().join(", ")),
+        x => x.to_string(),
+    }
+}
+
+/// NemoChonk's full chat template with tools (llama.cpp's models/templates/mistralai-NemoChonk.jinja, PR 35028; the
+/// GGUF embeds only its text cut, `nemochonk_chat`): `<s>`; each system message `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`;
+/// before the first user turn the tools (`[AVAILABLE_TOOLS][{"type": "function", "function": {"name", "description",
+/// "parameters"}}, ...][/AVAILABLE_TOOLS]`) and the settings; a run of user messages one `[INST]...[/INST]`, a run of
+/// assistant messages its thinking (`[THINK]...[/THINK]`, when given), its text, then every call of the run as
+/// `[TOOL_CALLS]name[ARGS]arguments` (a request's arguments string as it is) and `</s>`; a run of tool messages
+/// `[TOOL_RESULTS]...[/TOOL_RESULTS]` each, in the order of the calls' ids (then those that match none). Texts within a
+/// run are joined by a blank line. The reply is generated straight after (the template adds nothing for it).
+pub fn nemochonk_tools(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    use serde_json::{json, Value};
+    // the template's content macro: a text after another of the same turn follows a blank line
+    fn content(s: &mut String, m: &Message, text: &mut bool) {
+        if !m.content.is_empty() {
+            if *text {
+                s.push_str("\n\n");
+            }
+            s.push_str(m.content);
+            *text = true;
+        }
+    }
+    let mut s = String::from("<s>");
+    let (mut first_user, mut text) = (true, false);
+    let mut calls: Vec<&ToolCall> = Vec::new();
+    let mut results: Vec<&Message> = Vec::new();
+    fn role(m: &Message) -> &'static str {
+        match m.role {
+            "system" | "developer" => "system",
+            "assistant" => "assistant",
+            "tool" => "tool",
+            _ => "user",
+        }
+    }
+    for (k, m) in messages.iter().enumerate() {
+        let r = role(m);
+        let first = k == 0 || role(&messages[k - 1]) != r;
+        let last = k + 1 == messages.len() || role(&messages[k + 1]) != r;
+        if first || r == "system" {
+            text = false;
+        }
+        match r {
+            "system" => {
+                s += "[SYSTEM_PROMPT]";
+                content(&mut s, m, &mut text);
+                s += "[/SYSTEM_PROMPT]";
+            }
+            "assistant" => {
+                if let Some(t) = m.reasoning.filter(|t| !t.is_empty()) {
+                    s += "[THINK]";
+                    s += t;
+                    s += "[/THINK]";
+                    text = false;
+                }
+                content(&mut s, m, &mut text);
+                if first {
+                    calls.clear();
+                }
+                calls.extend(m.calls.iter());
+                if last {
+                    for c in &calls {
+                        s += "[TOOL_CALLS]";
+                        s += &c.name;
+                        s += "[ARGS]";
+                        match c.raw.as_deref() {
+                            Some("") => s += "{}",
+                            Some(a) => s += a,
+                            None => {
+                                // built here (not from a request): each value parsed when it is JSON, else a string
+                                let o: serde_json::Map<String, Value> = c.args.iter()
+                                    .map(|(k, v)| (k.clone(), serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.clone())))).collect();
+                                s += &tojson(&Value::Object(o));
+                            }
+                        }
+                    }
+                    s += "</s>";
+                }
+            }
+            "tool" => {
+                results.push(m);
+                if last {
+                    let ids: Vec<&str> = calls.iter().map(|c| c.id.as_str()).collect();
+                    let put = |s: &mut String, r: &Message| {
+                        s.push_str("[TOOL_RESULTS]");
+                        content(s, r, &mut false);
+                        s.push_str("[/TOOL_RESULTS]");
+                    };
+                    for id in ids.iter().filter(|id| !id.is_empty()) {
+                        for r in results.iter().filter(|r| r.call_id == *id) {
+                            put(&mut s, r);
+                        }
+                    }
+                    for r in results.iter().filter(|r| r.call_id.is_empty() || !ids.contains(&r.call_id)) {
+                        put(&mut s, r);
+                    }
+                    results.clear();
+                    calls.clear();
+                }
+            }
+            _ => {
+                if first_user {
+                    first_user = false;
+                    if !tools.is_empty() {
+                        let specs: Vec<String> = tools.iter().map(|t| {
+                            let t: Value = serde_json::from_str(t).unwrap_or(Value::Null);
+                            let f = if t["function"].is_object() { &t["function"] } else { &t };
+                            // the template's `x or default`: missing, null, empty and false take the default
+                            let or = |v: &Value, d: Value| match v {
+                                Value::Null | Value::Bool(false) => d,
+                                Value::String(x) if x.is_empty() => d,
+                                Value::Object(x) if x.is_empty() => d,
+                                Value::Array(x) if x.is_empty() => d,
+                                x => x.clone(),
+                            };
+                            tojson(&json!({"type": "function", "function": {"name": f["name"].clone(), "description": or(&f["description"], json!("")),
+                                                                              "parameters": or(&f["parameters"], json!({}))}}))
+                        }).collect();
+                        s += "[AVAILABLE_TOOLS][";
+                        s += &specs.join(", ");
+                        s += "][/AVAILABLE_TOOLS]";
+                    }
+                    s += "[MODEL_SETTINGS]{\"reasoning_effort\": \"";
+                    s += nemochonk_effort(effort);
+                    s += "\"}[/MODEL_SETTINGS]";
+                }
+                if first {
+                    s += "[INST]";
+                }
+                content(&mut s, m, &mut text);
+                if last {
+                    s += "[/INST]";
+                }
+            }
+        }
+    }
+    s
+}
+
+/// The tool calls in a Mistral answer: `[TOOL_CALLS]name[ARGS]{json}` one after another (a `[CALL_ID]id` after the
+/// name taken as the call's id): the text before the first, and each call (a string argument its text, anything else
+/// its JSON; `raw` the arguments' JSON as the model wrote it)
+pub fn mistral_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
+    let Some(start) = answer.find("[TOOL_CALLS]") else { return (answer.to_string(), Vec::new()) };
+    let mut calls = Vec::new();
+    let mut rest = &answer[start..];
+    while let Some(i) = rest.find("[TOOL_CALLS]") {
+        let body = &rest[i + "[TOOL_CALLS]".len()..];
+        let Some(a) = body.find("[ARGS]") else { break };
+        let (name, id) = match body[..a].split_once("[CALL_ID]") {
+            Some((n, id)) => (n.trim().to_string(), id.trim().to_string()),
+            None => (body[..a].trim().to_string(), String::new()),
+        };
+        let json = body[a + "[ARGS]".len()..].trim_start();
+        let mut stream = serde_json::Deserializer::from_str(json).into_iter::<serde_json::Value>();
+        let used = match stream.next() {
+            Some(Ok(v)) => {
+                let used = stream.byte_offset();
+                let args = v.as_object().map(|o| o.iter().map(|(k, x)| (k.clone(), x.as_str().map_or_else(|| tojson(x), str::to_string))).collect()).unwrap_or_default();
+                if !name.is_empty() {
+                    calls.push(ToolCall { name, args, id, raw: Some(json[..used].to_string()) });
+                }
+                used
+            }
+            _ => break,
+        };
+        rest = &json[used..];
+    }
+    (answer[..start].trim_end().to_string(), calls)
 }
 
 pub fn smollm_chat(messages: &[Message], _effort: Effort, _tools: &[String]) -> String {
@@ -984,6 +1178,9 @@ pub fn deepseek41_chat(messages: &[Message], effort: Effort, tools: &[String]) -
 pub fn tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
     if dsml::has_dsml_calls(answer) {
         return dsml::dsml_tool_calls(answer);
+    }
+    if answer.contains("[TOOL_CALLS]") && answer.contains("[ARGS]") {
+        return mistral_tool_calls(answer);
     }
     qwen_tool_calls(answer)
 }
@@ -1796,7 +1993,7 @@ pub fn qwen_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
             let args = v["arguments"].as_object().map(|o| o.iter().map(|(k, x)| (k.clone(), x.as_str().map_or_else(|| x.to_string(), str::to_string))).collect())
                 .unwrap_or_default();
             if !name.is_empty() {
-                calls.push(ToolCall { name, args });
+                calls.push(ToolCall { name, args, ..Default::default() });
             }
         } else if !body.contains("<function=") {
             // GLM's: NAME<arg_key>K</arg_key><arg_value>V</arg_value>...
@@ -1811,7 +2008,7 @@ pub fn qwen_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
             }
             // (a name is one word: text between the marks is no call)
             if !name.is_empty() && !name.contains(char::is_whitespace) {
-                calls.push(ToolCall { name, args });
+                calls.push(ToolCall { name, args, ..Default::default() });
             }
         } else if let Some(f) = body.find("<function=") {
             let after = &body[f + "<function=".len()..];
@@ -1832,7 +2029,7 @@ pub fn qwen_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
                     p = &v[close..];
                 }
                 if !name.is_empty() {
-                    calls.push(ToolCall { name, args });
+                    calls.push(ToolCall { name, args, ..Default::default() });
                 }
             }
         }
@@ -1875,7 +2072,7 @@ mod tests {
 
     #[test]
     fn qwens_tool_turns() {
-        let calls = [ToolCall { name: "get_weather".into(), args: vec![("city".into(), "Paris".into()), ("days".into(), "3".into())] }];
+        let calls = [ToolCall { name: "get_weather".into(), args: vec![("city".into(), "Paris".into()), ("days".into(), "3".into())], ..Default::default() }];
         let m = [Message { role: "system", content: "Be brief.", ..Default::default() },
                  Message { role: "user", content: "Weather?", ..Default::default() },
                  Message { role: "assistant", content: "", calls: &calls, ..Default::default() },
@@ -1895,7 +2092,7 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(calls[0].args, vec![("city".to_string(), "Paris".to_string()), ("note".to_string(), "two\nlines".to_string())]);
-        assert_eq!(calls[1], ToolCall { name: "now".into(), args: vec![] });
+        assert_eq!(calls[1], ToolCall { name: "now".into(), args: vec![], ..Default::default() });
         assert_eq!(qwen_tool_calls("plain"), ("plain".to_string(), vec![]));
     }
 
@@ -1933,7 +2130,7 @@ mod tests {
         assert_eq!(glm_chat(&m, Effort::Low, &[]), "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>Hi<|assistant|><think>");
         assert!(glm_chat(&m, Effort::Off, &[]).ends_with("<|user|>Hi<|assistant|><think></think>"));
         // a tool's round trip: listed, called, answered
-        let call = crate::ToolCall { name: "weather".into(), args: vec![("city".into(), "Den Haag".into()), ("days".into(), "2".into())] };
+        let call = crate::ToolCall { name: "weather".into(), args: vec![("city".into(), "Den Haag".into()), ("days".into(), "2".into())], ..Default::default() };
         let (c, calls) = ([call.clone()], "<tool_call>weather<arg_key>city</arg_key><arg_value>Den Haag</arg_value><arg_key>days</arg_key><arg_value>2</arg_value></tool_call>");
         let m = [Message { role: "user", content: "Hi", ..Default::default() }, Message { role: "assistant", calls: &c, ..Default::default() }, Message { role: "tool", content: "rain", ..Default::default() }];
         let p = glm_chat(&m, Effort::High, &[r#"{"type":"function","function":{"name":"weather","strict":true,"parameters":{"type":"object","required":["city","days"]}}}"#.into()]);
@@ -1982,7 +2179,7 @@ mod hf_json_tests {
         assert_eq!(crate::inkling_channels("<|message_model|><|content_thinking|>Greet.<|end_mes"), ("Greet.".into(), String::new(), false));
         let call = "<|message_model|>weather<|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>";
         let (_, c, _) = crate::inkling_channels(call);
-        assert_eq!(crate::qwen_tool_calls(&c).1, vec![crate::ToolCall { name: "weather".into(), args: vec![("city".into(), "Paris".into())] }]);
+        assert_eq!(crate::qwen_tool_calls(&c).1, vec![crate::ToolCall { name: "weather".into(), args: vec![("city".into(), "Paris".into())], ..Default::default() }]);
         let tool = r#"{"type": "function", "function": {"name": "weather", "description": "Now.", "parameters": {"type": "object"}}}"#.to_string();
         let p = crate::inkling_chat(&[m("user", "Hi")], crate::Effort::Low, &[tool]);
         assert!(p.starts_with("<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Now.\",\"name\":\"weather\",\"parameters\":{\"type\":\"object\"},\"type\":\"function\"}]<|end_message|>"));
@@ -2093,20 +2290,20 @@ mod qwen38_cases {
     /// The cases tooling compares with the template itself (NS_Q38_CASES=dir: each case's prompt written there)
     #[test]
     fn qwen38_cases() {
-        let call = [ToolCall { name: "get_weather".into(), args: vec![("city".into(), "Chicago".into()), ("days".into(), "3".into())] }];
+        let call = [ToolCall { name: "get_weather".into(), args: vec![("city".into(), "Chicago".into()), ("days".into(), "3".into())], ..Default::default() }];
         let tool = r#"{"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}"#.to_string();
-        let m = |role, content| Message { role, content, reasoning: None, calls: &[] };
+        let m = |role, content| Message { role, content, reasoning: None, calls: &[], call_id: "" };
         let cases: Vec<(&str, Vec<Message>, Effort, Vec<String>)> = vec![
             ("user_default", vec![m("user", "Hi")], Effort::Default, vec![]),
             ("sys_off", vec![m("system", "You are a pirate."), m("user", "Hi")], Effort::Off, vec![]),
             ("low", vec![m("user", "Hi")], Effort::Low, vec![]),
             ("max", vec![m("system", "S1"), m("developer", "S2"), m("user", "Hi")], Effort::Max, vec![]),
-            ("multi", vec![m("user", "A"), Message { role: "assistant", content: "Answer A", reasoning: Some("thought A"), calls: &[] },
+            ("multi", vec![m("user", "A"), Message { role: "assistant", content: "Answer A", reasoning: Some("thought A"), calls: &[], ..Default::default() },
                            m("assistant", "<think>\ninline thought\n</think>\n\nAnswer B"), m("user", "C <|think_low|>")], Effort::Default, vec![]),
             ("switch_off", vec![m("user", "<|think_off|> quick")], Effort::High, vec![]),
-            ("tools", vec![m("system", "Be helpful."), m("user", "Weather?"), Message { role: "assistant", content: "", reasoning: Some("need tool"), calls: &call },
+            ("tools", vec![m("system", "Be helpful."), m("user", "Weather?"), Message { role: "assistant", content: "", reasoning: Some("need tool"), calls: &call, ..Default::default() },
                            m("tool", "Error: city not found"), m("tool", "{\"error\": \"timeout\"}"), m("user", "again"),
-                           Message { role: "assistant", content: "Checking.", reasoning: None, calls: &call }, m("tool", "sunny")], Effort::Default, vec![tool.clone()]),
+                           Message { role: "assistant", content: "Checking.", reasoning: None, calls: &call, ..Default::default() }, m("tool", "sunny")], Effort::Default, vec![tool.clone()]),
             ("tools_off", vec![m("user", "Weather?")], Effort::Off, vec![tool]),
             ("other_role", vec![m("user", "x"), m("critic", "y")], Effort::Default, vec![]),
         ];
@@ -2170,9 +2367,9 @@ mod qwen4_tests {
                    "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>");
         let u = Message { role: "user", content: "Hello", ..Default::default() };
         assert!(qwen4_chat(&[u], Effort::Off, &[]).ends_with("Reasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>"));
-        let calls = [ToolCall { name: "get_time".into(), args: vec![("tz".into(), "CET".into())] }];
+        let calls = [ToolCall { name: "get_time".into(), args: vec![("tz".into(), "CET".into())], ..Default::default() }];
         let ms = [Message { role: "system", content: "Be brief.", ..Default::default() }, Message { role: "user", content: "a", ..Default::default() },
-                  Message { role: "assistant", content: " b \n", reasoning: Some("\n why \n"), calls: &calls }, Message { role: "tool", content: "noon", ..Default::default() }];
+                  Message { role: "assistant", content: " b \n", reasoning: Some("\n why \n"), calls: &calls, ..Default::default() }, Message { role: "tool", content: "noon", ..Default::default() }];
         assert_eq!(qwen4_chat(&ms, Effort::Low, &[]),
                    "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\na<|im_end|>\n\
 <|im_start|>assistant\n<think>why</think>b<tool_call>\n<function=get_time>\n<parameter=tz>\nCET\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
@@ -2200,5 +2397,63 @@ mod tekken_tests {
         assert_eq!(t.encode("<s>"), vec![id("<"), id("s"), id(">")]);
         assert_eq!(t.decode(&t.encode("hello world")), "hello world");
         assert_eq!(t.eos, Some(2));
+    }
+}
+
+#[cfg(test)]
+mod nemochonk_tool_cases {
+    use super::*;
+    use serde_json::Value;
+
+    /// The template itself (testdata/nemochonk-tools: cases.json rendered by gen.py with jinja2 into expected/), byte
+    /// for byte; the messages read as the server reads a request (an arguments string kept as given)
+    #[test]
+    fn nemochonk_tools_match_the_template() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/nemochonk-tools");
+        let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/cases.json")).unwrap()).unwrap();
+        for c in &cases {
+            let name = c["name"].as_str().unwrap();
+            let calls: Vec<Vec<ToolCall>> = c["messages"].as_array().unwrap().iter().map(|m| {
+                m["tool_calls"].as_array().into_iter().flatten().map(|t| {
+                    let f = &t["function"];
+                    let (args, raw) = match &f["arguments"] {
+                        Value::String(s) => (serde_json::from_str::<Value>(s).unwrap_or(Value::Null), s.clone()),
+                        Value::Null => (Value::Null, String::new()),
+                        x => (x.clone(), tojson(x)),
+                    };
+                    let args = args.as_object().map_or_else(Vec::new, |o| o.iter().map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| tojson(v), str::to_string))).collect());
+                    ToolCall { name: f["name"].as_str().unwrap().to_string(), args, id: t["id"].as_str().unwrap_or_default().to_string(), raw: Some(raw) }
+                }).collect()
+            }).collect();
+            let msgs: Vec<Message> = c["messages"].as_array().unwrap().iter().zip(&calls).map(|(m, calls)| Message {
+                role: m["role"].as_str().unwrap(), content: m["content"].as_str().unwrap_or_default(),
+                reasoning: m["reasoning_content"].as_str(), calls, call_id: m["tool_call_id"].as_str().unwrap_or_default(),
+            }).collect();
+            let tools: Vec<String> = c["tools"].as_array().unwrap().iter().map(tojson).collect();
+            let effort = Effort::parse(c["effort"].as_str().unwrap()).unwrap();
+            let want = std::fs::read_to_string(format!("{dir}/expected/{name}.txt")).unwrap();
+            assert_eq!(nemochonk_chat(&msgs, effort, &tools), want, "{name}");
+        }
+    }
+
+    /// Without tools, calls or results the prompt is the text template's (the GGUF's), thinking dropped as before
+    #[test]
+    fn nemochonk_without_tools_is_unchanged() {
+        let m = [Message { role: "system", content: "S", ..Default::default() }, Message { role: "user", content: "Hi", ..Default::default() },
+                 Message { role: "assistant", content: "Yo", reasoning: Some("r"), ..Default::default() }, Message { role: "user", content: "Q", ..Default::default() }];
+        assert_eq!(nemochonk_chat(&m, Effort::Low, &[]),
+                   "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST]Yo</s>[INST]Q[/INST]");
+    }
+
+    #[test]
+    fn mistral_calls_are_read() {
+        let (text, c) = tool_calls("Sure.[TOOL_CALLS]weather[ARGS]{\"city\": \"Paris\", \"days\": 3}[TOOL_CALLS]time[CALL_ID]abc123XYZ[ARGS]{}</s>");
+        assert_eq!(text, "Sure.");
+        assert_eq!(c.len(), 2);
+        assert_eq!((c[0].name.as_str(), c[0].args.clone(), c[0].raw.as_deref()),
+                   ("weather", vec![("city".to_string(), "Paris".to_string()), ("days".to_string(), "3".to_string())], Some("{\"city\": \"Paris\", \"days\": 3}")));
+        assert_eq!((c[1].name.as_str(), c[1].id.as_str(), c[1].raw.as_deref()), ("time", "abc123XYZ", Some("{}")));
+        // a call cut short (no JSON yet): no call, the text kept
+        assert_eq!(tool_calls("Hm.[TOOL_CALLS]weather[ARGS]{\"ci").1.len(), 0);
     }
 }

@@ -133,6 +133,8 @@ struct Msg {
     content: String,
     reasoning: Option<String>,
     calls: Vec<ToolCall>,
+    /// a tool result's `tool_call_id`
+    call_id: String,
 }
 
 struct Ask {
@@ -476,14 +478,16 @@ fn calls_of(v: &Value) -> Vec<ToolCall> {
     v.as_array().map_or_else(Vec::new, |a| a.iter().filter_map(|c| {
         let f = if c["function"].is_object() { &c["function"] } else { c };
         let name = f["name"].as_str()?.to_string();
-        let args = match &f["arguments"] {
-            Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
-            x => x.clone(),
+        // (the arguments as given too: Mistral's template writes a string back as it is, an object as tojson does)
+        let (args, raw) = match &f["arguments"] {
+            Value::String(s) => (serde_json::from_str::<Value>(s).unwrap_or(Value::Null), s.clone()),
+            Value::Null => (Value::Null, String::new()),
+            x => (x.clone(), py_json(x)),
         };
         let args = args.as_object().map_or_else(Vec::new, |o| o.iter().map(|(k, v)| {
             (k.clone(), match v { Value::String(s) => s.clone(), x => py_json(x) })
         }).collect());
-        Some(ToolCall { name, args })
+        Some(ToolCall { name, args, id: c["id"].as_str().unwrap_or_default().to_string(), raw: Some(raw) })
     }).collect())
 }
 
@@ -493,6 +497,15 @@ fn py_json(v: &Value) -> String {
         Value::Array(a) => format!("[{}]", a.iter().map(py_json).collect::<Vec<_>>().join(", ")),
         Value::Object(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}: {}", Value::String(k.clone()), py_json(v))).collect::<Vec<_>>().join(", ")),
         x => x.to_string(),
+    }
+}
+
+/// An answer's call's arguments (OpenAI's string): the JSON object the model wrote, when it wrote one (Mistral's
+/// `[ARGS]{...}`), else the values typed by the tool's schema
+fn answer_args(tools: &[Value], c: &ToolCall) -> String {
+    match c.raw.as_deref().and_then(|r| serde_json::from_str::<Value>(r).ok()).filter(Value::is_object) {
+        Some(v) => v.to_string(),
+        None => typed_args(tools, c).to_string(),
     }
 }
 
@@ -528,8 +541,8 @@ fn safe_end(text: &str, sent: usize) -> usize {
     text[..end].trim_end().len().max(sent)
 }
 
-/// The marks a tool call starts with: Qwen's, DeepSeek-V4.1's DSML block (and V4's)
-const CALL_MARKS: [&str; 3] = ["<tool_call>", "<\u{ff5c}DSML\u{ff5c} calls>", "<\u{ff5c}DSML\u{ff5c}tool_calls>"];
+/// The marks a tool call starts with: Qwen's, Mistral's token (NemoChonk), DeepSeek-V4.1's DSML block (and V4's)
+const CALL_MARKS: [&str; 4] = ["<tool_call>", "[TOOL_CALLS]", "<\u{ff5c}DSML\u{ff5c} calls>", "<\u{ff5c}DSML\u{ff5c}tool_calls>"];
 
 /// Where the answer's first tool call starts (any template's mark), if it has one
 fn call_start(text: &str) -> Option<usize> {
@@ -861,7 +874,7 @@ impl Server {
                 pictures.push(im.to_string());
             }
             Msg { role: m["role"].as_str().unwrap_or("user").to_string(), content, reasoning: m[thinking_key].as_str().map(str::to_string),
-                  calls: calls_of(&m["tool_calls"]) }
+                  calls: calls_of(&m["tool_calls"]), call_id: m["tool_call_id"].as_str().unwrap_or_default().to_string() }
         }).collect();
         let tools = match (api, req["tool_choice"].as_str()) {
             (Api::OpenAi, Some("none")) | (Api::Lines, _) | (Api::Completions, _) => Vec::new(),
@@ -1172,12 +1185,12 @@ impl Server {
             return;
         }
         let tools: Vec<String> = ask.tools.iter().map(py_json).collect();
-        let reply = Msg { role: "assistant".into(), content: text.to_string(), reasoning: None, calls: Vec::new() };
+        let reply = Msg { role: "assistant".into(), content: text.to_string(), reasoning: None, calls: Vec::new(), call_id: String::new() };
         let mut prefix: Option<Vec<u32>> = None;
         for next in ["A", "B"] {
-            let user = Msg { role: "user".into(), content: next.into(), reasoning: None, calls: Vec::new() };
+            let user = Msg { role: "user".into(), content: next.into(), reasoning: None, calls: Vec::new(), call_id: String::new() };
             let messages: Vec<Message> = ask.messages.iter().chain([&reply, &user])
-                .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls }).collect();
+                .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls, call_id: &m.call_id }).collect();
             let ids = self.tok.encode(&(self.chat)(&messages, ask.effort, &tools));
             prefix = Some(match prefix {
                 None => ids,
@@ -1414,7 +1427,7 @@ impl Server {
     /// not as a response of its own
     fn chat(&self, s: &mut Conn, ask: &Ask, api: Api, cors: &str, via: &str, rid_out: &mut u64, streamed: &mut bool) -> Result<(), String> {
         let messages: Vec<Message> = ask.messages.iter()
-            .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls }).collect();
+            .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls, call_id: &m.call_id }).collect();
         let tools: Vec<String> = ask.tools.iter().map(py_json).collect();
         let raw_prompt = ask.raw.is_some();
         let text = match &ask.raw {
@@ -1424,8 +1437,9 @@ impl Server {
         // the answer starts in its thinking when the prompt opens it (a template's non-thinking mode closes it there)
         let opens_thinking = !raw_prompt && text.trim_end().ends_with("<think>");
         // Mistral's bracket tags (NemoChonk): the model opens its own thinking with `[THINK]` (at every effort) and
-        // closes it with `[/THINK]` - its reasoning, as `<think>` is
-        let bracket = !raw_prompt && text.contains("[MODEL_SETTINGS]") && text.trim_end().ends_with("[/INST]");
+        // closes it with `[/THINK]` - its reasoning, as `<think>` is; after a user turn or after tool results
+        let bracket = !raw_prompt && text.contains("[MODEL_SETTINGS]")
+            && (text.trim_end().ends_with("[/INST]") || text.trim_end().ends_with("[/TOOL_RESULTS]"));
         let (think_open, think_close) = if bracket { ("[THINK]", "[/THINK]") } else { ("<think>", "</think>") };
         // Muse Glimmer's channels: the answer after `<|start|>assistant` is a to=self message, then the to=user one
         let channels = !raw_prompt && text.ends_with("<|start|>assistant");
@@ -1649,7 +1663,8 @@ impl Server {
             if tools_on {
                 // the content parts: only what is certainly not a tool call
                 parts.retain(|p| p.0);
-                let safe = safe_end(&content, sent);
+                // (not while the reply's first characters may still be `[THINK]`: they are not the answer yet)
+                let safe = if lead_open { sent } else { safe_end(&content, sent) };
                 if safe > sent {
                     parts.push((false, content[sent..safe].to_string()));
                     sent = safe;
@@ -1669,7 +1684,8 @@ impl Server {
         // a reply that ended while its first characters were held back (a few, `[THINK]`'s start): the answer
         if lead_open {
             content = content.trim_start().to_string();
-            if stream && !content.is_empty() && !gone {
+            // (with tools what is left of the answer goes out below, short of any call)
+            if stream && !content.is_empty() && !gone && !tools_on {
                 let _ = emit(s, false, content.clone(), std::mem::take(&mut lp_pending));
             }
         }
@@ -1710,7 +1726,7 @@ impl Server {
         let (text, calls) = if tools_on { nextcuda_tok::tool_calls(content.trim()) } else { (content.trim().to_string(), Vec::new()) };
         let tool_calls: Vec<Value> = calls.iter().enumerate().map(|(i, c)| json!({
             "index": i, "id": format!("call_{rid}_{i}"), "type": "function",
-            "function": {"name": c.name, "arguments": typed_args(&ask.tools, c).to_string()}})).collect();
+            "function": {"name": c.name, "arguments": answer_args(&ask.tools, c)}})).collect();
         let finish = if tool_calls.is_empty() { finish } else { "tool_calls" };
         if tools_on && stream && api == Api::OpenAi {
             // what was held back of the text before the calls (or all of it, when there were none)
@@ -1796,7 +1812,7 @@ fn stream_error(api: Api, id: &str, model: &str, e: &str) -> String {
 mod tests {
     use super::cors_headers;
     use super::{stream_error, Api};
-    use super::{call_start, calls_of, py_json, safe_end, typed_args};
+    use super::{answer_args, call_start, calls_of, py_json, safe_end, typed_args};
     use serde_json::json;
 
     #[test]
@@ -1830,7 +1846,7 @@ mod tests {
         let tools = [json!({"type": "function", "function": {"name": "f", "parameters": {"properties": {
             "city": {"type": "string"}, "days": {"type": "integer"}, "opts": {"type": "object"}}}}})];
         let c = nextcuda_tok::ToolCall { name: "f".into(), args: vec![("city".into(), "42".into()), ("days".into(), "3".into()),
-                                                                   ("opts".into(), "{\"a\": 1}".into()), ("other".into(), "x".into())] };
+                                                                   ("opts".into(), "{\"a\": 1}".into()), ("other".into(), "x".into())], ..Default::default() };
         assert_eq!(typed_args(&tools, &c), json!({"city": "42", "days": 3, "opts": {"a": 1}, "other": "x"}));
     }
 
@@ -1849,6 +1865,38 @@ mod tests {
         let tools = [json!({"type": "function", "function": {"name": "weather", "parameters": {"properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}})];
         assert_eq!(typed_args(&tools, &calls[0]), json!({"city": "Paris", "days": 3}));
         assert_eq!(calls[1].name, "now");
+    }
+
+    #[test]
+    fn mistral_tool_calls_come_out_as_openai_calls() {
+        // NemoChonk's [TOOL_CALLS]name[ARGS]{json}: held back from its first character, a plain "[" too until it parts
+        assert_eq!(safe_end("Let me look.[TOOL_CALLS]weather[ARGS]{\"city\"", 0), 12);
+        assert_eq!(safe_end("Let me look. [TOOL", 0), 12);
+        assert_eq!(safe_end("a [b]", 0), 5);
+        assert_eq!(safe_end("[TOOL_CALLS]f[ARGS]{}", 0), 0);
+        assert_eq!(call_start("x [TOOL_CALLS]f"), Some(2));
+        let content = "Checking both.[TOOL_CALLS]weather[ARGS]{\"city\": \"Paris\", \"days\": 3}[TOOL_CALLS]time[ARGS]{}";
+        let (text, calls) = nextcuda_tok::tool_calls(content);
+        assert_eq!((text.as_str(), calls.len()), ("Checking both.", 2));
+        // the arguments as the model wrote them (types kept), compact
+        let tools = [json!({"type": "function", "function": {"name": "weather", "parameters": {"properties": {"city": {"type": "string"}}}}})];
+        assert_eq!(answer_args(&tools, &calls[0]), "{\"city\":\"Paris\",\"days\":3}");
+        assert_eq!(answer_args(&tools, &calls[1]), "{}");
+        // streamed: what went out before the calls is the text, nothing of the mark
+        let (mut sent, mut out, mut so_far) = (0, String::new(), String::new());
+        for piece in ["Checking", " both.", "[TOOL_CALLS]", "weather", "[ARGS]", "{\"city\": \"Paris\", \"days\": 3}"] {
+            so_far.push_str(piece);
+            let safe = safe_end(&so_far, sent);
+            out.push_str(&so_far[sent..safe]);
+            sent = safe;
+        }
+        assert_eq!(out, "Checking both.");
+        // a request's calls keep their ids and their arguments as given (Mistral's template writes them back so)
+        let v = json!([{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"a\":1}"}},
+                       {"id": "c2", "type": "function", "function": {"name": "g", "arguments": {"b": [1, 2]}}}]);
+        let c = calls_of(&v);
+        assert_eq!((c[0].id.as_str(), c[0].raw.as_deref()), ("c1", Some("{\"a\":1}")));
+        assert_eq!((c[1].id.as_str(), c[1].raw.as_deref()), ("c2", Some("{\"b\": [1, 2]}")));
     }
 
     #[test]
