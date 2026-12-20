@@ -27,8 +27,8 @@ int ns_llm_ergo_kv_store(ns_gpu* g, const float* k, int64_t ks, const float* v, 
 int ns_llm_ergo_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap, int64_t p0,
                      int64_t window, float* out);
 /* The smaller caches (ergo_kv.cu, NS_ERGO_KV): keys and values each in a form of its own, kt / vt: 0 half (ns_llm_ergo_kv_store's),
- * 1 q8_0 (int8 and a half scale each 32), 2 turbo4 and 3 turbo3 (the row turned by a fixed random Walsh-Hadamard rotation, each
- * coordinate one of 16 / 8 Lloyd-Max points, a scale that keeps the norm). The cache [Hkv][cap] rows of
+ * 1 q8_0 (int8 and a half scale each 32), 2 turbo4, 3 turbo3, 4 turbo5, 5 turbo6 (the row turned by a fixed random
+ * Walsh-Hadamard rotation, each coordinate one of 16 / 8 / 32 / 64 Lloyd-Max points, a scale that keeps the norm). The cache [Hkv][cap] rows of
  * ns_llm_ergo_kv_row_bytes(form, D) bytes (-1: no such form); otherwise as ns_llm_ergo_kv_store and ns_llm_ergo_attn (D 128) */
 int64_t ns_llm_ergo_kv_row_bytes(int type, int64_t D);
 int ns_llm_ergo_kv_store_q(ns_gpu* g, int kt, int vt, const float* k, int64_t ks, const float* v, int64_t vs, int64_t T, int64_t Hkv, int64_t D, int64_t cap,

@@ -194,7 +194,8 @@ struct Kv {
     form: KvForm,
 }
 
-/// The forms of a cache's keys and values (ergo.h's ns_llm_ergo_kv_store_q, `NS_ERGO_KV`): 0 half, 1 q8_0, 2 turbo4, 3 turbo3.
+/// The forms of a cache's keys and values (ergo.h's ns_llm_ergo_kv_store_q, `NS_ERGO_KV`): 0 half, 1 q8_0, 2 turbo4, 3 turbo3,
+/// 4 turbo5, 5 turbo6.
 /// The global layers' caches and the drafter's take it; a sliding layer's ring stays half (a few MiB a layer, whatever the context)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvForm {
@@ -204,28 +205,48 @@ pub struct KvForm {
 
 impl KvForm {
     pub const HALF: KvForm = KvForm { k: 0, v: 0 };
-    pub const NAMES: &'static str = "f16|q8|turbo4|turbo3|k8v4";
+    pub const NAMES: &'static str = "f16|q8|turbo6|turbo5|turbo4|turbo3|kXvY (X, Y bits of the keys and values: 16, 8 (q8), 6, 5, 4, 3 (turbo))";
 
-    pub fn parse(s: &str) -> std::result::Result<KvForm, String> {
-        let (k, v) = match s {
-            "f16" | "half" => (0, 0),
-            "q8" | "q8_0" => (1, 1),
-            "turbo4" => (2, 2),
-            "turbo3" => (3, 3),
-            "k8v4" => (1, 2),
-            _ => return Err(format!("NS_ERGO_KV={s}: one of {}", Self::NAMES)),
-        };
-        Ok(KvForm { k, v })
+    /// A form by its bits: 16 half, 8 q8_0, 6 / 5 / 4 / 3 turbo
+    fn of_bits(b: &str) -> Option<i32> {
+        Some(match b {
+            "16" => 0,
+            "8" => 1,
+            "4" => 2,
+            "3" => 3,
+            "5" => 4,
+            "6" => 5,
+            _ => return None,
+        })
     }
 
-    pub fn name(&self) -> &'static str {
+    fn bits(t: i32) -> &'static str {
+        ["16", "8", "4", "3", "5", "6"][t as usize]
+    }
+
+    pub fn parse(s: &str) -> std::result::Result<KvForm, String> {
+        let both = |t| Ok(KvForm { k: t, v: t });
+        match s {
+            "f16" | "half" => both(0),
+            "q8" | "q8_0" => both(1),
+            "turbo4" => both(2),
+            "turbo3" => both(3),
+            "turbo5" => both(4),
+            "turbo6" => both(5),
+            _ => s.strip_prefix('k').and_then(|r| r.split_once('v')).and_then(|(a, b)| Some(KvForm { k: Self::of_bits(a)?, v: Self::of_bits(b)? }))
+                .ok_or_else(|| format!("NS_ERGO_KV={s}: one of {}", Self::NAMES)),
+        }
+    }
+
+    pub fn name(&self) -> String {
         match (self.k, self.v) {
-            (0, 0) => "f16",
-            (1, 1) => "q8",
-            (2, 2) => "turbo4",
-            (3, 3) => "turbo3",
-            (1, 2) => "k8v4",
-            _ => "mixed",
+            (0, 0) => "f16".into(),
+            (1, 1) => "q8".into(),
+            (2, 2) => "turbo4".into(),
+            (3, 3) => "turbo3".into(),
+            (4, 4) => "turbo5".into(),
+            (5, 5) => "turbo6".into(),
+            (k, v) => format!("k{}v{}", Self::bits(k), Self::bits(v)),
         }
     }
 
@@ -235,7 +256,9 @@ impl KvForm {
             0 => head * 2,
             1 => head + head / 32 * 2,
             2 => head / 2 + 4,
-            _ => head / 4 + head / 8 + 4,
+            3 => head / 4 + head / 8 + 4,
+            4 => head / 2 + head / 8 + 4,
+            _ => head / 2 + head / 4 + 4,
         }
     }
 

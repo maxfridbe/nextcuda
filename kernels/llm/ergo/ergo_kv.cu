@@ -4,6 +4,8 @@
 //   1 q8_0       136 bytes: 128 int8, then 4 half scales, one for each 32 (llama.cpp's cache type q8_0: d = max|x| / 127)
 //   2 turbo4      68 bytes: 64 bytes of 4-bit indices (two a byte, the lower first), then a float scale
 //   3 turbo3      52 bytes: 32 bytes of the indices' low 2 bits (four a byte), 16 of their third bit (eight a byte), a float scale
+//   4 turbo5      84 bytes: 64 bytes of the low 4 bits (as turbo4), 16 of the fifth (eight a byte), a float scale
+//   5 turbo6     100 bytes: 64 bytes of the low 4 bits, 32 of the top 2 (four a byte), a float scale
 // turbo (after TurboQuant, Zandieh et al., ICLR 2026, the scalar MSE stage without the 1-bit residual): the row turned by a fixed
 // orthogonal matrix, R x = H (s * x) / sqrt(128) (H the 128-point Walsh-Hadamard matrix, s fixed random signs), which spreads
 // its energy so that each coordinate is near a normal of variance |x|^2 / 128; each coordinate then the nearest of the 16 (8)
@@ -20,9 +22,12 @@
 namespace {
 
 constexpr int D = 128;
-enum { F16 = 0, Q8 = 1, T4 = 2, T3 = 3 };
+enum { F16 = 0, Q8 = 1, T4 = 2, T3 = 3, T5 = 4, T6 = 5, LAST = T6 };
 
-__host__ __device__ constexpr int row_bytes(int t) { return t == F16 ? 2 * D : t == Q8 ? D + 8 : t == T4 ? D / 2 + 4 : D / 4 + D / 8 + 4; }
+__host__ __device__ constexpr int row_bytes(int t) {
+    return t == F16 ? 2 * D : t == Q8 ? D + 8 : t == T4 ? D / 2 + 4 : t == T3 ? D / 4 + D / 8 + 4 : t == T5 ? D / 2 + D / 8 + 4 : D / 2 + D / 4 + 4;
+}
+__host__ __device__ constexpr int points(int t) { return t == T3 ? 8 : t == T4 ? 16 : t == T5 ? 32 : t == T6 ? 64 : 0; }
 
 // the signs of R: bit i set, coordinate i negated
 __constant__ uint32_t SIGNS[4] = {0x9b8b425au, 0x16fb6803u, 0x890f6f48u, 0xf450609eu};
@@ -31,6 +36,19 @@ __constant__ uint32_t SIGNS[4] = {0x9b8b425au, 0x16fb6803u, 0x890f6f48u, 0xf4506
 __constant__ float CB4[16] = {-2.6900316f, -2.0472931f, -1.6058309f, -1.2492916f, -0.9385149f, -0.6547967f, -0.3871726f, -0.1281524f,
                               0.1281524f, 0.3871726f, 0.6547967f, 0.9385149f, 1.2492916f, 1.6058309f, 2.0472931f, 2.6900316f};
 __constant__ float CB3[8] = {-2.1318416f, -1.3369901f, -0.7536271f, -0.2445359f, 0.2445359f, 0.7536271f, 1.3369901f, 2.1318416f};
+// (kv/lloyd2.py) mean squared error a coordinate 0.00245 (32) and 0.00063 (64)
+__constant__ float CB5[32] = {-3.1886464f, -2.6466291f, -2.2871696f, -2.0068027f, -1.7712023f, -1.5644225f, -1.3776537f, -1.2054661f, -1.0442318f, -0.8913663f,
+                              -0.7449498f, -0.6034916f, -0.4658002f, -0.3308737f, -0.1978197f, -0.0658280f, 0.0658280f, 0.1978197f, 0.3308737f, 0.4658002f,
+                              0.6034916f, 0.7449498f, 0.8913663f, 1.0442318f, 1.2054661f, 1.3776537f, 1.5644225f, 1.7712023f, 2.0068027f, 2.2871696f,
+                              2.6466291f, 3.1886464f};
+__constant__ float CB6[64] = {-3.6400673f, -3.1704908f, -2.8656288f, -2.6323845f, -2.4399886f, -2.2741865f, -2.1271534f, -1.9941240f, -1.8719302f, -1.7583448f,
+                              -1.6517823f, -1.5510566f, -1.4552267f, -1.3635429f, -1.2754218f, -1.1903883f, -1.1080231f, -1.0279623f, -0.9499268f, -0.8736629f,
+                              -0.7989472f, -0.7255821f, -0.6533713f, -0.5821745f, -0.5118506f, -0.4422592f, -0.3732875f, -0.3048229f, -0.2367527f, -0.1689643f,
+                              -0.1013448f, -0.0337816f, 0.0337816f, 0.1013448f, 0.1689643f, 0.2367527f, 0.3048229f, 0.3732875f, 0.4422592f, 0.5118506f,
+                              0.5821745f, 0.6533713f, 0.7255821f, 0.7989472f, 0.8736629f, 0.9499268f, 1.0279623f, 1.1080231f, 1.1903883f, 1.2754218f,
+                              1.3635429f, 1.4552267f, 1.5510566f, 1.6517823f, 1.7583448f, 1.8719302f, 1.9941240f, 2.1271534f, 2.2741865f, 2.4399886f,
+                              2.6323845f, 2.8656288f, 3.1704908f, 3.6400673f};
+__device__ __forceinline__ const float* codebook(int t) { return t == T3 ? CB3 : t == T4 ? CB4 : t == T5 ? CB5 : CB6; }
 
 __device__ __forceinline__ float sgn(int i) { return (SIGNS[i >> 5] >> (i & 31)) & 1 ? -1.f : 1.f; }
 
@@ -68,8 +86,8 @@ __device__ void put_row(float x, uint8_t* row, float* sh, int* ix) {
         ((int8_t*) row)[i] = (int8_t) roundf(x * id);
         if (lane == 0) ((__half*) (row + D))[w] = __float2half_rn(d);
     } else {
-        constexpr int K = T == T4 ? 16 : 8;
-        const float* cb = T == T4 ? CB4 : CB3;
+        constexpr int K = points(T);
+        const float* cb = codebook(T);
         sh[i] = x * sgn(i);
         __syncthreads();
         fwht(sh, 1, D);
@@ -89,8 +107,21 @@ __device__ void put_row(float x, uint8_t* row, float* sh, int* ix) {
         if (lane == 0) red[w] = s;
         ix[i] = k;
         __syncthreads();
-        if constexpr (T == T4) {
-            if (i < D / 2) row[i] = (uint8_t) (ix[2 * i] | ix[2 * i + 1] << 4);
+        if constexpr (T == T4 || T == T5 || T == T6) {
+            if (i < D / 2) row[i] = (uint8_t) ((ix[2 * i] & 15) | (ix[2 * i + 1] & 15) << 4);
+            if constexpr (T == T5) {
+                if (i >= D / 2 && i < D / 2 + D / 8) {
+                    const int b = i - D / 2;
+                    uint8_t h = 0;
+                    for (int j = 0; j < 8; ++j) h |= (uint8_t) (ix[8 * b + j] >> 4 & 1) << j;
+                    row[i] = h;
+                }
+            } else if constexpr (T == T6) {
+                if (i >= D / 2 && i < D / 2 + D / 4) {
+                    const int b = i - D / 2;
+                    row[i] = (uint8_t) ((ix[4 * b] >> 4) | (ix[4 * b + 1] >> 4) << 2 | (ix[4 * b + 2] >> 4) << 4 | (ix[4 * b + 3] >> 4) << 6);
+                }
+            }
         } else {
             if (i < D / 4) row[i] = (uint8_t) ((ix[4 * i] & 3) | (ix[4 * i + 1] & 3) << 2 | (ix[4 * i + 2] & 3) << 4 | (ix[4 * i + 3] & 3) << 6);
             else if (i < D / 4 + D / 8) {
@@ -126,6 +157,10 @@ __device__ __forceinline__ float get(const uint8_t* row, int dim, const float* c
     if constexpr (T == F16) return __half2float(((const __half*) row)[dim]);
     else if constexpr (T == Q8) return (float) ((const int8_t*) row)[dim] * __half2float(((const __half*) (row + D))[dim >> 5]);
     else if constexpr (T == T4) return cb[row[dim >> 1] >> ((dim & 1) * 4) & 15] * *(const float*) (row + D / 2);
+    else if constexpr (T == T5)
+        return cb[(row[dim >> 1] >> ((dim & 1) * 4) & 15) | (row[D / 2 + (dim >> 3)] >> (dim & 7) & 1) << 4] * *(const float*) (row + D / 2 + D / 8);
+    else if constexpr (T == T6)
+        return cb[(row[dim >> 1] >> ((dim & 1) * 4) & 15) | (row[D / 2 + (dim >> 2)] >> ((dim & 3) * 2) & 3) << 4] * *(const float*) (row + D / 2 + D / 4);
     else return cb[(row[dim >> 2] >> ((dim & 3) * 2) & 3) | (row[D / 4 + (dim >> 3)] >> (dim & 7) & 1) << 2] * *(const float*) (row + D / 4 + D / 8);
 }
 
@@ -169,13 +204,15 @@ __device__ __forceinline__ void dot(const uint8_t* kr, const float (*qv)[D], con
         float p[HQ];
 #pragma unroll
         for (int h = 0; h < HQ; ++h) p[h] = 0.f;
-        if constexpr (T == T4) {
+        if constexpr (T == T4 || T == T5 || T == T6) {
             const uint32_t* r = (const uint32_t*) kr;
             for (int b = 0; b < D / 8; ++b) {
                 const uint32_t w = r[b];
+                // the high bits of these 8: one byte (turbo5) or two (turbo6) of the plane after the nibbles
+                const uint32_t u = T == T5 ? kr[D / 2 + b] : T == T6 ? (uint32_t) kr[D / 2 + 2 * b] | (uint32_t) kr[D / 2 + 2 * b + 1] << 8 : 0u;
                 float x[8];
 #pragma unroll
-                for (int j = 0; j < 8; ++j) x[j] = cb[w >> 4 * j & 15];
+                for (int j = 0; j < 8; ++j) x[j] = cb[(w >> 4 * j & 15) | (T == T5 ? (u >> j & 1) << 4 : T == T6 ? (u >> 2 * j & 3) << 4 : 0)];
 #pragma unroll
                 for (int h = 0; h < HQ; ++h) {
                     const float* y = qv[h] + 8 * b;
@@ -215,15 +252,15 @@ __global__ void __launch_bounds__(CH) attn_q(const float* __restrict__ q, const 
     __shared__ float sc[HQ][CH];
     __shared__ float red[HQ][CH / 32];
     __shared__ float part[HQ][D];
-    __shared__ float kcb[16], vcb[16];
+    __shared__ float kcb[64], vcb[64];
     const int64_t r = blockIdx.x / Hkv, hk = blockIdx.x % Hkv;
     const int64_t p = p0 + r, lo = window > 0 && p - window + 1 > 0 ? p - window + 1 : 0;
     const int me = threadIdx.x, lane = me & 31, wp = me >> 5, dim = me % D, grp = me / D;
     const float* qr = q + (r * Hkv + hk) * HQ * D;
     const float scale = 1.f / sqrtf((float) D);
-    if (me < 16) {
-        kcb[me] = KT == T4 ? CB4[me] : KT == T3 ? CB3[me & 7] : 0.f;
-        vcb[me] = VT == T4 ? CB4[me] : VT == T3 ? CB3[me & 7] : 0.f;
+    if (me < 64) {
+        kcb[me] = KT >= T4 ? codebook(KT)[me % (points(KT) > 0 ? points(KT) : 1)] : 0.f;
+        vcb[me] = VT >= T4 ? codebook(VT)[me % (points(VT) > 0 ? points(VT) : 1)] : 0.f;
     }
     for (int i = me; i < HQ * D; i += CH) qv[0][i] = qr[i] * scale * (KT >= T4 ? sgn(i % D) : 1.f);
     __syncthreads();
@@ -306,7 +343,9 @@ void store_v(int vt, dim3 gr, cudaStream_t s, const float* k, int64_t ks, const 
         case F16: store_k<KT, F16><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo, mu); break;
         case Q8: store_k<KT, Q8><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo, mu); break;
         case T4: store_k<KT, T4><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo, mu); break;
-        default: store_k<KT, T3><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo, mu); break;
+        case T3: store_k<KT, T3><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo, mu); break;
+        case T5: store_k<KT, T5><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo, mu); break;
+        default: store_k<KT, T6><<<gr, D, 0, s>>>(k, ks, v, vs, Hkv, cap, p0, ko, vo, mu); break;
     }
 }
 
@@ -325,7 +364,9 @@ void attn_v(int vt, dim3 gr, cudaStream_t s, const float* q, const uint8_t* kc, 
         case F16: attn_q<8, KT, F16><<<gr, CH, 0, s>>>(q, kc, vc, Hkv, cap, p0, window, out); break;
         case Q8: attn_q<8, KT, Q8><<<gr, CH, 0, s>>>(q, kc, vc, Hkv, cap, p0, window, out); break;
         case T4: attn_q<8, KT, T4><<<gr, CH, 0, s>>>(q, kc, vc, Hkv, cap, p0, window, out); break;
-        default: attn_q<8, KT, T3><<<gr, CH, 0, s>>>(q, kc, vc, Hkv, cap, p0, window, out); break;
+        case T3: attn_q<8, KT, T3><<<gr, CH, 0, s>>>(q, kc, vc, Hkv, cap, p0, window, out); break;
+        case T5: attn_q<8, KT, T5><<<gr, CH, 0, s>>>(q, kc, vc, Hkv, cap, p0, window, out); break;
+        default: attn_q<8, KT, T6><<<gr, CH, 0, s>>>(q, kc, vc, Hkv, cap, p0, window, out); break;
     }
 }
 
@@ -334,7 +375,7 @@ void attn_v(int vt, dim3 gr, cudaStream_t s, const float* q, const uint8_t* kc, 
 extern "C" {
 
 int64_t ns_llm_ergo_kv_row_bytes(int type, int64_t d) {
-    if (d != D || type < F16 || type > T3) return -1;
+    if (d != D || type < F16 || type > LAST) return -1;
     return row_bytes(type);
 }
 
@@ -343,7 +384,7 @@ int ns_llm_ergo_kv_store_q(ns_gpu* g, int kt, int vt, const float* k, int64_t ks
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (T <= 0) return 0;
-    if (d != D || kt < F16 || kt > T3 || vt < F16 || vt > T3) return ns_fail("ns_llm_ergo_kv_store_q: heads of 128, forms 0 to 3");
+    if (d != D || kt < F16 || kt > LAST || vt < F16 || vt > LAST) return ns_fail("ns_llm_ergo_kv_store_q: heads of 128, forms 0 to 5");
     if (T > cap) return ns_fail("ns_llm_ergo_kv_store_q: more rows than the cache has slots");
     const dim3 gr(blocks(T * Hkv));
     auto* ko = (uint8_t*) kc;
@@ -352,7 +393,9 @@ int ns_llm_ergo_kv_store_q(ns_gpu* g, int kt, int vt, const float* k, int64_t ks
         case F16: store_v<F16>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo, kmu); break;
         case Q8: store_v<Q8>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo, kmu); break;
         case T4: store_v<T4>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo, kmu); break;
-        default: store_v<T3>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo, kmu); break;
+        case T3: store_v<T3>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo, kmu); break;
+        case T5: store_v<T5>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo, kmu); break;
+        default: store_v<T6>(vt, gr, g->q, k, ks, v, vs, (int) Hkv, cap, p0, ko, vo, kmu); break;
     }
     NS_LAUNCH_CHECK();
     return 0;
@@ -375,7 +418,7 @@ int ns_llm_ergo_attn_q(ns_gpu* g, int kt, int vt, const float* q, const void* kc
     NS_CU(cudaSetDevice(g->dev));
     if (T <= 0) return 0;
     if (d != D || Hq != 8 * Hkv) return ns_fail("ns_llm_ergo_attn_q: heads of 128, 8 query heads a key head");
-    if (kt < F16 || kt > T3 || vt < F16 || vt > T3) return ns_fail("ns_llm_ergo_attn_q: forms 0 to 3");
+    if (kt < F16 || kt > LAST || vt < F16 || vt > LAST) return ns_fail("ns_llm_ergo_attn_q: forms 0 to 5");
     const int64_t lo = window > 0 && p0 - window + 1 > 0 ? p0 - window + 1 : 0;
     if (p0 + T - lo > cap) return ns_fail("ns_llm_ergo_attn_q: the cache has " + std::to_string(cap) + " slots for " + std::to_string(p0 + T - lo) + " keys");
     const dim3 gr(blocks(T * Hkv));
@@ -385,7 +428,9 @@ int ns_llm_ergo_attn_q(ns_gpu* g, int kt, int vt, const float* q, const void* kc
         case F16: attn_v<F16>(vt, gr, g->q, q, kb, vb, (int) Hkv, cap, p0, window, out); break;
         case Q8: attn_v<Q8>(vt, gr, g->q, q, kb, vb, (int) Hkv, cap, p0, window, out); break;
         case T4: attn_v<T4>(vt, gr, g->q, q, kb, vb, (int) Hkv, cap, p0, window, out); break;
-        default: attn_v<T3>(vt, gr, g->q, q, kb, vb, (int) Hkv, cap, p0, window, out); break;
+        case T3: attn_v<T3>(vt, gr, g->q, q, kb, vb, (int) Hkv, cap, p0, window, out); break;
+        case T5: attn_v<T5>(vt, gr, g->q, q, kb, vb, (int) Hkv, cap, p0, window, out); break;
+        default: attn_v<T6>(vt, gr, g->q, q, kb, vb, (int) Hkv, cap, p0, window, out); break;
     }
     NS_LAUNCH_CHECK();
     return 0;
