@@ -1,6 +1,6 @@
 {
   "about": "tooling/gate.sh's baselines: each engine's quick run on a fixed seed - `outputs` hashed (exact: a file's bytes, `frames:FILE` a clip's decoded frames, `lines:FILE:REGEX` lines of it) and its throughputs (`speed`: a number read from the run's stderr or stdout by `re`, `better` lower or higher; the best of its runs: two, or `runs` (pictures 3)) - per card, keyed by the card's id (`nextcuda silo`: its name, SM count and memory, rtx-3060-28u-12g; a run over several GPUs: their ids joined by +, in the order the run takes them) with what the card reports (`device`) and the box it was recorded on (`host`). `gpus` are the GPUs (or sets) the run takes on brainiac-nvidia (GPU 0 the RTX 5070, 1 the RTX 3060; NS_GATE_GPUS elsewhere), `run` its paths there (NS_GATE_PATHS maps them elsewhere; {gpu}, {out} the run's directory, {in} the copy's inputs: `setup` makes them), and the shared parts' engines. Recorded with NS_GATE_RECORD=1 on the commit named; a change that moves a number on purpose records it again in its pull request, and a contributor's card gets its own entry recorded on that card.",
-  "recorded": "cdfc636 (2026-12-19)",
+  "recorded": "72acce0 (2026-12-20)",
   "tolerance": 0.03,
   "shared": {
     "crates/": [
@@ -569,7 +569,7 @@
       ],
       "cards": {
         "rtx-5070-48u-11g+rtx-3060-28u-12g": {
-          "exact": "ce9703f9d8e6b62b",
+          "exact": "42a2b89254a795fa",
           "device": [
             {
               "name": "NVIDIA GeForce RTX 5070",
@@ -587,8 +587,8 @@
             }
           ],
           "host": "brainiac-nvidia",
-          "recorded": "b79822e (2026-11-30)",
-          "s": 2.5
+          "recorded": "72acce0 (2026-12-20)",
+          "s": 1.9
         }
       },
       "runs": 3
