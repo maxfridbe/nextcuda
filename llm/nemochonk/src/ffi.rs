@@ -53,6 +53,7 @@ pub struct Api {
     pub q8_1_bytes: unsafe extern "C" fn(i64, i64) -> usize,
     pub quantize: unsafe extern "C" fn(G, F, i64, i64, M) -> c_int,
     pub mmvq: unsafe extern "C" fn(G, c_int, P, P, FM, i64, i64, i64) -> c_int,
+    pub mmvq_one: unsafe extern "C" fn(G, c_int, P, P, FM, i64, i64, i64) -> c_int,
     pub gemv_f32: unsafe extern "C" fn(G, F, F, FM, i64, i64, i64) -> c_int,
     pub to_half: unsafe extern "C" fn(G, F, M, i64) -> c_int,
     pub dequant_f16: unsafe extern "C" fn(G, c_int, P, i64, M) -> c_int,
@@ -125,6 +126,7 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             q8_1_bytes: sym!("ns_nh_q8_1_bytes"),
             quantize: sym!("ns_nh_quantize"),
             mmvq: sym!("ns_nh_mmvq"),
+            mmvq_one: sym!("ns_nh_mmvq_one"),
             gemv_f32: sym!("ns_nh_gemv_f32"),
             to_half: sym!("ns_nh_to_half"),
             dequant_f16: sym!("ns_nh_dequant_f16"),
@@ -144,7 +146,11 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
 }
 
 /// A call's return code as a result (the reason from the library)
+/// calls checked (about one a kernel launch: NS_NC_TIMES prints them a pass)
+pub static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn check(rc: c_int, what: &str) -> nextcuda_core::Result<()> {
+    CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if rc == 0 {
         return Ok(());
     }

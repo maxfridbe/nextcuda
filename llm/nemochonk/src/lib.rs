@@ -16,6 +16,7 @@ mod ffi;
 mod pool;
 pub mod selftest;
 mod long;
+mod mtp;
 mod vision;
 mod vision_run;
 
@@ -280,8 +281,10 @@ impl Times {
         a.3 += 1;
         if a.3 == 64 {
             let n = a.3 as f64;
-            eprintln!("[nc times: 64 decode passes, {:.2} ms a pass: readback waits {:.2} ms, host experts {:.2} ms, the host's other time {:.2} ms]",
-                      1e3 * a.0 / n, 1e3 * a.1 / n, 1e3 * a.2 / n, 1e3 * (a.0 - a.1 - a.2) / n);
+            let calls = ffi::CALLS.swap(0, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[nc times: 64 decode passes, {:.2} ms a pass: readback waits {:.2} ms, host experts {:.2} ms, the host's other time {:.2} ms; \
+                       {:.0} checked calls a pass]",
+                      1e3 * a.0 / n, 1e3 * a.1 / n, 1e3 * a.2 / n, 1e3 * (a.0 - a.1 - a.2) / n, calls as f64 / n);
             *a = (0.0, 0.0, 0.0, 0);
         }
     }
@@ -516,6 +519,18 @@ pub struct Nc {
     times: Times,
     /// decode: the host's threads woken before each MoE layer's picks are waited for (NS_NC_CPU_WAKE, on)
     cpu_wake: bool,
+    /// the MTP block (NS_NC_MTP: its side file), its draft statistics, the drafts' depth measured in decode
+    /// (NS_NC_MTP_MEASURE)
+    mtp: Option<mtp::Mtp>,
+    mtp_stats: Mutex<mtp::MtpStats>,
+    mtp_measure: usize,
+    /// the MTP block's drafts a decode step (NS_NC_MTP_DRAFTS, 1)
+    mtp_drafts: usize,
+    /// the drafts' head: the vocabulary's first rows (NS_NC_MTP_VOCAB, 65536)
+    mtp_vocab: usize,
+    /// NS_NC_SPLIT=PCIE_US,HOST_US (250,120; 0: off): an expert's copy and host product in microseconds; a verify pass's
+    /// misses split between them
+    split: Option<(f64, f64)>,
     /// decode with NS_NC_PREDICT: the last predicted picks (layer, experts, the ones uploaded for it) and the counts
     /// (rows' picks, of them predicted, uploads, of them used)
     pred_last: Mutex<(usize, Vec<usize>, Vec<usize>, [u64; 4])>,
@@ -556,6 +571,11 @@ pub struct NSession {
     /// which session, and which of its contents, the mirror holds
     id: u64,
     gen: u64,
+    /// with the MTP block (NS_NC_MTP): its rows for this session
+    mtp: Option<Box<mtp::MtpSess>>,
+    /// a verify pass's delta-layer states after each row but the last ([row][2 x delta layer + 0 conv / 1 state]), for
+    /// a rollback
+    snaps: Option<Vec<Vec<DevBuf>>>,
 }
 
 static SESSION_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -578,11 +598,15 @@ impl SessionState for NSession {
 struct NDecoder {
     logits: Option<Vec<f32>>,
     next: Option<u32>,
+    /// with the MTP block's drafts; drafted, accepted
+    draft: bool,
+    made: u64,
+    took: u64,
 }
 
 impl DecoderState for NDecoder {
     fn drafts(&self) -> (u64, u64) {
-        (0, 0)
+        (self.made, self.took)
     }
     fn pending(&mut self) -> Option<u32> {
         self.next.take()
@@ -708,7 +732,7 @@ fn i32_bytes(v: &[i32]) -> Vec<u8> {
 impl Nc {
     pub fn load(f: &Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Nc> {
         let t0 = Instant::now();
-        let g = Geometry::read(f).map_err(e)?;
+        let mut g = Geometry::read(f).map_err(e)?;
         let k = ffi::api()?;
         let gpu = gpus.last().ok_or_else(|| e("no GPU"))?.clone();
         let silo = ffi::silo_on(gpu.index)?;
@@ -909,6 +933,19 @@ impl Nc {
         let out = mat("output.weight")?;
         let out_norm = vecf("output_norm.weight")?;
         let head_read = three("hc_head_read.weight")?;
+        // the MTP block (NS_NC_MTP): its experts layer g.layers of the cache's keys
+        let mtp = match std::env::var("NS_NC_MTP").ok().filter(|v| !v.is_empty()) {
+            Some(p) => {
+                let m = mtp::Mtp::load(std::path::Path::new(&p), &gpu, k, &g, log)?;
+                host_bytes += m.host_bytes;
+                if let Ffn::Moe(mm) = &m.ly.ffn {
+                    g.n_ff_exp.push(mm.up_bytes / (g.latent / 256 * 110));
+                }
+                Some(m)
+            }
+            None => None,
+        };
+        let key_layers = g.layers + mtp.is_some() as usize;
         // SAFETY: the GPU's handle.
         ffi::check(unsafe { (k.mmq_reserve)(gpu.raw()) }, "the prompt products' room")?;
         // a prompt's passes: NS_NC_CHUNK rows (4096) in an arena borrowed from the expert cache's tail; passes of up to
@@ -971,7 +1008,7 @@ impl Nc {
             Some(m) => m << 20,
             None => free0.saturating_sub(reserve + fixed + ctx_room * per_token + (256 << 20)),
         };
-        let nslots = if slot_bytes > 0 { (want / slot_bytes).min(g.experts * g.layers) } else { 0 };
+        let nslots = if slot_bytes > 0 { (want / slot_bytes).min(g.experts * key_layers) } else { 0 };
         // the borrowed tail: what the cache holds beyond three layers' experts
         let mut borrow_bytes = if chunk > resident { arena_of(chunk).next_multiple_of(4096) } else { 0 };
         if borrow_bytes > 0 && (nslots * slot_bytes).saturating_sub(borrow_bytes) < 3 * g.experts * slot_bytes {
@@ -984,7 +1021,7 @@ impl Nc {
         }
         let cache = if nslots >= g.experts {
             let slots = DevBuf::new(&gpu, nslots * slot_bytes)?;
-            Some(Cache { slots, slot_bytes, down_at, n: nslots, map: vec![-1; g.layers * g.experts], owner: vec![-1; nslots], stamp: vec![0; nslots], clock: 0,
+            Some(Cache { slots, slot_bytes, down_at, n: nslots, map: vec![-1; key_layers * g.experts], owner: vec![-1; nslots], stamp: vec![0; nslots], clock: 0,
                          hits: 0, swapped: 0, direct: 0, prefetched: 0, ahead: Vec::new(), lent: 0, kv_lent: 0, pend: vec![0; nslots], awaited: 0 })
         } else {
             log(format!("nemochonk: no expert cache ({} slots of {} MiB room)", nslots, want >> 20));
@@ -1028,6 +1065,13 @@ impl Nc {
                     None => None,
                 },
                 pred_last: Mutex::new((usize::MAX, Vec::new(), Vec::new(), [0; 4])), predict_up: env_usize("NS_NC_PREDICT_UP").unwrap_or(8),
+                mtp, mtp_stats: Mutex::new(Default::default()), mtp_measure: env_usize("NS_NC_MTP_MEASURE").unwrap_or(0),
+                mtp_drafts: env_usize("NS_NC_MTP_DRAFTS").unwrap_or(1).min(7),
+                mtp_vocab: env_usize("NS_NC_MTP_VOCAB").unwrap_or(65536).max(1024),
+                split: std::env::var("NS_NC_SPLIT").ok().or_else(|| Some("250,120".into())).and_then(|v| {
+                    let (a, b) = v.split_once(',')?;
+                    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+                }),
                 cpu_wake: std::env::var("NS_NC_CPU_WAKE").map_or(true, |v| v != "0"),
                 times: Times { on: std::env::var("NS_NC_TIMES").is_ok_and(|v| v != "0"), acc: Mutex::new((0.0, 0.0, 0.0, 0)) },
                 route_trace: std::env::var("NS_NC_ROUTE_TRACE").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
@@ -1062,8 +1106,10 @@ impl Nc {
                     qb
                 }
             };
-            // SAFETY: the matrix's blocks, x's Q8_1 rows, y [t][rows].
-            return ffi::check(unsafe { (k.mmvq)(self.raw(), ty, w.buf.ptr(), qb.ptr(), y.fp(), kk, n, t as i64) }, "mmvq");
+            // SAFETY: the matrix's blocks, x's Q8_1 rows, y [t][rows]. (Several rows - a verify pass - with the k-split one
+            // row takes: each row the same bits as in a one-token pass.)
+            return ffi::check(unsafe { if t == 1 { (k.mmvq)(self.raw(), ty, w.buf.ptr(), qb.ptr(), y.fp(), kk, n, 1) } else {
+                (k.mmvq_one)(self.raw(), ty, w.buf.ptr(), qb.ptr(), y.fp(), kk, n, t as i64) } }, "mmvq");
         }
         // SAFETY: arithmetic only.
         if unsafe { (k.mmq_supported)(ty) } != 0 && kk % 256 == 0 {
@@ -1269,6 +1315,21 @@ impl Nc {
             rt.pass.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             rt.pos.store(s.pos as u32, std::sync::atomic::Ordering::Relaxed);
         }
+        if (2..=8).contains(&t) && s.snaps.as_ref().is_none_or(|v| v.len() < t - 1) {
+            // a verify pass's snapshots: the delta layers' conv rows and states, for 7 rows
+            let mut v = Vec::new();
+            for _ in 0..7 {
+                let mut row = Vec::new();
+                for st in &s.st {
+                    if let LState::Gdp { conv, s: state } = st {
+                        row.push(DevBuf::new(&self.gpu, conv.len)?);
+                        row.push(DevBuf::new(&self.gpu, state.len)?);
+                    }
+                }
+                v.push(row);
+            }
+            s.snaps = Some(v);
+        }
         self.arena.reset();
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let ne = g.n_embd;
@@ -1337,10 +1398,20 @@ impl Nc {
         s.pos += t;
         s.last_rows = t;
         self.prof.mark(&self.gpu, "writes");
-        // the last n_out rows through the head read and the head, 64 rows a product
-        let xl = x.view((t - n_out) * ne * 3 * 4, n_out * ne * 3 * 4)?;
-        let hn = a.f32(n_out * ne)?;
-        self.hc_read(&xl, &self.head_read, &self.out_norm, &hn, n_out)?;
+        // the last n_out rows through the head read and the head, 64 rows a product (with the MTP block: every row's
+        // head read, its rows' input)
+        let hn = if s.mtp.is_some() {
+            let all = a.f32(t * ne)?;
+            self.hc_read(&x, &self.head_read, &self.out_norm, &all, t)?;
+            let p0 = s.pos - t;
+            self.mtp_after(s, tokens, &all, p0)?;
+            all.view((t - n_out) * ne * 4, n_out * ne * 4)?
+        } else {
+            let xl = x.view((t - n_out) * ne * 3 * 4, n_out * ne * 3 * 4)?;
+            let hn = a.f32(n_out * ne)?;
+            self.hc_read(&xl, &self.head_read, &self.out_norm, &hn, n_out)?;
+            hn
+        };
         tap("result_norm", &hn)?;
         let mut out = Vec::with_capacity(n_out);
         let mut r = 0;
@@ -1403,8 +1474,24 @@ impl Nc {
         self.mm(&d.v, h, &mut xq, t, &vx)?;
         self.prof.mark(&self.gpu, "gdp in");
         let y = a.f32(t * (cq + ck + cv))?;
-        // SAFETY: the three row sets, the conv's rows [3][channels], weights [channels][4], y [t][channels].
-        ffi::check(unsafe { (k.conv)(self.raw(), q.fp(), kx.fp(), vx.fp(), conv.fp(), d.conv.fp(), y.fp(), t as i64, cq as i64, ck as i64, cv as i64) }, "conv")?;
+        // a verify pass (2..8 rows): the conv and the scan a row at a time (each the bits of a one-token pass), the states
+        // after each row but the last kept for a rollback
+        let verify = (2..=8).contains(&t);
+        if verify {
+            let ch = cq + ck + cv;
+            for r in 0..t {
+                // SAFETY: row r of each row set, the conv's rows, y's row r.
+                ffi::check(unsafe { (k.conv)(self.raw(), q.fp().add(r * cq), kx.fp().add(r * ck), vx.fp().add(r * cv), conv.fp(), d.conv.fp(),
+                                             y.fp().add(r * ch), 1, cq as i64, ck as i64, cv as i64) }, "conv")?;
+                if r + 1 < t {
+                    let sn = s.snaps.as_ref().ok_or_else(|| e("no snapshots"))?;
+                    sn[r][2 * self.gdp_ord(l)].copy_within(0, conv, 0, conv.len)?;
+                }
+            }
+        } else {
+            // SAFETY: the three row sets, the conv's rows [3][channels], weights [channels][4], y [t][channels].
+            ffi::check(unsafe { (k.conv)(self.raw(), q.fp(), kx.fp(), vx.fp(), conv.fp(), d.conv.fp(), y.fp(), t as i64, cq as i64, ck as i64, cv as i64) }, "conv")?;
+        }
         let (qn, kn, vn, beta, gd) = (a.f32(t * cq)?, a.f32(t * ck)?, a.f32(t * cv)?, a.f32(t * 3 * hh)?, a.f32(t * hh)?);
         // SAFETY: y's rows into q, k (L2-normed), v, beta, the decays; all [t]-row buffers sized above.
         ffi::check(unsafe { (k.gdp_prep)(self.raw(), y.fp(), al.fp(), be.fp(), d.dt_b.fp(), d.a.fp(), qn.fp(), kn.fp(), vn.fp(), beta.fp(), gd.fp(), t as i64,
@@ -1412,7 +1499,19 @@ impl Nc {
         let o = a.f32(t * hh * dv)?;
         // SAFETY: the state [heads][64][128], o [t][heads][64].
         self.prof.mark(&self.gpu, "gdp prep");
-        ffi::check(unsafe { (k.gdp_scan)(self.raw(), qn.fp(), kn.fp(), vn.fp(), beta.fp(), gd.fp(), st.fp(), o.fp(), t as i64, hh as i64) }, "gdp scan")?;
+        if verify {
+            for r in 0..t {
+                // SAFETY: row r of each, the state, o's row r.
+                ffi::check(unsafe { (k.gdp_scan)(self.raw(), qn.fp().add(r * cq), kn.fp().add(r * ck), vn.fp().add(r * cv), beta.fp().add(r * 3 * hh),
+                                                 gd.fp().add(r * hh), st.fp(), o.fp().add(r * hh * dv), 1, hh as i64) }, "gdp scan")?;
+                if r + 1 < t {
+                    let sn = s.snaps.as_ref().ok_or_else(|| e("no snapshots"))?;
+                    sn[r][2 * self.gdp_ord(l) + 1].copy_within(0, st, 0, st.len)?;
+                }
+            }
+        } else {
+            ffi::check(unsafe { (k.gdp_scan)(self.raw(), qn.fp(), kn.fp(), vn.fp(), beta.fp(), gd.fp(), st.fp(), o.fp(), t as i64, hh as i64) }, "gdp scan")?;
+        }
         self.prof.mark(&self.gpu, "gdp scan");
         let z = a.f32(t * hh * dv)?;
         // SAFETY: o and the gate [t][heads][64], the norm [heads x 64].
@@ -2066,6 +2165,7 @@ impl Nc {
         let mut jobs = Copies::default();
         let mut up_slots = Vec::new();
         let mut read_slots = Vec::new();
+        let (mut misses, mut jobs_now, mut now_slots) = (Vec::new(), Copies::default(), Vec::new());
         {
             let mut guard = self.cache.lock().unwrap();
             let c = guard.as_mut().ok_or_else(|| e("the host's experts need the expert cache"))?;
@@ -2090,18 +2190,45 @@ impl Nc {
                 } else {
                     c.direct += 1;
                     place.insert(ex, None);
-                    if up_slots.len() < self.cpu_upload {
-                        if let Some(v) = c.victim() {
-                            // (mapped now, read by a later pass after its copy: await_pending)
-                            c.upload(v, key, m, ex, &mut jobs);
-                            c.stamp[v] = c.clock;
-                            c.swapped += 1;
-                            up_slots.push(v);
-                        }
+                    misses.push(ex);
+                }
+            }
+            // NS_NC_SPLIT: some of the misses uploaded and multiplied on the card in this pass while the host does the
+            // rest, as many as end soonest by the copy's and the host's costs an expert
+            let now = match self.split.filter(|_| t >= 2) {
+                Some((tp, th)) => (0..=misses.len()).min_by_key(|&u| ((u as f64 * tp).max((misses.len() - u) as f64 * th) * 1e3) as u64).unwrap_or(0),
+                None => 0,
+            };
+            for (j, &ex) in misses.iter().enumerate() {
+                let key = l * g.experts + ex;
+                if j < now {
+                    if let Some(v) = c.victim() {
+                        c.upload(v, key, m, ex, &mut jobs_now);
+                        c.stamp[v] = c.clock;
+                        c.swapped += 1;
+                        now_slots.push(v);
+                        let at = base + (v * c.slot_bytes) as u64;
+                        place.insert(ex, Some((at, at + c.down_at as u64)));
+                    }
+                } else if up_slots.len() < self.cpu_upload.saturating_sub(now) {
+                    if let Some(v) = c.victim() {
+                        // (mapped now, read by a later pass after its copy: await_pending)
+                        c.upload(v, key, m, ex, &mut jobs);
+                        c.stamp[v] = c.clock;
+                        c.swapped += 1;
+                        up_slots.push(v);
                     }
                 }
             }
         }
+        if let Some(tk) = self.send(jobs_now)? {
+            if let Some(c) = self.cache.lock().unwrap().as_mut() {
+                for &v in &now_slots {
+                    c.pend[v] = tk;
+                }
+            }
+        }
+        read_slots.extend(now_slots);
         // NS_NC_PREDICT: the next MoE layer's predicted picks not on the card go up now (not waited for: that layer's
         // products wait for their copies)
         if let Some((l2, np)) = rt.pred {
@@ -2352,8 +2479,42 @@ impl Nc {
                 st.push(LState::Gdp { conv, s });
             }
         }
-        Ok(NSession { pos: 0, max_ctx, st, last_rows: 0, own, long: false, host: None, view: None,
+        let mtp = match &self.mtp {
+            Some(_) => Some(Box::new(self.mtp_session(own)?)),
+            None => None,
+        };
+        Ok(NSession { pos: 0, max_ctx, st, last_rows: 0, own, long: false, host: None, view: None, mtp, snaps: None,
                       id: SESSION_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), gen: 0 })
+    }
+
+    /// keeps the first `keep` rows of the last (verify) pass
+    fn roll_back(&self, s: &mut NSession, keep: usize) -> Result<()> {
+        if keep == s.last_rows {
+            return Ok(());
+        }
+        if keep == 0 || keep > s.last_rows || s.last_rows > 8 || s.snaps.is_none() {
+            return Err(e(format!("keeping {keep} of a pass of {} rows", s.last_rows)));
+        }
+        // the delta layers' states after row keep - 1; the attention rows past it are written over by the next pass
+        let sn = s.snaps.as_ref().unwrap();
+        let mut j = 0;
+        for st in &s.st {
+            if let LState::Gdp { conv, s: state } = st {
+                conv.copy_within(0, &sn[keep - 1][2 * j], 0, conv.len)?;
+                state.copy_within(0, &sn[keep - 1][2 * j + 1], 0, state.len)?;
+                j += 1;
+            }
+        }
+        let gone = s.last_rows - keep;
+        s.pos -= gone;
+        s.last_rows = keep;
+        if let Some(m) = s.mtp.as_mut() {
+            m.pending.copy_within(0, &m.last_hn, (keep - 1) * self.g.n_embd * 4, self.g.n_embd * 4)?;
+            m.preds.clear();
+            let n = m.lag.len().saturating_sub(gone);
+            m.lag.truncate(n);
+        }
+        Ok(())
     }
 
     /// The bytes of layer state i a checkpoint keeps: the states whole, the caches' first pos rows
@@ -2399,13 +2560,14 @@ impl Engine for Nc {
         self.load_bytes
     }
     fn has_draft(&self) -> bool {
-        false
+        self.mtp.is_some()
     }
     fn prefill_chunk(&self) -> usize {
         self.chunk
     }
     fn max_verify(&self) -> usize {
-        1
+        // (a verify pass of up to 8 rows rolls back: the delta layers' states after each row are kept)
+        8
     }
     fn max_ctx(&self) -> Option<usize> {
         // (past the card's own rows a context's rows go to host memory: the model's own context)
@@ -2429,6 +2591,13 @@ impl Engine for Nc {
         s.last_rows = 0;
         s.long = false;
         s.gen += 1;
+        if let Some(m) = s.mtp.as_mut() {
+            m.s.pos = 0;
+            m.pending.fill(0)?;
+            m.preds.clear();
+            m.lag.clear();
+            m.skip = 0;
+        }
         self.drop_mirror(Some(s.id))?;
         Ok(())
     }
@@ -2461,6 +2630,12 @@ impl Engine for Nc {
         self.gpu.sync()?;
         dst.pos = src.pos;
         dst.last_rows = 0;
+        // (the MTP block's rows are not copied: its drafts only get worse until it has seen the context again)
+        if let Some(m) = dst.mtp.as_mut() {
+            m.preds.clear();
+            m.lag.clear();
+            m.skip = 0;
+        }
         Ok(())
     }
     fn feed(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> Result<Vec<f32>> {
@@ -2487,11 +2662,7 @@ impl Engine for Nc {
         Ok(out)
     }
     fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
-        let s = sess_mut(s)?;
-        if keep != s.last_rows {
-            return Err(e(format!("keeping {keep} of a pass of {} rows (the delta-product states do not roll back)", s.last_rows)));
-        }
-        Ok(())
+        self.roll_back(sess_mut(s)?, keep)
     }
     fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>> {
         let mut out = Vec::with_capacity(tokens.len());
@@ -2501,15 +2672,35 @@ impl Engine for Nc {
         Ok(out)
     }
     fn decoder(&self, logits: Vec<f32>, _draft: bool) -> Decoder {
-        Decoder::new(NDecoder { logits: Some(logits), next: None })
+        Decoder::new(NDecoder { logits: Some(logits), next: None, draft: _draft && self.mtp_drafts > 0 && self.mtp.is_some(), made: 0, took: 0 })
     }
     fn decoder_after(&self, next: u32, _draft: bool) -> Decoder {
-        Decoder::new(NDecoder { logits: None, next: Some(next) })
+        Decoder::new(NDecoder { logits: None, next: Some(next), draft: _draft && self.mtp_drafts > 0 && self.mtp.is_some(), made: 0, took: 0 })
     }
     fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let d = d.get_mut::<NDecoder>().ok_or_else(|| e("a decoder of another engine"))?;
         let y = match (d.logits.take(), d.next.take()) {
             (Some(l), _) => smp.sample(&l),
+            (None, Some(x)) if d.draft => {
+                // the MTP block's drafts after x, one verify pass of x and them, the picks while they match (each pick
+                // from its own row's logits: the same tokens a pass at a time gives); the pass rolled back to the rows kept
+                let s = sess_mut(s)?;
+                let drafts = self.mtp_draft(s, x, self.mtp_drafts)?;
+                let rows = self.pass(s, &[&[x][..], &drafts[..]].concat(), drafts.len() + 1, tap)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for (i, l) in rows.iter().enumerate() {
+                    let z = smp.sample(l);
+                    out.push(z);
+                    if i >= drafts.len() || z != drafts[i] {
+                        break;
+                    }
+                }
+                d.made += drafts.len() as u64;
+                d.took += (out.len() - 1) as u64;
+                self.roll_back(s, out.len())?;
+                d.next = out.last().copied();
+                return Ok(out);
+            }
             (None, Some(x)) => {
                 let l = self.pass(sess_mut(s)?, &[x], 1, tap)?.pop().unwrap_or_default();
                 smp.sample(&l)
@@ -2578,6 +2769,12 @@ impl Engine for Nc {
         }
         s.pos = ck.pos;
         s.last_rows = 0;
+        // (the MTP block's rows are not in a checkpoint: its drafts only get worse until it has seen the context again)
+        if let Some(m) = s.mtp.as_mut() {
+            m.preds.clear();
+            m.lag.clear();
+            m.skip = 0;
+        }
         Ok(())
     }
     fn read_checkpoint(&self, r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {

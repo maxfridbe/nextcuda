@@ -250,6 +250,36 @@ void mmvq_pick(const uint8_t* w, size_t rb, const Q8_1* x, float* y, int n_in, i
     }
 }
 
+// the shape one column takes (its k-split KS: a row's sum the same bits as a one-column product's), for nc columns
+template<int T, int NC>
+void mmvq_pick_one(const uint8_t* w, size_t rb, const Q8_1* x, float* y, int n_in, int n_out, int nc, cudaStream_t q) {
+    const Shape s = mmvq_shape(1, n_in, n_out);
+    switch (s.ks) {
+        case 4: mmvq_go<T, NC, 1, 4>(w, rb, x, y, n_in, n_out, nc, q); break;
+        case 2: mmvq_go<T, NC, 2, 2>(w, rb, x, y, n_in, n_out, nc, q); break;
+        default: mmvq_go<T, NC, 2, 1>(w, rb, x, y, n_in, n_out, nc, q); break;
+    }
+}
+
+template<int T>
+void mmvq_launch_one(const uint8_t* w, const Q8_1* x, float* y, int n_in, int n_out, int ncols, cudaStream_t q) {
+    const size_t rb = (size_t) (n_in / Fmt<T>::qk) * Fmt<T>::bytes;
+    const int nsub = n_in / 32;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+        const Q8_1* xc = x + (size_t) c0 * nsub;
+        float* yc = y + (size_t) c0 * n_out;
+        switch (nc) {
+            case 1: mmvq_pick_one<T, 1>(w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 2: mmvq_pick_one<T, 2>(w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 3: mmvq_pick_one<T, 3>(w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 4: mmvq_pick_one<T, 4>(w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 5: case 6: mmvq_pick_one<T, 6>(w, rb, xc, yc, n_in, n_out, nc, q); break;
+            default: mmvq_pick_one<T, 8>(w, rb, xc, yc, n_in, n_out, nc, q); break;
+        }
+    }
+}
+
 template<int T>
 void mmvq_launch(const uint8_t* w, const Q8_1* x, float* y, int n_in, int n_out, int ncols, cudaStream_t q) {
     const size_t rb = (size_t) (n_in / Fmt<T>::qk) * Fmt<T>::bytes;
@@ -358,6 +388,25 @@ int ns_nh_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, int
 #define NH_MV(T) case T: mmvq_launch<T>(W, X, y, (int) n_in, (int) n_out, (int) ncols, g->q); break;
         NSQ_TYPES(NH_MV)
 #undef NH_MV
+    }
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_nh_mmvq_one(ns_gpu* g, int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols) {
+    if (ns_nh_ait_type(type)) return ncols == 1 ? ns_nh_ait_mmvq(g, type, w, xq, y, n_in, n_out, ncols) : ns_fail("ns_nh_mmvq_one: not this type");
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (!known(type)) return ns_fail("ns_nh_mmvq_one: type " + std::to_string(type) + " is not one the products take");
+    if (n_in % nsq::fmt_of(type).x != 0) return ns_fail("ns_nh_mmvq_one: n_in not whole blocks");
+    if (ncols <= 0 || n_out <= 0) return 0;
+    const auto* W = (const uint8_t*) w;
+    const auto* X = (const Q8_1*) xq;
+    switch (type) {
+#define NH_MV1(T) case T: mmvq_launch_one<T>(W, X, y, (int) n_in, (int) n_out, (int) ncols, g->q); break;
+        NSQ_TYPES(NH_MV1)
+#undef NH_MV1
     }
     NS_LAUNCH_CHECK();
     return 0;

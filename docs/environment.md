@@ -559,6 +559,11 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 | `NS_NC_FUSE` | on | 0: decode's products of one input one at a time (on: q with k, gate with alpha and beta, k with the indexer's k - grouped by the product's shape, the same bits) | llm nemochonk |
 | `NS_NC_PREDICT` | 0 | decode: the next MoE layer's router on this layer's input, its top N picks' experts uploaded ahead (measured slower at 10: off) | llm nemochonk |
 | `NS_NC_PREDICT_UP` | 8 | with NS_NC_PREDICT and NS_NC_CPU: the most predicted misses of the next MoE layer uploaded a layer (with NS_NC_TIMES: the prediction accuracy printed; measured slower: the uploads hold up the card) | llm nemochonk |
+| `NS_NC_MTP` | unset | the MTP block's side file (nemochonk-mtp.gguf, blk.40: 85 MiB on the card, 1.5 GiB of experts pinned, its experts in the expert cache as one more layer); with it decode steps draft and verify (exact: the same ids) | llm nemochonk |
+| `NS_NC_MTP_DRAFTS` | 1 | with NS_NC_MTP: drafts a decode step (one verify pass of 1 + them; 2 and 3 measured slower) | llm nemochonk |
+| `NS_NC_MTP_VOCAB` | 65536 | with NS_NC_MTP: the drafts' head reads the vocabulary's first rows only (a draft past them is turned down by the verify pass) | llm nemochonk |
+| `NS_NC_MTP_MEASURE` | 0 | Debug, with NS_NC_MTP and NS_NC_TIMES: no drafting; the block's next N drafts made after each decode pass and their hit rate per depth printed | llm nemochonk |
+| `NS_NC_SPLIT` | 250,120 | PCIE_US,HOST_US (0: off): a verify pass's misses of a layer split - some uploaded and multiplied on the card in the same pass while the host does the rest, as many as finish soonest by these costs an expert (one-token passes: measured no gain, not split) | llm nemochonk |
 | `NS_NC_TRACE` | off | Debug: a file each MoE layer's picks are written to, a line a layer of a pass | llm nemochonk |
 | `NS_NC_VISION` | unset | the vision projector (AtomicChat's `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`, pixtral): pictures in prompts (`[IMG]`; OpenAI image_url, Anthropic image, a message's images). A bare name: beside the model | llm nemochonk |
 | `NS_NC_VISION_IDLE_S` | 300 | seconds the vision tower's weights stay in host memory after a picture (0: read for each picture) | llm nemochonk |

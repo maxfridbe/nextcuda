@@ -85,6 +85,11 @@ impl Nc {
         self.g.attn.iter().filter(|a| **a).count()
     }
 
+    /// A delta layer's place among them
+    pub(crate) fn gdp_ord(&self, l: usize) -> usize {
+        self.g.attn[..l].iter().filter(|a| !**a).count()
+    }
+
     /// An attention layer's place among them
     pub(crate) fn mqa_ord(&self, l: usize) -> usize {
         self.g.attn[..l].iter().filter(|a| **a).count()
