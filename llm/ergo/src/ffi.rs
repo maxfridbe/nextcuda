@@ -30,6 +30,12 @@ pub struct Api {
     pub middle: unsafe extern "C" fn(G, FM, F, FM, i64, i64) -> c_int,
     pub unlevel: unsafe extern "C" fn(G, FM, F, F, i64, i64) -> c_int,
     pub experts_many: unsafe extern "C" fn(G, c_int, *const u64, *const i32, *const i32, P, FM, i64, i64, i64) -> c_int,
+    pub kv_row_bytes: unsafe extern "C" fn(c_int, i64) -> i64,
+    pub kv_store_q: unsafe extern "C" fn(G, c_int, c_int, F, i64, F, i64, i64, i64, i64, i64, i64, M, M, F) -> c_int,
+    pub kv_mean: unsafe extern "C" fn(G, F, i64, i64, i64, i64, FM) -> c_int,
+    pub attn_q: unsafe extern "C" fn(G, c_int, c_int, F, P, P, i64, i64, i64, i64, i64, i64, i64, FM) -> c_int,
+    pub moe_combine_fixed: unsafe extern "C" fn(G, M, F, *const i32, *const i32, *const i32, F, F, i64, i64, f32) -> c_int,
+    pub fixed_add: unsafe extern "C" fn(G, FM, P, i64) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -73,6 +79,12 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             middle: sym!("ns_llm_ergo_middle"),
             unlevel: sym!("ns_llm_ergo_unlevel"),
             experts_many: sym!("ns_llm_ergo_experts_many"),
+            kv_row_bytes: sym!("ns_llm_ergo_kv_row_bytes"),
+            kv_store_q: sym!("ns_llm_ergo_kv_store_q"),
+            kv_mean: sym!("ns_llm_ergo_kv_mean"),
+            attn_q: sym!("ns_llm_ergo_attn_q"),
+            moe_combine_fixed: sym!("ns_llm_ergo_moe_combine_fixed"),
+            fixed_add: sym!("ns_llm_ergo_fixed_add"),
         })
     })
     .as_ref()

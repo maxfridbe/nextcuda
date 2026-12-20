@@ -186,11 +186,109 @@ struct Layer {
     ffn: Ffn,
 }
 
-/// A layer's key / value cache, half [kv heads][cap][head]: position p in row p % cap
+/// A layer's key / value cache, [kv heads][cap] rows of its form's bytes: position p in row p % cap
 struct Kv {
     k: DevBuf,
     v: DevBuf,
     cap: usize,
+    form: KvForm,
+}
+
+/// The forms of a cache's keys and values (ergo.h's ns_llm_ergo_kv_store_q, `NS_ERGO_KV`): 0 half, 1 q8_0, 2 turbo4, 3 turbo3,
+/// 4 turbo5, 5 turbo6.
+/// The global layers' caches and the drafter's take it; a sliding layer's ring stays half (a few MiB a layer, whatever the context)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvForm {
+    pub k: i32,
+    pub v: i32,
+}
+
+impl KvForm {
+    pub const HALF: KvForm = KvForm { k: 0, v: 0 };
+    pub const NAMES: &'static str = "f16|q8|turbo6|turbo5|turbo4|turbo3|kXvY (X, Y bits of the keys and values: 16, 8 (q8), 6, 5, 4, 3 (turbo))";
+
+    /// A form by its bits: 16 half, 8 q8_0, 6 / 5 / 4 / 3 turbo
+    fn of_bits(b: &str) -> Option<i32> {
+        Some(match b {
+            "16" => 0,
+            "8" => 1,
+            "4" => 2,
+            "3" => 3,
+            "5" => 4,
+            "6" => 5,
+            _ => return None,
+        })
+    }
+
+    fn bits(t: i32) -> &'static str {
+        ["16", "8", "4", "3", "5", "6"][t as usize]
+    }
+
+    pub fn parse(s: &str) -> std::result::Result<KvForm, String> {
+        let both = |t| Ok(KvForm { k: t, v: t });
+        match s {
+            "f16" | "half" => both(0),
+            "q8" | "q8_0" => both(1),
+            "turbo4" => both(2),
+            "turbo3" => both(3),
+            "turbo5" => both(4),
+            "turbo6" => both(5),
+            _ => s.strip_prefix('k').and_then(|r| r.split_once('v')).and_then(|(a, b)| Some(KvForm { k: Self::of_bits(a)?, v: Self::of_bits(b)? }))
+                .ok_or_else(|| format!("NS_ERGO_KV={s}: one of {}", Self::NAMES)),
+        }
+    }
+
+    pub fn name(&self) -> String {
+        match (self.k, self.v) {
+            (0, 0) => "f16".into(),
+            (1, 1) => "q8".into(),
+            (2, 2) => "turbo4".into(),
+            (3, 3) => "turbo3".into(),
+            (4, 4) => "turbo5".into(),
+            (5, 5) => "turbo6".into(),
+            (k, v) => format!("k{}v{}", Self::bits(k), Self::bits(v)),
+        }
+    }
+
+    /// Bytes of one head's row of `head` values in form t
+    pub fn row(t: i32, head: usize) -> usize {
+        match t {
+            0 => head * 2,
+            1 => head + head / 32 * 2,
+            2 => head / 2 + 4,
+            3 => head / 4 + head / 8 + 4,
+            4 => head / 2 + head / 8 + 4,
+            _ => head / 2 + head / 4 + 4,
+        }
+    }
+
+    /// (key, value) bytes of a head's row
+    pub fn rows(&self, head: usize) -> (usize, usize) {
+        (Self::row(self.k, head), Self::row(self.v, head))
+    }
+
+    /// Bytes after a key cache's rows for the mean its keys are stored less (ns_llm_ergo_kv_mean, set by a conversation's first
+    /// pass): [kv heads][head] floats, for the quantized key forms
+    pub fn mu_bytes(&self, heads_kv: usize, head: usize) -> usize {
+        if self.k == 0 { 0 } else { heads_kv * head * 4 }
+    }
+}
+
+/// A key cache's rows of `cap` slots, then its mean (`KvForm::mu_bytes`): the mean's address, null for none.
+/// Layer `rows` of t keys at pos into the cache: at pos 0 (a conversation's first pass) the mean is made from them first
+///
+/// # Safety
+/// k [t][heads_kv][head] rows `ks` floats apart, on the device; the buffer as `session` / `draft_state` made it
+pub(crate) unsafe fn kv_mu(k: &ffi::Api, raw: *mut std::ffi::c_void, form: KvForm, buf: &DevBuf, cap: usize, g: &Geometry, keys: *const f32, ks: i64, t: usize, pos: usize) -> Result<*const f32> {
+    if form.k == 0 {
+        return Ok(std::ptr::null());
+    }
+    let mu = buf.ptr().cast::<u8>().wrapping_add(g.heads_kv * cap * KvForm::row(form.k, g.head)).cast::<f32>();
+    if pos == 0 {
+        // SAFETY: the caller's rows; the mean's room after the cache's rows.
+        ffi::check(unsafe { (k.kv_mean)(raw, keys, ks, t as i64, g.heads_kv as i64, g.head as i64, mu) }, "the keys' mean")?;
+    }
+    Ok(mu)
 }
 
 /// A conversation
@@ -264,6 +362,16 @@ pub struct Options {
     pub ahead: usize,
     /// the shared expert's work waited for before the CPU starts on the routed ones: to measure what doing both at once gives
     pub serial: bool,
+    /// the global layers' (and the drafter's) cache form
+    pub kv: KvForm,
+    /// a dense matrix with no room in VRAM is still made as the dense spec says, in pinned memory (false: kept as the file has it,
+    /// Q8_0, twice the bytes over PCIe each token)
+    pub host_small: bool,
+    /// the drafter's own (None: `kv`); it changes how many drafts are taken, never the text
+    pub kv_draft: Option<KvForm>,
+    /// a long pass's routed experts summed in fixed point, so that it repeats bit for bit whatever order the store hands them
+    /// over in (for measurements: two runs differ only by what they change)
+    pub fixed_sum: bool,
 }
 
 /// Where the experts' bytes come from
@@ -303,6 +411,10 @@ fn cores() -> usize {
 
 pub struct Ergo {
     pub g: Geometry,
+    /// the global layers' cache form, and the drafter's
+    pub kv_form: KvForm,
+    pub kv_draft: KvForm,
+    fixed_sum: bool,
     /// rows of a pass at most
     pub group: usize,
     ahead: usize,
@@ -346,6 +458,9 @@ struct Placer {
     room: u64,
     vram: u64,
     host: u64,
+    /// a matrix the dense spec makes smaller that finds no room in VRAM is made so all the same and kept in pinned memory
+    /// (`Options::host_small`)
+    host_small: bool,
 }
 
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
@@ -365,11 +480,20 @@ impl Ergo {
         let dense: u64 = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && t.name != "token_embd.weight").map(|t| t.bytes).sum();
         let exps: u64 = f.tensors.iter().filter(|t| t.name.contains("_exps.")).map(|t| t.bytes).sum();
         let ctx = o.ctx;
-        let kv = Self::kv_bytes(&g, ctx) * o.sessions.max(1) as u64;
+        if o.kv != KvForm::HALF || o.kv_draft.is_some_and(|f| f != KvForm::HALF) {
+            for t in [o.kv.k, o.kv.v, o.kv_draft.unwrap_or(o.kv).k, o.kv_draft.unwrap_or(o.kv).v] {
+                // SAFETY: arithmetic only.
+                let b = unsafe { (k.kv_row_bytes)(t, g.head as i64) };
+                if b != KvForm::row(t, g.head) as i64 {
+                    return Err(e(format!("ergo: the cache form {} takes heads of 128 (these are {}), or the kernel library is another's", o.kv.name(), g.head)));
+                }
+            }
+        }
+        let kv = Self::kv_bytes(&g, ctx, o.kv) * o.sessions.max(1) as u64;
         let max_stride = |s: &str| f.tensors.iter().filter(|t| t.name.ends_with(s)).map(|t| t.bytes / t.shape[0].max(1)).max().unwrap_or(0);
         let stage_need = g.used as u64 * (max_stride(".ffn_up_exps.weight") + max_stride(".ffn_down_exps.weight"));
         let group = o.group.max(1);
-        let arena_need = Self::arena_bytes(&g, group);
+        let arena_need = Self::arena_bytes(&g, group) + if o.fixed_sum { (group * g.n_embd * 8) as u64 } else { 0 };
         let rope_need = (ctx * g.head * 4) as u64;
         // what is not a matrix of blocks stays in VRAM whatever the room: the kernels read it word by word
         let small: u64 = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && t.name != "token_embd.weight" && !t.name.ends_with("ffn_post_exp_norm.weight") && plain(t.ty)).map(|t| t.bytes).sum();
@@ -378,9 +502,9 @@ impl Ergo {
             return Err(e(format!("ergo: {:.1} GiB free on {}; a context of {ctx} needs {:.1} beside the weights", gib(free), gpu.name, gib(taken + small))));
         }
         let maker = dense::Maker::open(dense::Spec::parse(&o.dense).map_err(e)?, path, o.imatrix.clone(), log)?;
-        let mut pl = Placer { dense: maker, room: free - taken - small, vram: 0, host: 0 };
-        log(format!("ergo: {} layers, {} experts ({} a token) of {:.1} GiB, {:.1} GiB dense; {:.1} GiB free on {}: {:.1} for caches and buffers, {:.1} for matrices",
-                    g.layers, g.expert_count(), g.used, gib(exps), gib(dense), gib(free), gpu.name, gib(taken), gib(pl.room)));
+        let mut pl = Placer { dense: maker, room: free - taken - small, vram: 0, host: 0, host_small: o.host_small };
+        log(format!("ergo: {} layers, {} experts ({} a token) of {:.1} GiB, {:.1} GiB dense; {:.1} GiB free on {}: {:.1} for caches and buffers ({:.2} the {} cache of {ctx}), {:.1} for matrices",
+                    g.layers, g.expert_count(), g.used, gib(exps), gib(dense), gib(free), gpu.name, gib(taken), gib(kv), o.kv.name(), gib(pl.room)));
         // the head first (read once a token, all of it), then the layers in order
         let vec = |name: &str| -> Result<DevBuf> { Ok(vector(&f, &gpu, k, name)?.0) };
         let output_norm = vec("output_norm.weight")?;
@@ -471,7 +595,7 @@ impl Ergo {
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("ergo: loaded in {load_s:.0} s"));
         let guesses = Mutex::new(vec![Default::default(); g.layers]);
-        let mut m = Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, sharing: o.split, keeping: o.keep, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
+        let mut m = Ergo { kv_form: o.kv, kv_draft: o.kv_draft.unwrap_or(o.kv), fixed_sum: o.fixed_sum, g, group, ahead: o.ahead.min(LEADS), serial: o.serial, sharing: o.split, keeping: o.keep, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
         if matches!(&m.source, Source::Store { store, .. } if store.gpu_readable()) {
             // (the fill's reads and their decryption would be timed with them: none starts meanwhile, those under way end)
             let hold = |on: bool| if let Source::Store { store, .. } = &m.source { store.hold_fill(on) };
@@ -493,8 +617,17 @@ impl Ergo {
         if g.sliding[l] { ctx.min(g.window + BACK + CHUNK) } else { ctx }
     }
 
-    pub fn kv_bytes(g: &Geometry, ctx: usize) -> u64 {
-        (0..g.layers).map(|l| (2 * g.heads_kv * Self::kv_cap(g, l, ctx) * g.head * 2) as u64).sum()
+    /// Layer l's cache form: the sliding layers' rings stay half
+    fn kv_form_of(g: &Geometry, l: usize, form: KvForm) -> KvForm {
+        if g.sliding[l] { KvForm::HALF } else { form }
+    }
+
+    pub fn kv_bytes(g: &Geometry, ctx: usize, form: KvForm) -> u64 {
+        (0..g.layers).map(|l| {
+            let f = Self::kv_form_of(g, l, form);
+            let (kr, vr) = f.rows(g.head);
+            (g.heads_kv * Self::kv_cap(g, l, ctx) * (kr + vr) + f.mu_bytes(g.heads_kv, g.head)) as u64
+        }).sum()
     }
 
     /// A pass's buffers: the rows of the whole pass (the stream, its norm in floats and in blocks, the experts' sum, the
@@ -513,8 +646,9 @@ impl Ergo {
         }
         let kv = (0..g.layers).map(|l| {
             let cap = Self::kv_cap(g, l, max_ctx);
-            let b = g.heads_kv * cap * g.head * 2;
-            Ok(Kv { k: DevBuf::new(&self.gpu, b)?, v: DevBuf::new(&self.gpu, b)?, cap })
+            let form = Self::kv_form_of(g, l, self.kv_form);
+            let (kr, vr) = form.rows(g.head);
+            Ok(Kv { k: DevBuf::new(&self.gpu, g.heads_kv * cap * kr + form.mu_bytes(g.heads_kv, g.head))?, v: DevBuf::new(&self.gpu, g.heads_kv * cap * vr)?, cap, form })
         }).collect::<Result<_>>()?;
         Ok(Session { pos: 0, max_ctx, high: 0, last: 0, kv, draft: None })
     }
@@ -623,6 +757,9 @@ impl Ergo {
         self.rms(q0.fp(), &ly.q_norm, &q, t * g.heads, g.head)?;
         self.rms(k0.fp(), &ly.k_norm, &kr, t * g.heads_kv, g.head)?;
         let (ti, hq, hk, d, at) = (t as i64, g.heads as i64, g.heads_kv as i64, g.head as i64, pos as i64);
+        if pos == 0 && !g.sliding[l] && std::env::var("NS_ERGO_KSTATS").is_ok() {
+            self.kstats(l, &q, &kr, &qkv, t)?;
+        }
         let att = self.arena.f32(t * nq)?;
         // SAFETY: the rows and caches as ergo.h and nh.h name them; the value rows inside qkv, `width` floats apart.
         unsafe {
@@ -630,11 +767,75 @@ impl Ergo {
                 ffi::check((k.rope)(self.raw(), q.fp(), ti, hq, d, self.rope.fp(), pos as i64), "rotating the queries")?;
                 ffi::check((k.rope)(self.raw(), kr.fp(), ti, hk, d, self.rope.fp(), pos as i64), "rotating the keys")?;
             }
-            ffi::check((k.kv_store)(self.raw(), kr.fp(), hk * d, qkv.fp().add(nq + nk), width as i64, ti, hk, d, kv.cap as i64, at, kv.k.ptr(), kv.v.ptr()), "storing keys and values")?;
             let window = if g.sliding[l] { g.window as i64 } else { 0 };
-            ffi::check((k.attn)(self.raw(), q.fp(), kv.k.ptr(), kv.v.ptr(), ti, hq, hk, d, kv.cap as i64, at, window, att.fp()), "attention")?;
+            if kv.form == KvForm::HALF {
+                ffi::check((k.kv_store)(self.raw(), kr.fp(), hk * d, qkv.fp().add(nq + nk), width as i64, ti, hk, d, kv.cap as i64, at, kv.k.ptr(), kv.v.ptr()), "storing keys and values")?;
+                ffi::check((k.attn)(self.raw(), q.fp(), kv.k.ptr(), kv.v.ptr(), ti, hq, hk, d, kv.cap as i64, at, window, att.fp()), "attention")?;
+            } else {
+                let (kt, vt) = (kv.form.k, kv.form.v);
+                let mu = kv_mu(k, self.raw(), kv.form, &kv.k, kv.cap, g, kr.fp(), hk * d, t, pos)?;
+                ffi::check((k.kv_store_q)(self.raw(), kt, vt, kr.fp(), hk * d, qkv.fp().add(nq + nk), width as i64, ti, hk, d, kv.cap as i64, at, kv.k.ptr(), kv.v.ptr(), mu), "storing keys and values")?;
+                ffi::check((k.attn_q)(self.raw(), kt, vt, q.fp(), kv.k.ptr(), kv.v.ptr(), ti, hq, hk, d, kv.cap as i64, at, window, att.fp()), "attention")?;
+            }
         }
         self.mul(&ly.out, &self.quantize(att.fp(), nq, t)?, t)
+    }
+
+    /// (NS_ERGO_KSTATS, a first pass) a global layer's keys and values a head: their mean square, the square of their mean over the
+    /// rows and what is left about the mean - how much a cache that keeps keys about a mean of the conversation would gain
+    fn kstats(&self, l: usize, q: &DevBuf, kr: &DevBuf, qkv: &DevBuf, t: usize) -> Result<()> {
+        let g = &self.g;
+        let (nq, nk, d) = (g.heads * g.head, g.heads_kv * g.head, g.head);
+        let (k, all) = (kr.to_f32()?, qkv.to_f32()?);
+        let width = nq + 2 * nk;
+        let mut line = format!("kstats layer {l} rows {t}:");
+        for (name, at, stride) in [("k", 0usize, nk), ("v", nq + nk, width)] {
+            let src: &[f32] = if name == "k" { &k } else { &all };
+            let (mut sq, mut left) = (0f64, 0f64);
+            let mut mean_sq = 0f64;
+            for h in 0..g.heads_kv {
+                let mut mu = vec![0f64; d];
+                for r in 0..t {
+                    for c in 0..d {
+                        mu[c] += src[r * stride + at + h * d + c] as f64 / t as f64;
+                    }
+                }
+                for r in 0..t {
+                    for c in 0..d {
+                        let x = src[r * stride + at + h * d + c] as f64;
+                        sq += x * x;
+                        left += (x - mu[c]) * (x - mu[c]);
+                    }
+                }
+                mean_sq += mu.iter().map(|x| x * x).sum::<f64>() * t as f64;
+            }
+            line += &format!(" {name}: mean square {:.3}, of the mean {:.3}, about it {:.3} ({:.1} %);", sq / (t * g.heads_kv) as f64, mean_sq / (t * g.heads_kv) as f64,
+                             left / (t * g.heads_kv) as f64, 100.0 * left / sq);
+        }
+        // the last row's logits against every key: their largest less their mean, and the softmax's largest weight, mean over heads
+        let qs = q.to_f32()?;
+        let (mut spread, mut top) = (0f64, 0f64);
+        for hq in 0..g.heads {
+            let h = hq / (g.heads / g.heads_kv);
+            let qr = &qs[(t - 1) * nq + hq * d..][..d];
+            let lg: Vec<f64> = (0..t).map(|j| (0..d).map(|c| qr[c] as f64 * k[j * nk + h * d + c] as f64).sum::<f64>() / (d as f64).sqrt()).collect();
+            let mx = lg.iter().cloned().fold(f64::MIN, f64::max);
+            let z: f64 = lg.iter().map(|x| (x - mx).exp()).sum();
+            spread += mx - lg.iter().sum::<f64>() / t as f64;
+            top += 1.0 / z;
+        }
+        line += &format!(" last row's logits: largest - mean {:.2}, top weight {:.3}", spread / g.heads as f64, top / g.heads as f64);
+        eprintln!("{line}");
+        // NS_ERGO_KSTATS=DIR: the pass's queries, keys and values as they reach the cache, f32, to DIR/l{l}.{q,k,v}
+        if let Ok(dir) = std::env::var("NS_ERGO_KSTATS").map(std::path::PathBuf::from) {
+            if dir.is_dir() {
+                let v: Vec<f32> = (0..t).flat_map(|r| all[r * width + nq + nk..][..nk].to_vec()).collect();
+                for (x, b) in [("q", &qs), ("k", &k), ("v", &v)] {
+                    std::fs::write(dir.join(format!("l{l}.{x}")), bytes_of(&b[..])).map_err(|x| e(x.to_string()))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// down . relu^2(up . x), x given as its Q8_1 blocks
@@ -682,6 +883,14 @@ impl Ergo {
         let uses = |x: usize| {
             let a = ent.partition_point(|v| v.1 < x);
             a..a + ent[a..].iter().take_while(|v| v.1 == x).count()
+        };
+        // (NS_ERGO_FIXED_SUM: the batches' sums in integers, added to out at the end)
+        let acc = if self.fixed_sum {
+            let a = self.arena.bytes(t * g.n_embd * 8)?;
+            a.fill(0)?;
+            Some(a)
+        } else {
+            None
         };
         let mut held = next()?;
         while held.is_some() {
@@ -743,10 +952,18 @@ impl Ergo {
                     ffi::check((k.experts_many)(self.raw(), m.down.ty.code() as i32, downs.as_ptr(), first.as_ptr(), std::ptr::null(), uq.ptr(), dn.fp(), g.n_ff_exp as i64, g.n_embd as i64, xs.len() as i64), "experts down")?;
                 }
                 ffi::check((k.unlevel)(self.raw(), dn.fp(), rest.fp(), level.fp(), n as i64, g.n_embd as i64), "the experts' outputs")?;
-                ffi::check((k.moe_combine)(self.raw(), out.fp(), dn.fp(), pt.ptr().cast(), pi.ptr().cast(), px.ptr().cast(), pw.fp(), en.fp(), t as i64, g.n_embd as i64, g.eps, 1),
-                           "combining the experts")?;
+                match &acc {
+                    Some(a) => ffi::check((k.moe_combine_fixed)(self.raw(), a.ptr(), dn.fp(), pt.ptr().cast(), pi.ptr().cast(), px.ptr().cast(), pw.fp(), en.fp(), t as i64, g.n_embd as i64, g.eps),
+                                          "combining the experts")?,
+                    None => ffi::check((k.moe_combine)(self.raw(), out.fp(), dn.fp(), pt.ptr().cast(), pi.ptr().cast(), px.ptr().cast(), pw.fp(), en.fp(), t as i64, g.n_embd as i64, g.eps, 1),
+                                       "combining the experts")?,
+                }
             }
             self.arena.rewind(mark);
+        }
+        if let Some(a) = &acc {
+            // SAFETY: out [t][n_embd] and the sums of the same size.
+            ffi::check(unsafe { (k.fixed_add)(self.raw(), out.fp(), a.ptr(), (t * g.n_embd) as i64) }, "the experts' fixed-point sums")?;
         }
         Ok(())
     }
@@ -1321,6 +1538,14 @@ fn mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, name: &str, pl: &mut Placer) -> R
             pl.room -= n;
             pl.vram += n;
             return Ok(Mat { buf: pl.dense.make(gpu, k, f, t, &raw, ty)?, _host: None, ty, rows: rows as usize, cols: cols as usize });
+        }
+        if pl.host_small {
+            // (made on the card, which has room for it and the file's copy while loading: the caches come later)
+            let made = pl.dense.make(gpu, k, f, t, &raw, ty)?;
+            let mut h = HostBuf::new(gpu, n as usize)?;
+            made.read(0, h.as_mut_slice())?;
+            pl.host += n;
+            return Ok(Mat { buf: h.device_view(0, n as usize)?, _host: Some(h), ty, rows: rows as usize, cols: cols as usize });
         }
     }
     let n = raw.len() as u64;

@@ -37,6 +37,7 @@ fn score(m: &Ergo, ctx: usize, ids: &[u32], out: &str, other: Option<String>) ->
         None => None,
     };
     let (mut text, mut nll, mut n, mut same, mut kl) = (String::new(), 0f64, 0usize, 0usize, 0f64);
+    let t0 = Instant::now();
     for win in ids.chunks(ctx) {
             let mut s = m.session(ctx).map_err(|x| x.0)?;
         for (ci, c) in win.chunks(m.group).enumerate() {
@@ -62,7 +63,7 @@ fn score(m: &Ergo, ctx: usize, ids: &[u32], out: &str, other: Option<String>) ->
                 n += 1;
                 text += &format!("{:.5} {}\n", -lp, t.iter().map(|(i, p)| format!("{i}:{p:.5}")).collect::<Vec<_>>().join(" "));
             }
-            eprintln!("{n} positions: perplexity {:.4}{}", (nll / n.max(1) as f64).exp(),
+            eprintln!("{n} positions, {:.0} s: perplexity {:.4}{}", t0.elapsed().as_secs_f64(), (nll / n.max(1) as f64).exp(),
                       if other.is_some() { format!(", top token the same {:.2} %, KL {:.5}", 100.0 * same as f64 / n.max(1) as f64, kl / n.max(1) as f64) } else { String::new() });
         }
     }

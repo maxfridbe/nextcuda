@@ -168,6 +168,30 @@ __global__ void __launch_bounds__(RT) moe_combine_k(float* out, const float* dn,
     }
 }
 
+// moe_combine_k's sums in fixed point (2^-32): integers add in any order to the same bits, so a long pass whose batches of
+// experts arrive in another order gives the same result (NS_ERGO_FIXED_SUM, for measurements)
+constexpr double FIX = 4294967296.0;
+__global__ void __launch_bounds__(RT) moe_combine_fixed_k(long long* acc, const float* dn, const int32_t* tp, const int32_t* ids, const int32_t* xs, const float* w,
+                                                          const float* en, int64_t C, float eps) {
+    __shared__ float red[32];
+    const int t = blockIdx.x;
+    long long* o = acc + (size_t) t * C;
+    for (int e = tp[t]; e < tp[t + 1]; ++e) {
+        const int j = ids[e];
+        const float* d = dn + (size_t) j * C;
+        const float* n = en + (size_t) xs[j] * C;
+        float m = 0.f;
+        for (int64_t c = threadIdx.x; c < C; c += RT) m += d[c] * d[c];
+        m = w[j] / sqrtf(block_sum(m, red) / (float) C + eps);
+        for (int64_t c = threadIdx.x; c < C; c += RT) o[c] += __double2ll_rn((double) (m * d[c] * n[c]) * FIX);
+    }
+}
+
+__global__ void fixed_add_k(float* out, const long long* acc, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] += (float) ((double) acc[i] / FIX);
+}
+
 unsigned blocks_for(int64_t n, int per) { return (unsigned) ((n + per - 1) / per); }
 
 }  // namespace
@@ -207,6 +231,27 @@ int ns_llm_ergo_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, 
     const int64_t lo = window > 0 && p0 - window + 1 > 0 ? p0 - window + 1 : 0;
     if (p0 + T - lo > cap) return ns_fail("ns_llm_ergo_attn: the cache has " + std::to_string(cap) + " slots for " + std::to_string(p0 + T - lo) + " keys");
     attn_k<8><<<(unsigned) (T * Hkv), CH, 0, g->q>>>(q, (const __half*) kc, (const __half*) vc, (int) Hkv, cap, p0, window, out);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_ergo_moe_combine_fixed(ns_gpu* g, int64_t* acc, const float* dn, const int32_t* tp, const int32_t* ids, const int32_t* xs, const float* w,
+                                  const float* en, int64_t T, int64_t C, float eps) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    moe_combine_fixed_k<<<(unsigned) T, RT, 0, g->q>>>((long long*) acc, dn, tp, ids, xs, w, en, C, eps);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_ergo_fixed_add(ns_gpu* g, float* out, const int64_t* acc, int64_t n) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (n <= 0) return 0;
+    fixed_add_k<<<blocks_for(n, 256), 256, 0, g->q>>>(out, (const long long*) acc, n);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
