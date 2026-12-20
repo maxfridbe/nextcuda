@@ -113,7 +113,7 @@ language models (nextcuda llm ...; the names without `llm` still work):
   nextcuda llm info <model.gguf>      the architecture and geometry, every tensor checked by role, bytes by group
   nextcuda llm tokenize <model.gguf> <text>
   nextcuda llm check <model.gguf> <dump dir> [--gpu N[,M]]    the forward pass against a reference dump
-  nextcuda llm spec-check <model.gguf> --prompt TEXT [--n N] [--rows R (2..5)] [--gpu 0,1]
+  nextcuda llm spec-check <model.gguf> --prompt TEXT [--n N] [--rows R (2..5)] [--gpu 0,1] [--replay]
                                 verify passes against one-token decode, logits compared
   nextcuda llm kernels <model.gguf> [--gpu N]   each weight type's decode kernel against the exact path
   nextcuda llm prepare <model.gguf>             the files its engine makes beside it (deepseek4: the MTP sidecar)
@@ -898,6 +898,31 @@ fn spec_check(args: &[String]) -> Result<(), String> {
     }
     let mut b = eng.session(ids.len() + n + 4).map_err(e)?;
     eng.feed(&mut b, &ids, &mut none).map_err(e)?;
+    if args.iter().any(|a| a == "--replay") {
+        // each token after a pass undone: even steps a one-row pass of another token rolled back to none of it, odd
+        // steps a 2-row pass rolled back to one row and then to none; then the token one row a pass, its logits against
+        // the reference's bit for bit (the state a rollback leaves the same as never having made the pass)
+        let mut differ = 0;
+        for (i, &t) in toks.iter().enumerate() {
+            let other = if t == 0 { 1 } else { t - 1 };
+            if i % 2 == 0 {
+                eng.forward(&mut b, &[other], &mut none).map_err(e)?;
+                eng.rollback(&mut b, 0).map_err(e)?;
+            } else {
+                eng.forward_rows(&mut b, &[t, other], 2, &mut none).map_err(e)?;
+                eng.rollback(&mut b, 1).map_err(e)?;
+                eng.rollback(&mut b, 0).map_err(e)?;
+            }
+            let got = eng.forward(&mut b, &[t], &mut none).map_err(e)?;
+            let same = got.iter().zip(&refs[i]).all(|(x, y)| x.to_bits() == y.to_bits());
+            differ += usize::from(!same);
+            if !same || i % 16 == 0 {
+                println!("replay {:>4} (pos {:>5}) {}", i, ids.len() + i, if same { "same bits" } else { "DIFFERENT" });
+            }
+        }
+        println!("replay: {differ} of {n} steps with other logits than the reference");
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--layers") {
         // a verify pass's row against a one-token pass from the same state, step by step; --at N: N one-token passes
         // first

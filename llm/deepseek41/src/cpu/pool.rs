@@ -13,6 +13,8 @@ struct Run {
     f: Task,
     parts: usize,
     gen: u64,
+    /// how long (us) the workers spin after this run before they sleep
+    spin: u64,
 }
 // SAFETY: the function is only called for a part claimed under its generation, and `run` outlasts every part.
 unsafe impl Send for Run {}
@@ -62,10 +64,14 @@ impl Pool {
     }
 
     fn publish(&self, f: Task, parts: usize) -> Run {
+        self.publish_spin(f, parts, spin_us())
+    }
+
+    fn publish_spin(&self, f: Task, parts: usize, spin: u64) -> Run {
         let sh = &*self.sh;
         let run = {
             let mut g = sh.run.lock().unwrap();
-            let run = Run { f, parts, gen: (sh.gen.load(Relaxed) + 1) & 0xffff_ffff };
+            let run = Run { f, parts, gen: (sh.gen.load(Relaxed) + 1) & 0xffff_ffff, spin };
             sh.left.store(parts, Relaxed);
             sh.next.store(run.gen << 32, Release);
             g.0 = Some(run);
@@ -118,8 +124,27 @@ impl Pool {
         *aside = None;
     }
 
+    /// Wakes the sleeping workers with a run of no parts, so that they spin (ready for the next `run`) while the caller does
+    /// something short first; returns at once
+    pub fn wake(&self) {
+        fn none(_: usize) {}
+        static NONE: fn(usize) = none;
+        let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop();
+        if !self.threads.is_empty() {
+            let f: &(dyn Fn(usize) + Sync) = &NONE;
+            self.publish(f, 0);
+        }
+    }
+
     /// f(0..parts) over the workers and this thread. Panics when a part did.
     pub fn run(&self, parts: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.run_spin(parts, f, spin_us());
+    }
+
+    /// `run`, after which the workers spin `spin` us (not NS_DS41_POOL_SPIN) before they sleep: for a run that is the last
+    /// of its kind for a while (a layer's last host products, the next host call a readback away)
+    pub fn run_spin(&self, parts: usize, f: &(dyn Fn(usize) + Sync), spin: u64) {
         if parts == 0 {
             return;
         }
@@ -128,7 +153,7 @@ impl Pool {
         let sh = &*self.sh;
         // SAFETY: only the lifetime is erased: this function returns after the last call of f has.
         let f: Task = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Task>(f) };
-        let run = self.publish(f, parts);
+        let run = self.publish_spin(f, parts, spin);
         work(sh, run);
         while sh.left.load(Acquire) > 0 {
             std::hint::spin_loop();
@@ -158,11 +183,20 @@ fn work(sh: &Shared, run: Run) {
     }
 }
 
+/// NS_DS41_POOL_SPIN=US: how long a worker spins after a run before it sleeps (default 200, at most 5000): a decode
+/// layer's host call comes a router readback (~0.5 ms) after the last one, and a worker asleep by then costs the call
+/// its wake-up. Bounded: between requests the workers sleep after this long
+pub(crate) fn spin_us() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_DS41_POOL_SPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(200).min(5000))
+}
+
 fn worker(sh: &Shared) {
     let mut seen = 0;
+    let mut spin = Duration::from_micros(spin_us());
     loop {
         let t = Instant::now();
-        while sh.gen.load(Acquire) == seen && t.elapsed() < Duration::from_micros(200) {
+        while sh.gen.load(Acquire) == seen && t.elapsed() < spin {
             for _ in 0..32 {
                 std::hint::spin_loop();
             }
@@ -180,6 +214,7 @@ fn worker(sh: &Shared) {
             }
         };
         seen = run.gen;
+        spin = Duration::from_micros(run.spin);
         work(sh, run);
     }
 }

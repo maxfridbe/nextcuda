@@ -10,6 +10,7 @@
 //! The scheme is ergo's store (llm/ergo/src/store.rs: direct reads into aligned slots, RAM under VRAM), cut down: no
 //! prefetch, no heat, no profile yet. The file's reads are synchronous.
 
+use crate::forward::test_fault;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -114,6 +115,12 @@ pub struct Stats {
     /// reads the call waited for itself (demand misses) and their seconds
     pub demand_reads: u64,
     pub sync_read_s: f64,
+    /// NS_DS41_GROUP_LEND: the tail's slots taken back for a group
+    pub tail_takes: u64,
+    /// NS_DS41_GROUP_LEND: hits on an expert in a tail slot
+    pub tail_hits: u64,
+    /// NS_DS41_GROUP_LEND: seconds in `take_tail` (its fence: the copies and the card's queue waited for)
+    pub tail_take_s: f64,
 }
 
 struct Lru {
@@ -187,10 +194,24 @@ pub struct Store {
     pub layers: Vec<Moe>,
     experts: usize,
     files: Arc<Files>,
-    /// VRAM: one allocation of slots of `vslot` bytes
+    /// VRAM: one allocation of slots of `vslot` bytes, then the tail (`tail` bytes: NS_DS41_GROUP_CHUNKS' buffers)
     vram: DevBuf,
     vslot: usize,
     v: Lru,
+    /// the slots before the tail; the tail's whole slots, lent to the cache between groups (NS_DS41_GROUP_LEND); whether
+    /// they are in it now (`v`'s slots past `nmain`)
+    nmain: usize,
+    tail: usize,
+    ntail: usize,
+    tail_on: bool,
+    /// out of the cache and fenced (the card's work and the copies before it done): a group may write it
+    tail_safe: bool,
+    /// the last copy to the card's ticket (one copy lane: it fences all before it)
+    last_copy: Option<i64>,
+    /// a failed call's copies not waited for yet (`drain`)
+    undrained: bool,
+    /// NS_DS41_TEST_FAULT: the expert whose upload a fault stopped
+    fault_key: Option<(u32, usize)>,
     /// RAM: slabs of page-aligned slots; each slab's slots of one size class (NS_DS41_RAM_CLASSES): `csz[c]` bytes, up
     /// to `ccap[c]` of them, for the layers `lcls` puts in class c
     slabs: Vec<HostBuf>,
@@ -220,6 +241,7 @@ pub struct Store {
     tick: u64,
     /// the share of host experts sent to the card instead, summed (`place`)
     credit: f32,
+    recent: Option<Vec<u64>>,
     pub stats: Stats,
     /// what the last `place` did with each id (NS_DS41_PLACE_TRACE): Kind as u8
     pub kinds: Vec<u8>,
@@ -254,7 +276,10 @@ pub enum Kind {
 
 impl Store {
     /// The layers' expert tensors; VRAM for `vram_bytes` of experts, page-locked RAM for `ram_bytes` at most
-    pub fn open(f: &Gguf, gpu: &Arc<Gpu>, n_layer: usize, vram_bytes: u64, ram_bytes: u64) -> Result<Store> {
+    ///
+    /// `tail_bytes` more VRAM after the slots, for NS_DS41_GROUP_CHUNKS' buffers (`tail`); with `lend`, its whole slots
+    /// are the cache's too while no group runs (`take_tail`, `lend_tail`)
+    pub fn open(f: &Gguf, gpu: &Arc<Gpu>, n_layer: usize, vram_bytes: u64, ram_bytes: u64, tail_bytes: u64, lend: bool) -> Result<Store> {
         let layers: Vec<Moe> = (0..n_layer).map(|il| {
             let m = |n: &str| Mat::of(f, &format!("blk.{il}.ffn_{n}_exps.weight"));
             Ok(Moe { gate: m("gate")?, up: m("up")?, down: m("down")? })
@@ -273,19 +298,20 @@ impl Store {
         if nv < experts || ccap.iter().any(|&c| c < experts) {
             return Err(e(format!("room for {nv} experts in VRAM and {ccap:?} in RAM: a layer's {experts} need to fit both")));
         }
-        let vram = DevBuf::new(gpu, nv * vslot)?;
+        let (tail, ntail) = tail_slots(tail_bytes, vslot, lend);
+        let vram = DevBuf::new(gpu, nv * vslot + tail)?;
         let mut v = Lru::new();
-        v.add_slots(nv);
+        v.add_slots(nv + ntail);
         let mut direct = Vec::new();
         let mut plain = Vec::new();
         for p in &f.paths {
             plain.push(File::open(p).map_err(|x| e(format!("{}: {x}", p.display())))?);
             direct.push(std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(p).ok());
         }
-        let mut s = Store { gpu: gpu.clone(), layers, experts, files: Arc::new(Files { direct, plain }), vram, vslot, v, slabs: Vec::new(), bases: Vec::new(),
+        let mut s = Store { gpu: gpu.clone(), layers, experts, files: Arc::new(Files { direct, plain }), vram, vslot, v, nmain: nv, tail, ntail, tail_on: ntail > 0, tail_safe: false, last_copy: None, undrained: false, fault_key: None, slabs: Vec::new(), bases: Vec::new(),
                             in_slab: Vec::new(), stage: [None, None], staging: hmax + 2 * experts <= (ram_bytes / hslot as u64) as usize, ahead: None, fetch: None,
                             guessed: (usize::MAX, Vec::new()), hslot, hcls: Vec::new(), chave: vec![0; csz.len()], lcls, csz, ccap,
-                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, stats: Stats::default(), kinds: Vec::new(), tickets: Vec::new(), hold: false, held: None, waits: Vec::new() };
+                            h: Lru::new(), hoff: HashMap::new(), tick: 0, credit: 0.0, recent: recent_slots(n_layer, experts), stats: Stats::default(), kinds: Vec::new(), tickets: Vec::new(), hold: false, held: None, waits: Vec::new() };
         // the staging slabs now, before the RAM slots take what the driver will pin: without them a prompt's reads evict
         if s.staging && (s.stage_at(0, 0).is_err() || s.stage_at(1, 0).is_err()) {
             s.stage = [None, None];
@@ -293,6 +319,82 @@ impl Store {
             s.ccap = caps(&s.lcls, &s.csz, (hmax + 2 * experts) * hslot);
         }
         Ok(s)
+    }
+
+    /// The tail's bytes (None: no tail)
+    /// Whether the tail is lent (it holds a whole slot at least)
+    pub fn lends(&self) -> bool {
+        self.ntail > 0
+    }
+
+    pub fn tail_buf(&self) -> Result<Option<DevBuf>> {
+        if self.tail == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.vram.view(self.nmain * self.vslot, self.tail)?))
+    }
+
+    /// Before a group writes the tail: its slots out of the cache first (nothing places into them from here on), then
+    /// the copies to the card and the card's work queued so far waited for (a copy into a tail slot or a product reading
+    /// one). Their experts are in RAM or the file still. When the wait fails the tail stays out, and unsafe: this is an
+    /// error now and at the next call, until a wait succeeds
+    pub fn take_tail(&mut self) -> Result<()> {
+        let t0 = std::time::Instant::now();
+        let r = self.take_tail_in();
+        self.stats.tail_take_s += t0.elapsed().as_secs_f64();
+        r
+    }
+
+    fn take_tail_in(&mut self) -> Result<()> {
+        if self.tail_on {
+            self.join_fetch()?;
+            for s in self.nmain..self.v.owner.len() {
+                if let Some(k) = self.v.owner[s] {
+                    self.v.at.remove(&k);
+                }
+            }
+            self.v.owner.truncate(self.nmain);
+            self.v.used.truncate(self.nmain);
+            self.tail_on = false;
+            self.tail_safe = false;
+            self.stats.tail_takes += 1;
+        }
+        if !self.tail_safe {
+            if test_fault("take") {
+                return Err(e("test fault: take_tail's fence failed"));
+            }
+            self.fence()?;
+            self.tail_safe = true;
+        }
+        Ok(())
+    }
+
+    /// The copies to the card (one lane: the last one's ticket) and the card's queue waited for
+    fn fence(&self) -> Result<()> {
+        if let Some(t) = self.last_copy {
+            self.gpu.wait_ticket(t)?;
+        }
+        self.gpu.sync()
+    }
+
+    /// After a group: the tail's slots back in the cache, empty (a copy into one waits for the card's queue as any copy
+    /// does). `done`: the group's work on the card waited for already; else (after an error) waited for here, and the
+    /// tail kept out when that fails
+    pub fn lend_tail(&mut self, done: bool) -> Result<()> {
+        if self.ntail == 0 || self.tail_on {
+            return Ok(());
+        }
+        if !done {
+            self.tail_safe = false;
+            if test_fault("lend") {
+                return Err(e("test fault: lend_tail's fence failed"));
+            }
+            self.fence()?;
+        }
+        self.v.add_slots(self.ntail);
+        self.tail_on = true;
+        self.tail_safe = false;
+        Ok(())
     }
 
     pub fn slots(&self) -> (usize, usize) {
@@ -344,7 +446,42 @@ impl Store {
     /// until the next call. `ahead`: a scan that also reads the next layer's uncached experts meanwhile (all of them).
     /// `scan`: a pass that takes most of the layer's experts (a prompt's), whose reads past a full
     /// cache go to staging slots instead of evicting what the next pass wants; the host multiplies those.
-    pub fn place(&mut self, layer: usize, ids: &[usize], host: &[bool], upload: f32, scan: bool, ahead: bool) -> Result<(Vec<Where>, Option<i64>)> {
+    pub fn place(&mut self, layer: usize, ids: &[usize], host: &[bool], upload: f32, single: bool, scan: bool, ahead: bool) -> Result<(Vec<Where>, Option<i64>)> {
+        // after a failed call whose copies could not be waited for: no source or slot reused until they are
+        if self.undrained {
+            if let Err(x) = self.drain() {
+                eprintln!("deepseek41: a failed call's copies still not waited for ({x}): this call refused, nothing changed");
+                return Err(x);
+            }
+            eprintln!("deepseek41: a failed call's copies waited for at last");
+        }
+        let r = self.place_in(layer, ids, host, upload, single, scan, ahead);
+        if let Err(x) = &r {
+            // A partial upload (or a failure after some copies): the copies queued so far read RAM slots and staging
+            // slabs a later call may refill, and write slots now free. Waited for here; while that fails, every
+            // later call waits first (fails closed)
+            match self.drain() {
+                Ok(()) => eprintln!("deepseek41: a place failed ({x}); its copies waited for"),
+                Err(d) => eprintln!("deepseek41: a place failed ({x}), then waiting for its copies failed too: {d}"),
+            }
+        }
+        r
+    }
+
+    /// The copy lane's queued copies waited for; `undrained` until that succeeds
+    fn drain(&mut self) -> Result<()> {
+        self.undrained = true;
+        if test_fault("drain") {
+            return Err(e("test fault: waiting for the copies failed"));
+        }
+        if let Some(t) = self.last_copy {
+            self.gpu.wait_ticket(t)?;
+        }
+        self.undrained = false;
+        Ok(())
+    }
+
+    fn place_in(&mut self, layer: usize, ids: &[usize], host: &[bool], upload: f32, single: bool, scan: bool, ahead: bool) -> Result<(Vec<Where>, Option<i64>)> {
         let class = match &self.fetch {
             Some(f) if f.layer == layer => {
                 let n = f.slots.iter().filter(|(k, _)| ids.iter().any(|&x| self.key(layer, x) == *k)).count();
@@ -453,6 +590,10 @@ impl Store {
                 }
             }
         }
+        // Count misses before allocating any VRAM slots. Keep the router and result order unchanged.
+        let adaptive = single && self.recent.is_some();
+        let enough = adaptive && ids.iter().filter(|&&x| !self.v.at.contains_key(&self.key(layer, x))).take(2).count() == 2;
+        let mut admitted = false;
         let mut out = Vec::with_capacity(ids.len());
         let (mut after, mut last) = (None, None);
         let mut cold = Vec::new();
@@ -461,11 +602,22 @@ impl Store {
         for (&x, &h) in ids.iter().zip(host) {
             self.tickets.push(None);
             let k = self.key(layer, x);
+            let eligible = if adaptive {
+                let window = 8 * self.layers.len() as u64;
+                let last = &mut self.recent.as_mut().unwrap()[k as usize];
+                let old = std::mem::replace(last, now);
+                enough && !admitted && old != 0 && now - old <= window
+            } else {
+                true
+            };
             let read_now = reads.iter().any(|r| r.0 == k);
             if let Some(&s) = self.v.at.get(&k) {
                 self.v.used[s] = now;
                 self.stats.vram_hits += 1;
                 self.kinds.push(Kind::VramHit as u8);
+                if s >= self.nmain {
+                    self.stats.tail_hits += 1;
+                }
             } else {
                 let offs = self.hoff[&k];
                 // its slab and where it starts there; its address
@@ -482,8 +634,9 @@ impl Store {
                     }
                 };
                 if h {
-                    self.credit += upload;
-                    if self.credit < 1.0 || staged.contains_key(&k) {
+                    // Twice the usual credit only for one-row passes. Unspent credit is capped below.
+                    self.credit += if adaptive { (2.0 * upload).min(1.0) } else { upload };
+                    if self.credit < 1.0 || !eligible || staged.contains_key(&k) {
                         self.credit = self.credit.min(1.0);
                         self.stats.host += 1;
                         self.kinds.push(if staged.contains_key(&k) { Kind::HostStaged } else if read_now { Kind::HostRead } else { Kind::HostRam } as u8);
@@ -491,8 +644,17 @@ impl Store {
                         continue;
                     }
                     self.credit -= 1.0;
+                    admitted = true;
                 }
-                let s = self.v.victim(now).ok_or_else(|| e("no VRAM slot free for an expert"))?;
+                // (NS_DS41_TEST_FAULT same-slot: the expert whose upload failed goes back into the slot it failed in, if that
+                // slot is still free and not used by this call - the normal victim otherwise)
+                let s = match self.fault_key {
+                    Some((fk, fs)) if fk == k && fs < self.v.owner.len() && test_fault("same-slot") && self.v.owner[fs].is_none() && self.v.used[fs] < now => fs,
+                    _ => self.v.victim(now).ok_or_else(|| e("no VRAM slot free for an expert"))?,
+                };
+                if self.fault_key.is_some_and(|f| f.1 == s && f.0 != k) {
+                    eprintln!("deepseek41: test fault: the failed upload's slot {s} taken next by layer {layer} expert {x}");
+                }
                 self.v.take(s, k, now);
                 if scan && scan_cold() && !self.hold {
                     cold.push(s);
@@ -510,11 +672,37 @@ impl Store {
                     Some(sl) => &self.slabs[sl],
                     None => &self.stage[cur].as_ref().expect("a staging slab its experts are in").0,
                 };
+                if self.fault_key.is_some_and(|f| f.0 == k) {
+                    // (tests: the expert whose upload failed, again: where from and to)
+                    eprintln!("deepseek41: test fault: layer {layer} expert {x} uploaded again into slot {s} from host {addr:#x}");
+                    self.fault_key = None;
+                }
                 let mut at = s * self.vslot;
-                for (m, off) in moe.mats().iter().zip(offs) {
+                for (mi, (m, off)) in moe.mats().iter().zip(offs).enumerate() {
+                    // (NS_DS41_TEST_FAULT copy-group / copy-decode: an upload failing after its first matrix is queued)
+                    if mi == 1 && test_fault(if !self.tail_on && self.ntail > 0 { "copy-group" } else if single { "copy-decode" } else { "copy-other" }) {
+                        eprintln!("deepseek41: test fault: layer {layer} expert {x}'s upload into slot {s} from host {addr:#x} failed after its first matrix");
+                        self.fault_key = Some((k, s));
+                        self.v.owner[s] = None;
+                        self.v.at.remove(&k);
+                        return Err(e("test fault: an upload failed part-way"));
+                    }
                     // the slot's bytes, written by the reads (joined) and not changed until the copy is done: the next
                     // call that could reuse the slot comes after the stream has waited for it
-                    last = Some(self.vram.copy_from_host_async(at, src, base + off, m.stride, after.as_deref().unwrap_or(&[]))?);
+                    match self.vram.copy_from_host_async(at, src, base + off, m.stride, after.as_deref().unwrap_or(&[])) {
+                        Ok(t) => {
+                            last = Some(t);
+                            if t != 0 {
+                                self.last_copy = Some(t);
+                            }
+                        }
+                        Err(x) => {
+                            // (a slot part copied: not the expert's)
+                            self.v.owner[s] = None;
+                            self.v.at.remove(&k);
+                            return Err(x);
+                        }
+                    }
                     at += m.stride.next_multiple_of(256);
                 }
                 *self.tickets.last_mut().expect("this id's") = last.filter(|&t| t != 0);
@@ -539,7 +727,7 @@ impl Store {
             if !reads.is_empty() {
                 let (files, moe, first) = (self.files.clone(), self.layers[nl], nl * self.experts);
                 // (the slab stays until the store's next call or its drop, which join this first)
-                let job = std::thread::Builder::new().name("ds41-ahead".into()).spawn(move || read(&files, &moe, first, &reads))
+                let job = std::thread::Builder::new().name("ds41-ahead".into()).spawn_counted(move || read(&files, &moe, first, &reads))
                     .map_err(|x| e(format!("a reader thread: {x}")))?;
                 self.ahead = Some(Ahead { layer: nl, buf: nb, keys, job });
             }
@@ -586,8 +774,23 @@ impl Store {
             return Ok(());
         }
         let (files, moe, first) = (self.files.clone(), self.layers[layer], layer * self.experts);
-        let job = std::thread::Builder::new().name("ds41-fetch".into()).spawn(move || read(&files, &moe, first, &reads))
-            .map_err(|x| e(format!("a reader thread: {x}")))?;
+        let job = if test_fault("spawn") {
+            Err(std::io::Error::other("test fault"))
+        } else {
+            std::thread::Builder::new().name("ds41-fetch".into()).spawn_counted(move || read(&files, &moe, first, &reads))
+        };
+        let job = match job {
+            Ok(j) => j,
+            Err(x) => {
+                // the slots taken above hold nothing yet: out of the cache again (as join_fetch does after a failed read)
+                for (k, slot) in slots {
+                    self.h.owner[slot] = None;
+                    self.h.at.remove(&k);
+                }
+                self.guessed = (layer, Vec::new());
+                return Err(e(format!("a reader thread: {x}")));
+            }
+        };
         self.fetch = Some(Fetch { layer, slots, job });
         Ok(())
     }
@@ -654,6 +857,9 @@ impl Drop for Store {
 }
 
 /// The experts' matrices (keys from `first`, the layer's first) into the slots at the given addresses, READERS reads at a time
+/// Threads spawned to read experts (a fetch's or a read ahead's, and each read's readers), all along: the trace's count
+pub static SPAWNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn read(files: &Files, moe: &Moe, first: usize, reads: &[(u32, usize)]) -> std::result::Result<Read, String> {
     let t0 = Instant::now();
     let mut jobs = Vec::new();
@@ -675,6 +881,7 @@ fn read(files: &Files, moe: &Moe, first: usize, reads: &[(u32, usize)]) -> std::
     let cached = std::sync::atomic::AtomicU64::new(0);
     let (direct, plain) = (&files.direct, &files.plain);
     let errs: Vec<String> = std::thread::scope(|sc| {
+        SPAWNS.fetch_add(READERS.min(jobs.len()) as u64, std::sync::atomic::Ordering::Relaxed);
         let hs: Vec<_> = (0..READERS.min(jobs.len())).map(|_| sc.spawn(|| -> std::result::Result<(), String> {
             loop {
                 let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -760,4 +967,45 @@ fn caps(lcls: &[u8], csz: &[usize], bytes: usize) -> Vec<usize> {
     let w: Vec<usize> = (0..csz.len()).map(|c| lcls.iter().filter(|&&l| l as usize == c).count() * csz[c]).collect();
     let all: usize = w.iter().sum::<usize>().max(1);
     (0..csz.len()).map(|c| (bytes as f64 * w[c] as f64 / all as f64 / csz[c] as f64) as usize).collect()
+}
+
+/// Opt-in experiment. Only actual one-row demand updates the per-expert timestamp.
+fn recent_slots(layers: usize, experts: usize) -> Option<Vec<u64>> {
+    (std::env::var("NS_DS41_RECENT8").as_deref() == Ok("1")).then(|| vec![0; layers * experts])
+}
+
+/// NS_DS41_GROUP_LEND's tail: its bytes (256-aligned) and the whole slots lent. A tail under one slot is not made at
+/// all when lending (the group then has buffers of its own), so a lent tail always has slots to take and give back
+fn tail_slots(tail_bytes: u64, vslot: usize, lend: bool) -> (usize, usize) {
+    let tail = (tail_bytes as usize).next_multiple_of(256);
+    match (lend, tail / vslot.max(1)) {
+        (false, _) => (tail, 0),
+        (true, 0) => (0, 0),
+        (true, n) => (tail, n),
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::tail_slots;
+
+    #[test]
+    fn a_sub_slot_tail_is_not_lent() {
+        let vslot = 10_229_760;
+        assert_eq!(tail_slots(5_000_000, vslot, true), (0, 0));
+        assert_eq!(tail_slots(4 * 193 << 20, vslot, true).1, 4 * 193 * (1 << 20) / vslot);
+        assert_eq!(tail_slots(5_000_000, vslot, false), (5_000_192, 0));
+        assert_eq!(tail_slots(0, vslot, true), (0, 0));
+    }
+}
+
+trait Counted {
+    fn spawn_counted<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(self, f: F) -> std::io::Result<std::thread::JoinHandle<T>>;
+}
+
+impl Counted for std::thread::Builder {
+    fn spawn_counted<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(self, f: F) -> std::io::Result<std::thread::JoinHandle<T>> {
+        SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.spawn(f)
+    }
 }

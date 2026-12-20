@@ -34,12 +34,48 @@ int ns_ds41s_mv1(ns_gpu* g, int type, const void* w, int64_t rowb, const float* 
  * and up */
 #define NS_DS41S_MANY 8
 int ns_ds41s_mv1_many(ns_gpu* g, int type, int n, const void* const* w, const int64_t* rowb, const float* const* x, float* const* y, const int64_t* rows, int64_t cols);
+/* ns_ds41s_mv1_many in one of its variants, the same bits (for NS_DS41_MV_BENCH): cfg = U | R << 4 | W << 8 | S << 12 - a
+ * warp R rows, U pieces loaded ahead, W warps a block, S Q8_0 through shared memory; 0 the default */
+int ns_ds41s_mv1_cfg(ns_gpu* g, int cfg, int type, int n, const void* const* w, const int64_t* rowb, const float* const* x, float* const* y, const int64_t* rows, int64_t cols);
 
 /* attn.cu: the attention of a pass of a few rows (1 to 15: a decode step, a draft's check), the same bits as ds41.h's
  * ns_llm_deepseek41_attend (its attend_k), the same arguments; 512 threads a row's head in place of 128 */
 int ns_ds41s_attend_supported(int64_t T, int64_t H, int64_t D, int64_t window, int64_t K);
 int ns_ds41s_attend(ns_gpu* g, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K, const float* sinks,
                     float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale);
+
+/* ns_ds41s_attend in one of its variants, the same bits (for NS_DS41_MV_BENCH): cfg = HG | E << 4 | L << 8 - HG heads a
+ * block, E the exponentials by all the threads first, L the keys read as global loads; 0 the default */
+int ns_ds41s_attend_cfg(ns_gpu* g, int cfg, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K,
+                        const float* sinks, float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale);
+
+/* ns_ds41s_attend_cfg's variant hg (1 or 2 heads a block) with the output's inverse rope folded in: the same bits as
+ * the attention and then ns_llm_deepseek41_rope (inverse, dims [D - n_dims, D) of each head, positions pos0 + t); D 512 */
+int ns_ds41s_attend_rope(ns_gpu* g, int hg, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K,
+                         const float* sinks, float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale, int64_t n_dims,
+                         float theta_scale, float freq_scale, float ext_factor, float corr0, float corr1, float mscale);
+
+/* idx.cu: the indexer's scores of a pass of a few rows (1 to 15), the same bits as ds41.h's ns_llm_deepseek41_idx_score
+ * (its idx_score_k) and its arguments; a warp a key, a lane a head (H <= 32, D <= 128) */
+int ns_ds41s_idx_score_supported(int64_t T, int64_t H, int64_t D, int64_t blk);
+int ns_ds41s_idx_score(ns_gpu* g, const float* iq, const float* w, const float* keys, int64_t ks, int64_t koff, float* score, int64_t T, int64_t H, int64_t D,
+                       int64_t n, int64_t ld, int64_t pos0, int64_t ratio, const int32_t* cand, int64_t nc, int64_t blk);
+
+/* prep.cu: the attention projections' small steps of a pass of a few rows (1 to 15), the same bits as the engine's
+ * launches they replace. qkv_norm: ns_llm_deepseek41_rms_norm in place on qr [T][cq] (weights wq) and on kv [T][d]
+ * (weights wkv), one launch. qkv_rope: ns_llm_deepseek41_rope on q [T][H][D] and kv [T][D] (dims [D - n_dims, D) of
+ * each head, positions pos0 + t, not inverse) and then ns_llm_deepseek41_window_put of kv into ring [cap][D], one launch */
+int ns_ds41s_qkv_norm(ns_gpu* g, float* qr, const float* wq, int64_t cq, float* kv, const float* wkv, int64_t d, int64_t T, float eps);
+int ns_ds41s_qkv_rope(ns_gpu* g, float* q, int64_t H, float* kv, float* ring, int64_t cap, int64_t T, int64_t D, int64_t n_dims, int64_t pos0, float theta_scale,
+                      float freq_scale, float ext_factor, float corr0, float corr1, float mscale);
+
+/* d2h.cu: bytes from the card (src) into pinned host memory (dst_pinned) on the GPU's stream, then waited for: blocking 0
+ * by cudaStreamSynchronize (as ns_copy_from and ns_sync), 1 by an event made with cudaEventBlockingSync (the thread
+ * sleeps). An error leaves the copy perhaps queued: the caller syncs the GPU before the memory is used again */
+int ns_ds41s_read_wait(ns_gpu* g, void* dst_pinned, const void* src, size_t bytes, int blocking);
+/* d2h.cu: as ns_ds41s_read_wait, but asleep for sleep_ns from the call's start (CLOCK_MONOTONIC, the calling thread's timer
+ * slack set to 1 ns) unless the copy is done already, then spinning (cudaEventSynchronize of an ordinary event) */
+int ns_ds41s_read_hybrid(ns_gpu* g, void* dst_pinned, const void* src, size_t bytes, int64_t sleep_ns);
 
 #ifdef __cplusplus
 }

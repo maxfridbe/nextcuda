@@ -131,8 +131,8 @@ unsafe fn iq2xxs_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: u
         for p in 0..np {
             let b = row.add(p * 132);
             // the lines ahead: the matrix is read straight through
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1088).cast());
             let (lo, hi) = (z(b.add(2)), z(b.add(68)));
             let idx = _mm512_permutex2var_epi32(lo, ev, hi);
             let aux = _mm512_permutex2var_epi32(lo, od, hi);
@@ -197,8 +197,8 @@ unsafe fn q2k_rows<const R: usize>(w: *const u8, rb: usize, n: usize, cols: usiz
         let mut acc = [_mm512_setzero_ps(); R];
         for b in 0..nb {
             let p = row.add(84 * b);
-            _mm_prefetch::<_MM_HINT_T0>(p.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(p.add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(1088).cast());
             let s = _mm512_cvtepu8_epi32(_mm_loadu_si128(p.cast()));
             let (sc, mins) = (_mm512_and_si512(s, _mm512_set1_epi32(15)), _mm512_srli_epi32::<4>(s));
             let q = z(p.add(16));

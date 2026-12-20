@@ -109,6 +109,17 @@ int ns_llm_deepseek41_attend(ns_gpu* g, const float* q, const float* ring, int64
  * sqrt(C) (no-weight norms, eps), g_h = sigmoid(sign(dot_h) sqrt(max(|dot_h|, 1e-6))) (sign(0) = 1), x_h += value g_h */
 int ns_llm_deepseek41_engram(ns_gpu* g, float* x, const float* kv, const float* gate, int64_t T, int64_t C, float eps);
 
+/* ---- the vision tower (vision.cu): float32, the products cuBLAS's (no TF32) in the workspace handed in ---- */
+/* y [M][N] (rows ldy apart) = alpha x [M][K] . W^T + beta y: W [N][K] (wt 0) or [K][N] (wt 1), rows ldw apart; batch b
+ * at x + b sx, W + b sw, y + b sy */
+int ns_llm_deepseek41_v_gemm(ns_gpu* g, int64_t batch, int64_t M, int64_t N, int64_t K, const float* x, int64_t ldx, int64_t sx, const float* w,
+                             int64_t ldw, int64_t sw, int wt, float* y, int64_t ldy, int64_t sy, float alpha, float beta, void* ws, int64_t ws_bytes);
+int ns_llm_deepseek41_v_bf16(ns_gpu* g, const void* s, float* d, int64_t n);
+int ns_llm_deepseek41_v_bias(ns_gpu* g, float* y, const float* b, int64_t rows, int64_t c, int act);
+int ns_llm_deepseek41_v_rope(ns_gpu* g, float* qkv, float* kc, int64_t N, int64_t H, int64_t n_w, float theta);
+int ns_llm_deepseek41_v_softmax(ns_gpu* g, float* s, int64_t rows, int64_t n, float scale);
+int ns_llm_deepseek41_v_silu_mul(ns_gpu* g, float* gate, const float* up, int64_t n);
+
 #ifdef __cplusplus
 }
 #endif

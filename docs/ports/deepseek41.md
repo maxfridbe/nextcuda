@@ -908,6 +908,39 @@ Comparison: RAM classes 3 + scan-cold + read-ahead from 128 rows, against 1 clas
 
 The model card sets `NS_DS41_RAM_CLASSES=3` and `NS_DS41_SCAN_COLD=1`.
 
+### Prompt passes: the expert uploads and the card's products overlapped (2026-12-15, opt-in)
+
+The 44 s of a 10K prompt that no timer accounted for was the copy of each MoE layer's small arrays: expert pointers, tiles, rows and weights.
+- `write_async` is a pageable `cudaMemcpyAsync` on the stream followed by `cudaStreamSynchronize`.
+- The copy engine runs it only after that layer's ~140 expert uploads on the copy lane.
+- So the host waited for every upload before starting its own experts: 41.4 of 171 s.
+- The trace's new `tiles / small-copy / queue` stretches show this. They run one after another and never overlap. `NS_DS41_GPU_TIMES` with `NS_PROFILE=gpu` stamps the card's side.
+
+What worked: three opt-in switches, all prompt passes only, same results:
+- `NS_DS41_SMALL_PINNED=2`: the card reads the small arrays in place from a pinned ring, with no copy to queue behind the uploads;
+- `NS_DS41_GROUP=32`: the card's experts multiplied in groups, those already resident first, then each 32 copied ones after their own copies;
+- `NS_DS41_SHARED_FIRST=1`: the shared expert queued before the waits.
+
+| Service settings, 3 alternating pairs | With the three | Without |
+|---|---|---|
+| 10K prompt, s | 141.9 | 173.5 |
+| 2.8K prompt, s | 37.3 | 45.0 |
+| Mixed 10K prompt after decodes, s | 132.7 | 156.9 |
+
+Ablations, one run each:
+
+| Variant | 10K prompt, s |
+|---|---|
+| Groups of 16 | 140.7 |
+| Groups of 32 | 141.9 |
+| Groups of 64 | 150.5 |
+| Groups of 32 without shared-first | 146.2 |
+| Zero-copy + shared-first without groups | 176.0 |
+
+What did not work:
+- A pinned copy without the host sync (`=1`) lost (177.9 s): the stream's copy still waits behind the uploads, so the products start no later than before but the host waits at the end instead.
+- Decode after these faster prompts ran slower in later runs (CPU clocks lower, GPU drawing more power). The decode code is the same in both arms, so this looks like the laptop's shared power budget, not the code.
+
 ### IQ1_M without its codebook (tried 2026-12-15, not kept)
 
 IQ1_M re-laid out at read time ("IQ1_T", 76 bytes a block of 256):
@@ -954,3 +987,57 @@ Order once builds are allowed again:
 3. P1 drafts re-measured.
 4. P7.
 5. Then the silo: Q1/Q2, P3, L6, P4, P10, L4. Each one is measured and compared with `NS_SILO=0` before the next.
+
+## 10. Tool calls (2026-12-18)
+
+The chat template is `nextcuda_tok::deepseek41_chat`. A conversation with tools, tool calls or tool results is
+written by DeepSeek's reference encoder, `crates/tok/src/dsml.rs`. That file is nextsycl's port of `encoding_dsv41.py`,
+checked against DeepSeek's own test cases in `crates/tok/testdata/deepseek-dsml`, which are MIT licensed. It puts:
+- the tools' DSML block in the system turn;
+- an assistant's calls as `<｜DSML｜ calls>` blocks;
+- tool results as `<tool_result>` in the next user turn, in the order of the calls;
+- the effort as its numeric budget. Off and the default effort do not think, as without tools.
+
+A conversation without any of these keeps the plain `deepseek4_chat` prompt, byte for byte. The test
+`deepseek41_chat_is_the_old_prompt_without_tools` checks that, and the replay chats' ids matched r17's on all 14 rows
+(tools1).
+
+The server turns a reply's DSML block into OpenAI `tool_calls`, several calls a reply. Each argument is typed by the
+tool's schema. A streamed answer holds back the text that could start a block. The card sets `tools: true`.
+
+Through the API (tools1, `tooltest.sh`):
+- One request with two tools gave four calls: the weather and the time for Paris and for Tokyo, with `days` typed as an
+  integer.
+- Streamed, the same calls arrived in one `tool_calls` chunk, with `finish_reason` tool_calls.
+- The follow-up with the four results answered from them.
+
+## 11. Pictures (2026-12-18)
+
+AtomicChat's projector `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` (llama.cpp's clip, projector `deepseek41v`: a 32-block ViT of 1024
+with 2-D RoPE, then a 3 x 3 unfold and a two-layer GELU aligner to 5120) is read straight from the GGUF; opt-in with
+`NS_DS41_VISION` (the card sets it). The design is nextsycl's:
+
+- `<｜deepseek_image｜>` in the prompt becomes a span of picture ids past the vocabulary, `[start] ([row] x w, [newline]) x h [end]`
+  (h x (w + 1) + 2 positions); the server's picture ids carry the picture's key and the place in it. The span's embedding rows are
+  written over the placeholders' after the token embedding.
+- Picture positions route with `blk.N.exp_probs_b_vl.bias` in place of `exp_probs_b` (routing is on the host, so this is per row),
+  take nothing from the Engram (their n-grams are dead and their rows zeroed), and never take the GPU decode path.
+- The plan and pixels are the model's processor's (`image_processor.py`): up to 544² pixels at least, sides ceiled to 14, the
+  1,024-position cap solved as the processor does, PIL's bicubic `ImageOps.pad` on gray 127, `(x/255 - 0.5)/0.5` rounded to bf16.
+- The tower runs in float32 on the card (cuBLAS SGEMM, no TF32; `kernels/llm/deepseek41/vision.cu` for bf16 widening, biases, the
+  ViT RoPE, softmax and SiLU), attention a block of query rows at a time, entirely inside the prompt arena: its weights (0.97 GB,
+  BF16) are held in host memory for `NS_DS41_VISION_IDLE_S` (300 s) and copied a block at a time into the arena; nothing stays on
+  the card and the 751 expert slots are untouched. Rows are kept for the last 8 pictures, so a picture sent again costs nothing.
+- The server takes an OpenAI `image_url` (data URL), an Anthropic `{type: image, source: {type: base64, ...}}` part, and an Ollama
+  style `images` array on a message, on the one chat route.
+
+Parity, against llama.cpp's mtmd (`reference/deepseek41/ds41-vis-ref.cpp`, the CPU, the projector made F32 first since the CPU's
+products round activations to a BF16 weight's type, plain attention, `image_max_tokens` 1024 as the processor's cap; mtmd's default
+memory cap is 940 positions): two PNGs (2875 x 1500 RGBA, 948 positions; 1280 x 800, 642) have identical patches, the ViT output
+within 1.5e-5 relative and the rows within 9e-6. A JPEG differs in its decoded pixels (llama.cpp decodes with Wuffs), 6e-3 in
+the patches, 7e-2 in the rows (cos 0.997); the answers read it the same.
+
+Time a picture (ViT and aligner): 1.6 s at 35 x 46 patches (0.4 s of it reading the weights the first time), 2.3 s at 58 x 92,
+4.8 s at 66 x 126. Answers (AtomicChat tested pictures on AD-MXFP4 only; here on IQ2_XXS): a 1969 newspaper front page read word
+for word (headline, date, edition, price), ggml's matmul layout diagram described right (C^T = A B^T against C = B A^T, the ne
+labels, row- against column-major), a browser screenshot read in detail.

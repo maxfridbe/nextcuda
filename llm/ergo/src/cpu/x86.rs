@@ -320,8 +320,8 @@ unsafe fn rows<const TY: i32, const R: usize, const BIAS: bool>(w: *const u8, rb
         for p in 0..np {
             let b = row.add(p * bytes);
             // the rows' next page and the lines ahead: a row is 1 to 2 KB, the matrix read straight through
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(b.add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(1088).cast());
             let mut o = Pair { w: [zero; 8], ls: [zero; 8], d: [0.0; 2] };
             match TY {
                 IQ2_XXS => iq2xxs(b, &mut o),

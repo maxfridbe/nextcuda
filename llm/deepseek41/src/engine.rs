@@ -35,7 +35,7 @@ pub const OPTIONS: &[EngineOption] = &[
 
 pub fn kind() -> EngineKind {
     EngineKind { archs: &[ARCH], name: "DeepSeek-V4.1-Flash (compressed sparse attention, hyper-connections, 384 experts a layer, Engram), one card, the host and the drive",
-                 load, info, kernels: Some(kernels), chat: nextcuda_tok::deepseek4_chat, options: OPTIONS, prepare: None }
+                 load, info, kernels: Some(kernels), chat: nextcuda_tok::deepseek41_chat, options: OPTIONS, prepare: None }
 }
 
 fn var<T: std::str::FromStr>(k: &str) -> Option<T> {
@@ -94,7 +94,9 @@ fn info(f: &Gguf) -> std::result::Result<String, String> {
     let (ram_available, ram_total) = Machine::host();
     let gpu: usize = var("NS_DS41_PLAN_GPU").unwrap_or(0);
     let m = Machine { vram: device_mib(gpu).map(|mb| mb << 20), ram_available, ram_total };
-    let w = Want::of_env();
+    let mut w = Want::of_env();
+    let chunk = w.chunk.clamp(16, 2048);
+    w.reserve += crate::forward::group_bytes(&hp, &layers, chunk, crate::forward::group_k_env(w.ctx, chunk, matches!(drafter, Some(Ok(_)))));
     let p = plan::plan(f, &hp, &layers, drafter.as_ref().and_then(|d| d.as_ref().ok()), &w, &m);
     s += &format!("for a context of {} on GPU {gpu}, with {:.1} of {:.1} GiB of RAM available:\n{p}", w.ctx, ram_available as f64 / (1u64 << 30) as f64,
                   ram_total as f64 / (1u64 << 30) as f64);
@@ -107,6 +109,7 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     let layers = hp.layers(f)?;
     let mut w = Want::of_env();
     w.ctx = if o.kv.0 == usize::MAX { 16384 } else { o.kv.0.max(256) };
+    // (NS_DS41_GROUP_CHUNKS' buffers: Model::load adds them to the reserve, knowing the drafter)
     // page-locked RAM for experts: the option, else the plan's share of what the machine has
     let (ram_available, ram_total) = Machine::host();
     let m = Machine { vram: None, ram_available, ram_total };
@@ -129,7 +132,14 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
         q8: std::env::var("NS_DS41_EXPERT_MATH").as_deref() != Ok("f32"),
         prefetch: var::<u8>("NS_DS41_PREFETCH").unwrap_or(1) != 0,
     };
-    let model = Model::load(f, g, o.expert_bytes.map(|b| b as u64), pin, w.reserve, w.ctx, w.chunk, dpath.as_deref(), hx, log)?;
+    let mut model = Model::load(f, g, o.expert_bytes.map(|b| b as u64), pin, w.reserve, w.ctx, w.chunk, dpath.as_deref(), hx, log)?;
+    // NS_DS41_VISION: the projector (opt-in; the card names it)
+    if let Some(vp) = f.paths.first().and_then(|p| crate::vision::path_of(p)) {
+        let v = crate::vision::Vision::open(&vp, f, model.hp.n_layer, model.hp.n_embd)?;
+        log(format!("deepseek41 vision: {} ({} blocks of {}, rows of {}; image biases in {} layers; the tower's weights read when a picture comes)",
+                    vp.display(), v.cfg.layers, v.cfg.dim, v.cfg.out, v.biased_layers()));
+        model.vision = Some(v);
+    }
     let block = model.draft.as_ref().map_or(0, |d| d.block);
     let pol = Policy { max: dmax.min(block), p_min: var("NS_DS41_DRAFT_P_MIN").unwrap_or(0.0) };
     Ok(Box::new(Served { m: model, pol, work: Mutex::new(()), last: Mutex::new(Default::default()) }))
@@ -228,13 +238,64 @@ impl Served<'_> {
         };
         waits.sort_by(f32::total_cmp);
         let p95 = waits.get(waits.len() * 95 / 100).copied().unwrap_or(0.0);
+        // NS_DS41_HOST_TIMES: the one-row host pieces since the last line (taken: they start again from zero)
+        let pieces = if crate::cpu::piece_times() {
+            let p: Vec<String> = crate::cpu::PIECES.iter().map(|a| format!("{:.3}", a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9)).collect();
+            format!(" | host-pieces act {} gate-up {} mid {} down {} reorder {}", p[0], p[1], p[2], p[3], p[4])
+        } else {
+            String::new()
+        };
         let mut tm = self.m.times.lock().unwrap();
         let mut last = self.last.lock().unwrap();
         let (t0, s0) = *last;
+        // NS_DS41_ENGRAM_TIMES: the Engram reads since the last line, one-row calls then prompt passes
+        let eng = if std::env::var("NS_DS41_ENGRAM_TIMES").as_deref() == Ok("1") {
+            let f = |k: usize| -> String {
+                let x: Vec<f64> = (0..7).map(|i| tm.engram_x[k][i] - t0.engram_x[k][i]).collect();
+                format!("calls {} rows {} distinct {} read {:.3} slow {} in {:.3} rest {:.3}", x[0], x[1], x[2], x[3], x[4], x[5], x[6])
+            };
+            format!(" | engram one-row ({}) prompt ({})", f(0), f(1))
+        } else {
+            String::new()
+        };
+        let eng = if crate::forward::decode_times() {
+            let mut out = String::from(" | decode-times (bucket: calls, ms a call: next sync wait, host, card upload-wait, products, shared)");
+            for b in 0..12 {
+                let x: Vec<f64> = (0..6).map(|i| tm.dec[b][i] - t0.dec[b][i]).collect();
+                if x[0] > 0.0 {
+                    let ms = |v: f64| 1e3 * v / x[0];
+                    out += &format!(" c{}u{}: {} {:.3} {:.3} {:.3} {:.3} {:.3};", b / 3, b % 3, x[0], ms(x[1]), ms(x[2]), ms(x[3]), ms(x[4]), ms(x[5]));
+                }
+            }
+            eng + &out
+        } else {
+            eng
+        };
+        // NS_DS41_GPU_TIMES: the sampled one-row passes' pieces since the last line (reset), a layer class and context each
+        let eng = if crate::forward::gpu_times() {
+            use crate::forward::{gdec_at, GCLASSES, GPIECES};
+            let mut g = self.m.gdec.lock().unwrap();
+            let mut out = String::from(" | gpu-dec (piece class ctx: samples, us a sample: card, cpu submits, exposed in the readback wait, card lag; starved %)");
+            for (p, name) in GPIECES.iter().enumerate() {
+                for (cl, cn) in GCLASSES.iter().enumerate() {
+                    for long in 0..2 {
+                        let x = g[gdec_at(p, cl, long)];
+                        if x[0] > 0.0 {
+                            let us = |v: f64| 1e6 * v / x[0];
+                            out += &format!(" {name} {cn} {}: {} {:.1} {:.1} {:.1} {:.1} {:.0}%;", ["short", "long"][long], x[0], us(x[1]), us(x[2]), us(x[3]), us(x[4]), 100.0 * x[5] / x[0]);
+                        }
+                    }
+                }
+            }
+            g.iter_mut().for_each(|v| *v = [0.0; 6]);
+            eng + &out
+        } else {
+            eng
+        };
         let d = |a: f64, b: f64| format!("{:.3}", a - b);
         eprintln!("[ds41 trace: tokens {} passes {} multi {} chunks {} one-row {} last-chunk {} prompt-hash {:016x} fed-hash {:016x} | mv1 {} mv1-many {} attend1 {} | \
                    total {} layers {} ffn {} experts {} host {} card {} place {} tail {} (tiles {} small-copy {} queue {}) gpu (upload-wait {} experts {} shared {}) | vram-hits {} ram-hits {} host-experts {} uploads {} reads {} read-MB {} read {} \
-                   cached {} ahead {} ahead-wait {} fetched {} fetch-used {} fetch-wait {} (none {} in {}, part {} in {}, all {} in {}, p95 {:.4}) demand {} in {} | slots vram {} ram {}]",
+                   cached {} ahead {} ahead-wait {} fetched {} fetch-used {} fetch-wait {} (none {} in {}, part {} in {}, all {} in {}, p95 {:.4}) demand {} in {} | slots vram {} ram {} tail-takes {} in {} tail-hits {} spawns {} readback1 {} wall {:.3} cpu {:.3}{}{}]",
                   tm.tokens - t0.tokens, tm.passes - t0.passes, tm.multi_passes - t0.multi_passes, tm.multi_chunks - t0.multi_chunks, tm.one_row_chunks - t0.one_row_chunks,
                   tm.last_chunk, tm.prompt_hash, tm.fed_hash, tm.mv1 - t0.mv1, tm.mv1_many - t0.mv1_many, tm.attend1 - t0.attend1, d(tm.total_s, t0.total_s),
                   d(tm.layers_s, t0.layers_s), d(tm.ffn_s, t0.ffn_s), d(tm.experts_s, t0.experts_s), d(tm.host_s, t0.host_s), d(tm.card_s, t0.card_s), d(tm.place_s, t0.place_s),
@@ -243,7 +304,11 @@ impl Served<'_> {
                   st.fetched - s0.fetched, st.fetch_used - s0.fetch_used, d(st.fetch_wait_s, s0.fetch_wait_s),
                   d(st.fetch_wait_by[0], s0.fetch_wait_by[0]), st.fetch_calls_by[0] - s0.fetch_calls_by[0], d(st.fetch_wait_by[1], s0.fetch_wait_by[1]),
                   st.fetch_calls_by[1] - s0.fetch_calls_by[1], d(st.fetch_wait_by[2], s0.fetch_wait_by[2]), st.fetch_calls_by[2] - s0.fetch_calls_by[2], p95,
-                  st.demand_reads - s0.demand_reads, d(st.sync_read_s, s0.sync_read_s), slots.0, slots.1);
+                  st.demand_reads - s0.demand_reads, d(st.sync_read_s, s0.sync_read_s), slots.0, slots.1, st.tail_takes - s0.tail_takes, d(st.tail_take_s, s0.tail_take_s), st.tail_hits - s0.tail_hits, {
+                      static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                      let n = crate::store::SPAWNS.load(std::sync::atomic::Ordering::Relaxed);
+                      n - LAST.swap(n, std::sync::atomic::Ordering::Relaxed)
+                  }, tm.rb[0] - t0.rb[0], tm.rb[1] - t0.rb[1], tm.rb[2] - t0.rb[2], pieces, eng);
         tm.prompt_hash = 0;
         tm.fed_hash = 0;
         *last = (*tm, st);
@@ -374,6 +439,17 @@ impl Engine for Served<'_> {
     fn read_checkpoint(&self, r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
         Ok(Checkpoint::new(Ck(Saved::read_from(r)?)))
     }
+    fn sees(&self) -> bool {
+        self.m.vision.is_some()
+    }
+    /// A picture's span: (positions, 1), its ids `key | i` for i in the span (crate::vision)
+    fn add_picture(&self, key: u32, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize)> {
+        let v = self.m.vision.as_ref().ok_or_else(|| e("this model takes no pictures (NS_DS41_VISION: the projector)"))?;
+        Ok((v.add(key, rgb, w, h)?, 1))
+    }
+    fn picture_marker(&self) -> Option<&'static str> {
+        self.m.vision.as_ref().map(|_| crate::vision::MARKER)
+    }
     fn gpu_info(&self) -> Vec<GpuInfo> {
         let g = &self.m.g;
         let (total, free) = g.memory().unwrap_or((0, None));
@@ -457,6 +533,395 @@ fn mv_bench(f: &Gguf, g: &Arc<Gpu>, k: &ffi::Api, silo: Option<&ffi::Silo>) -> s
             None => "-".into(),
         };
         println!("{:<40} {:>6} {:>14} {:>10.0} {:>10}", t.name, ty.name(), format!("{rows} x {cols}"), eng, sl);
+    }
+    if let Some(s) = silo {
+        dec_bench(f, g, s)?;
+        idx_bench(g, k, s)?;
+        qkv_bench(g, k, s)?;
+        attend_bench(g, k, s)?;
+    }
+    Ok(())
+}
+
+/// NS_DS41_MV_BENCH: a decode step's attention (64 heads of 512, a window of 128, compressed rows of 640 floats picked by
+/// a top-k with some picks masked: -1 or past the visible rows) as the engine's attend and the silo's variants
+/// (ns_ds41s_attend_cfg; NS_DS41_ATT_CFGS a hex list to try): whether the outputs are the engine's bits, and the time
+fn attend_bench(g: &Arc<Gpu>, k: &ffi::Api, s: &ffi::Silo) -> std::result::Result<(), String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let Some(acfg) = s.attend_cfg else { return Ok(()) };
+    let Ok(a) = nextcuda_core::api() else { return Ok(()) };
+    let cfgs: Vec<i32> = match std::env::var("NS_DS41_ATT_CFGS") {
+        Ok(v) => v.split(',').filter_map(|x| i32::from_str_radix(x.trim(), 16).ok()).collect(),
+        Err(_) => vec![0, 0x001, 0x101, 0x011, 0x111, 0x002, 0x102, 0x012, 0x112, 0x004, 0x104, 0x114],
+    };
+    let (h, d, win, cap, cs) = (64usize, 512usize, 128usize, 1152usize, 640usize);
+    let scale = 1.0 / (d as f32).sqrt();
+    let sinks = DevBuf::from_f32(g, &noise(h, 41)).map_err(er)?;
+    println!("{:<34} {:>6} {:>10} {:>6}", "attention (64 x 512)", "cfg", "us", "bits");
+    // (name, rows T, pos0, K picks, compressed rows, ratio)
+    let cases = [("window only, pos 60", 1usize, 60usize, 0usize, 0usize, 4usize), ("window wraps, pos 5000", 1, 5000, 0, 0, 4),
+                 ("comp 64 of 250, pos 1000", 1, 1000, 64, 250, 4), ("index 512 of 2500, pos 10000", 1, 10000, 512, 2500, 4),
+                 ("index 512 of 2500, 3 rows (wraps)", 3, 2 * cap - 1, 512, 2500, 4), ("index 300 of 300, pos 1201", 1, 1201, 300, 300, 4)];
+    for (name, t, pos0, kk, nrows, ratio) in cases {
+        let q = DevBuf::from_f32(g, &noise(t * h * d, 42)).map_err(er)?;
+        let ring = DevBuf::from_f32(g, &noise(cap * d, 43)).map_err(er)?;
+        let comp = DevBuf::from_f32(g, &noise(nrows.max(1) * cs, 44)).map_err(er)?;
+        // picks: a spread of rows, every 37th -1, every 53rd past the visible rows
+        let nv = (pos0 + 1) / ratio;
+        let sel: Vec<i32> = (0..(t * kk).max(1)).map(|i| if i % 37 == 5 { -1 } else if i % 53 == 7 { (nv + 3) as i32 } else { ((i * 7919) % nrows.max(1).min(nv.max(1))) as i32 }).collect();
+        let seld = DevBuf::new(g, sel.len() * 4).map_err(er)?;
+        seld.write(0, &sel.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(er)?;
+        let (cp, sp) = if kk > 0 { (comp.fp() as *const f32, seld.ptr() as *const i32) } else { (std::ptr::null(), std::ptr::null()) };
+        let y0 = DevBuf::f32(g, t * h * d).map_err(er)?;
+        // SAFETY: q [T][h][d], the ring of cap rows, the rows and their picks as made above.
+        ffi::check(unsafe { (k.attend)(g.raw(), q.fp(), ring.fp(), cap as i64, cp, cs as i64, sp, kk as i64, sinks.fp(), y0.fp(), t as i64, h as i64, d as i64, pos0 as i64,
+                                       win as i64, ratio as i64, scale) }, "attend").map_err(er)?;
+        g.sync().map_err(er)?;
+        let v0 = y0.to_f32().map_err(er)?;
+        for &cfg in &cfgs {
+            let y = DevBuf::f32(g, t * h * d).map_err(er)?;
+            // SAFETY: as above.
+            let run = || unsafe { acfg(g.raw(), cfg, q.fp(), ring.fp(), cap as i64, cp, cs as i64, sp, kk as i64, sinks.fp(), y.fp(), t as i64, h as i64, d as i64, pos0 as i64,
+                                       win as i64, ratio as i64, scale) };
+            if run() != 0 {
+                println!("{:<34} {:>6x} {:>10} {:>6}", name, cfg, "-", "-");
+                continue;
+            }
+            g.sync().map_err(er)?;
+            let v = y.to_f32().map_err(er)?;
+            let same = v.iter().zip(&v0).all(|(x, z)| x.to_bits() == z.to_bits());
+            let mut ts = Vec::new();
+            for _ in 0..15 {
+                let (mut t0, mut t1) = (0i64, 0i64);
+                // SAFETY: events on this GPU's stream.
+                unsafe { (a.stamp)(g.raw(), &mut t0) };
+                for _ in 0..20 {
+                    run();
+                }
+                // SAFETY: as above.
+                unsafe { (a.stamp)(g.raw(), &mut t1) };
+                let mut ns = 0f64;
+                // SAFETY: two stamps of this stream.
+                unsafe { (a.elapsed)(g.raw(), t0, t1, &mut ns) };
+                ts.push(ns / 20e3);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            ts.sort_by(f64::total_cmp);
+            println!("{:<34} {:>6x} {:>10.1} {:>6}", name, cfg, ts[ts.len() / 2], if same { "same" } else { "DIFF" });
+        }
+        // the inverse rope folded in (ns_ds41s_attend_rope, 1 and 2 heads a block) against the engine's attention and then
+        // its rope, both tables
+        if let Some(arf) = s.attend_rope {
+            for (ri, rp) in [model::Rope::new(64, 10000.0, 1.0, 0.0, 1.0, 65536, 32.0, 1.0),
+                             model::Rope::new(64, 160000.0, 1.0 / 16.0, 1.0, 1.0 / (1.0 + 0.1 * 16f32.ln()), 65536, 32.0, 1.0)].iter().enumerate() {
+                let yr = DevBuf::f32(g, t * h * d).map_err(er)?;
+                yr.copy_within(0, &y0, 0, t * h * d * 4).map_err(er)?;
+                // SAFETY: T rows of h heads of d.
+                ffi::check(unsafe { (k.rope)(g.raw(), yr.fp(), (h * d) as i64, t as i64, h as i64, d as i64, (d - 64) as i64, rp.n_dims as i64, pos0 as i64, 1, rp.theta_scale,
+                                             rp.freq_scale, rp.ext_factor, rp.corr[0], rp.corr[1], rp.mscale, 1) }, "rope").map_err(er)?;
+                g.sync().map_err(er)?;
+                let vr = yr.to_f32().map_err(er)?;
+                for hg in [1, 2] {
+                    let y = DevBuf::f32(g, t * h * d).map_err(er)?;
+                    // SAFETY: as above.
+                    let run = || unsafe { arf(g.raw(), hg, q.fp(), ring.fp(), cap as i64, cp, cs as i64, sp, kk as i64, sinks.fp(), y.fp(), t as i64, h as i64, d as i64, pos0 as i64,
+                                              win as i64, ratio as i64, scale, 64, rp.theta_scale, rp.freq_scale, rp.ext_factor, rp.corr[0], rp.corr[1], rp.mscale) };
+                    if run() != 0 {
+                        continue;
+                    }
+                    g.sync().map_err(er)?;
+                    let v = y.to_f32().map_err(er)?;
+                    let same = v.iter().zip(&vr).all(|(x, z)| x.to_bits() == z.to_bits());
+                    let mut ts = Vec::new();
+                    for _ in 0..15 {
+                        let (mut t0, mut t1) = (0i64, 0i64);
+                        // SAFETY: events on this GPU's stream.
+                        unsafe { (a.stamp)(g.raw(), &mut t0) };
+                        for _ in 0..20 {
+                            run();
+                        }
+                        // SAFETY: as above.
+                        unsafe { (a.stamp)(g.raw(), &mut t1) };
+                        let mut ns = 0f64;
+                        // SAFETY: two stamps of this stream.
+                        unsafe { (a.elapsed)(g.raw(), t0, t1, &mut ns) };
+                        ts.push(ns / 20e3);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    ts.sort_by(f64::total_cmp);
+                    println!("{:<34} {:>6} {:>10.1} {:>6}", name, format!("rope{ri}/{hg}"), ts[ts.len() / 2], if same { "same" } else { "DIFF" });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// NS_DS41_MV_BENCH: a decode layer's attention small steps (q_a's and kv's norms, q's and kv's ropes, kv into the
+/// window's ring) as the engine's five launches and as the silo's two (ns_ds41s_qkv_norm, ns_ds41s_qkv_rope): whether
+/// qr, q, kv and the whole ring are the same bits (1 and 3 rows, both ropes, a pass that wraps the ring too), and the time
+fn qkv_bench(g: &Arc<Gpu>, k: &ffi::Api, s: &ffi::Silo) -> std::result::Result<(), String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let Some((norm, rope)) = s.qkv else { return Ok(()) };
+    let Ok(a) = nextcuda_core::api() else { return Ok(()) };
+    let (cq, d, h, rd, cap, eps) = (1280usize, 512usize, 64usize, 64usize, 256usize, 1e-6f32);
+    let ropes = [model::Rope::new(64, 10000.0, 1.0, 0.0, 1.0, 65536, 32.0, 1.0),
+                 model::Rope::new(64, 160000.0, 1.0 / 16.0, 1.0, 1.0 / (1.0 + 0.1 * 16f32.ln()), 65536, 32.0, 1.0)];
+    println!("{:<30} {:>10} {:>10} {:>6}", "attention small steps", "engine us", "silo us", "bits");
+    let wq = DevBuf::from_f32(g, &noise(cq, 31)).map_err(er)?;
+    let wkv = DevBuf::from_f32(g, &noise(d, 32)).map_err(er)?;
+    for (ri, rp) in ropes.iter().enumerate() {
+        for (t, pos0) in [(1usize, 1000usize), (3, 4 * cap - 2), (3, 70000)] {
+            let src = [noise(t * cq, 33), noise(t * h * d, 34), noise(t * d, 35), noise(cap * d, 36)];
+            let bufs = |_: ()| -> std::result::Result<Vec<DevBuf>, String> { src.iter().map(|v| DevBuf::from_f32(g, v).map_err(er)).collect() };
+            let (b0, b1) = (bufs(())?, bufs(())?);
+            let eng = |b: &[DevBuf]| -> std::result::Result<(), String> {
+                let (qr, q, kv, ring) = (&b[0], &b[1], &b[2], &b[3]);
+                // SAFETY: T rows of cq, of h x d, of d; the ring of cap rows of d.
+                unsafe {
+                    ffi::check((k.rms_norm)(g.raw(), qr.fp(), cq as i64, wq.fp(), qr.fp(), cq as i64, t as i64, cq as i64, eps), "rms_norm").map_err(er)?;
+                    ffi::check((k.rms_norm)(g.raw(), kv.fp(), d as i64, wkv.fp(), kv.fp(), d as i64, t as i64, d as i64, eps), "rms_norm").map_err(er)?;
+                    ffi::check((k.rope)(g.raw(), q.fp(), (h * d) as i64, t as i64, h as i64, d as i64, (d - rd) as i64, rp.n_dims as i64, pos0 as i64, 1, rp.theta_scale,
+                                        rp.freq_scale, rp.ext_factor, rp.corr[0], rp.corr[1], rp.mscale, 0), "rope").map_err(er)?;
+                    ffi::check((k.rope)(g.raw(), kv.fp(), d as i64, t as i64, 1, d as i64, (d - rd) as i64, rp.n_dims as i64, pos0 as i64, 1, rp.theta_scale,
+                                        rp.freq_scale, rp.ext_factor, rp.corr[0], rp.corr[1], rp.mscale, 0), "rope").map_err(er)?;
+                    ffi::check((k.window_put)(g.raw(), kv.fp(), ring.fp(), cap as i64, pos0 as i64, t as i64, d as i64), "window_put").map_err(er)
+                }
+            };
+            let sl = |b: &[DevBuf]| -> std::result::Result<(), String> {
+                let (qr, q, kv, ring) = (&b[0], &b[1], &b[2], &b[3]);
+                // SAFETY: as above.
+                unsafe {
+                    ffi::check(norm(g.raw(), qr.fp(), wq.fp(), cq as i64, kv.fp(), wkv.fp(), d as i64, t as i64, eps), "qkv_norm").map_err(er)?;
+                    ffi::check(rope(g.raw(), q.fp(), h as i64, kv.fp(), ring.fp(), cap as i64, t as i64, d as i64, rd as i64, pos0 as i64, rp.theta_scale, rp.freq_scale,
+                                    rp.ext_factor, rp.corr[0], rp.corr[1], rp.mscale), "qkv_rope").map_err(er)
+                }
+            };
+            eng(&b0)?;
+            sl(&b1)?;
+            g.sync().map_err(er)?;
+            let mut same = true;
+            for (x, y) in b0.iter().zip(&b1) {
+                let (vx, vy) = (x.to_f32().map_err(er)?, y.to_f32().map_err(er)?);
+                same &= vx.iter().zip(&vy).all(|(p, q)| p.to_bits() == q.to_bits());
+            }
+            let time = |f: &dyn Fn(&[DevBuf]) -> std::result::Result<(), String>, b: &[DevBuf]| -> std::result::Result<f64, String> {
+                let mut v = Vec::new();
+                for _ in 0..15 {
+                    let (mut t0, mut t1) = (0i64, 0i64);
+                    // SAFETY: events on this GPU's stream.
+                    unsafe { (a.stamp)(g.raw(), &mut t0) };
+                    for _ in 0..20 {
+                        f(b)?;
+                    }
+                    // SAFETY: as above.
+                    unsafe { (a.stamp)(g.raw(), &mut t1) };
+                    let mut ns = 0f64;
+                    // SAFETY: two stamps of this stream.
+                    unsafe { (a.elapsed)(g.raw(), t0, t1, &mut ns) };
+                    v.push(ns / 20e3);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                v.sort_by(f64::total_cmp);
+                Ok(v[v.len() / 2])
+            };
+            let (te, ts) = (time(&eng, &b0)?, time(&sl, &b1)?);
+            println!("{:<30} {:>10.1} {:>10.1} {:>6}", format!("rope {ri}, {t} row(s) at {pos0}{}", if (pos0 % cap) + t > cap { " (wraps)" } else { "" }), te, ts,
+                     if same { "same" } else { "DIFF" });
+        }
+    }
+    Ok(())
+}
+
+/// NS_DS41_MV_BENCH: the indexer's scores of a decode step (32 heads of 128, keys of 640 floats at 512) at several key
+/// counts, with and without candidate blocks (2,048 of 8 keys, some ties), the engine's and the silo's: whether the
+/// bits are the same (and a pick of the top 512 the same), and each one's time (stamps, the median of bursts)
+fn idx_bench(g: &Arc<Gpu>, k: &ffi::Api, s: &ffi::Silo) -> std::result::Result<(), String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let Some((sup, sil)) = s.idx_score else { return Ok(()) };
+    let Ok(a) = nextcuda_core::api() else { return Ok(()) };
+    let (h, d, ks, koff, ratio, blk) = (32usize, 128usize, 640usize, 512usize, 4usize, 8i64);
+    println!("{:<26} {:>10} {:>10} {:>6}", "indexer scores (1 row)", "engine us", "silo us", "bits");
+    for n in [640usize, 2500, 5000] {
+        for with_cand in [false, true] {
+            // (every 50th key a copy of key 0: equal scores, ties for the top-k)
+            let mut kv = noise(n * ks, 21);
+            for j in (50..n).step_by(50) {
+                kv.copy_within(0..ks, j * ks);
+            }
+            let keys = DevBuf::from_f32(g, &kv).map_err(er)?;
+            let q = DevBuf::from_f32(g, &noise(h * d, 22)).map_err(er)?;
+            // (weights of both signs, a few heads the same: ties between keys come from equal keys below)
+            let w = DevBuf::from_f32(g, &noise(h, 23)).map_err(er)?;
+            let nb = n.div_ceil(blk as usize);
+            let nc = 2048.min(nb);
+            let cl: Vec<i32> = (0..nc).map(|i| ((i * 7919) % nb) as i32).collect();
+            let cand = DevBuf::new(g, nc * 4).map_err(er)?;
+            cand.write(0, &cl.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(er)?;
+            let ld = n.next_multiple_of(8);
+            let (y0, y1) = (DevBuf::f32(g, ld).map_err(er)?, DevBuf::f32(g, ld).map_err(er)?);
+            let cp = if with_cand { cand.ptr() as *const i32 } else { std::ptr::null() };
+            // (every key visible: the row at position n * ratio)
+            let pos0 = (n * ratio) as i64;
+            // SAFETY: arithmetic only.
+            if unsafe { sup(1, h as i64, d as i64, if with_cand { blk } else { 1 }) } == 0 {
+                continue;
+            }
+            let eng = |y: &DevBuf| -> std::result::Result<(), String> {
+                // SAFETY: q [32][128], w [32], n keys of 640 floats, the score [ld], cand [nc].
+                ffi::check(unsafe { (k.idx_score)(g.raw(), q.fp(), w.fp(), keys.fp(), ks as i64, koff as i64, y.fp(), 1, h as i64, d as i64, n as i64, ld as i64, pos0, ratio as i64, cp, nc as i64, blk) }, "idx_score").map_err(er)
+            };
+            let sl = |y: &DevBuf| -> std::result::Result<(), String> {
+                // SAFETY: as above.
+                ffi::check(unsafe { sil(g.raw(), q.fp(), w.fp(), keys.fp(), ks as i64, koff as i64, y.fp(), 1, h as i64, d as i64, n as i64, ld as i64, pos0, ratio as i64, cp, nc as i64, blk) }, "silo idx_score").map_err(er)
+            };
+            eng(&y0)?;
+            sl(&y1)?;
+            g.sync().map_err(er)?;
+            let (v0, v1) = (y0.to_f32().map_err(er)?, y1.to_f32().map_err(er)?);
+            let same = v0[..n].iter().zip(&v1[..n]).all(|(a, b)| a.to_bits() == b.to_bits());
+            let time = |f: &dyn Fn(&DevBuf) -> std::result::Result<(), String>, y: &DevBuf| -> std::result::Result<f64, String> {
+                let mut v = Vec::new();
+                for _ in 0..15 {
+                    let mut t0 = 0i64;
+                    let mut t1 = 0i64;
+                    // SAFETY: events on this GPU's stream.
+                    unsafe { (a.stamp)(g.raw(), &mut t0) };
+                    for _ in 0..20 {
+                        f(y)?;
+                    }
+                    // SAFETY: as above.
+                    unsafe { (a.stamp)(g.raw(), &mut t1) };
+                    let mut ns = 0f64;
+                    // SAFETY: two stamps of this stream.
+                    unsafe { (a.elapsed)(g.raw(), t0, t1, &mut ns) };
+                    v.push(ns / 20e3);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                v.sort_by(f64::total_cmp);
+                Ok(v[v.len() / 2])
+            };
+            let (te, ts) = (time(&eng, &y0)?, time(&sl, &y1)?);
+            println!("{:<26} {:>10.1} {:>10.1} {:>6}", format!("{n} keys{}", if with_cand { ", candidates" } else { "" }), te, ts, if same { "same" } else { "DIFF" });
+        }
+    }
+    Ok(())
+}
+
+/// NS_DS41_MV_BENCH: a decode layer's attention products as a one-row pass launches them (layer 3's matrices: q_a and
+/// kv in one launch, q_b, o_a's 8 groups in one launch, o_b), in each of the silo's variants (ns_ds41s_mv1_cfg): GB/s
+/// of weights read, timed by stamps on the card's stream (NS_PROFILE=gpu) over copies of the matrices enough to miss
+/// the L2 each time, and whether each variant's outputs are the default's bits
+fn dec_bench(f: &Gguf, g: &Arc<Gpu>, s: &ffi::Silo) -> std::result::Result<(), String> {
+    let er = |x: nextcuda_core::Error| x.0;
+    let Some(cfgf) = s.mv1_cfg else { return Ok(()) };
+    let Ok(a) = nextcuda_core::api() else { return Ok(()) };
+    let tensor = |n: &str| f.tensors.iter().find(|t| t.name == format!("blk.3.{n}")).ok_or(format!("no blk.3.{n}"));
+    // (name, [(tensor, first row, rows, x's offset)], x's length)
+    let cases: [(&str, Vec<(&str, usize, usize, usize)>, usize); 4] = [
+        ("q_a + kv", vec![("attn_q_a.weight", 0, 1280, 0), ("attn_kv.weight", 0, 512, 0)], 5120),
+        ("q_b", vec![("attn_q_b.weight", 0, 32768, 0)], 1280),
+        ("o_a x 8", (0..8).map(|i| ("attn_output_a.weight", i * 1024, 1024, i * 4096)).collect(), 32768),
+        ("o_b", vec![("attn_output_b.weight", 0, 5120, 0)], 8192),
+    ];
+    // (U, R, W) as the silo builds them; cfg = U | R << 4 | W << 8 (| 1 << 12: Q8_0 through shared memory)
+    let cfg = |(u, r, w): (i32, i32, i32)| u | r << 4 | w << 8;
+    let q5: Vec<i32> = [(1, 1, 4), (2, 1, 4), (4, 1, 4), (1, 2, 4), (2, 2, 4), (4, 2, 4), (1, 4, 4), (2, 4, 4), (1, 1, 8), (2, 1, 8), (4, 1, 8), (1, 2, 8), (2, 2, 8), (1, 1, 2), (2, 1, 2), (4, 1, 2)]
+        .into_iter().map(cfg).collect();
+    let q8: Vec<i32> = q5.iter().copied().chain([(1, 1, 4), (2, 1, 4), (4, 1, 4), (1, 2, 4), (2, 2, 4), (1, 1, 8), (2, 1, 8)].into_iter().map(|c| cfg(c) | 1 << 12)).collect();
+    println!("{:<12} {:>8} {:>8} {:>9} {:>9} {:>6}", "decode", "cfg", "MB", "GB/s med", "p90", "bits");
+    for (name, parts, xl) in &cases {
+        let t0 = tensor(parts[0].0)?;
+        let ty = t0.ty.code() as c_int;
+        let cols = t0.shape[1] as usize;
+        let mut mats = Vec::new();
+        let mut bytes = 0usize;
+        for (tn, ..) in parts {
+            if !mats.iter().any(|(n, ..): &(&str, usize, Vec<u8>)| n == tn) {
+                let t = tensor(tn)?;
+                let raw = f.read(t).map_err(|x| x.0)?;
+                mats.push((*tn, raw.len() / t.shape[0] as usize, raw));
+            }
+        }
+        for (tn, _, rows, _) in parts {
+            bytes += rows * mats.iter().find(|m| m.0 == *tn).unwrap().1;
+        }
+        // copies to miss the L2 (4 MB here): 64 MB at least
+        let copies = (64usize << 20).div_ceil(bytes).max(2);
+        let devs: Vec<Vec<(DevBuf, usize)>> = (0..copies).map(|_| mats.iter().map(|(_, rb, raw)| {
+            let d = DevBuf::new(g, raw.len()).map_err(er)?;
+            d.write(0, raw).map_err(er)?;
+            Ok((d, *rb))
+        }).collect::<std::result::Result<Vec<_>, String>>()).collect::<std::result::Result<_, _>>()?;
+        let xd = DevBuf::from_f32(g, &noise(*xl, 11)).map_err(er)?;
+        let ytot: usize = parts.iter().map(|p| p.2).sum();
+        let ys = DevBuf::f32(g, ytot).map_err(er)?;
+        let args = |c: usize| {
+            let mut w = Vec::new();
+            let (mut rb, mut x, mut y, mut rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut yo = 0;
+            for (tn, r0, n, xo) in parts {
+                let k = mats.iter().position(|m| m.0 == *tn).unwrap();
+                let (d, b) = &devs[c][k];
+                // SAFETY: inside the matrix and the buffers.
+                unsafe {
+                    w.push(d.ptr().cast::<u8>().add(r0 * b) as *const std::ffi::c_void);
+                    x.push(xd.fp().add(*xo) as *const f32);
+                    y.push(ys.fp().add(yo));
+                }
+                rb.push(*b as i64);
+                rows.push(*n as i64);
+                yo += n;
+            }
+            (w, rb, x, y, rows)
+        };
+        let run = |cfg: i32, c: usize| -> std::result::Result<(), String> {
+            let (w, rb, x, y, rows) = args(c);
+            // SAFETY: the matrices, x and y above.
+            ffi::check(unsafe { cfgf(g.raw(), cfg, ty, w.len() as c_int, w.as_ptr(), rb.as_ptr(), x.as_ptr(), y.as_ptr(), rows.as_ptr(), cols as i64) }, "mv1_cfg").map_err(er)
+        };
+        let stamp = || -> std::result::Result<i64, String> {
+            let mut t = 0i64;
+            // SAFETY: an event on this GPU's stream.
+            if unsafe { (a.stamp)(g.raw(), &mut t) } != 0 { return Err("stamp (NS_PROFILE=gpu)".into()) }
+            Ok(t)
+        };
+        run(0, 0)?;
+        g.sync().map_err(er)?;
+        let want = ys.to_f32().map_err(er)?;
+        // NS_DS41_MV_CFGS: the variants to time (hex, comma-separated; default all), in 5 interleaved rounds (the card's
+        // clocks drift over a run): the median and the best of the rounds
+        let pick: Option<Vec<i32>> = std::env::var("NS_DS41_MV_CFGS").ok().map(|v| v.split(',').filter_map(|c| i32::from_str_radix(c.trim().trim_start_matches("0x"), 16).ok()).collect());
+        let all: Vec<i32> = std::iter::once(0).chain(if ty == 8 { q8.clone() } else { q5.clone() }).filter(|c| pick.as_ref().is_none_or(|p| *c == 0 || p.contains(c))).collect();
+        let mut same = vec![true; all.len()];
+        for (k, &cfg) in all.iter().enumerate() {
+            run(cfg, 0)?;
+            g.sync().map_err(er)?;
+            same[k] = ys.to_f32().map_err(er)?.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
+        }
+        // short bursts (one launch on each cold copy, a few ms of work: the launches queue behind each other as in a decode
+        // step, so no launch latency in them), then the card idle 10 ms (a sustained stream drops this card's clocks)
+        let mut rates = vec![Vec::new(); all.len()];
+        for round in 0..10 {
+            for (k, &cfg) in all.iter().enumerate() {
+                let t0 = stamp()?;
+                for i in 0..copies {
+                    run(cfg, (i + round) % copies)?;
+                }
+                let t1 = stamp()?;
+                let mut ns = 0f64;
+                // SAFETY: two stamps of this stream.
+                unsafe { (a.elapsed)(g.raw(), t0, t1, &mut ns) };
+                rates[k].push(bytes as f64 * copies as f64 / ns);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        for (k, &cfg) in all.iter().enumerate() {
+            let mut r = rates[k].clone();
+            r.sort_by(f64::total_cmp);
+            let us = bytes as f64 / r[r.len() / 2] / 1e3;
+            println!("{:<12} {:>8} {:>8.2} {:>9.0} {:>9.0} {:>6} {:>8.1} us", name, format!("{cfg:#x}"), bytes as f64 / 1e6, r[r.len() / 2], r[r.len() * 9 / 10], if same[k] { "same" } else { "DIFF" }, us);
+        }
     }
     Ok(())
 }

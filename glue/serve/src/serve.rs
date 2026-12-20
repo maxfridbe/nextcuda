@@ -513,17 +513,27 @@ fn typed_args(tools: &[Value], c: &ToolCall) -> Value {
 /// The end of `text` that can go out now (from `sent`): up to a "<tool_call>", short of any tail that could be its
 /// start, and short of trailing whitespace (the blank line before a call is not the answer's)
 fn safe_end(text: &str, sent: usize) -> usize {
-    const MARK: &str = "<tool_call>";
-    let mut end = text.find(MARK).unwrap_or(text.len());
+    let mut end = call_start(text).unwrap_or(text.len());
     if end == text.len() {
-        for k in (1..MARK.len()).rev() {
-            if text.len() >= k && text.is_char_boundary(text.len() - k) && MARK.starts_with(&text[text.len() - k..]) {
+        // the longest tail that some mark starts with
+        let longest = CALL_MARKS.iter().map(|m| m.len()).max().unwrap_or(0);
+        for k in (1..longest).rev() {
+            if text.len() >= k && text.is_char_boundary(text.len() - k)
+                && CALL_MARKS.iter().any(|m| m.len() > k && m.starts_with(&text[text.len() - k..])) {
                 end = text.len() - k;
                 break;
             }
         }
     }
     text[..end].trim_end().len().max(sent)
+}
+
+/// The marks a tool call starts with: Qwen's, DeepSeek-V4.1's DSML block (and V4's)
+const CALL_MARKS: [&str; 3] = ["<tool_call>", "<\u{ff5c}DSML\u{ff5c} calls>", "<\u{ff5c}DSML\u{ff5c}tool_calls>"];
+
+/// Where the answer's first tool call starts (any template's mark), if it has one
+fn call_start(text: &str) -> Option<usize> {
+    CALL_MARKS.iter().filter_map(|m| text.find(m)).min()
 }
 
 /// The assistant message of a non-streamed answer: its text (null when it is only tool calls), its thinking, its calls
@@ -789,13 +799,14 @@ impl Server {
         ask.max = ask.max.or(Some(16));
         let mut rid = 0;
         let via = cx.s.kind();
-        let r = self.chat(&mut cx.s, &ask, Api::Completions, &cx.cors, via, &mut rid);
+        let mut streamed = false;
+        let r = self.chat(&mut cx.s, &ask, Api::Completions, &cx.cors, via, &mut rid, &mut streamed);
         if let Some(mut row) = self.running.lock().unwrap().remove(&rid) {
             row["state"] = json!("failed");
             row["error"] = json!(r.as_ref().err());
             self.remember(row);
         }
-        if let Err(e) = r {
+        if let Err(e) = (if streamed { Ok(()) } else { r }) {
             cx.json(500, &routes::fail(e));
         }
         Ok(rpcgen::Sent::new())
@@ -808,14 +819,15 @@ impl Server {
         let ask = self.ask(&b, api).map_err(|e| (400, e))?;
         let via = if api == Api::Lines { "web" } else { cx.s.kind() };
         let mut rid = 0;
-        let r = self.chat(&mut cx.s, &ask, api, &cx.cors, via, &mut rid);
+        let mut streamed = false;
+        let r = self.chat(&mut cx.s, &ask, api, &cx.cors, via, &mut rid, &mut streamed);
         // a request that ended on an error is still recorded
         if let Some(mut row) = self.running.lock().unwrap().remove(&rid) {
             row["state"] = json!("failed");
             row["error"] = json!(r.as_ref().err());
             self.remember(row);
         }
-        if let Err(e) = r {
+        if let Err(e) = (if streamed { Ok(()) } else { r }) {
             cx.json(500, &routes::fail(e));
         }
         Ok(rpcgen::Sent::new())
@@ -1398,7 +1410,9 @@ impl Server {
 
     // ------------------------------------------------------------------ a request's thread
 
-    fn chat(&self, s: &mut Conn, ask: &Ask, api: Api, cors: &str, via: &str, rid_out: &mut u64) -> Result<(), String> {
+    /// `streamed`: set once a streamed answer's headers are out; an error after that is sent in the stream (`stream_error`),
+    /// not as a response of its own
+    fn chat(&self, s: &mut Conn, ask: &Ask, api: Api, cors: &str, via: &str, rid_out: &mut u64, streamed: &mut bool) -> Result<(), String> {
         let messages: Vec<Message> = ask.messages.iter()
             .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls }).collect();
         let tools: Vec<String> = ask.tools.iter().map(py_json).collect();
@@ -1477,7 +1491,15 @@ impl Server {
         if stream {
             let kind = if api == Api::Lines { "application/x-ndjson" } else { "text/event-stream" };
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nCache-Control: no-cache\r\n{cors}Connection: close\r\n\r\n");
+            *streamed = true;
         }
+        // an engine error after the headers: an error event closes the stream (with finish_reason "error")
+        let fail = |s: &mut Conn, e: String| -> String {
+            if stream {
+                let _ = write!(s, "{}", stream_error(api, &id, &self.name, &e)).and_then(|_| s.flush());
+            }
+            e
+        };
         let send = |s: &mut Conn, delta: Value, finish: Option<&str>| -> bool {
             let chunk = json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": self.name,
                                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
@@ -1534,9 +1556,9 @@ impl Server {
             let (next, lp) = match rx.recv() {
                 Ok(Ev::Tok(y, lp)) => (y, lp),
                 Ok(Ev::End { finish, accepted, drafted }) => break (finish, accepted, drafted),
-                Ok(Ev::Fail(e)) => return Err(e),
+                Ok(Ev::Fail(e)) => return Err(fail(s, e)),
                 Ok(Ev::Read { .. }) => continue,
-                Err(_) => return Err("the engine ended the request".into()),
+                Err(_) => return Err(fail(s, "the engine ended the request".into())),
             };
             if gone {
                 continue; // drain until the engine ends it
@@ -1684,15 +1706,15 @@ impl Server {
             self.remember(row);
         }
         let finish = if finish == "client gone" { "stop" } else { finish };
-        // the answer's tool calls (Qwen's <tool_call> blocks), as OpenAI's tool_calls
-        let (text, calls) = if tools_on { nextcuda_tok::qwen_tool_calls(content.trim()) } else { (content.trim().to_string(), Vec::new()) };
+        // the answer's tool calls (Qwen's <tool_call> blocks, DeepSeek's DSML), as OpenAI's tool_calls
+        let (text, calls) = if tools_on { nextcuda_tok::tool_calls(content.trim()) } else { (content.trim().to_string(), Vec::new()) };
         let tool_calls: Vec<Value> = calls.iter().enumerate().map(|(i, c)| json!({
             "index": i, "id": format!("call_{rid}_{i}"), "type": "function",
             "function": {"name": c.name, "arguments": typed_args(&ask.tools, c).to_string()}})).collect();
         let finish = if tool_calls.is_empty() { finish } else { "tool_calls" };
         if tools_on && stream && api == Api::OpenAi {
             // what was held back of the text before the calls (or all of it, when there were none)
-            let rest_end = if tool_calls.is_empty() { content.len() } else { content.find("<tool_call>").unwrap_or(content.len()) };
+            let rest_end = if tool_calls.is_empty() { content.len() } else { call_start(&content).unwrap_or(content.len()) };
             let rest = if rest_end > sent { content[sent..rest_end].trim_end().to_string() } else { String::new() };
             if !rest.is_empty() {
                 emit(s, false, rest, std::mem::take(&mut lp_pending));
@@ -1757,11 +1779,40 @@ impl Server {
     }
 }
 
+/// A streamed answer's end after an engine error: an OpenAI-style error object in a last chunk whose finish_reason is
+/// "error", then [DONE] (the NDJSON lines API: one {"error": ...} line)
+fn stream_error(api: Api, id: &str, model: &str, e: &str) -> String {
+    let err = json!({"message": e, "type": "server_error"});
+    match api {
+        Api::Lines => format!("{}\n", json!({"error": e})),
+        Api::OpenAi => format!("data: {}\n\ndata: [DONE]\n\n", json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": model,
+                                                                      "choices": [{"index": 0, "delta": {}, "finish_reason": "error"}], "error": err})),
+        Api::Completions => format!("data: {}\n\ndata: [DONE]\n\n", json!({"id": id, "object": "text_completion", "created": now(), "model": model,
+                                                                           "choices": [{"index": 0, "text": "", "logprobs": null, "finish_reason": "error"}], "error": err})),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::cors_headers;
-    use super::{calls_of, py_json, safe_end, typed_args};
+    use super::{stream_error, Api};
+    use super::{call_start, calls_of, py_json, safe_end, typed_args};
     use serde_json::json;
+
+    #[test]
+    fn a_stream_ends_on_an_error_event() {
+        for api in [Api::OpenAi, Api::Completions] {
+            let t = stream_error(api, "chatcmpl-1", "m", "test fault");
+            let mut lines = t.split("\n\n").filter(|l| !l.is_empty());
+            let first: serde_json::Value = serde_json::from_str(lines.next().unwrap().strip_prefix("data: ").unwrap()).unwrap();
+            assert_eq!(first["choices"][0]["finish_reason"], "error");
+            assert_eq!(first["error"]["message"], "test fault");
+            assert_eq!(lines.next(), Some("data: [DONE]"));
+            assert_eq!(lines.next(), None);
+        }
+        let l: serde_json::Value = serde_json::from_str(stream_error(Api::Lines, "x", "m", "e").trim_end()).unwrap();
+        assert_eq!(l["error"], "e");
+    }
 
     #[test]
     fn tool_call_text_is_held_back() {
@@ -1781,6 +1832,23 @@ mod tests {
         let c = nextcuda_tok::ToolCall { name: "f".into(), args: vec![("city".into(), "42".into()), ("days".into(), "3".into()),
                                                                    ("opts".into(), "{\"a\": 1}".into()), ("other".into(), "x".into())] };
         assert_eq!(typed_args(&tools, &c), json!({"city": "42", "days": 3, "opts": {"a": 1}, "other": "x"}));
+    }
+
+    #[test]
+    fn deepseek_dsml_tool_calls_are_held_back_and_come_out_as_openai_calls() {
+        let d = "\u{ff5c}DSML\u{ff5c}";
+        // the block's mark opens a call (V4.1's spaced tag, V4's), and its start is held back while it could still be one
+        assert_eq!(call_start(&format!("Sure.\n\n<{d} calls>\n<{d} invoke")), Some(7));
+        assert_eq!(safe_end(&format!("Sure.\n\n<{d} cal"), 0), 5);
+        assert_eq!(call_start(&format!("x<{d}tool_calls>")), Some(1));
+        assert_eq!(safe_end("plain <tool_ca", 0), 5);
+        // two calls in one block, the second's number typed by the tool's schema
+        let answer = format!("<{d} calls>\n<{d} invoke name=\"weather\">\n<{d} parameter name=\"city\" string=\"true\">Paris</{d} parameter>\n<{d} parameter name=\"days\" string=\"false\">3</{d} parameter>\n</{d} invoke>\n<{d} invoke name=\"now\">\n\n</{d} invoke>\n</{d} calls>");
+        let (text, calls) = nextcuda_tok::tool_calls(&answer);
+        assert_eq!((text.as_str(), calls.len()), ("", 2));
+        let tools = [json!({"type": "function", "function": {"name": "weather", "parameters": {"properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}})];
+        assert_eq!(typed_args(&tools, &calls[0]), json!({"city": "Paris", "days": 3}));
+        assert_eq!(calls[1].name, "now");
     }
 
     #[test]
