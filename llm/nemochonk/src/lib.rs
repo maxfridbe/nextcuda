@@ -514,6 +514,8 @@ pub struct Nc {
     /// the vision projector (NS_NC_VISION)
     vision: Option<vision::Vision>,
     times: Times,
+    /// decode: the host's threads woken before each MoE layer's picks are waited for (NS_NC_CPU_WAKE, on)
+    cpu_wake: bool,
     route_trace: Option<RouteTrace>,
     /// a session's rows on the card of its own (NS_NC_KV_VRAM); a longer context's in host memory and a mirror
     kv_vram: usize,
@@ -1020,6 +1022,7 @@ impl Nc {
                     }
                     None => None,
                 },
+                cpu_wake: std::env::var("NS_NC_CPU_WAKE").map_or(true, |v| v != "0"),
                 times: Times { on: std::env::var("NS_NC_TIMES").is_ok_and(|v| v != "0"), acc: Mutex::new((0.0, 0.0, 0.0, 0)) },
                 route_trace: std::env::var("NS_NC_ROUTE_TRACE").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
                     .map(|f| RouteTrace { f: Mutex::new(std::io::BufWriter::new(f)), pass: Default::default(), pos: Default::default() }),
@@ -2010,6 +2013,12 @@ impl Nc {
     fn moe_experts_cpu(&self, l: usize, m: &Moe, rt: &Routed, t: usize, y: &DevBuf) -> Result<()> {
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let (lat, kk, ef) = (g.latent, g.used, g.n_ff_exp[l]);
+        // (the host's threads woken now, so that they spin, not sleep, when the picks land)
+        if self.cpu_wake {
+            if let Some(p) = &self.cpu {
+                p.wake();
+            }
+        }
         let t_rb = Instant::now();
         self.gpu.wait_ticket(rt.ticket)?;
         self.times.add(1, t_rb.elapsed().as_secs_f64());
@@ -2184,35 +2193,39 @@ impl Nc {
         ms.resize(n * ef / 16, 0);
         let (up, down) = (m.up.as_slice(), m.down.as_slice());
         let (ub, db) = (m.up_bytes, m.down_bytes);
-        // up: 256 rows a part
+        // up: 256 rows a part (a block of the middle row: its act, int8 form and sums done by the same part - each is
+        // a 256-value block's own, so no step waits for the whole row)
         let upp = ef.div_ceil(256);
-        let mu_p = mu.as_mut_ptr() as usize;
+        let (mu_p, mq_p, md_p, ms_p) = (mu.as_mut_ptr() as usize, mq.as_mut_ptr() as usize, md.as_mut_ptr() as usize, ms.as_mut_ptr() as usize);
         pool.run(n * upp, &|part| {
             let (j, c) = (part / upp, part % upp);
             let (i, ex, _) = host[j];
             let r = i / kk;
             let (r0, r1) = (c * 256, ((c + 1) * 256).min(ef));
-            // SAFETY: part (j, c) writes rows r0..r1 of entry j's middle row only.
-            let y = unsafe { std::slice::from_raw_parts_mut((mu_p as *mut f32).add(j * ef + r0), r1 - r0) };
+            // SAFETY: part (j, c) writes block c of entry j's middle row only (rows r0..r1, its scale, its sums).
+            let (y, q, d, sm) = unsafe {
+                (std::slice::from_raw_parts_mut((mu_p as *mut f32).add(j * ef + r0), r1 - r0),
+                 std::slice::from_raw_parts_mut((mq_p as *mut i8).add(j * ef + r0), r1 - r0),
+                 std::slice::from_raw_parts_mut((md_p as *mut f32).add((j * ef + r0) / 256), (r1 - r0) / 256),
+                 std::slice::from_raw_parts_mut((ms_p as *mut i32).add((j * ef + r0) / 16), (r1 - r0) / 16))
+            };
             cpu::rows_fast(m.up_ty, &up[ex * ub..(ex + 1) * ub], lat, &lq[r * lat..(r + 1) * lat], &ld[r * lat / 256..(r + 1) * lat / 256],
                            &s16[r * lat / 16..(r + 1) * lat / 16], r0, r1, y);
-        });
-        // the middle: act, its int8 form, its sums
-        for j in 0..n {
-            for v in &mut mu[j * ef..(j + 1) * ef] {
+            for v in y.iter_mut() {
                 *v = cpu::act(*v);
             }
-            cpu::q8k(&mu[j * ef..(j + 1) * ef], &mut mq[j * ef..(j + 1) * ef], &mut md[j * ef / 256..(j + 1) * ef / 256]);
-            cpu::sums16(&mq[j * ef..(j + 1) * ef], &mut ms[j * ef / 16..(j + 1) * ef / 16]);
-        }
-        // down: 128 rows a part, into the mapped rows
-        let dnp = lat.div_ceil(128);
+            cpu::q8k(y, q, d);
+            cpu::sums16(q, sm);
+        });
+        // down: 32 rows a part (more parts than threads when a layer has one or two of the host's experts), into the
+        // mapped rows
+        let dnp = lat.div_ceil(32);
         let rows_p = rows_b.as_mut_ptr() as usize;
         let (mq, md, ms) = (&*mq, &*md, &*ms);
         pool.run(n * dnp, &|part| {
             let (j, c) = (part / dnp, part % dnp);
             let ex = host[j].1;
-            let (r0, r1) = (c * 128, ((c + 1) * 128).min(lat));
+            let (r0, r1) = (c * 32, ((c + 1) * 32).min(lat));
             // SAFETY: part (j, c) writes rows r0..r1 of host row j only (the mapped buffer is 4-aligned).
             let y = unsafe { std::slice::from_raw_parts_mut((rows_p as *mut f32).add(j * lat + r0), r1 - r0) };
             cpu::rows_fast(m.down_ty, &down[ex * db..(ex + 1) * db], ef, &mq[j * ef..(j + 1) * ef], &md[j * ef / 256..(j + 1) * ef / 256],
