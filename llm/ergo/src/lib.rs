@@ -826,6 +826,15 @@ impl Ergo {
         }
         line += &format!(" last row's logits: largest - mean {:.2}, top weight {:.3}", spread / g.heads as f64, top / g.heads as f64);
         eprintln!("{line}");
+        // NS_ERGO_KSTATS=DIR: the pass's queries, keys and values as they reach the cache, f32, to DIR/l{l}.{q,k,v}
+        if let Ok(dir) = std::env::var("NS_ERGO_KSTATS").map(std::path::PathBuf::from) {
+            if dir.is_dir() {
+                let v: Vec<f32> = (0..t).flat_map(|r| all[r * width + nq + nk..][..nk].to_vec()).collect();
+                for (x, b) in [("q", &qs), ("k", &k), ("v", &v)] {
+                    std::fs::write(dir.join(format!("l{l}.{x}")), bytes_of(&b[..])).map_err(|x| e(x.to_string()))?;
+                }
+            }
+        }
         Ok(())
     }
 
