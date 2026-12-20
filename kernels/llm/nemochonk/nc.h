@@ -98,6 +98,8 @@ int ns_llm_nemochonk_idx_red(ns_gpu* g, const float* S, const float* w, float ws
 /* y [T][R] = x [T][C] W^T, W [R][C] float32 (cuBLAS, float32 sums): a prompt pass's router */
 int ns_llm_nemochonk_mm_f32(ns_gpu* g, const float* W, const float* x, float* y, int64_t T, int64_t R, int64_t C);
 /* dst row pos[k] = src row k, n rows of D floats (src may be mapped host memory) */
+/* y [T][R] = W [R][C] (halves) . x [T][C] float, T at most 8 (NS_NC_ROUTER=f16) */
+int ns_llm_nemochonk_gemv_h(ns_gpu* g, const void* W, const float* x, float* y, int64_t T, int64_t R, int64_t C);
 int ns_llm_nemochonk_rows_put(ns_gpu* g, const float* src, const int32_t* pos, int64_t n, int64_t D, float* dst);
 /* y [n] = float(x [n]) (an int32 table tapped as floats) */
 int ns_llm_nemochonk_i2f(ns_gpu* g, const int32_t* x, float* y, int64_t n);

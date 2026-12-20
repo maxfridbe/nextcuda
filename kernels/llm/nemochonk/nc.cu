@@ -926,6 +926,33 @@ __global__ void combine_k(const float* y, const int32_t* at, const float* w, flo
     out[i] = acc;
 }
 
+// (NS_NC_ROUTER=f16) y[t][r] = half row W[r] . x[t] for t < T (at most 8): a block of 128 a row, half2 reads, the
+// block's sums reduced in shared memory (not the float router's bits)
+__global__ void __launch_bounds__(128) gemv_h_k(const __half* W, const float* x, float* y, int64_t T, int64_t R, int64_t C) {
+    const int64_t r = blockIdx.x;
+    float s[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const __half2* w2 = reinterpret_cast<const __half2*>(W + r * C);
+    for (int64_t c = threadIdx.x; c < C / 2; c += 128) {
+        const float2 w = __half22float2(w2[c]);
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+            if (t < T) {
+                const float2 v = reinterpret_cast<const float2*>(x + t * C)[c];
+                s[t] = fmaf(w.x, v.x, fmaf(w.y, v.y, s[t]));
+            }
+    }
+    __shared__ float part[4][8];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        float v = s[t];
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) part[wid][t] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < T) y[threadIdx.x * R + r] = part[0][threadIdx.x] + part[1][threadIdx.x] + part[2][threadIdx.x] + part[3][threadIdx.x];
+}
+
 __global__ void i2f_k(const int32_t* x, float* y, int64_t n) {
     const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
     if (i < n) y[i] = (float) x[i];
@@ -1225,6 +1252,16 @@ int ns_llm_nemochonk_idx_red(ns_gpu* g, const float* S, const float* w, float ws
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (T > 0 && ld > 0) idx_red_k<<<dim3(blocks(ld, 256), (unsigned) T), 256, 0, g->q>>>(S, w, ws, score, H, n, ld, pos0);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_gemv_h(ns_gpu* g, const void* W, const float* x, float* y, int64_t T, int64_t R, int64_t C) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T > 8 || C % 2 != 0) return ns_fail("gemv_h: at most 8 rows of even length");
+    if (T > 0 && R > 0) gemv_h_k<<<(unsigned) R, 128, 0, g->q>>>((const __half*) W, x, y, T, R, C);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

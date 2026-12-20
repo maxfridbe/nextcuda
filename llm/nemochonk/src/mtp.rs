@@ -125,6 +125,7 @@ impl Mtp {
             down_bytes: td.bytes as usize / g.experts,
             up,
             down,
+            iq2: None,
             up_ty: ut,
             down_ty: dt,
             up_dev,

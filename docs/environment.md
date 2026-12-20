@@ -556,6 +556,9 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 | `NS_NC_CPU_UPLOAD` | 0 with NS_NC_MTP, else 2 | with NS_NC_CPU: how many of a layer's host experts are also uploaded to the cache for later passes (not waited for; the uploads slow the card's own work; with drafts the verify passes' split uploads keep the cache fresh) | llm nemochonk |
 | `NS_NC_POOL_SPIN` | 200 | with NS_NC_CPU: microseconds the host threads spin after a run before they sleep | llm nemochonk |
 | `NS_NC_CPU_GROUP` | off | with NS_NC_CPU: 1 has the host's entries that share an expert done by the same parts (weights read once; measured no faster) | llm nemochonk |
+| `NS_NC_IQ2` | off | with NS_NC_CPU: FILE, the same model's IQ2_XXS GGUF (aimlapi's): the host's expert products from its experts (IQ2_XXS ups, IQ2_XXS / Q2_K downs, pinned, +23 GB) - changes the outputs (kl text, cold cache: KL 0.116, top-1 85.7 %, ppl 11.89 vs 10.94; long text, warm: KL 0.042, top-1 91.7 %, ppl 10.57 vs 10.08) | llm nemochonk |
+| `NS_NC_IQ2_CPU` | vector | with NS_NC_IQ2: plain = the scalar products (a check of the vector ones) | llm nemochonk |
+| `NS_NC_ROUTER` | float | f16: decode's routers from half copies (+88 MiB) - changes the outputs (KL 0.0039, top-1 97.4 % vs the float router; speed within 1 %) | llm nemochonk |
 | `NS_NC_CPU_WAKE` | 1 | with NS_NC_CPU: the host threads woken before each MoE layer's picks are awaited (0: woken by the run) | llm nemochonk |
 | `NS_NC_FUSE` | on | 0: decode's products of one input one at a time (on: q with k, gate with alpha and beta, k with the indexer's k - grouped by the product's shape, the same bits) | llm nemochonk |
 | `NS_NC_PREDICT` | 0 | decode: the next MoE layer's router on this layer's input, its top N picks' experts uploaded ahead (measured slower at 10: off) | llm nemochonk |

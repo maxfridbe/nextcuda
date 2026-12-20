@@ -17,6 +17,7 @@ mod pool;
 pub mod selftest;
 mod long;
 mod mtp;
+mod iq2;
 mod dflash;
 mod vision;
 mod vision_run;
@@ -219,6 +220,8 @@ struct Moe {
     down: HostBuf,
     up_ty: i32,
     down_ty: i32,
+    /// NS_NC_IQ2: the host's copies of the experts from the IQ2_XXS file (up, down, their types and an expert's bytes)
+    iq2: Option<Iq2Exp>,
     /// an expert's bytes, and its first byte's address as the card reads it
     up_bytes: usize,
     down_bytes: usize,
@@ -525,6 +528,16 @@ impl Prof {
 // SAFETY: the cell is only touched under the engine's work lock.
 unsafe impl Sync for Prof {}
 
+/// A layer's experts as the IQ2_XXS file has them, for the host's products (pinned)
+struct Iq2Exp {
+    up: HostBuf,
+    down: HostBuf,
+    up_ty: i32,
+    down_ty: i32,
+    up_bytes: usize,
+    down_bytes: usize,
+}
+
 /// Routed experts on the card: slots of an expert's up and down blocks, least recently used out
 struct Cache {
     slots: DevBuf,
@@ -699,6 +712,9 @@ pub struct Nc {
     gaps: Option<Gaps>,
     /// the host's entries sharing an expert done by the same parts (NS_NC_CPU_GROUP=1; measured no faster)
     cpu_group: bool,
+    /// NS_NC_ROUTER=f16: decode's routers as halves (by the float router's address)
+    router_f16: bool,
+    router_h: Mutex<Vec<(usize, DevBuf)>>,
     /// decode: the host's threads woken before each MoE layer's picks are waited for (NS_NC_CPU_WAKE, on)
     cpu_wake: bool,
     /// the MTP block (NS_NC_MTP: its side file), its draft statistics, the drafts' depth measured in decode
@@ -931,6 +947,15 @@ impl Nc {
             log(format!("nemochonk: silo {}", sl.path.display()));
         }
         let get = |name: &str| f.tensor(name).ok_or_else(|| e(format!("{name} missing")));
+        // NS_NC_IQ2=FILE: the experts of the same model in IQ2_XXS (aimlapi's file) for the host's products
+        let iq2f = match std::env::var("NS_NC_IQ2").ok().filter(|v| !v.is_empty()) {
+            Some(p) => {
+                let gf = Gguf::open(std::path::Path::new(&p)).map_err(|x| e(format!("{p}: {}", x.0)))?;
+                log(format!("nemochonk: host experts from {p} (IQ2_XXS; the outputs change), the vector path {}", iq2::path()));
+                Some(gf)
+            }
+            None => None,
+        };
         let small = |name: &str| -> Result<Vec<u8>> { f.read(get(name)?).map_err(|x| e(x.0)) };
         let three = |name: &str| -> Result<[f32; 3]> {
             let v = f32s(&small(name)?);
@@ -1079,6 +1104,22 @@ impl Nc {
                 f.read_into(tu, 0, up.as_mut_slice()).map_err(|x| e(x.0))?;
                 f.read_into(td, 0, down.as_mut_slice()).map_err(|x| e(x.0))?;
                 host_bytes += (tu.bytes + td.bytes) as usize;
+                let iq2 = match &iq2f {
+                    Some(gf) => {
+                        let tn = |w: &str| gf.tensor(&n(w)).ok_or_else(|| e(format!("the IQ2 file: {} missing", n(w))));
+                        let (iu, id) = (tn("ffn_up_exps")?, tn("ffn_down_exps")?);
+                        let (iut, idt) = (iu.ty.code() as i32, id.ty.code() as i32);
+                        if !iq2::supports(iut) || !iq2::supports(idt) || iu.bytes as usize % g.experts != 0 || id.bytes as usize % g.experts != 0 {
+                            return Err(e(format!("layer {l}: IQ2 experts of {} / {}", iu.ty.name(), id.ty.name())));
+                        }
+                        let mut hu = HostBuf::new(&gpu, iu.bytes as usize)?;
+                        let mut hd = HostBuf::new(&gpu, id.bytes as usize)?;
+                        gf.read_into(iu, 0, hu.as_mut_slice()).map_err(|x| e(x.0))?;
+                        gf.read_into(id, 0, hd.as_mut_slice()).map_err(|x| e(x.0))?;
+                        Some(Iq2Exp { up_bytes: iu.bytes as usize / g.experts, down_bytes: id.bytes as usize / g.experts, up: hu, down: hd, up_ty: iut, down_ty: idt })
+                    }
+                    None => None,
+                };
                 let up_dev = up.device_view(0, up.len)?.ptr() as u64;
                 let down_dev = down.device_view(0, down.len)?.ptr() as u64;
                 Ffn::Moe(Box::new(Moe {
@@ -1097,6 +1138,7 @@ impl Nc {
                     down,
                     up_ty: ut,
                     down_ty: dt,
+                    iq2,
                     up_dev,
                     down_dev,
                 }))
@@ -1279,6 +1321,8 @@ impl Nc {
                 times: Times { on: std::env::var("NS_NC_TIMES").is_ok_and(|v| v != "0"), acc: Mutex::new((0.0, 0.0, 0.0, 0)), hits: 0.into(), miss: 0.into() },
                 gaps,
                 cpu_group: std::env::var("NS_NC_CPU_GROUP").is_ok_and(|v| v == "1"),
+                router_f16: std::env::var("NS_NC_ROUTER").is_ok_and(|v| v == "f16"),
+                router_h: Mutex::new(Vec::new()),
                 route_trace: std::env::var("NS_NC_ROUTE_TRACE").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
                     .map(|f| RouteTrace { f: Mutex::new(std::io::BufWriter::new(f)), pass: Default::default(), pos: Default::default() }),
                 kv_vram, kvm: Mutex::new(None), ring_dec: env_usize("NS_NC_KV_RING").unwrap_or(65536),
@@ -1982,8 +2026,25 @@ impl Nc {
         let (ne, lat, kk) = (g.n_embd, g.latent, g.used);
         let logits = a.f32(t * g.experts)?;
         // SAFETY: the router [experts][n_embd] float32, r [t][n_embd], logits [t][experts].
+        // NS_NC_ROUTER=f16: decode's router from a half copy of it (made on first use; not the float router's numbers)
+        let half = if t <= 8 && self.router_f16 {
+            let key = m.gate_inp.ptr() as usize;
+            let mut hs = self.router_h.lock().unwrap();
+            if !hs.iter().any(|(kk, _)| *kk == key) {
+                let n = g.experts * ne;
+                let b = DevBuf::new(&self.gpu, n * 2)?;
+                // SAFETY: n floats into n halves.
+                ffi::check(unsafe { (k.to_half)(self.raw(), m.gate_inp.fp(), b.ptr(), n as i64) }, "router halves")?;
+                hs.push((key, b));
+            }
+            hs.iter().find(|(kk, _)| *kk == key).map(|(_, b)| b.ptr() as usize)
+        } else {
+            None
+        };
         ffi::check(unsafe {
-            if t > 8 {
+            if let Some(hp) = half {
+                (ffi::dfk().map_err(|x| e(x.0))?.gemv_h)(self.raw(), hp as *const std::ffi::c_void, r.fp(), logits.fp(), t as i64, g.experts as i64, ne as i64)
+            } else if t > 8 {
                 (k.mm_f32)(self.raw(), m.gate_inp.fp(), r.fp(), logits.fp(), t as i64, g.experts as i64, ne as i64)
             } else {
                 (k.gemv_f32)(self.raw(), m.gate_inp.fp(), r.fp(), logits.fp(), t as i64, g.experts as i64, ne as i64)
@@ -2592,6 +2653,9 @@ impl Nc {
     /// The host's experts (entry, expert, place): up, the middle, down on the pool from the latent rows' int8 form in
     /// mapped memory, the rows and their places written into the mapped half after it
     fn host_experts(&self, l: usize, m: &Moe, rt: &Routed, host: &[(usize, usize, usize)]) -> Result<()> {
+        if let Some(q) = &m.iq2 {
+            return self.host_experts_iq2(l, q, rt, host);
+        }
         let g = &self.g;
         let (lat, kk, ef) = (g.latent, g.used, g.n_ff_exp[l]);
         let pool = self.cpu.as_ref().unwrap();
@@ -2670,6 +2734,75 @@ impl Nc {
             let y = unsafe { std::slice::from_raw_parts_mut((rows_p as *mut f32).add(j * lat + r0), r1 - r0) };
             cpu::rows_fast(m.down_ty, &down[ex * db..(ex + 1) * db], ef, &mq[j * ef..(j + 1) * ef], &md[j * ef / 256..(j + 1) * ef / 256],
                            &ms[j * ef / 16..(j + 1) * ef / 16], r0, r1, y);
+            }
+        });
+        for (j, h) in host.iter().enumerate() {
+            pos_b[j * 4..j * 4 + 4].copy_from_slice(&(h.2 as i32).to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// host_experts from the IQ2 copies: the latent rows (the card's int8 form, as floats) and the middle rows as the IQ2
+    /// product's activations, up a 256 rows a part, down 32
+    fn host_experts_iq2(&self, l: usize, q: &Iq2Exp, rt: &Routed, host: &[(usize, usize, usize)]) -> Result<()> {
+        let g = &self.g;
+        let (lat, kk, ef) = (g.latent, g.used, g.n_ff_exp[l]);
+        let pool = self.cpu.as_ref().unwrap();
+        let off = rt_cio(rt, self.cio_half);
+        let mut cio = self.cio.lock().unwrap();
+        let cb = &mut cio.as_mut_slice()[off..off + self.cio_half];
+        let (lq_all, rest) = cb.split_at_mut(8 * lat);
+        let (ld_b, rest) = rest.split_at_mut(8 * lat / 256 * 4);
+        let (rows_b, rest) = rest.split_at_mut(8 * kk * lat * 4);
+        let pos_b = &mut rest[..host.len() * 4];
+        // SAFETY: int8 bytes as i8; the scales (4-aligned in the page-aligned buffer) as floats.
+        let lq: &[i8] = unsafe { std::slice::from_raw_parts(lq_all.as_ptr().cast(), lq_all.len()) };
+        let ld: &[f32] = unsafe { std::slice::from_raw_parts(ld_b.as_ptr().cast(), ld_b.len() / 4) };
+        let n = host.len();
+        let tokens = rt_tokens(host, kk);
+        let mut acts: Vec<Option<iq2::Act>> = (0..8).map(|_| None).collect();
+        for &r in &tokens {
+            let x: Vec<f32> = (0..lat).map(|i| lq[r * lat + i] as f32 * ld[r * lat / 256 + i / 256]).collect();
+            acts[r] = Some(iq2::Act::new(q.up_ty, &x, iq2::LOSS));
+        }
+        let mut mu = vec![0f32; n * ef];
+        let (urb, drb) = (iq2::blocks::row_bytes(q.up_ty, lat), iq2::blocks::row_bytes(q.down_ty, ef));
+        let (up, down) = (q.up.as_slice(), q.down.as_slice());
+        let upp = ef.div_ceil(256);
+        let mu_p = mu.as_mut_ptr() as usize;
+        pool.run(n * upp, &|part| {
+            let (j, c) = (part / upp, part % upp);
+            let (i, ex, _) = host[j];
+            let (r0, r1) = (c * 256, ((c + 1) * 256).min(ef));
+            let a = acts[i / kk].as_ref().unwrap();
+            // SAFETY: rows r0..r1 of expert ex's up matrix; part (j, c) writes those rows of entry j's middle row only.
+            unsafe {
+                let w = up.as_ptr().add(ex * q.up_bytes + r0 * urb);
+                let o = (mu_p as *mut f32).add(j * ef + r0);
+                iq2::rows(q.up_ty, w, r1 - r0, lat, &[a], &[o]);
+                for v in std::slice::from_raw_parts_mut(o, r1 - r0) {
+                    *v = cpu::act(*v);
+                }
+            }
+        });
+        let mut macts: Vec<Option<iq2::Act>> = (0..n).map(|_| None).collect();
+        let ma_p = macts.as_mut_ptr() as usize;
+        let mu_r = &mu;
+        pool.run(n, &|j| {
+            // SAFETY: part j writes entry j's activation only.
+            unsafe { *(ma_p as *mut Option<iq2::Act>).add(j) = Some(iq2::Act::new(q.down_ty, &mu_r[j * ef..(j + 1) * ef], iq2::LOSS_MIDDLE)) };
+        });
+        let dnp = lat.div_ceil(32);
+        let rows_p = rows_b.as_mut_ptr() as usize;
+        let macts = &macts;
+        pool.run(n * dnp, &|part| {
+            let (j, c) = (part / dnp, part % dnp);
+            let ex = host[j].1;
+            let (r0, r1) = (c * 32, ((c + 1) * 32).min(lat));
+            // SAFETY: rows r0..r1 of expert ex's down matrix into rows r0..r1 of host row j (the mapped buffer, 4-aligned).
+            unsafe {
+                let w = down.as_ptr().add(ex * q.down_bytes + r0 * drb);
+                iq2::rows(q.down_ty, w, r1 - r0, ef, &[macts[j].as_ref().unwrap()], &[(rows_p as *mut f32).add(j * lat + r0)]);
             }
         });
         for (j, h) in host.iter().enumerate() {
