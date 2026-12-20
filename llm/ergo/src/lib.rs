@@ -186,11 +186,63 @@ struct Layer {
     ffn: Ffn,
 }
 
-/// A layer's key / value cache, half [kv heads][cap][head]: position p in row p % cap
+/// A layer's key / value cache, [kv heads][cap] rows of its form's bytes: position p in row p % cap
 struct Kv {
     k: DevBuf,
     v: DevBuf,
     cap: usize,
+    form: KvForm,
+}
+
+/// The forms of a cache's keys and values (ergo.h's ns_llm_ergo_kv_store_q, `NS_ERGO_KV`): 0 half, 1 q8_0, 2 turbo4, 3 turbo3.
+/// The global layers' caches and the drafter's take it; a sliding layer's ring stays half (a few MiB a layer, whatever the context)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvForm {
+    pub k: i32,
+    pub v: i32,
+}
+
+impl KvForm {
+    pub const HALF: KvForm = KvForm { k: 0, v: 0 };
+    pub const NAMES: &'static str = "f16|q8|turbo4|turbo3|k8v4";
+
+    pub fn parse(s: &str) -> std::result::Result<KvForm, String> {
+        let (k, v) = match s {
+            "f16" | "half" => (0, 0),
+            "q8" | "q8_0" => (1, 1),
+            "turbo4" => (2, 2),
+            "turbo3" => (3, 3),
+            "k8v4" => (1, 2),
+            _ => return Err(format!("NS_ERGO_KV={s}: one of {}", Self::NAMES)),
+        };
+        Ok(KvForm { k, v })
+    }
+
+    pub fn name(&self) -> &'static str {
+        match (self.k, self.v) {
+            (0, 0) => "f16",
+            (1, 1) => "q8",
+            (2, 2) => "turbo4",
+            (3, 3) => "turbo3",
+            (1, 2) => "k8v4",
+            _ => "mixed",
+        }
+    }
+
+    /// Bytes of one head's row of `head` values in form t
+    pub fn row(t: i32, head: usize) -> usize {
+        match t {
+            0 => head * 2,
+            1 => head + head / 32 * 2,
+            2 => head / 2 + 4,
+            _ => head / 4 + head / 8 + 4,
+        }
+    }
+
+    /// (key, value) bytes of a head's row
+    pub fn rows(&self, head: usize) -> (usize, usize) {
+        (Self::row(self.k, head), Self::row(self.v, head))
+    }
 }
 
 /// A conversation
@@ -264,6 +316,8 @@ pub struct Options {
     pub ahead: usize,
     /// the shared expert's work waited for before the CPU starts on the routed ones: to measure what doing both at once gives
     pub serial: bool,
+    /// the global layers' (and the drafter's) cache form
+    pub kv: KvForm,
 }
 
 /// Where the experts' bytes come from
@@ -303,6 +357,8 @@ fn cores() -> usize {
 
 pub struct Ergo {
     pub g: Geometry,
+    /// the global layers' and the drafter's cache form
+    pub kv_form: KvForm,
     /// rows of a pass at most
     pub group: usize,
     ahead: usize,
@@ -365,7 +421,16 @@ impl Ergo {
         let dense: u64 = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && t.name != "token_embd.weight").map(|t| t.bytes).sum();
         let exps: u64 = f.tensors.iter().filter(|t| t.name.contains("_exps.")).map(|t| t.bytes).sum();
         let ctx = o.ctx;
-        let kv = Self::kv_bytes(&g, ctx) * o.sessions.max(1) as u64;
+        if o.kv != KvForm::HALF {
+            for t in [o.kv.k, o.kv.v] {
+                // SAFETY: arithmetic only.
+                let b = unsafe { (k.kv_row_bytes)(t, g.head as i64) };
+                if b != KvForm::row(t, g.head) as i64 {
+                    return Err(e(format!("ergo: the cache form {} takes heads of 128 (these are {}), or the kernel library is another's", o.kv.name(), g.head)));
+                }
+            }
+        }
+        let kv = Self::kv_bytes(&g, ctx, o.kv) * o.sessions.max(1) as u64;
         let max_stride = |s: &str| f.tensors.iter().filter(|t| t.name.ends_with(s)).map(|t| t.bytes / t.shape[0].max(1)).max().unwrap_or(0);
         let stage_need = g.used as u64 * (max_stride(".ffn_up_exps.weight") + max_stride(".ffn_down_exps.weight"));
         let group = o.group.max(1);
@@ -379,8 +444,8 @@ impl Ergo {
         }
         let maker = dense::Maker::open(dense::Spec::parse(&o.dense).map_err(e)?, path, o.imatrix.clone(), log)?;
         let mut pl = Placer { dense: maker, room: free - taken - small, vram: 0, host: 0 };
-        log(format!("ergo: {} layers, {} experts ({} a token) of {:.1} GiB, {:.1} GiB dense; {:.1} GiB free on {}: {:.1} for caches and buffers, {:.1} for matrices",
-                    g.layers, g.expert_count(), g.used, gib(exps), gib(dense), gib(free), gpu.name, gib(taken), gib(pl.room)));
+        log(format!("ergo: {} layers, {} experts ({} a token) of {:.1} GiB, {:.1} GiB dense; {:.1} GiB free on {}: {:.1} for caches and buffers ({:.2} the {} cache of {ctx}), {:.1} for matrices",
+                    g.layers, g.expert_count(), g.used, gib(exps), gib(dense), gib(free), gpu.name, gib(taken), gib(kv), o.kv.name(), gib(pl.room)));
         // the head first (read once a token, all of it), then the layers in order
         let vec = |name: &str| -> Result<DevBuf> { Ok(vector(&f, &gpu, k, name)?.0) };
         let output_norm = vec("output_norm.weight")?;
@@ -471,7 +536,7 @@ impl Ergo {
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("ergo: loaded in {load_s:.0} s"));
         let guesses = Mutex::new(vec![Default::default(); g.layers]);
-        let mut m = Ergo { g, group, ahead: o.ahead.min(LEADS), serial: o.serial, sharing: o.split, keeping: o.keep, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
+        let mut m = Ergo { kv_form: o.kv, g, group, ahead: o.ahead.min(LEADS), serial: o.serial, sharing: o.split, keeping: o.keep, guesses, file: f, gpu, k, layers, embd, output_norm, output, rope, arena, stage, source, swap, ring, times: Default::default(), load_s };
         if matches!(&m.source, Source::Store { store, .. } if store.gpu_readable()) {
             // (the fill's reads and their decryption would be timed with them: none starts meanwhile, those under way end)
             let hold = |on: bool| if let Source::Store { store, .. } = &m.source { store.hold_fill(on) };
@@ -493,8 +558,16 @@ impl Ergo {
         if g.sliding[l] { ctx.min(g.window + BACK + CHUNK) } else { ctx }
     }
 
-    pub fn kv_bytes(g: &Geometry, ctx: usize) -> u64 {
-        (0..g.layers).map(|l| (2 * g.heads_kv * Self::kv_cap(g, l, ctx) * g.head * 2) as u64).sum()
+    /// Layer l's cache form: the sliding layers' rings stay half
+    fn kv_form_of(g: &Geometry, l: usize, form: KvForm) -> KvForm {
+        if g.sliding[l] { KvForm::HALF } else { form }
+    }
+
+    pub fn kv_bytes(g: &Geometry, ctx: usize, form: KvForm) -> u64 {
+        (0..g.layers).map(|l| {
+            let (kr, vr) = Self::kv_form_of(g, l, form).rows(g.head);
+            (g.heads_kv * Self::kv_cap(g, l, ctx) * (kr + vr)) as u64
+        }).sum()
     }
 
     /// A pass's buffers: the rows of the whole pass (the stream, its norm in floats and in blocks, the experts' sum, the
@@ -513,8 +586,9 @@ impl Ergo {
         }
         let kv = (0..g.layers).map(|l| {
             let cap = Self::kv_cap(g, l, max_ctx);
-            let b = g.heads_kv * cap * g.head * 2;
-            Ok(Kv { k: DevBuf::new(&self.gpu, b)?, v: DevBuf::new(&self.gpu, b)?, cap })
+            let form = Self::kv_form_of(g, l, self.kv_form);
+            let (kr, vr) = form.rows(g.head);
+            Ok(Kv { k: DevBuf::new(&self.gpu, g.heads_kv * cap * kr)?, v: DevBuf::new(&self.gpu, g.heads_kv * cap * vr)?, cap, form })
         }).collect::<Result<_>>()?;
         Ok(Session { pos: 0, max_ctx, high: 0, last: 0, kv, draft: None })
     }
@@ -630,9 +704,15 @@ impl Ergo {
                 ffi::check((k.rope)(self.raw(), q.fp(), ti, hq, d, self.rope.fp(), pos as i64), "rotating the queries")?;
                 ffi::check((k.rope)(self.raw(), kr.fp(), ti, hk, d, self.rope.fp(), pos as i64), "rotating the keys")?;
             }
-            ffi::check((k.kv_store)(self.raw(), kr.fp(), hk * d, qkv.fp().add(nq + nk), width as i64, ti, hk, d, kv.cap as i64, at, kv.k.ptr(), kv.v.ptr()), "storing keys and values")?;
             let window = if g.sliding[l] { g.window as i64 } else { 0 };
-            ffi::check((k.attn)(self.raw(), q.fp(), kv.k.ptr(), kv.v.ptr(), ti, hq, hk, d, kv.cap as i64, at, window, att.fp()), "attention")?;
+            if kv.form == KvForm::HALF {
+                ffi::check((k.kv_store)(self.raw(), kr.fp(), hk * d, qkv.fp().add(nq + nk), width as i64, ti, hk, d, kv.cap as i64, at, kv.k.ptr(), kv.v.ptr()), "storing keys and values")?;
+                ffi::check((k.attn)(self.raw(), q.fp(), kv.k.ptr(), kv.v.ptr(), ti, hq, hk, d, kv.cap as i64, at, window, att.fp()), "attention")?;
+            } else {
+                let (kt, vt) = (kv.form.k, kv.form.v);
+                ffi::check((k.kv_store_q)(self.raw(), kt, vt, kr.fp(), hk * d, qkv.fp().add(nq + nk), width as i64, ti, hk, d, kv.cap as i64, at, kv.k.ptr(), kv.v.ptr()), "storing keys and values")?;
+                ffi::check((k.attn_q)(self.raw(), kt, vt, q.fp(), kv.k.ptr(), kv.v.ptr(), ti, hq, hk, d, kv.cap as i64, at, window, att.fp()), "attention")?;
+            }
         }
         self.mul(&ly.out, &self.quantize(att.fp(), nq, t)?, t)
     }

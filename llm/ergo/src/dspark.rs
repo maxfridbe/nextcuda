@@ -85,6 +85,8 @@ pub struct Drafter {
 pub struct DraftState {
     pub(crate) kv: Vec<(DevBuf, DevBuf)>,
     pub(crate) cap: usize,
+    /// the caches' form: the model's global layers'
+    pub(crate) form: KvForm,
     pub pos: usize,
 }
 
@@ -202,17 +204,20 @@ impl Drafter {
 
 impl Drafter {
     /// VRAM of a conversation's caches
-    pub fn state_bytes(&self, g: &Geometry, max_ctx: usize) -> u64 {
-        (self.layers.len() * 2 * g.heads_kv * (max_ctx + self.block) * g.head * 2) as u64
+    pub fn state_bytes(&self, g: &Geometry, max_ctx: usize, form: KvForm) -> u64 {
+        let (kr, vr) = form.rows(g.head);
+        (self.layers.len() * g.heads_kv * (max_ctx + self.block) * (kr + vr)) as u64
     }
 }
 
 impl Ergo {
     pub fn draft_state(&self, d: &Drafter, max_ctx: usize) -> Result<DraftState> {
         let cap = max_ctx + d.block;
-        let b = self.g.heads_kv * cap * self.g.head * 2;
-        let kv = d.layers.iter().map(|_| Ok((DevBuf::new(&self.gpu, b)?, DevBuf::new(&self.gpu, b)?))).collect::<Result<_>>()?;
-        Ok(DraftState { kv, cap, pos: 0 })
+        let form = self.kv_form;
+        let (kr, vr) = form.rows(self.g.head);
+        let (kb, vb) = (self.g.heads_kv * cap * kr, self.g.heads_kv * cap * vr);
+        let kv = d.layers.iter().map(|_| Ok((DevBuf::new(&self.gpu, kb)?, DevBuf::new(&self.gpu, vb)?))).collect::<Result<_>>()?;
+        Ok(DraftState { kv, cap, form, pos: 0 })
     }
 
     /// `pass`, the drafter's features of its rows kept in `d`; `more` sees every tapped value too
@@ -252,7 +257,11 @@ impl Ergo {
         // SAFETY: t rows of keys and values, the layer's cache of st.cap positions.
         unsafe {
             ffi::check((k.rope)(self.raw(), kr.fp(), t as i64, hk, dh, self.rope.fp(), pos as i64), "rotating the drafter's keys")?;
-            ffi::check((k.kv_store)(self.raw(), kr.fp(), w, v.fp(), w, t as i64, hk, dh, st.cap as i64, pos as i64, st.kv[l].0.ptr(), st.kv[l].1.ptr()), "the drafter's cache")
+            if st.form == KvForm::HALF {
+                ffi::check((k.kv_store)(self.raw(), kr.fp(), w, v.fp(), w, t as i64, hk, dh, st.cap as i64, pos as i64, st.kv[l].0.ptr(), st.kv[l].1.ptr()), "the drafter's cache")
+            } else {
+                ffi::check((k.kv_store_q)(self.raw(), st.form.k, st.form.v, kr.fp(), w, v.fp(), w, t as i64, hk, dh, st.cap as i64, pos as i64, st.kv[l].0.ptr(), st.kv[l].1.ptr()), "the drafter's cache")
+            }
         }
     }
 
@@ -332,8 +341,13 @@ impl Ergo {
             unsafe {
                 ffi::check((k.rope)(raw, q.fp(), n as i64, g.heads as i64, g.head as i64, self.rope.fp(), p as i64), "rotating the drafter's queries")?;
                 for r in 0..n {
-                    ffi::check((k.attn)(raw, q.fp().add(r * nq), st.kv[l].0.ptr(), st.kv[l].1.ptr(), 1, g.heads as i64, g.heads_kv as i64, g.head as i64, st.cap as i64,
-                                        (p + n - 1) as i64, 0, att.fp().add(r * nq)), "the drafter's attention")?;
+                    if st.form == KvForm::HALF {
+                        ffi::check((k.attn)(raw, q.fp().add(r * nq), st.kv[l].0.ptr(), st.kv[l].1.ptr(), 1, g.heads as i64, g.heads_kv as i64, g.head as i64, st.cap as i64,
+                                            (p + n - 1) as i64, 0, att.fp().add(r * nq)), "the drafter's attention")?;
+                    } else {
+                        ffi::check((k.attn_q)(raw, st.form.k, st.form.v, q.fp().add(r * nq), st.kv[l].0.ptr(), st.kv[l].1.ptr(), 1, g.heads as i64, g.heads_kv as i64,
+                                              g.head as i64, st.cap as i64, (p + n - 1) as i64, 0, att.fp().add(r * nq)), "the drafter's attention")?;
+                    }
                 }
             }
             let o = self.mul(&dl.o, &self.quantize(att.fp(), nq, n)?, n)?;

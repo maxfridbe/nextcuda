@@ -9,7 +9,7 @@ use nextcuda_gguf::Gguf;
 use nextcuda_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, EngineKind, GpuInfo, LoadOptions, Sampler, Session, SessionState, Tap};
 
 use crate::dspark::{Drafter, Policy};
-use crate::{e, Ergo, Options, BACK};
+use crate::{e, Ergo, KvForm, Options, BACK};
 
 pub const ARCH: &str = "ergo";
 
@@ -24,6 +24,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "threads", env: "NS_ERGO_THREADS", value: "N", help: "CPU threads for the experts in RAM (default: the physical cores)", at: At::Load },
     EngineOption { name: "experts", env: "NS_ERGO_EXPERTS", value: "store|file", help: "file: every expert copied to the GPU from the mapped file, the slow path the others are checked against", at: At::Load },
     EngineOption { name: "profile", env: "NS_ERGO_PROFILE", value: "FILE", help: "the routing counts of earlier runs, read at the start and written at the end: which experts are held from the start", at: At::Load },
+    EngineOption { name: "kv", env: "NS_ERGO_KV", value: "f16|q8|turbo4|turbo3|k8v4", help: "the global layers' and the drafter's key / value cache: f16 (default), q8 (q8_0, about half), turbo4 / turbo3 (a random Walsh-Hadamard rotation, then 4 / 3 bits a value: about a quarter / a fifth), k8v4 (keys q8, values turbo4); the sliding layers' rings stay f16", at: At::Load },
     EngineOption { name: "group", env: "NS_ERGO_GROUP", value: "ROWS", help: "rows of a prompt each layer goes over before the next: an expert is brought once for all of them (default 2048)", at: At::Load },
     EngineOption { name: "ahead", env: "NS_ERGO_AHEAD", value: "0..3", help: "layers ahead whose routers guess which experts to read from the file early (default 1)", at: At::Load },
     EngineOption { name: "drafter", env: "NS_ERGO_DRAFTER", value: "FILE", help: "the DSpark drafter's GGUF (default: Ergo-dspark-Q8_0.gguf beside the model; none: no drafts)", at: At::Load },
@@ -88,6 +89,10 @@ impl Options {
             group: var("NS_ERGO_GROUP").and_then(|v| v.parse().ok()).unwrap_or(2048),
             ahead: var("NS_ERGO_AHEAD").and_then(|v| v.parse().ok()).unwrap_or(1),
             serial: var("NS_ERGO_SERIAL").is_some_and(|v| v == "1"),
+            kv: var("NS_ERGO_KV").map_or(Ok(KvForm::HALF), |v| KvForm::parse(&v)).unwrap_or_else(|x| {
+                eprintln!("ergo: {x}; the cache stays f16");
+                KvForm::HALF
+            }),
         }
     }
 }
@@ -110,7 +115,7 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
         (Some(p), Some(gpu)) if o.draft && pol.max > 0 => {
             let g = crate::Geometry::read(f).map_err(e)?;
             let d = Drafter::load(&p, &g, gpu, &var("NS_ERGO_DRAFTER_DENSE").unwrap_or_else(|| "q4k".into()))?;
-            opt.reserve_mib += (d.state_bytes(&g, ctx) * o.kv.1.max(1) as u64).div_ceil(1 << 20);
+            opt.reserve_mib += (d.state_bytes(&g, ctx, opt.kv) * o.kv.1.max(1) as u64).div_ceil(1 << 20);
             log(format!("ergo: the drafter {}: {:.2} GiB in VRAM", p.display(), d.bytes as f64 / (1u64 << 30) as f64));
             Some((d, pol))
         }
@@ -237,14 +242,15 @@ impl Ergo {
     }
 
     pub fn save(&self, s: &crate::Session) -> Result<ErgoCheckpoint> {
-        let (hk, row) = (self.g.heads_kv, self.g.head * 2);
+        let hk = self.g.heads_kv;
         self.gpu.sync()?;
         let mut bufs = Vec::with_capacity(s.kv.len() * 2);
         for (l, kv) in s.kv.iter().enumerate() {
             // (after a rollback the oldest of these rows may have been written over: never one the window reaches)
             let lo = self.kept_from(l, s.pos);
             let n = s.pos - lo;
-            for c in [&kv.k, &kv.v] {
+            let (kr, vr) = kv.form.rows(self.g.head);
+            for (c, row) in [(&kv.k, kr), (&kv.v, vr)] {
                 let mut b = vec![0u8; hk * n * row];
                 for h in 0..hk {
                     for (slot, off, m) in stretches(lo, s.pos, kv.cap) {
@@ -257,7 +263,8 @@ impl Ergo {
         }
         // the drafter's caches, when they hold every position
         if let Some(st) = s.draft.as_ref().filter(|st| st.pos == s.pos) {
-            for c in st.kv.iter().flat_map(|(k, v)| [k, v]) {
+            let (kr, vr) = st.form.rows(self.g.head);
+            for (c, row) in st.kv.iter().flat_map(|(k, v)| [(k, kr), (v, vr)]) {
                 let mut b = vec![0u8; hk * s.pos * row];
                 for (h, part) in b.chunks_exact_mut((s.pos * row).max(1)).enumerate() {
                     c.read(h * st.cap * row, part)?;
@@ -270,14 +277,15 @@ impl Ergo {
     }
 
     pub fn restore(&self, s: &mut crate::Session, ck: &ErgoCheckpoint) -> Result<()> {
-        let (hk, row) = (self.g.heads_kv, self.g.head * 2);
+        let hk = self.g.heads_kv;
         if ck.pos > s.max_ctx || ck.bufs.len() < s.kv.len() * 2 {
             return Err(e(format!("a checkpoint of {} tokens and {} buffers into a session of {}", ck.pos, ck.bufs.len(), s.max_ctx)));
         }
         for (l, (kv, bs)) in s.kv.iter().zip(ck.bufs.chunks_exact(2)).enumerate() {
             let lo = self.kept_from(l, ck.pos);
             let n = ck.pos - lo;
-            for (c, b) in [&kv.k, &kv.v].into_iter().zip(bs) {
+            let (kr, vr) = kv.form.rows(self.g.head);
+            for ((c, row), b) in [(&kv.k, kr), (&kv.v, vr)].into_iter().zip(bs) {
                 if b.len() != hk * n * row {
                     return Err(e("a checkpoint of another shape"));
                 }
@@ -294,9 +302,10 @@ impl Ergo {
         if let Some(st) = &mut s.draft {
             let bs = &ck.bufs[s.kv.len() * 2..];
             // (a checkpoint without them: this conversation goes on without drafts)
-            let whole = bs.len() == st.kv.len() * 2 && bs.iter().all(|b| b.len() == hk * ck.pos * row);
+            let (kr, vr) = st.form.rows(self.g.head);
+            let whole = bs.len() == st.kv.len() * 2 && bs.iter().enumerate().all(|(i, b)| b.len() == hk * ck.pos * if i % 2 == 0 { kr } else { vr });
             st.pos = if whole { ck.pos } else { 0 };
-            for (c, b) in st.kv.iter().flat_map(|(k, v)| [k, v]).zip(bs).filter(|_| whole) {
+            for ((c, row), b) in st.kv.iter().flat_map(|(k, v)| [(k, kr), (v, vr)]).zip(bs).filter(|_| whole) {
                 for (h, part) in b.chunks_exact((ck.pos * row).max(1)).enumerate() {
                     c.write(h * st.cap * row, part)?;
                 }
@@ -306,7 +315,7 @@ impl Ergo {
     }
 
     pub fn copy_session(&self, dst: &mut crate::Session, src: &crate::Session) -> Result<()> {
-        let (hk, row) = (self.g.heads_kv, self.g.head * 2);
+        let hk = self.g.heads_kv;
         if src.pos > dst.max_ctx {
             return Err(e(format!("a session of {} tokens into one of {}", src.pos, dst.max_ctx)));
         }
@@ -314,12 +323,13 @@ impl Ergo {
         if dst.kv.iter().zip(&src.kv).zip(&self.g.sliding).any(|((d, s), sl)| *sl && d.cap != s.cap) {
             return self.restore(dst, &self.save(src)?);
         }
-        let copy = |d: &DevBuf, s: &DevBuf, dc: usize, sc: usize, n: usize| d.copy_2d(0, dc * row, s, 0, sc * row, n * row, hk);
+        let copy = |d: &DevBuf, s: &DevBuf, dc: usize, sc: usize, n: usize, row: usize| d.copy_2d(0, dc * row, s, 0, sc * row, n * row, hk);
         for ((d, s), sl) in dst.kv.iter().zip(&src.kv).zip(&self.g.sliding) {
             let n = if *sl { s.cap.min(src.high) } else { src.pos };
+            let (kr, vr) = s.form.rows(self.g.head);
             if n > 0 {
-                copy(&d.k, &s.k, d.cap, s.cap, n)?;
-                copy(&d.v, &s.v, d.cap, s.cap, n)?;
+                copy(&d.k, &s.k, d.cap, s.cap, n, kr)?;
+                copy(&d.v, &s.v, d.cap, s.cap, n, vr)?;
             }
         }
         dst.pos = src.pos;
@@ -327,9 +337,10 @@ impl Ergo {
         if let Some(d) = &mut dst.draft {
             d.pos = 0;
             if let Some(s) = src.draft.as_ref().filter(|s| s.pos == src.pos) {
+                let (kr, vr) = s.form.rows(self.g.head);
                 for ((dk, dv), (sk, sv)) in d.kv.iter().zip(&s.kv).filter(|_| s.pos > 0) {
-                    copy(dk, sk, d.cap, s.cap, s.pos)?;
-                    copy(dv, sv, d.cap, s.cap, s.pos)?;
+                    copy(dk, sk, d.cap, s.cap, s.pos, kr)?;
+                    copy(dv, sv, d.cap, s.cap, s.pos, vr)?;
                 }
                 d.pos = s.pos;
             }
@@ -355,7 +366,7 @@ impl Engine for Served {
         BACK
     }
     fn cache_fingerprint(&self) -> String {
-        format!("ergo f16-kv nserg-1{}", if self.d.is_some() { " dspark" } else { "" })
+        format!("ergo {}-kv nserg-1{}", self.m.kv_form.name(), if self.d.is_some() { " dspark" } else { "" })
     }
     fn session(&self, max_ctx: usize) -> Result<Session> {
         let mut s = self.m.session(max_ctx)?;
