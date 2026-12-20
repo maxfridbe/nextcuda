@@ -48,6 +48,25 @@ int ns_llm_nemochonk_cache_put(ns_gpu* g, const float* x, int64_t xs, void* cach
  * null) the places sel[t][0 .. K) that are at most p0 + t. Caches half [cap][D]; D 256 */
 int ns_llm_nemochonk_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, const int32_t* sel, int64_t K, float* out, int64_t T, int64_t H,
                           int64_t D, int64_t p0, float scale);
+/* the same as attn with the selected rows gathered: row t's j-th key and value at ks / vs [t K + j][D] (sel still says
+ * which are seen) */
+int ns_llm_nemochonk_attn_staged(ns_gpu* g, const float* q, const void* ks, const void* vs, const int32_t* sel, int64_t K, float* out, int64_t T,
+                                 int64_t H, int64_t D, int64_t p0, float scale);
+/* a long context: key / value p in the ring kr, vr [M][256] at p % M when p >= split, else in the host's rows kh, vh
+ * [p][256] (mapped). Into ks, vs [T][K][256]: the rows sel [T][K] names (those at most p0 + t) */
+int ns_llm_nemochonk_kv_gather(ns_gpu* g, const int32_t* sel, int64_t K, int64_t T, const void* kr, const void* vr, int64_t M, int64_t split,
+                               const void* kh, const void* vh, void* ks, void* vs, int64_t p0);
+/* a prompt's attention over its selected keys (as attn with sel, another order of sums), rows where kv_gather finds
+ * them; 16 heads of 256 */
+int ns_llm_nemochonk_attn_sparse(ns_gpu* g, const float* q, const int32_t* sel, int64_t K, const void* kr, const void* vr, int64_t M, int64_t split,
+                                 const void* kh, const void* vh, float* out, int64_t T, int64_t H, int64_t D, int64_t p0, float scale);
+/* glm5next's top-k (sel [T][K]: the places of each row's K largest of score [T][n], rows ld apart, the lowest place first
+ * among equals, written by place) for a few long rows: each row over many blocks. scratch: topk_big_scratch(T) bytes */
+int64_t ns_llm_nemochonk_topk_big_scratch(int64_t T);
+int ns_llm_nemochonk_topk_big(ns_gpu* g, const float* score, int32_t* sel, int64_t T, int64_t n, int64_t ld, int64_t K, void* scratch);
+/* idx_score for long rows, 4 heads of 128 (four lanes a key: another order of sums) */
+int ns_llm_nemochonk_idx_score4(ns_gpu* g, const float* q, const float* w, float ws, const void* keys, float* score, int64_t T, int64_t n, int64_t ld,
+                                int64_t p0);
 /* score [T][n] (rows ld apart) = sum_h max(q[t][h] . key j, 0) (w[t][h] ws) over the half keys [n][D]; -inf past p0 + t */
 int ns_llm_nemochonk_idx_score(ns_gpu* g, const float* q, const float* w, float ws, const void* keys, float* score, int64_t T, int64_t H, int64_t D,
                                int64_t n, int64_t ld, int64_t p0);

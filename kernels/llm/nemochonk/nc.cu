@@ -3,6 +3,8 @@
 // the one-head attention without positions and its lightning indexer, the router, and the routed experts' int8
 // products that match the host's bit for bit. After llama.cpp's src/models/nemochonk.cpp and ggml-cpu's ops (c6d7b7c1b).
 // Plain kernels on purpose (a block a unit of work): first it has to be right. The tuned ones go in silo/.
+#include <vector>
+#include <algorithm>
 #include "ns.h"
 #include "ns_internal.hpp"
 #include "nc.h"
@@ -268,11 +270,13 @@ __global__ void cache_put_k(const float* x, int64_t xs, __half* c, int64_t p0, i
 }
 
 // a block (D = 256 threads) a (row, head): the visible keys in tiles of 256, an online softmax, a thread an output value
-__global__ void attn_k(const float* q, const __half* kc, const __half* vc, const int32_t* sel, int64_t K, float* out, int64_t H, int64_t p0, float scale) {
+// (ks / vs not null: the selected rows gathered, row t's j-th at [t K + j] - the same values in the same order)
+__global__ void attn_k(const float* q, const __half* kc, const __half* vc, const int32_t* sel, int64_t K, float* out, int64_t H, int64_t p0, float scale,
+                       const __half* ks, const __half* vs) {
     constexpr int D = 256;
     __shared__ float qs[D];
     __shared__ float ps[256];
-    __shared__ int ks[256];
+    __shared__ int ks_[256];
     const int64_t t = blockIdx.x, h = blockIdx.y;
     const int i = threadIdx.x;
     const int64_t pos = p0 + t;
@@ -288,7 +292,7 @@ __global__ void attn_k(const float* q, const __half* kc, const __half* vc, const
         }
         float sc = -INFINITY;
         if (key >= 0) {
-            const __half2* kr = (const __half2*) (kc + key * D);
+            const __half2* kr = (const __half2*) (ks ? ks + (t * K + base + i) * D : kc + key * D);
             float s = 0.0f;
             for (int d = 0; d < D / 2; ++d) {
                 const float2 kv = __half22float2(kr[d]);
@@ -301,19 +305,327 @@ __global__ void attn_k(const float* q, const __half* kc, const __half* vc, const
         const float p = key >= 0 ? expf(sc - mn) : 0.0f;
         __syncthreads();
         ps[i] = p;
-        ks[i] = (int) key;
+        ks_[i] = (int) key;
         const float psum = block_sum(p);
         const float corr = m == -INFINITY ? 0.0f : expf(m - mn);
         l = l * corr + psum;
         acc *= corr;
         const int cnt = (int) min((int64_t) 256, n - base);
         for (int j = 0; j < cnt; ++j) {
-            if (ks[j] >= 0) acc += ps[j] * __half2float(vc[(int64_t) ks[j] * D + i]);
+            if (ks_[j] >= 0) acc += ps[j] * __half2float(vs ? vs[(t * K + base + j) * D + i] : vc[(int64_t) ks_[j] * D + i]);
         }
         m = mn;
         __syncthreads();
     }
     out[(t * H + h) * D + i] = l > 0.0f ? acc / l : 0.0f;
+}
+
+// a long context's rows: key p in the ring [M][D] at p % M when p >= split, else in the host's rows [p][D] (mapped)
+__device__ __forceinline__ const __half* kv_row(const __half* ring, const __half* host, int64_t M, int64_t split, int64_t p) {
+    return p >= split ? ring + (p % M) * 256 : host + p * 256;
+}
+
+// a warp a selected row: its key and value rows (512 bytes each) into the staging rows [T][K][256]
+__global__ void kv_gather_k(const int32_t* sel, int64_t K, int64_t T, const __half* kr, const __half* vr, int64_t M, int64_t split, const __half* kh,
+                            const __half* vh, __half* ks, __half* vs, int64_t p0) {
+    const int64_t w = (blockIdx.x * (int64_t) blockDim.x + threadIdx.x) / 32;
+    const int lane = threadIdx.x & 31;
+    if (w >= T * K) return;
+    const int64_t t = w / K, key = sel[w];
+    if (key < 0 || key > p0 + t) return;
+    const uint4* a = (const uint4*) kv_row(kr, kh, M, split, key);
+    const uint4* b = (const uint4*) kv_row(vr, vh, M, split, key);
+    ((uint4*) (ks + w * 256))[lane] = a[lane];
+    ((uint4*) (vs + w * 256))[lane] = b[lane];
+}
+
+// a prompt's attention over its selected keys: a block a row, every head (one key / value head: a key row read once
+// for all of them), 32 keys a tile in shared memory; a thread two (head, key) scores, then a value column of all heads
+constexpr int SPT = 32, SPH = 16, SPK = 129;   // keys a tile, heads, a key row's words in shared memory (odd: no conflicts)
+__global__ void __launch_bounds__(256) attn_sparse_k(const float* q, const int32_t* sel, int64_t K, const __half* kr, const __half* vr, int64_t M,
+                                                     int64_t split, const __half* kh, const __half* vh, float* out, int64_t p0, float scale) {
+    extern __shared__ float sm[];
+    float* qs = sm;                                  // [16][256]
+    uint32_t* kt = (uint32_t*) (qs + SPH * 256);     // [32][129] words (half pairs)
+    __half* vt = (__half*) (kt + SPT * SPK);         // [32][256]
+    float* ps = (float*) (vt + SPT * 256);           // [16][32]
+    float* cr = ps + SPH * SPT;                      // [16]
+    __shared__ int64_t keys[SPT];
+    const int64_t t = blockIdx.x, pos = p0 + t;
+    const int i = threadIdx.x, lane = i & 31, wp = i >> 5;
+    for (int j = i; j < SPH * 256; j += 256) qs[j] = q[t * SPH * 256 + j];
+    float acc[SPH];
+#pragma unroll
+    for (int h = 0; h < SPH; ++h) acc[h] = 0.0f;
+    // each warp keeps heads wp and wp + 8: their running max and sum (the same in every lane)
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+    for (int64_t base = 0; base < K; base += SPT) {
+        __syncthreads();
+        if (i < SPT) {
+            int64_t key = base + i < K ? (int64_t) sel[t * K + base + i] : -1;
+            if (key < 0 || key > pos) key = -1;
+            keys[i] = key;
+        }
+        __syncthreads();
+        // the tile's rows: 32 keys x 32 pieces of 16 bytes, for keys and for values
+        for (int c = i; c < SPT * 32; c += 256) {
+            const int r = c >> 5, w = c & 31;
+            const int64_t key = keys[r];
+            uint4 a = make_uint4(0, 0, 0, 0), b = make_uint4(0, 0, 0, 0);
+            if (key >= 0) {
+                a = ((const uint4*) kv_row(kr, kh, M, split, key))[w];
+                b = ((const uint4*) kv_row(vr, vh, M, split, key))[w];
+            }
+            uint32_t* kd = kt + r * SPK + w * 4;
+            kd[0] = a.x; kd[1] = a.y; kd[2] = a.z; kd[3] = a.w;
+            ((uint4*) (vt + r * 256))[w] = b;
+        }
+        __syncthreads();
+        // scores: lane the key, heads wp and wp + 8
+        const bool ok = keys[lane] >= 0;
+        float s0 = 0.0f, s1 = 0.0f;
+        {
+            const uint32_t* kk = kt + lane * SPK;
+            const float* q0 = qs + wp * 256;
+            const float* q1 = qs + (wp + 8) * 256;
+            for (int d = 0; d < 128; ++d) {
+                const uint32_t u = kk[d];
+                const float2 kv = __half22float2(*(const __half2*) &u);
+                s0 += q0[2 * d] * kv.x + q0[2 * d + 1] * kv.y;
+                s1 += q1[2 * d] * kv.x + q1[2 * d + 1] * kv.y;
+            }
+        }
+        s0 = ok ? s0 * scale : -INFINITY;
+        s1 = ok ? s1 * scale : -INFINITY;
+        float t0 = s0, t1 = s1;
+        for (int o = 16; o > 0; o >>= 1) {
+            t0 = fmaxf(t0, __shfl_xor_sync(0xffffffffu, t0, o));
+            t1 = fmaxf(t1, __shfl_xor_sync(0xffffffffu, t1, o));
+        }
+        const float n0 = fmaxf(m0, t0), n1 = fmaxf(m1, t1);
+        const float p0v = ok && n0 != -INFINITY ? expf(s0 - n0) : 0.0f;
+        const float p1v = ok && n1 != -INFINITY ? expf(s1 - n1) : 0.0f;
+        float u0 = p0v, u1 = p1v;
+        for (int o = 16; o > 0; o >>= 1) {
+            u0 += __shfl_xor_sync(0xffffffffu, u0, o);
+            u1 += __shfl_xor_sync(0xffffffffu, u1, o);
+        }
+        const float c0 = m0 == -INFINITY ? 0.0f : expf(m0 - n0), c1 = m1 == -INFINITY ? 0.0f : expf(m1 - n1);
+        l0 = l0 * c0 + u0;
+        l1 = l1 * c1 + u1;
+        m0 = n0;
+        m1 = n1;
+        ps[wp * SPT + lane] = p0v;
+        ps[(wp + 8) * SPT + lane] = p1v;
+        if (lane == 0) {
+            cr[wp] = c0;
+            cr[wp + 8] = c1;
+        }
+        __syncthreads();
+        // the values: thread i the column i of every head
+#pragma unroll
+        for (int h = 0; h < SPH; ++h) acc[h] *= cr[h];
+        for (int j = 0; j < SPT; ++j) {
+            const float v = __half2float(vt[j * 256 + i]);
+#pragma unroll
+            for (int h = 0; h < SPH; ++h) acc[h] += ps[h * SPT + j] * v;
+        }
+    }
+    __syncthreads();
+    // the sums: lane 0 of each warp to shared memory
+    if (lane == 0) {
+        cr[wp] = l0;
+        cr[wp + 8] = l1;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < SPH; ++h) out[(t * SPH + h) * 256 + i] = cr[h] > 0.0f ? acc[h] / cr[h] : 0.0f;
+}
+
+// ---- the top-k of a few long rows (a decode step's indexer scores past tens of thousands of keys): glm5next's top-k
+// (the K largest, the lowest places first among equals, written by place) with a row's work spread over many blocks:
+// three radix passes of 11, 11 and 10 bits (block histograms added into the row's), then each block's share written in
+// place order after the blocks before it
+__device__ __forceinline__ uint32_t tk_key(float f) {
+    const uint32_t u = __float_as_uint(f == 0.f ? 0.f : f);   // (-0 equals 0)
+    return u & 0x80000000u ? ~u : u | 0x80000000u;
+}
+struct TkState { uint32_t prefix, mask, left, pad; };
+constexpr int TKB = 256;
+
+__global__ void __launch_bounds__(TKB) tkb_hist_k(const float* score, int64_t n, int64_t ld, int64_t seg, uint32_t* hist, const TkState* st, int shift, int bits) {
+    __shared__ uint32_t h[2048];
+    const int64_t t = blockIdx.y;
+    const float* row = score + t * ld;
+    const int nb = 1 << bits;
+    for (int b = threadIdx.x; b < nb; b += TKB) h[b] = 0;
+    __syncthreads();
+    const uint32_t prefix = st[t].prefix, mask = st[t].mask;
+    const int64_t j0 = blockIdx.x * seg, j1 = min(j0 + seg, n);
+    for (int64_t j = j0 + threadIdx.x; j < j1; j += TKB) {
+        const uint32_t k = tk_key(row[j]);
+        if ((k & mask) == prefix) atomicAdd(&h[(k >> shift) & (nb - 1)], 1u);
+    }
+    __syncthreads();
+    for (int b = threadIdx.x; b < nb; b += TKB) {
+        if (h[b]) atomicAdd(&hist[t * 2048 + b], h[b]);
+    }
+}
+
+__global__ void tkb_init_k(uint32_t* hist, TkState* st, uint32_t K) {
+    for (int b = threadIdx.x; b < 2048; b += blockDim.x) hist[blockIdx.x * 2048 + b] = 0;
+    if (threadIdx.x == 0) st[blockIdx.x] = TkState{0, 0, K, 0};
+}
+
+// a block a row: the digit the K-th largest has, the row's histogram zeroed for the next pass
+__global__ void __launch_bounds__(TKB) tkb_select_k(uint32_t* hist, TkState* st, int shift, int bits) {
+    __shared__ uint32_t h[2048];
+    const int64_t t = blockIdx.x;
+    const int nb = 1 << bits;
+    for (int b = threadIdx.x; b < nb; b += TKB) {
+        h[b] = hist[t * 2048 + b];
+        hist[t * 2048 + b] = 0;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t above = 0;
+        int d = nb - 1;
+        for (; d > 0; --d) {
+            if (above + h[d] >= st[t].left) break;
+            above += h[d];
+        }
+        st[t].prefix |= (uint32_t) d << shift;
+        st[t].mask |= (uint32_t) (nb - 1) << shift;
+        st[t].left -= above;
+    }
+}
+
+// each block's count of keys above the K-th and equal to it
+__global__ void __launch_bounds__(TKB) tkb_count_k(const float* score, int64_t n, int64_t ld, int64_t seg, const TkState* st, uint32_t* cnt) {
+    __shared__ uint32_t g[TKB / 32], e[TKB / 32];
+    const int64_t t = blockIdx.y;
+    const float* row = score + t * ld;
+    const uint32_t kth = st[t].prefix;
+    const int64_t j0 = blockIdx.x * seg, j1 = min(j0 + seg, n);
+    uint32_t gt = 0, eq = 0;
+    for (int64_t j = j0 + threadIdx.x; j < j1; j += TKB) {
+        const uint32_t k = tk_key(row[j]);
+        gt += k > kth;
+        eq += k == kth;
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, o);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    }
+    if ((threadIdx.x & 31) == 0) { g[threadIdx.x >> 5] = gt; e[threadIdx.x >> 5] = eq; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t a = 0, b = 0;
+        for (int w = 0; w < TKB / 32; ++w) { a += g[w]; b += e[w]; }
+        cnt[(t * gridDim.x + blockIdx.x) * 2] = a;
+        cnt[(t * gridDim.x + blockIdx.x) * 2 + 1] = b;
+    }
+}
+
+// each block's places in order, after the blocks before it (the equals the K still has room for, lowest places first)
+__global__ void __launch_bounds__(TKB) tkb_write_k(const float* score, int64_t n, int64_t ld, int64_t seg, const TkState* st, const uint32_t* cnt,
+                                                   int32_t* sel, int64_t K) {
+    __shared__ uint32_t wq[TKB / 32], we[TKB / 32];
+    __shared__ uint32_t base_out, base_eq;
+    const int64_t t = blockIdx.y;
+    const float* row = score + t * ld;
+    const uint32_t kth = st[t].prefix, ties = st[t].left;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    if (threadIdx.x == 0) {
+        uint32_t gb = 0, eb = 0;
+        for (unsigned b = 0; b < blockIdx.x; ++b) { gb += cnt[(t * gridDim.x + b) * 2]; eb += cnt[(t * gridDim.x + b) * 2 + 1]; }
+        base_out = gb + min(eb, ties);
+        base_eq = eb;
+    }
+    __syncthreads();
+    uint32_t out = base_out, eqs = base_eq;
+    int32_t* o = sel + t * K;
+    const int64_t j0 = blockIdx.x * seg, j1 = min(j0 + seg, n);
+    for (int64_t c = j0; c < j1; c += TKB) {
+        const int64_t j = c + threadIdx.x;
+        uint32_t k = 0;
+        bool isg = false, ise = false;
+        if (j < j1) {
+            k = tk_key(row[j]);
+            isg = k > kth;
+            ise = k == kth;
+        }
+        // the equals before this one (in place order): its rank among them
+        const unsigned be = __ballot_sync(0xffffffffu, ise);
+        if (lane == 0) we[wp] = __popc(be);
+        __syncthreads();
+        uint32_t ebefore = eqs;
+        for (int w = 0; w < wp; ++w) ebefore += we[w];
+        ebefore += __popc(be & ((1u << lane) - 1));
+        const bool take = isg || (ise && ebefore < ties);
+        const unsigned bq = __ballot_sync(0xffffffffu, take);
+        if (lane == 0) wq[wp] = __popc(bq);
+        __syncthreads();
+        uint32_t at = out;
+        for (int w = 0; w < wp; ++w) at += wq[w];
+        at += __popc(bq & ((1u << lane) - 1));
+        if (take && at < (uint32_t) K) o[at] = (int32_t) j;
+        uint32_t tq = 0, te = 0;
+        for (int w = 0; w < TKB / 32; ++w) { tq += wq[w]; te += we[w]; }
+        out += tq;
+        eqs += te;
+        __syncthreads();
+    }
+}
+
+// the same scores for long rows (4 heads of 128): four lanes a key, each 32 of its values (another order of sums), the key
+// rows read whole by the warp
+__global__ void __launch_bounds__(256) idx_score4_k(const float* q, const float* w, float ws, const __half* keys, float* score, int64_t n, int64_t ld,
+                                                    int64_t p0) {
+    __shared__ float qs[4][4 * 33];
+    const int64_t t = blockIdx.y;
+    for (int i = threadIdx.x; i < 512; i += 256) {
+        const int h = i >> 7, d = i & 127;
+        qs[h][(d >> 5) * 33 + (d & 31)] = q[t * 512 + i];
+    }
+    __syncthreads();
+    const int part = threadIdx.x & 3;
+    const int64_t j = blockIdx.x * 64 + (threadIdx.x >> 2);
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    const bool live = j < n && j <= p0 + t;
+    if (live) {
+        const uint4* kr = (const uint4*) (keys + j * 128 + part * 32);
+        const float* q0 = &qs[0][part * 33];
+        const float* q1 = &qs[1][part * 33];
+        const float* q2 = &qs[2][part * 33];
+        const float* q3 = &qs[3][part * 33];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint4 u = kr[c];
+            const uint32_t wv[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 kv = __half22float2(*(const __half2*) &wv[e]);
+                const int d = c * 8 + e * 2;
+                a0 += q0[d] * kv.x + q0[d + 1] * kv.y;
+                a1 += q1[d] * kv.x + q1[d + 1] * kv.y;
+                a2 += q2[d] * kv.x + q2[d + 1] * kv.y;
+                a3 += q3[d] * kv.x + q3[d + 1] * kv.y;
+            }
+        }
+    }
+    for (int o = 1; o < 4; o <<= 1) {
+        a0 += __shfl_xor_sync(0xffffffffu, a0, o);
+        a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+        a2 += __shfl_xor_sync(0xffffffffu, a2, o);
+        a3 += __shfl_xor_sync(0xffffffffu, a3, o);
+    }
+    if (part == 0 && j < n) {
+        const float* wr = w + t * 4;
+        score[t * ld + j] = live ? fmaxf(a0, 0.f) * __fmul_rn(wr[0], ws) + fmaxf(a1, 0.f) * __fmul_rn(wr[1], ws) + fmaxf(a2, 0.f) * __fmul_rn(wr[2], ws)
+                                       + fmaxf(a3, 0.f) * __fmul_rn(wr[3], ws)
+                                 : -INFINITY;
+    }
 }
 
 // a thread a (row, key): ggml's lightning indexer (each head's dot, relu, times its weight, summed over the heads)
@@ -713,7 +1025,85 @@ int ns_llm_nemochonk_attn(ns_gpu* g, const float* q, const void* kc, const void*
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (D != 256) return ns_fail("attn: heads of 256");
-    if (T > 0) attn_k<<<dim3((unsigned) T, (unsigned) H), 256, 0, g->q>>>(q, (const __half*) kc, (const __half*) vc, sel, K, out, H, p0, scale);
+    if (T > 0) attn_k<<<dim3((unsigned) T, (unsigned) H), 256, 0, g->q>>>(q, (const __half*) kc, (const __half*) vc, sel, K, out, H, p0, scale, nullptr, nullptr);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_attn_staged(ns_gpu* g, const float* q, const void* ks, const void* vs, const int32_t* sel, int64_t K, float* out, int64_t T,
+                                 int64_t H, int64_t D, int64_t p0, float scale) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (D != 256 || !sel) return ns_fail("attn_staged: heads of 256, selected rows");
+    if (T > 0) attn_k<<<dim3((unsigned) T, (unsigned) H), 256, 0, g->q>>>(q, nullptr, nullptr, sel, K, out, H, p0, scale, (const __half*) ks, (const __half*) vs);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_kv_gather(ns_gpu* g, const int32_t* sel, int64_t K, int64_t T, const void* kr, const void* vr, int64_t M, int64_t split,
+                               const void* kh, const void* vh, void* ks, void* vs, int64_t p0) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (split > 0 && !kh) return ns_fail("kv_gather: rows before the ring without the host's");
+    if (T > 0 && K > 0) kv_gather_k<<<blocks(T * K * 32, 256), 256, 0, g->q>>>(sel, K, T, (const __half*) kr, (const __half*) vr, M, split, (const __half*) kh,
+                                                                            (const __half*) vh, (__half*) ks, (__half*) vs, p0);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_attn_sparse(ns_gpu* g, const float* q, const int32_t* sel, int64_t K, const void* kr, const void* vr, int64_t M, int64_t split,
+                                 const void* kh, const void* vh, float* out, int64_t T, int64_t H, int64_t D, int64_t p0, float scale) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (D != 256 || H != SPH) return ns_fail("attn_sparse: 16 heads of 256");
+    if (split > 0 && !kh) return ns_fail("attn_sparse: rows before the ring without the host's");
+    const size_t smem = (SPH * 256) * 4 + SPT * SPK * 4 + SPT * 256 * 2 + SPH * SPT * 4 + SPH * 4;
+    static bool attr = false;
+    if (!attr) {
+        NS_CU(cudaFuncSetAttribute(attn_sparse_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+        attr = true;
+    }
+    if (T > 0) attn_sparse_k<<<(unsigned) T, 256, smem, g->q>>>(q, sel, K, (const __half*) kr, (const __half*) vr, M, split, (const __half*) kh,
+                                                               (const __half*) vh, out, p0, scale);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int64_t ns_llm_nemochonk_topk_big_scratch(int64_t T) { return T * (2048 * 4 + (int64_t) sizeof(TkState) + 256 * 8); }
+
+int ns_llm_nemochonk_topk_big(ns_gpu* g, const float* score, int32_t* sel, int64_t T, int64_t n, int64_t ld, int64_t K, void* scratch) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (n < K) return ns_fail("topk_big: fewer values than asked for");
+    if (T <= 0) return 0;
+    const int64_t nb = std::min<int64_t>(256, std::max<int64_t>(1, n / 4096));
+    const int64_t seg = ((n + nb - 1) / nb + TKB - 1) / TKB * TKB;
+    const unsigned blk = (unsigned) ((n + seg - 1) / seg);
+    uint32_t* hist = (uint32_t*) scratch;
+    TkState* st = (TkState*) (hist + T * 2048);
+    uint32_t* cnt = (uint32_t*) (st + T);
+    tkb_init_k<<<(unsigned) T, TKB, 0, g->q>>>(hist, st, (uint32_t) K);
+    const int sh[3] = {21, 10, 0}, bits[3] = {11, 11, 10};
+    for (int p = 0; p < 3; ++p) {
+        tkb_hist_k<<<dim3(blk, (unsigned) T), TKB, 0, g->q>>>(score, n, ld, seg, hist, st, sh[p], bits[p]);
+        tkb_select_k<<<(unsigned) T, TKB, 0, g->q>>>(hist, st, sh[p], bits[p]);
+    }
+    tkb_count_k<<<dim3(blk, (unsigned) T), TKB, 0, g->q>>>(score, n, ld, seg, st, cnt);
+    tkb_write_k<<<dim3(blk, (unsigned) T), TKB, 0, g->q>>>(score, n, ld, seg, st, cnt, sel, K);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_idx_score4(ns_gpu* g, const float* q, const float* w, float ws, const void* keys, float* score, int64_t T, int64_t n, int64_t ld,
+                                int64_t p0) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T > 0 && n > 0) idx_score4_k<<<dim3(blocks(n, 64), (unsigned) T), 256, 0, g->q>>>(q, w, ws, (const __half*) keys, score, n, ld, p0);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

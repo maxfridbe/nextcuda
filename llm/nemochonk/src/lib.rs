@@ -15,6 +15,7 @@ mod cpu;
 mod ffi;
 mod pool;
 pub mod selftest;
+mod long;
 mod vision;
 mod vision_run;
 
@@ -251,6 +252,48 @@ struct Routed {
     pred: Option<(usize, usize)>,
 }
 
+/// NS_NC_TIMES=1: decode passes' wall time split without draining the stream - the host waiting for the card's picks and
+/// logits (readback), the host's expert products, the rest of the host's time (planning, queueing; the card works or idles);
+/// printed every 64 decode passes
+struct Times {
+    on: bool,
+    /// wall, readback, host experts, passes
+    acc: Mutex<(f64, f64, f64, u64)>,
+}
+
+impl Times {
+    fn add(&self, i: usize, dt: f64) {
+        if self.on {
+            let mut a = self.acc.lock().unwrap();
+            match i {
+                1 => a.1 += dt,
+                _ => a.2 += dt,
+            }
+        }
+    }
+    fn pass(&self, wall: f64) {
+        if !self.on {
+            return;
+        }
+        let mut a = self.acc.lock().unwrap();
+        a.0 += wall;
+        a.3 += 1;
+        if a.3 == 64 {
+            let n = a.3 as f64;
+            eprintln!("[nc times: 64 decode passes, {:.2} ms a pass: readback waits {:.2} ms, host experts {:.2} ms, the host's other time {:.2} ms]",
+                      1e3 * a.0 / n, 1e3 * a.1 / n, 1e3 * a.2 / n, 1e3 * (a.0 - a.1 - a.2) / n);
+            *a = (0.0, 0.0, 0.0, 0);
+        }
+    }
+}
+
+/// NS_NC_ROUTE_TRACE=FILE: a 32-byte record a routed row of each MoE layer (see trace_route)
+struct RouteTrace {
+    f: Mutex<std::io::BufWriter<std::fs::File>>,
+    pass: std::sync::atomic::AtomicU32,
+    pos: std::sync::atomic::AtomicU32,
+}
+
 /// NS_NC_PROFILE=1: wall time by phase (the stream drained at each boundary), printed every 64 passes
 struct Prof {
     on: bool,
@@ -320,8 +363,10 @@ struct Cache {
     /// each slot's copy not yet waited for by the stream (its ticket; 0: none), and the last ticket the stream waited for
     pend: Vec<i64>,
     awaited: i64,
-    /// slots lent to a long prompt's arena (the last ones; stamp u64::MAX while lent)
+    /// slots lent to a long prompt's arena (the last ones below the long context's mirror; stamp u64::MAX while lent)
     lent: usize,
+    /// slots lent to a long context's mirror (the last ones)
+    kv_lent: usize,
     /// the copies of the experts uploaded ahead for the next MoE layer (a prompt pass), awaited before its products
     ahead: Vec<i64>,
 }
@@ -468,6 +513,19 @@ pub struct Nc {
     cpu_mid: Mutex<(Vec<f32>, Vec<i8>, Vec<f32>, Vec<i32>)>,
     /// the vision projector (NS_NC_VISION)
     vision: Option<vision::Vision>,
+    times: Times,
+    route_trace: Option<RouteTrace>,
+    /// a session's rows on the card of its own (NS_NC_KV_VRAM); a longer context's in host memory and a mirror
+    kv_vram: usize,
+    /// a long context's mirror (the cache's last slots), its ring for decode (NS_NC_KV_RING rows)
+    kvm: Mutex<Option<long::Mirror>>,
+    ring_dec: usize,
+    /// the most rows a prompt pass's ring holds (NS_NC_KV_RING_MAX; a check of the host's rows)
+    ring_max: usize,
+    /// a prompt's attention over more keys than this through the selected rows alone (NS_NC_SPARSE_AT)
+    sparse_at: usize,
+    /// a decode step's top-k over more keys than this spread over many blocks a row (NS_NC_TOPK_BIG)
+    topk_big: usize,
 }
 
 /// Per layer of a conversation: a delta-product layer's conv rows [3][channels] and state [heads][64][128]; an
@@ -482,7 +540,18 @@ pub struct NSession {
     max_ctx: usize,
     st: Vec<LState>,
     last_rows: usize,
+    /// the rows its own buffers on the card hold (NS_NC_KV_VRAM); past them the context is long (`long`)
+    own: usize,
+    /// a long context: its rows in `host`, read through the mirror (`view` while a pass runs)
+    long: bool,
+    host: Option<long::Host>,
+    view: Option<long::View>,
+    /// which session, and which of its contents, the mirror holds
+    id: u64,
+    gen: u64,
 }
+
+static SESSION_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl SessionState for NSession {
     fn pos(&self) -> usize {
@@ -888,7 +957,9 @@ impl Nc {
         let down_at = ub.next_multiple_of(256);
         let slot_bytes = (down_at + db).next_multiple_of(256);
         let free0 = gpu.free_or_guess()? as usize;
-        let ctx_room = if o.kv.0 != usize::MAX && o.kv.0 > 0 { o.kv.0 } else { env_usize("NS_NC_CACHE_CTX").unwrap_or(32768) };
+        // a session's own rows on the card: NS_NC_KV_VRAM (32768) at most; a longer context goes to host memory
+        let kv_vram = env_usize("NS_NC_KV_VRAM").unwrap_or(32768).max(4096);
+        let ctx_room = if o.kv.0 != usize::MAX && o.kv.0 > 0 { o.kv.0.min(kv_vram) } else { env_usize("NS_NC_CACHE_CTX").unwrap_or(32768) };
         let want = match env_usize("NS_NC_CACHE_MIB") {
             Some(m) => m << 20,
             None => free0.saturating_sub(reserve + fixed + ctx_room * per_token + (256 << 20)),
@@ -907,7 +978,7 @@ impl Nc {
         let cache = if nslots >= g.experts {
             let slots = DevBuf::new(&gpu, nslots * slot_bytes)?;
             Some(Cache { slots, slot_bytes, down_at, n: nslots, map: vec![-1; g.layers * g.experts], owner: vec![-1; nslots], stamp: vec![0; nslots], clock: 0,
-                         hits: 0, swapped: 0, direct: 0, prefetched: 0, ahead: Vec::new(), lent: 0, pend: vec![0; nslots], awaited: 0 })
+                         hits: 0, swapped: 0, direct: 0, prefetched: 0, ahead: Vec::new(), lent: 0, kv_lent: 0, pend: vec![0; nslots], awaited: 0 })
         } else {
             log(format!("nemochonk: no expert cache ({} slots of {} MiB room)", nslots, want >> 20));
             None
@@ -923,6 +994,7 @@ impl Nc {
             log(format!("nemochonk: the sessions asked for {want} tokens, the card holds {fit}"));
         }
         let g_embd = g.n_embd;
+        let g_idx_top = g.idx_top;
         Ok(Nc { g, gpu, k, _slab: slab, embd, layers, head_read, out_norm, out, arena, arena_home, borrow_bytes, resident, arena_row: per_row, arena_fixed, chunk, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(),
                 load_bytes: (total + host_bytes) as u64, fit, cache: Mutex::new(cache), prof: Prof::new(), silo, io: Mutex::new(io), io_dev, io_half, io_meta,
                 prompt_moe_rows: match std::env::var("NS_NC_PROMPT_MOE").ok().as_deref() { Some("0") => usize::MAX, Some(v) => v.trim().parse().unwrap_or(64), None => 64 },
@@ -947,7 +1019,15 @@ impl Nc {
                         Some(v)
                     }
                     None => None,
-                } })
+                },
+                times: Times { on: std::env::var("NS_NC_TIMES").is_ok_and(|v| v != "0"), acc: Mutex::new((0.0, 0.0, 0.0, 0)) },
+                route_trace: std::env::var("NS_NC_ROUTE_TRACE").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
+                    .map(|f| RouteTrace { f: Mutex::new(std::io::BufWriter::new(f)), pass: Default::default(), pos: Default::default() }),
+                kv_vram, kvm: Mutex::new(None), ring_dec: env_usize("NS_NC_KV_RING").unwrap_or(65536),
+                ring_max: env_usize("NS_NC_KV_RING_MAX").unwrap_or(usize::MAX).max(512),
+                sparse_at: env_usize("NS_NC_SPARSE_AT").unwrap_or(32768).max(g_idx_top),
+                topk_big: env_usize("NS_NC_TOPK_BIG").unwrap_or(32768).max(g_idx_top),
+            })
     }
 
     fn raw(&self) -> *mut std::ffi::c_void {
@@ -1077,6 +1157,36 @@ impl Nc {
         if tokens.iter().any(|&x| vision::is_image(x)) {
             self.images_ready(tokens)?;
         }
+        let t = tokens.len();
+        if s.max_ctx > s.own && (s.long || s.pos + t > s.own) {
+            // a long context: a prompt in passes the cache has room for beside the mirror
+            self.go_long(s)?;
+            let r = self.long_rows(s, t);
+            if r < t {
+                let mut out = Vec::new();
+                let mut at = 0;
+                while at < t {
+                    let c = r.min(t - at);
+                    let last = at + c == t;
+                    if last && n_out > c {
+                        return Err(e(format!("a long context's pass of {t} rows in parts of {r}: {n_out} rows' logits asked for")));
+                    }
+                    out = self.pass_one(s, &tokens[at..at + c], if last { n_out } else { 1 }, tap)?;
+                    at += c;
+                }
+                return Ok(out);
+            }
+        }
+        self.pass_one(s, tokens, n_out, tap)
+    }
+
+    fn pass_one(&self, s: &mut NSession, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        if s.long {
+            if let Err(x) = self.long_ready(s, tokens.len()) {
+                s.view = None;
+                return Err(x);
+            }
+        }
         let big = tokens.len() > self.resident && self.borrow_bytes > 0;
         if big {
             // what this pass's rows take (the rest of the cache keeps its experts)
@@ -1090,6 +1200,15 @@ impl Nc {
             }
             self.give_back()?;
         }
+        if s.long {
+            if r.is_ok() {
+                self.long_done(s);
+            } else {
+                // (the ring may hold rows past the position now)
+                s.view = None;
+                self.drop_mirror(Some(s.id))?;
+            }
+        }
         r
     }
 
@@ -1099,18 +1218,18 @@ impl Nc {
         self.await_pending()?;
         let mut guard = self.cache.lock().unwrap();
         let Some(c) = guard.as_mut() else { return Ok(()) };
-        let total = c.n * c.slot_bytes;
+        let total = (c.n - c.kv_lent) * c.slot_bytes;
         let start = (total - bytes) / c.slot_bytes * c.slot_bytes;
         let first = start / c.slot_bytes;
         // (every earlier copy into the cache is awaited by the pass that asked for it, and that pass synced)
-        for j in first..c.n {
+        for j in first..c.n - c.kv_lent {
             if c.owner[j] >= 0 {
                 c.map[c.owner[j] as usize] = -1;
                 c.owner[j] = -1;
             }
             c.stamp[j] = u64::MAX;
         }
-        c.lent = c.n - first;
+        c.lent = c.n - c.kv_lent - first;
         self.arena.set(c.slots.view(start, total - start)?);
         Ok(())
     }
@@ -1120,7 +1239,7 @@ impl Nc {
         self.arena.set(self.arena_home.view(0, self.arena_home.len)?);
         let mut guard = self.cache.lock().unwrap();
         let Some(c) = guard.as_mut() else { return Ok(()) };
-        for j in c.n - c.lent..c.n {
+        for j in c.n - c.kv_lent - c.lent..c.n - c.kv_lent {
             c.stamp[j] = 0;
         }
         c.lent = 0;
@@ -1136,6 +1255,11 @@ impl Nc {
             return Err(e(format!("the session's context is full ({} + {t} tokens of {})", s.pos, s.max_ctx)));
         }
         let n_out = n_out.clamp(1, t);
+        let t_pass = Instant::now();
+        if let Some(rt) = &self.route_trace {
+            rt.pass.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            rt.pos.store(s.pos as u32, std::sync::atomic::Ordering::Relaxed);
+        }
         self.arena.reset();
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let ne = g.n_embd;
@@ -1219,13 +1343,24 @@ impl Nc {
             if r + m == n_out {
                 tap("result_output", &logits.view((m - 1) * g.vocab * 4, g.vocab * 4)?)?;
             }
+            let t_rb = Instant::now();
             let all = logits.to_f32()?;
+            if t <= 8 {
+                self.times.add(1, t_rb.elapsed().as_secs_f64());
+            }
             out.extend(all.chunks(g.vocab).map(|c| c.to_vec()));
             a.rewind(mk);
             r += m;
         }
         self.prof.mark(&self.gpu, "head");
         self.prof.pass_done(t);
+        if t <= 8 {
+            self.times.pass(t_pass.elapsed().as_secs_f64());
+        }
+        if let Some(rt) = &self.route_trace {
+            use std::io::Write;
+            let _ = rt.f.lock().unwrap().flush();
+        }
         Ok(out)
     }
 
@@ -1303,24 +1438,61 @@ impl Nc {
         // SAFETY: rows of idx_dim in place, the norm's weight and bias.
         ffi::check(unsafe { (k.layer_norm)(self.raw(), ikx.fp(), m.idx_k_norm.0.fp(), m.idx_k_norm.1.fp(), ikx.fp(), t as i64, g.idx_dim as i64, g.ln_eps) },
                    "indexer key norm")?;
-        // SAFETY: rows into the session's half caches at p0 (checked against the context by the pass).
-        unsafe {
-            ffi::check((k.cache_put)(self.raw(), kx.fp(), hd as i64, kc.ptr(), s.max_ctx as i64, p0 as i64, t as i64, hd as i64), "key cache")?;
-            ffi::check((k.cache_put)(self.raw(), vx.fp(), hd as i64, vc.ptr(), s.max_ctx as i64, p0 as i64, t as i64, hd as i64), "value cache")?;
-            ffi::check((k.cache_put)(self.raw(), ikx.fp(), g.idx_dim as i64, ik.ptr(), s.max_ctx as i64, p0 as i64, t as i64, g.idx_dim as i64), "indexer cache")?;
-        }
-        let att = a.f32(t * nh * hd)?;
         let n = p0 + t;
+        // where the rows are: the session's own (rows at their places), or a long context's mirror (the indexer keys
+        // at their places, the keys and values of row p in the ring at p % m when p >= split, else in the host's rows)
+        let raw = |b: &DevBuf| b.ptr() as *const std::ffi::c_void;
+        let (kp, vp, ip, mrows, irows, split, kh, vh) = match (s.long, s.view.as_ref(), s.host.as_ref()) {
+            (true, Some(v), Some(hs)) => {
+                let j = self.mqa_ord(l);
+                // SAFETY: rows of the pass into the host's rows (mapped, cap rows), the mirror's indexer rows and its ring
+                // (a run at a time up to its end)
+                unsafe {
+                    ffi::check((k.cache_put)(self.raw(), kx.fp(), hd as i64, hs.k[j].ptr(), hs.cap as i64, p0 as i64, t as i64, hd as i64), "key rows")?;
+                    ffi::check((k.cache_put)(self.raw(), vx.fp(), hd as i64, hs.v[j].ptr(), hs.cap as i64, p0 as i64, t as i64, hd as i64), "value rows")?;
+                    ffi::check((k.cache_put)(self.raw(), ikx.fp(), g.idx_dim as i64, hs.i[j].ptr(), hs.cap as i64, p0 as i64, t as i64, g.idx_dim as i64),
+                               "indexer rows")?;
+                    ffi::check((k.cache_put)(self.raw(), ikx.fp(), g.idx_dim as i64, v.ik[j].ptr(), v.icap as i64, p0 as i64, t as i64, g.idx_dim as i64),
+                               "indexer mirror")?;
+                    let mut r = t.saturating_sub(v.m);
+                    while r < t {
+                        let at = (p0 + r) % v.m;
+                        let c = (v.m - at).min(t - r);
+                        ffi::check((k.cache_put)(self.raw(), kx.fp().add(r * hd), hd as i64, v.rk[j].ptr(), v.m as i64, at as i64, c as i64, hd as i64), "key ring")?;
+                        ffi::check((k.cache_put)(self.raw(), vx.fp().add(r * hd), hd as i64, v.rv[j].ptr(), v.m as i64, at as i64, c as i64, hd as i64), "value ring")?;
+                        r += c;
+                    }
+                }
+                (raw(&v.rk[j]), raw(&v.rv[j]), raw(&v.ik[j]), v.m, v.icap, n.saturating_sub(v.m), raw(&hs.k[j]), raw(&hs.v[j]))
+            }
+            (true, ..) => return Err(e("a long context's pass without its mirror")),
+            _ => {
+                // SAFETY: rows into the session's half caches at p0 (checked against the context by the pass).
+                unsafe {
+                    ffi::check((k.cache_put)(self.raw(), kx.fp(), hd as i64, kc.ptr(), s.own as i64, p0 as i64, t as i64, hd as i64), "key cache")?;
+                    ffi::check((k.cache_put)(self.raw(), vx.fp(), hd as i64, vc.ptr(), s.own as i64, p0 as i64, t as i64, hd as i64), "value cache")?;
+                    ffi::check((k.cache_put)(self.raw(), ikx.fp(), g.idx_dim as i64, ik.ptr(), s.own as i64, p0 as i64, t as i64, g.idx_dim as i64),
+                               "indexer cache")?;
+                }
+                (raw(kc), raw(vc), raw(ik), s.own, s.own, 0, std::ptr::null(), std::ptr::null())
+            }
+        };
+        let att = a.f32(t * nh * hd)?;
         let scale = 1.0 / (hd as f32).sqrt();
         let gemm = t > 8 && self.att_gemm;
-        // a prompt pass: the keys' columns (a multiple of 8 within the caches' rows) and the values turned to [256][n8]
-        let n8 = n.next_multiple_of(8).min(s.max_ctx);
-        let (qh, vt) = if gemm {
+        // every row of 0 .. n where it is (no row only on the host)
+        let whole = split == 0;
+        // a prompt pass's attention through products: up to sparse_at keys (n8 of them, a multiple of 8 within the rows;
+        // the values turned to [256][n8]); past them the selected rows alone
+        let dense = gemm && whole && n <= self.sparse_at;
+        let n8 = n.next_multiple_of(8).min(mrows);
+        let in8 = n.next_multiple_of(8).min(irows);
+        let (qh, vt) = if dense {
             let (qh, vt) = (a.bytes(t * nh * hd * 2)?, a.bytes(hd * n8 * 2)?);
-            // SAFETY: q as half; the value cache's first n rows turned.
+            // SAFETY: q as half; the value rows' first n turned.
             unsafe {
                 ffi::check((k.to_half)(self.raw(), q.fp(), qh.ptr(), (t * nh * hd) as i64), "half")?;
-                ffi::check((k.tr_h)(self.raw(), vc.ptr(), vt.ptr(), n as i64, hd as i64, n8 as i64), "values turned")?;
+                ffi::check((k.tr_h)(self.raw(), vp, vt.ptr(), n as i64, hd as i64, n8 as i64), "values turned")?;
             }
             (Some(qh), Some(vt))
         } else {
@@ -1335,10 +1507,10 @@ impl Nc {
             let mut r = 0;
             while r < t {
                 let c = rows.min(t - r);
-                // SAFETY: rows r..r+c of qh [t][heads][256]; the key cache's first n8 rows; S, P [c * heads][n8]; vt [256][n8];
+                // SAFETY: rows r..r+c of qh [t][heads][256]; the key rows' first n8; S, P [c * heads][n8]; vt [256][n8];
                 // att rows r..r+c; the selection lists' rows r..r+c (when given).
                 unsafe {
-                    ffi::check((k.gemm_f16)(self.raw(), kc.ptr(), qh.ptr().cast::<u8>().add(r * nh * hd * 2).cast(), sm.fp(), (c * nh) as i64, n8 as i64, hd as i64),
+                    ffi::check((k.gemm_f16)(self.raw(), kp, qh.ptr().cast::<u8>().add(r * nh * hd * 2).cast(), sm.fp(), (c * nh) as i64, n8 as i64, hd as i64),
                                "attention scores")?;
                     ffi::check((k.att_soft)(self.raw(), sm.fp(), pm.ptr(), (c * nh) as i64, nh as i64, n as i64, n8 as i64, (p0 + r) as i64,
                                             if sel.is_null() { sel } else { sel.add(r * kk) }, kk as i64, scale), "attention softmax")?;
@@ -1350,11 +1522,14 @@ impl Nc {
             a.rewind(mk);
             Ok(())
         };
-        if n <= g.idx_top && gemm {
+        if n <= g.idx_top && !whole {
+            return Err(e("a long context's pass of no more keys than the indexer picks"));
+        }
+        if n <= g.idx_top && dense {
             att_gemm(std::ptr::null(), 0)?;
         } else if n <= g.idx_top {
-            // SAFETY: q [t][heads][256], the caches' first p0 + t rows, att like q.
-            ffi::check(unsafe { (k.attn)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), std::ptr::null(), 0, att.fp(), t as i64, nh as i64, hd as i64, p0 as i64, scale) },
+            // SAFETY: q [t][heads][256], the rows 0 .. p0 + t, att like q.
+            ffi::check(unsafe { (k.attn)(self.raw(), q.fp(), kp, vp, std::ptr::null(), 0, att.fp(), t as i64, nh as i64, hd as i64, p0 as i64, scale) },
                        "attention")?;
         } else {
             let (ih, id) = (g.idx_heads, g.idx_dim);
@@ -1372,27 +1547,36 @@ impl Nc {
             let sel = a.bytes(t * g.idx_top * 4)?;
             if gemm {
                 // a prompt pass: the heads' products on the tensor cores, then their sum
-                let rows = ((32_usize << 20) / (ih * n8)).clamp(1, t);
                 let iqh = a.bytes(t * ih * id * 2)?;
-                let (sm, score) = (a.f32(rows * ih * n8)?, a.f32(rows * n8)?);
+                // (past sparse_at keys: as many rows as the arena has room for, each product reading the keys once
+                // for more rows)
+                let floats = if n > self.sparse_at { ((a.len() - a.mark()).saturating_sub(32 << 20) / 4).max(32 << 20) } else { 32 << 20 };
+                let rows = (floats / ((ih + usize::from(n > self.sparse_at)) * in8)).clamp(1, t);
+                let (sm, score) = (a.f32(rows * ih * in8)?, a.f32(rows * in8)?);
                 // SAFETY: iq as half.
                 ffi::check(unsafe { (k.to_half)(self.raw(), iq.fp(), iqh.ptr(), (t * ih * id) as i64) }, "half")?;
                 let mut r = 0;
                 while r < t {
                     let c = rows.min(t - r);
-                    // SAFETY: rows r..r+c of iqh [t][ih][id] and iw [t][ih]; the indexer keys' first n8 rows; S [c][ih][n8]; score
-                    // [c][n8]; the top idx_top places of each.
+                    // SAFETY: rows r..r+c of iqh [t][ih][id] and iw [t][ih]; the indexer keys' first in8 rows; S [c][ih][in8];
+                    // score [c][in8]; the top idx_top places of each.
                     unsafe {
-                        ffi::check((k.gemm_f16)(self.raw(), ik.ptr(), iqh.ptr().cast::<u8>().add(r * ih * id * 2).cast(), sm.fp(), (c * ih) as i64, n8 as i64,
+                        ffi::check((k.gemm_f16)(self.raw(), ip, iqh.ptr().cast::<u8>().add(r * ih * id * 2).cast(), sm.fp(), (c * ih) as i64, in8 as i64,
                                                 id as i64), "indexer products")?;
-                        ffi::check((k.idx_red)(self.raw(), sm.fp(), iw.fp().add(r * ih), ws, score.fp(), c as i64, ih as i64, n as i64, n8 as i64, (p0 + r) as i64),
+                        ffi::check((k.idx_red)(self.raw(), sm.fp(), iw.fp().add(r * ih), ws, score.fp(), c as i64, ih as i64, n as i64, in8 as i64, (p0 + r) as i64),
                                    "indexer scores")?;
-                        ffi::check((k.topk)(self.raw(), score.fp(), sel.ptr().cast::<i32>().add(r * g.idx_top), c as i64, n as i64, n8 as i64, g.idx_top as i64),
+                        ffi::check((k.topk)(self.raw(), score.fp(), sel.ptr().cast::<i32>().add(r * g.idx_top), c as i64, n as i64, in8 as i64, g.idx_top as i64),
                                    "indexer top-k")?;
                     }
                     r += c;
                 }
-                att_gemm(sel.ptr().cast(), g.idx_top)?;
+                if dense {
+                    att_gemm(sel.ptr().cast(), g.idx_top)?;
+                } else {
+                    // SAFETY: q [t][heads][256], each row's idx_top places, the rows where they are, att like q.
+                    ffi::check(unsafe { (k.attn_sparse)(self.raw(), q.fp(), sel.ptr().cast(), g.idx_top as i64, kp, vp, mrows as i64, split as i64, kh, vh,
+                                                        att.fp(), t as i64, nh as i64, hd as i64, p0 as i64, scale) }, "sparse attention")?;
+                }
                 a.rewind(mk);
                 return self.mm(wo, &att, &mut Vec::new(), t, u);
             }
@@ -1402,16 +1586,48 @@ impl Nc {
                 let c = rows.min(t - r);
                 // SAFETY: rows r..r+c of iq [t][ih][id] and iw [t][ih]; the indexer keys' first n rows; score [c][n]; then the top idx_top places of each.
                 unsafe {
-                    ffi::check((k.idx_score)(self.raw(), iq.fp().add(r * ih * id), iw.fp().add(r * ih), ws, ik.ptr(), score.fp(), c as i64, ih as i64, id as i64,
-                                             n as i64, n as i64, (p0 + r) as i64), "indexer scores")?;
-                    ffi::check((k.topk)(self.raw(), score.fp(), sel.ptr().cast::<i32>().add(r * g.idx_top), c as i64, n as i64, n as i64, g.idx_top as i64),
-                               "indexer top-k")?;
+                    if n > self.topk_big && ih == 4 && id == 128 {
+                        // (long rows: the key rows read whole by the warps, another order of sums)
+                        ffi::check((k.idx_score4)(self.raw(), iq.fp().add(r * ih * id), iw.fp().add(r * ih), ws, ip, score.fp(), c as i64, n as i64, n as i64,
+                                                  (p0 + r) as i64), "indexer scores")?;
+                    } else {
+                        ffi::check((k.idx_score)(self.raw(), iq.fp().add(r * ih * id), iw.fp().add(r * ih), ws, ip, score.fp(), c as i64, ih as i64, id as i64,
+                                                 n as i64, n as i64, (p0 + r) as i64), "indexer scores")?;
+                    }
+                    self.prof.mark(&self.gpu, "mqa_score");
+                    if n > self.topk_big {
+                        // (a few long rows: the same places, the row's work over many blocks)
+                        let sc = a.bytes((k.topk_big_scratch)(c as i64) as usize)?;
+                        ffi::check((k.topk_big)(self.raw(), score.fp(), sel.ptr().cast::<i32>().add(r * g.idx_top), c as i64, n as i64, n as i64, g.idx_top as i64,
+                                                sc.ptr()), "indexer top-k")?;
+                    } else {
+                        ffi::check((k.topk)(self.raw(), score.fp(), sel.ptr().cast::<i32>().add(r * g.idx_top), c as i64, n as i64, n as i64, g.idx_top as i64),
+                                   "indexer top-k")?;
+                    }
                 }
+                self.prof.mark(&self.gpu, "mqa_topk");
                 r += c;
             }
-            // SAFETY: q [t][heads][256], the caches, each row's idx_top places, att like q.
-            ffi::check(unsafe { (k.attn)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), sel.ptr().cast(), g.idx_top as i64, att.fp(), t as i64, nh as i64, hd as i64,
-                                         p0 as i64, scale) }, "attention")?;
+            if whole {
+                // SAFETY: q [t][heads][256], the rows, each row's idx_top places, att like q.
+                ffi::check(unsafe { (k.attn)(self.raw(), q.fp(), kp, vp, sel.ptr().cast(), g.idx_top as i64, att.fp(), t as i64, nh as i64, hd as i64,
+                                             p0 as i64, scale) }, "attention")?;
+            } else if t <= 8 {
+                // a long context's step: the selected rows gathered (from the ring or the host), then the same kernel
+                let (ks, vs) = (a.bytes(t * g.idx_top * hd * 2)?, a.bytes(t * g.idx_top * hd * 2)?);
+                // SAFETY: each row's idx_top places, the rows where they are, the staging rows [t][idx_top][256]; then as above.
+                unsafe {
+                    ffi::check((k.kv_gather)(self.raw(), sel.ptr().cast(), g.idx_top as i64, t as i64, kp, vp, mrows as i64, split as i64, kh, vh, ks.ptr(),
+                                             vs.ptr(), p0 as i64), "selected rows")?;
+                    self.prof.mark(&self.gpu, "mqa_gather");
+                    ffi::check((k.attn_staged)(self.raw(), q.fp(), ks.ptr(), vs.ptr(), sel.ptr().cast(), g.idx_top as i64, att.fp(), t as i64, nh as i64,
+                                               hd as i64, p0 as i64, scale), "attention")?;
+                }
+            } else {
+                // SAFETY: as the prompt pass's above.
+                ffi::check(unsafe { (k.attn_sparse)(self.raw(), q.fp(), sel.ptr().cast(), g.idx_top as i64, kp, vp, mrows as i64, split as i64, kh, vh,
+                                                    att.fp(), t as i64, nh as i64, hd as i64, p0 as i64, scale) }, "sparse attention")?;
+            }
             a.rewind(mk);
         }
         self.mm(wo, &att, &mut Vec::new(), t, u)
@@ -1486,11 +1702,16 @@ impl Nc {
     fn moe_experts(&self, l: usize, m: &Moe, rt: &Routed, t: usize, y: &DevBuf) -> Result<()> {
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let (_ne, lat, kk, ef) = (g.n_embd, g.latent, g.used, g.n_ff_exp[l]);
+        let t_rb = Instant::now();
         self.gpu.wait_ticket(rt.ticket)?;
+        if t <= 8 {
+            self.times.add(1, t_rb.elapsed().as_secs_f64());
+        }
         self.prof.mark(&self.gpu, "route wait");
         let io = self.io.lock().unwrap();
         let hb = &io.as_slice()[rt.side..rt.side + self.io_half];
         let idv: Vec<i32> = hb[..t * kk * 4].chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        self.trace_route(l, t, &idv);
         if let Some(tr) = &self.trace {
             use std::io::Write;
             let mut f = tr.lock().unwrap();
@@ -1552,7 +1773,7 @@ impl Nc {
                         // holds beyond two layers keep their experts (from pass to pass); the others stream through the
                         // rest, least recently used first (the earlier layers' products are done)
                         let per_layer = g.experts;
-                        let keep = (c.n - c.lent).saturating_sub(2 * per_layer + per_layer / 4) / per_layer;
+                        let keep = (c.n - c.lent - c.kv_lent).saturating_sub(2 * per_layer + per_layer / 4) / per_layer;
                         let kept: Vec<usize> = self.layers.iter().enumerate().filter(|(_, ly)| matches!(ly.ffn, Ffn::Moe(_))).map(|(i, _)| i).take(keep).collect();
                         let mut cand: Vec<usize> = (0..c.stamp.len())
                             .filter(|&j| c.stamp[j] != c.clock && c.stamp[j] != u64::MAX && (c.owner[j] < 0 || !kept.contains(&(c.owner[j] as usize / per_layer))))
@@ -1749,18 +1970,55 @@ impl Nc {
         self.await_pending_of(None)
     }
 
+    /// NS_NC_ROUTE_TRACE: a record a row, little-endian: u32 the pass's number, u32 the row's position, u8 the layer, u8
+    /// flags (bit 0: a decode pass, 8 rows or fewer; bit 1: the first row of its pass), u16 a mask of which of the picks
+    /// were on the card before the layer placed them (bit i: pick i), u16 x 10 the picks (the router's order)
+    fn trace_route(&self, l: usize, t: usize, idv: &[i32]) {
+        let Some(rt) = &self.route_trace else { return };
+        let kk = self.g.used;
+        let (pass, pos) = (rt.pass.load(std::sync::atomic::Ordering::Relaxed), rt.pos.load(std::sync::atomic::Ordering::Relaxed));
+        let mut buf = Vec::with_capacity(t * (12 + 2 * kk));
+        {
+            let guard = self.cache.lock().unwrap();
+            for r in 0..t {
+                let ids = &idv[r * kk..(r + 1) * kk];
+                let mut mask = 0u16;
+                if let Some(c) = guard.as_ref() {
+                    for (i, &x) in ids.iter().enumerate() {
+                        if x >= 0 && (x as usize) < self.g.experts && c.map[l * self.g.experts + x as usize] >= 0 {
+                            mask |= 1 << i;
+                        }
+                    }
+                }
+                buf.extend(pass.to_le_bytes());
+                buf.extend((pos + r as u32).to_le_bytes());
+                buf.push(l as u8);
+                buf.push(u8::from(t <= 8) | (u8::from(r == 0) << 1));
+                buf.extend(mask.to_le_bytes());
+                for &x in ids {
+                    buf.extend((x as u16).to_le_bytes());
+                }
+            }
+        }
+        use std::io::Write;
+        let _ = rt.f.lock().unwrap().write_all(&buf);
+    }
+
     /// The latent MoE's second half in decode with the host's experts: the experts on the card multiplied there, the others
     /// by the host's threads meanwhile (the same bits: cpu.rs), their rows put into the card's after; a few of those
     /// uploaded for later (not waited for)
     fn moe_experts_cpu(&self, l: usize, m: &Moe, rt: &Routed, t: usize, y: &DevBuf) -> Result<()> {
         let (g, k, a) = (&self.g, self.k, &self.arena);
         let (lat, kk, ef) = (g.latent, g.used, g.n_ff_exp[l]);
+        let t_rb = Instant::now();
         self.gpu.wait_ticket(rt.ticket)?;
+        self.times.add(1, t_rb.elapsed().as_secs_f64());
         self.prof.mark(&self.gpu, "route wait");
         let idv: Vec<i32> = {
             let io = self.io.lock().unwrap();
             io.as_slice()[rt.side..rt.side + t * kk * 4].chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
         };
+        self.trace_route(l, t, &idv);
         if let Some(tr) = &self.trace {
             use std::io::Write;
             let _ = writeln!(tr.lock().unwrap(), "{l} {t} {}", idv.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","));
@@ -1878,7 +2136,9 @@ impl Nc {
             }
         }
         if !host.is_empty() {
+            let t_he = Instant::now();
             self.host_experts(l, m, rt, &host)?;
+            self.times.add(2, t_he.elapsed().as_secs_f64());
             self.prof.mark(&self.gpu, "host experts");
             let cb = (self.cio_dev + rt_cio(rt, self.cio_half) as u64) as *const u8;
             // SAFETY: the host's rows [n][latent] then their places, in the mapped half written by host_experts.
@@ -2012,11 +2272,12 @@ impl Nc {
 
     fn new_session(&self, max_ctx: usize) -> Result<NSession> {
         let g = &self.g;
+        let own = max_ctx.min(self.kv_vram);
         let mut st = Vec::with_capacity(g.layers);
         for l in 0..g.layers {
             if g.attn[l] {
-                let (kc, vc, ik) = (DevBuf::new(&self.gpu, max_ctx * g.head * 2)?, DevBuf::new(&self.gpu, max_ctx * g.head * 2)?,
-                                    DevBuf::new(&self.gpu, max_ctx * g.idx_dim * 2)?);
+                let (kc, vc, ik) = (DevBuf::new(&self.gpu, own * g.head * 2)?, DevBuf::new(&self.gpu, own * g.head * 2)?,
+                                    DevBuf::new(&self.gpu, own * g.idx_dim * 2)?);
                 st.push(LState::Mqa { k: kc, v: vc, ik });
             } else {
                 let ch = g.gh * (g.gk + 3 * g.gk + 3 * g.gv);
@@ -2026,7 +2287,8 @@ impl Nc {
                 st.push(LState::Gdp { conv, s });
             }
         }
-        Ok(NSession { pos: 0, max_ctx, st, last_rows: 0 })
+        Ok(NSession { pos: 0, max_ctx, st, last_rows: 0, own, long: false, host: None, view: None,
+                      id: SESSION_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), gen: 0 })
     }
 
     /// The bytes of layer state i a checkpoint keeps: the states whole, the caches' first pos rows
@@ -2081,7 +2343,8 @@ impl Engine for Nc {
         1
     }
     fn max_ctx(&self) -> Option<usize> {
-        Some(self.fit.min(self.g.ctx))
+        // (past the card's own rows a context's rows go to host memory: the model's own context)
+        Some(if self.cache.lock().unwrap().is_some() { self.g.ctx } else { self.fit.min(self.g.ctx) })
     }
     fn cache_fingerprint(&self) -> String {
         "nemochonk f16-kv f32-state nsnemoc-1".into()
@@ -2099,6 +2362,9 @@ impl Engine for Nc {
         }
         s.pos = 0;
         s.last_rows = 0;
+        s.long = false;
+        s.gen += 1;
+        self.drop_mirror(Some(s.id))?;
         Ok(())
     }
     fn copy_session(&self, dst: &mut Session, src: &Session) -> Result<()> {
@@ -2107,14 +2373,27 @@ impl Engine for Nc {
         if src.pos > dst.max_ctx {
             return Err(e(format!("a session of {} tokens into one of {}", src.pos, dst.max_ctx)));
         }
+        dst.gen += 1;
+        dst.long = false;
+        dst.pos = 0;
+        if src.pos > dst.own {
+            self.go_long(dst)?;
+        }
         let sizes = self.state_bufs(src, src.pos);
         let mut it = sizes.iter();
+        let mut j = 0;
         for (ds, ss) in dst.st.iter().zip(&src.st) {
             for (i, sb) in layer_bufs(ss).into_iter().enumerate() {
                 let &(_, n) = it.next().unwrap();
-                layer_buf(ds, i).copy_within(0, sb, 0, n)?;
+                let from = if src.long && matches!(ss, LState::Mqa { .. }) { src.host.as_ref().unwrap().side(j, i) } else { sb };
+                let to = if dst.long && matches!(ds, LState::Mqa { .. }) { dst.host.as_ref().unwrap().side(j, i) } else { layer_buf(ds, i) };
+                to.copy_within(0, from, 0, n)?;
+            }
+            if matches!(ss, LState::Mqa { .. }) {
+                j += 1;
             }
         }
+        self.gpu.sync()?;
         dst.pos = src.pos;
         dst.last_rows = 0;
         Ok(())
@@ -2180,12 +2459,20 @@ impl Engine for Nc {
         let sizes = self.state_bufs(s, s.pos);
         let mut it = sizes.iter();
         let mut bufs = Vec::with_capacity(sizes.len());
+        let mut j = 0;
         for st in &s.st {
-            for b in layer_bufs(st) {
+            for (i, b) in layer_bufs(st).into_iter().enumerate() {
                 let &(_, n) = it.next().unwrap();
                 let mut v = vec![0u8; n];
-                b.read(0, &mut v)?;
+                if s.long && matches!(st, LState::Mqa { .. }) {
+                    s.host.as_ref().unwrap().read(j, i, &mut v)?;
+                } else {
+                    b.read(0, &mut v)?;
+                }
                 bufs.push(v);
+            }
+            if matches!(st, LState::Mqa { .. }) {
+                j += 1;
             }
         }
         let bytes = bufs.iter().map(|b| b.len()).sum();
@@ -2201,10 +2488,27 @@ impl Engine for Nc {
         if sizes.len() != ck.bufs.len() || sizes.iter().zip(&ck.bufs).any(|(z, b)| z.1 != b.len()) {
             return Err(e("a checkpoint of another shape"));
         }
+        s.gen += 1;
+        s.long = false;
+        s.pos = 0;
+        if ck.pos > s.own {
+            self.go_long(s)?;
+        }
         let mut it = ck.bufs.iter();
-        for st in &s.st {
-            for b in layer_bufs(st) {
-                b.write(0, it.next().unwrap())?;
+        let mut j = 0;
+        let long = s.long;
+        let NSession { st: sts, host, .. } = s;
+        for st in sts.iter() {
+            for (i, b) in layer_bufs(st).into_iter().enumerate() {
+                let v = it.next().unwrap();
+                if long && matches!(st, LState::Mqa { .. }) {
+                    host.as_mut().unwrap().write(j, i, v)?;
+                } else {
+                    b.write(0, v)?;
+                }
+            }
+            if matches!(st, LState::Mqa { .. }) {
+                j += 1;
             }
         }
         s.pos = ck.pos;

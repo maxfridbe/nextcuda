@@ -561,6 +561,12 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 | `NS_NC_VISION` | unset | the vision projector (AtomicChat's `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`, pixtral): pictures in prompts (`[IMG]`; OpenAI image_url, Anthropic image, a message's images). A bare name: beside the model | llm nemochonk |
 | `NS_NC_VISION_IDLE_S` | 300 | seconds the vision tower's weights stay in host memory after a picture (0: read for each picture) | llm nemochonk |
 | `NS_NC_VISION_DUMP` | unset | PREFIX: each picture's patches, ViT output, merger input and rows written as raw float32 (a check against reference/nemochonk/nc-vis-ref.cpp) | llm nemochonk |
+| `NS_NC_KV_VRAM` | 32768 | a session's own attention rows on the card (and what the load leaves room for); a longer context's keys, values and indexer keys go to pinned host memory, read through a mirror in the expert cache's last slots (every indexer key, a ring of the latest keys and values) that grows with the context in use - the same answers as rows on the card | llm nemochonk |
+| `NS_NC_KV_RING` | 65536 | a long context's decode: the ring's rows (latest keys and values on the card; selected rows older than it gathered from the host's) | llm nemochonk |
+| `NS_NC_KV_RING_MAX` | as the cache can spare | a long context's prompt pass: the ring's rows at most (512 at least, and a pass's rows: a check of the host's rows) | llm nemochonk |
+| `NS_NC_KV_LOG` | off | 1: a line each time a long context's mirror is built or resized | llm nemochonk |
+| `NS_NC_SPARSE_AT` | 32768 | a prompt pass's attention past this many keys over each row's selected keys alone (a block a row, all heads), not the products over every key | llm nemochonk |
+| `NS_NC_TOPK_BIG` | 32768 | a decode step's indexer top-k over more keys than this with a row's work over many blocks (three radix passes, then each block's share in place order: the same places as the one-block kernel) | llm nemochonk |
 | `NS_NC_PROFILE` | off | Debug: 1 drains the stream at each phase of a pass and prints the phases' wall time every 64 passes | llm nemochonk |
 
 ### inkling2
