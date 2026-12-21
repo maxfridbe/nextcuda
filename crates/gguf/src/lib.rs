@@ -460,6 +460,11 @@ fn read_one(path: &Path) -> Result<(u32, BTreeMap<String, Value>, Vec<Tensor>)> 
             return Err(Error(format!("{}: tensor {name} has {nd} dimensions", path.display())));
         }
         let mut dims = (0..nd).map(|_| r.u64()).collect::<Result<Vec<_>>>()?;
+        // ggml's unused outer dimensions are 1: a converter that records all four (prithivMLmods' GGUFs: [2688, 10304,
+        // 1, 1]) has the same tensor as one that records two (kept to two at least: what a file of two dimensions reads as)
+        while dims.len() > 2 && dims.last() == Some(&1) {
+            dims.pop();
+        }
         dims.reverse();
         let code = r.u32()?;
         let ty = GType::from_code(code).ok_or_else(|| Error(format!("{}: tensor {name}: ggml type {code} is not known here", path.display())))?;
