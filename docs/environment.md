@@ -177,7 +177,7 @@ The llm kind's common options (`nextsycl_llm::COMMON_OPTIONS`); what each engine
 | `NS_KV` | q8 | The caches' form, shown among the server's settings; glm5next keeps q8 (544 bytes a token and layer) whatever it says | glue serve; cli (passes it to the container) |
 | `NS_PREFILL_CHUNK` | the engine's | Tokens a prompt chunk, shown among the server's settings; glm5next takes NS_GLM_GROUP | glue serve; cli (passes it to the container) |
 | `NS_PROFILE` | off | Time the passes by section (1: GPU synced at each boundary; gpu: device timestamps, no syncs; deepseek2: 1 its decode passes, prompt its prompt passes) (--opt-profile) | llm glm5next, llm qwen35 (NS_Q35_PROFILE needs gpu), llm deepseek2, kernels:ns (gpu: profiling queues) |
-| `NS_SPLIT` | even by layer count (glm5next); planned by free VRAM (qwen4exp, qwen35) | Layers per GPU. glm5next: A,B,... layer counts of each GPU but the last; qwen4exp, qwen35: the first layer of each GPU after the first (same for two GPUs) (--opt-split) | llm glm5next, llm qwen4exp, llm qwen35 |
+| `NS_SPLIT` | even by layer count (glm5next); planned by free VRAM (qwen4exp, qwen35, nemotron_h_moe) | Layers per GPU. glm5next, nemotron_h_moe: A,B,... layer counts of each GPU but the last; qwen4exp, qwen35: the first layer of each GPU after the first (same for two GPUs) (--opt-split) | llm glm5next, llm qwen4exp, llm qwen35, llm nemotronh |
 | `NS_VRAM_GUARD_GIB` | glm5next: off; qwen4exp: 1.5 | VRAM (GiB) to keep free. glm5next: a prompt read stops with an error once a GPU has less free after a chunk; qwen4exp: the load plan's margin a GPU (--opt-vram-guard-gib) | llm glm5next, llm qwen4exp; cli (passes it to the container) |
 
 ### deepseek41
@@ -187,6 +187,9 @@ load takes them.
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
+| `C3_NGL` | 99 | c3-ref (reference/cascade3): llama.cpp's layers on the GPUs | reference/cascade3 |
+| `C3_REF` | ~/cascade3-scratch/ref | Where c3-ref is built | reference/cascade3 |
+| `C3_UBATCH` | 512 | c3-ref: llama.cpp's batch and ubatch (the rows a pass) | reference/cascade3 |
 | `DS41_GEN_RE` | none | Ds41-ref: the same for the generated rows | reference/deepseek41 |
 | `DS41_LIST` | none | Ds41-ref: the texts, name<TAB>file<TAB>tokens to generate<TAB>logits | reference/deepseek41 |
 | `DS41_OUT` | none | Ds41-ref: the directory it writes to | reference/deepseek41 |
@@ -455,10 +458,10 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
-| `NS_NH_CHUNK` | auto | A prompt pass's rows in the nemotronh engine (default the largest of 2048, 1024, 512 that fits; with its silo - without it passes of 8) (--opt-chunk) | llm nemotronh |
+| `NS_NH_CHUNK` | 2048 (512 over several GPUs) | A prompt pass's rows in the nemotronh engine (--opt-chunk) | llm nemotronh |
 | `NS_NH_DRAFTS` | 2 | Tokens the nemotronh engine drafts a step with its MTP block (at most 7; 0: none; the MTP block needs its silo) (--opt-drafts) | llm nemotronh |
 | `NS_NH_HOST` | auto | MoE layers (from the last back) whose experts the nemotronh engine keeps in pinned host memory on one GPU (default: as few as fit; the draft block's first) | llm nemotronh |
-| `NS_NH_PIPELINE` | 1 | 0: a prompt of several chunks over several GPUs chunk after chunk, not as a pipeline (each GPU on its own chunk at once) | llm nemotronh |
+| `NS_NH_PIPELINE` | 1 | 0: a prompt of several chunks over several GPUs (the layers split, `NS_SPLIT`) chunk after chunk, not as a pipeline (each GPU on its own chunk at once: the same logits) | llm nemotronh |
 | `NS_NH_PROFILE` | off | Debug: 1 waits for each kernel of the nemotronh engine and times it by name (the wall time it costs, launch overhead included; the waits slow the pass), the table printed after a run | llm nemotronh |
 | `NS_NH_BORROW` | 1 | 0: a long prompt does not borrow VRAM from the hot experts' tail for its passes (it then keeps only NS_NH_RESIDENT_ROWS a pass) | llm nemotronh |
 | `NS_NH_COPY_BATCH` | 1 | 0: a layer's staging copies one by one, not in one ns_stream_copy_batch (cudaMemcpyBatchAsync) when the core library has it | llm nemotronh |
@@ -519,7 +522,7 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NVIDIA_USERSPACE` | ~/nvdriver-assets/NVIDIA-580.178.04 | Reference (`reference/ergo`): `run.sh cuda`: the directory of the driver's libraries | llm ergo (check) |
 | `ERGO_REF` | ~/models/nextcuda/ergo/ref | Reference (`reference/ergo`): `build.sh`: where the patched llama.cpp is built | llm ergo (check) |
 | `ERGO_CONTAINER` | ergo-ref-PID | Reference (`reference/ergo`): `run.sh`: its container's name, so that a memory guard around it can end it | llm ergo (check) |
-| `NS_NH_RESERVE_MIB` | 700 | MiB of VRAM kept free beside the weights (--opt-reserve-mib) | llm nemotronh |
+| `NS_NH_RESERVE_MIB` | 700 (400 over several GPUs) | MiB of VRAM kept free beside the weights (--opt-reserve-mib) | llm nemotronh |
 | `NS_NH_RESIDENT_ROWS` | 128 | prompt rows a pass keeps resident without borrowing (at most the chunk) | llm nemotronh |
 | `NS_NH_RING` | 1 | 0: small uploads written directly, not through the pinned ring (8 MiB) without a sync each | llm nemotronh |
 | `NS_NH_TAIL_SKIP` | 8 | decode drops a chosen expert ranked after the first this many whose bytes are where NS_NH_TAIL_TIER says (0: off; measured KL 0.0037) | llm nemotronh |
