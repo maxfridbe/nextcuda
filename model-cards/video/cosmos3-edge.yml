@@ -7,6 +7,7 @@ arch: cosmos3
 title: 'Cosmos3-Edge (NVIDIA 4B world model: text, image and video to video, action modes, reasoning; Rust + CUDA)'
 about: 'NVIDIA''s Cosmos3-Edge, a 4B mixture-of-transformers world model: an understanding pathway reads the prompt once and a generation pathway denoises the latents with Wan 2.2''s 48-channel VAE (x16 space, x4 time). Text to video, image to video, video to video (continues a clip''s first frames), the robot and vehicle action modes (forward dynamics: a first frame and actions to video; inverse dynamics: video to actions; policy: both), and a reasoner over pictures (the reason job). 256p and 480p at 12 to 30 fps, 50 to 150 frames; bfloat16 on one card, nothing streamed'
 summary: 'NVIDIA''s 4B Cosmos3-Edge world model turns text, a picture or a clip into video at up to 480p, predicts robot and vehicle actions, and answers questions about pictures. A 5 s 832x480 clip takes about 74 s on the RTX 5070 in bfloat16 on that one card; OpenMDW licence, commercial use allowed.'
+guide: guides/cosmos3.md
 license: openmdw-1.1
 commercial: true
 gpus: '0'

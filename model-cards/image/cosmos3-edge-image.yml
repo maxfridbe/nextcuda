@@ -6,6 +6,7 @@ arch: cosmos3-image
 title: 'Cosmos3-Edge text to image (NVIDIA 4B world model, one frame; Rust + CUDA)'
 about: 'NVIDIA''s Cosmos3-Edge in its text-to-image mode: the same two-pathway transformer and Wan 2.2 VAE as the cosmos3-edge video card, for one latent frame, with NVIDIA''s served defaults (640x640, guidance 7, flow shift 3, 35 UniPC steps). Trained at 256p and 480p (640x640, 832x480, 480x832 ...); bfloat16 on one card'
 summary: 'The text-to-image mode of NVIDIA''s 4B Cosmos3-Edge world model, sharing the video card''s files. A 640x640 picture in a few seconds on the RTX 5070, trained at 480p and below; OpenMDW licence, commercial use allowed.'
+guide: guides/cosmos3.md
 license: openmdw-1.1
 commercial: true
 gpus: '0'
