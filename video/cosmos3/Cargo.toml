@@ -1,0 +1,13 @@
+[package]
+name = "nextcuda-video-cosmos3"
+description = "Cosmos3-Edge (NVIDIA): text, image and video to video, and its action modes; Rust and CUDA"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-video.workspace = true
+nextcuda-diffusion.workspace = true
+nextcuda-cosmos3.workspace = true
+serde_json.workspace = true

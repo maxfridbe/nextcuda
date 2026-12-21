@@ -1,0 +1,13 @@
+[package]
+name = "nextcuda-cosmos3"
+description = "Cosmos3 (NVIDIA's omni world model): its two-pathway transformer, Wan 2.2's video VAE, the UniPC sampler and the prompt - what the video, image and reasoner engines share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-diffusion.workspace = true
+nextcuda-gguf.workspace = true
+nextcuda-tok.workspace = true
+serde_json.workspace = true

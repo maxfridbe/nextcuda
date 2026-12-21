@@ -3,10 +3,10 @@ resolver = "2"
 # the layout (docs/architecture.md): the shared foundation (crates/), one group a kind - its contract and one engine
 # crate an architecture (llm/, image/, video/) -, the glue that makes them a service (glue/), the program (cli/)
 members = [
-    "crates/sys", "crates/core", "crates/scheduler", "crates/gguf", "crates/tok", "crates/diffusion", "crates/qwen3vl", "crates/qwen35", "crates/mesh", "crates/codec12hz", "crates/speakerenc", "crates/remover", "crates/h3", "crates/zimage",
+    "crates/sys", "crates/core", "crates/scheduler", "crates/gguf", "crates/tok", "crates/diffusion", "crates/qwen3vl", "crates/qwen35", "crates/mesh", "crates/codec12hz", "crates/speakerenc", "crates/remover", "crates/h3", "crates/zimage", "crates/cosmos3",
     "llm/contract", "llm/nemotronh", "llm/ergo", "llm/qwen35", "llm/qwen35loop", "llm/inkling2", "llm/llama", "llm/qwen4", "llm/glm5next", "llm/deepseek41", "llm/nemochonk",
     "image/contract", "image/qwenimage21", "image/paddleocrvl", "image/unlimitedocr", "image/olmocr2", "image/mingimage", "image/mossimage", "image/upscale", "image/flashvsr", "image/propainter", "image/rembg", "image/starvector", "image/ph3image", "image/zimage", "image/svgrender", "image/depthanything", "image/jeveration", "image/janus", "image/nemotronimage",
-    "video/contract", "video/h3", "video/ltx2",
+    "video/contract", "video/h3", "video/ltx2", "video/cosmos3",
     "model3d/contract", "model3d/trellis2", "model3d/hunyuan3d", "model3d/unirig", "model3d/skintokens", "model3d/rignet", "model3d/animateanymesh", "model3d/unimate",
     "audio/contract", "audio/minimaxmusic3", "audio/qwen3tts", "audio/voxcpm2", "audio/breezetts2", "audio/whisper", "audio/vibevoice", "audio/acestep", "audio/yue2", "audio/zonos3", "audio/libratts", "audio/ming3", "audio/dotstts", "audio/auk", "audio/fireredtts3", "audio/gepard", "audio/s2pro", "audio/voxtraltts", "audio/haru", "audio/voiceisolator",
     "glue/models", "glue/serve",
@@ -35,6 +35,8 @@ nextcuda-speakerenc = { path = "crates/speakerenc" }
 nextcuda-remover = { path = "crates/remover" }
 nextcuda-h3 = { path = "crates/h3" }
 nextcuda-zimage = { path = "crates/zimage" }
+nextcuda-cosmos3 = { path = "crates/cosmos3" }
+nextcuda-video-cosmos3 = { path = "video/cosmos3" }
 nextcuda-llm = { path = "llm/contract" }
 nextcuda-llm-nemotronh = { path = "llm/nemotronh" }
 nextcuda-llm-nemochonk = { path = "llm/nemochonk" }

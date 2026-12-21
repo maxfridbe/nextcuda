@@ -990,6 +990,7 @@ dependencies = [
  "nextcuda-sys",
  "nextcuda-tok",
  "nextcuda-video",
+ "nextcuda-video-cosmos3",
  "nextcuda-video-h3",
  "nextcuda-video-ltx2",
  "serde_json",
@@ -1263,6 +1264,17 @@ name = "nextcuda-core"
 version = "0.0.0"
 dependencies = [
  "nextcuda-sys",
+]
+
+[[package]]
+name = "nextcuda-cosmos3"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-tok",
+ "serde_json",
 ]
 
 [[package]]
@@ -1836,6 +1848,17 @@ version = "0.0.0"
 dependencies = [
  "nextcuda-core",
  "nextcuda-diffusion",
+ "serde_json",
+]
+
+[[package]]
+name = "nextcuda-video-cosmos3"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-cosmos3",
+ "nextcuda-diffusion",
+ "nextcuda-video",
  "serde_json",
 ]
 
