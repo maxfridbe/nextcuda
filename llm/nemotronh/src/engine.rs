@@ -21,7 +21,7 @@ pub const OPTIONS: &[EngineOption] = &[
 ];
 
 pub fn kind() -> EngineKind {
-    EngineKind { archs: &[ARCH], name: "Nemotron-H MoE (Mamba-2 + latent MoE + attention: Nemotron 3.5 Super 120B-A12B), one card, experts streamed", load, info,
+    EngineKind { archs: &[ARCH], name: "Nemotron-H MoE (Mamba-2 + MoE + attention: Nemotron 3.5 Super 120B-A12B, Nemotron 3 Nano 30B-A3B and Nemotron-Labs Cascade-3), one card with its experts streamed, or the layers split over several", load, info,
                  kernels: None, chat: nextcuda_tok::nemotron_chat, options: OPTIONS, prepare: None }
 }
 
