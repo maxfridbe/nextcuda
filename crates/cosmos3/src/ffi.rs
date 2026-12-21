@@ -151,3 +151,35 @@ pub fn to_bf16(g: &Gpu, x: *const f32, out: M, n: usize) -> Result<()> {
     // SAFETY: n values each.
     check(unsafe { (a.to_bf16)(g.raw(), x, out, n as i64) }, "to_bf16")
 }
+
+/// The model's silo (`dist/silo/libnextcuda-cosmos3.so`: kernels/video/cosmos3/silo), when it is built and NS_SILO is
+/// not 0: the VAE's convolutions as an implicit GEMM (conv.cu), the shared nsd_conv3d_ex otherwise
+pub struct Silo {
+    /// conv3d_takes(Ci, Co): 1 when conv3d takes the shape
+    pub conv3d_takes: unsafe extern "C" fn(i64, i64) -> c_int,
+    /// conv3d_weights(gpu, w, Co, Ci, kt, kh, kw, out): [Co, Ci, kt, kh, kw] -> [Co, kt, kh, kw, Ci]
+    pub conv3d_weights: unsafe extern "C" fn(G, P, i64, i64, i64, i64, i64, M) -> c_int,
+    /// conv3d(gpu, x, T, H, W, Ci, w, Co, kt, kh, kw, st, sh, sw, bias, out): nsd_conv3d_ex's contract, its weights
+    /// reordered by conv3d_weights
+    #[allow(clippy::type_complexity)]
+    pub conv3d: unsafe extern "C" fn(G, P, i64, i64, i64, i64, P, i64, i64, i64, i64, i64, i64, i64, *const f32, M) -> c_int,
+}
+
+// SAFETY: function pointers into a library that stays loaded for the process.
+unsafe impl Send for Silo {}
+unsafe impl Sync for Silo {}
+
+pub fn silo() -> Option<&'static Silo> {
+    static S: OnceLock<Option<Silo>> = OnceLock::new();
+    S.get_or_init(|| {
+        let lib = nextcuda_core::silo("cosmos3").ok().flatten()?;
+        let (t, w, c) = (lib.symbol("ns_video_cosmos3_silo_conv3d_takes"), lib.symbol("ns_video_cosmos3_silo_conv3d_weights"), lib.symbol("ns_video_cosmos3_silo_conv3d"));
+        if t.is_null() || w.is_null() || c.is_null() {
+            return None;
+        }
+        // SAFETY: declared in the silo's conv.cu with these signatures.
+        #[allow(clippy::missing_transmute_annotations)]
+        Some(unsafe { Silo { conv3d_takes: std::mem::transmute(t), conv3d_weights: std::mem::transmute(w), conv3d: std::mem::transmute(c) } })
+    })
+    .as_ref()
+}

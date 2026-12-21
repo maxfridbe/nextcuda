@@ -25,7 +25,7 @@ The licence is OpenMDW 1.1 (permissive; commercial use allowed).
 Source: `crates/cosmos3` (`dit.rs` the transformer, `vae.rs`, `sched.rs`, `prompt.rs` the chat template and metadata
 sentences, `rope.rs`, `action.rs` the action modes, `reason.rs` the reasoner, `gen.rs` a generation, `pool.rs`),
 `kernels/diffusion/cosmos3.cu` (bfloat16 fused attention with GQA and a causal mask, squared ReLU, the VAE's channel
-RMS norm and reshuffles), `video/cosmos3` (the video engine: generate, reason, check), `image/cosmos3` (text to
+RMS norm and reshuffles), `kernels/video/cosmos3/silo` (the VAE's convolutions as an implicit GEMM), `video/cosmos3` (the video engine: generate, reason, check), `image/cosmos3` (text to
 image), `reference/cosmos3` (the reference scripts), `model-cards/video/cosmos3-edge.yml`,
 `model-cards/image/cosmos3-edge-image.yml`.
 
@@ -96,13 +96,28 @@ within 55 dB of it. The held frames' latents differ by the input's resampling (P
 
 | | nextcuda | Diffusers (reference) |
 |---|---|---|
-| image to video, 832x480, 121 frames, 20 steps (NVIDIA's example) | 97.6 s: prompts + denoise 56.6, VAE decode 41.0 | 102.0 s: denoise 74.8 (its model offload on: it does not fit beside the VAE's decode otherwise) |
+| image to video, 832x480, 121 frames, 20 steps (NVIDIA's example) | 73.8 s: prompts + denoise 56.8, VAE decode 17.0 (NS_SILO=0: 97.9 s, decode 40.9) | 97.4-102.0 s: denoise 66-75 (its model offload on: it does not fit beside the VAE's decode otherwise) |
 | peak memory | 11.0 GiB at the decode | 8.9 GiB allocated (offloaded) |
 | text to image 640x640, 35 steps | 2.3 s | - |
 | reasoning (one picture, 218 prompt tokens) | 83 tokens/s | - |
 
-A step of the official example is two generation passes over 12,090 latent tokens (1.4 s each). The decode is the
-slow part: the VAE's 3 x 3 x 3 convolutions run as an unfolding and cuBLAS (`nsd_conv3d_ex`), about 21 TFLOPS against
-cuDNN's 33 in the reference - an implicit-GEMM convolution in a silo is the next speedup. Device buffers come from a
-pool (`pool.rs`): a free waits for the stream and cudaFree, and the VAE makes hundreds of large temporaries a latent
-frame.
+A step of the official example is two generation passes over 12,090 latent tokens (1.4 s each).
+
+The decode was the slow part. Through the shared `nsd_conv3d_ex` each convolution's windows are unfolded into a
+matrix (im2col, an element a thread) and multiplied with cuBLAS: on the official example the unfolding alone was
+23.3 s and the products 13.9 s of a 41 s decode (nsys). The silo (`kernels/video/cosmos3/silo/conv.cu`, started as a
+copy of Qwen-Image 2.1's silo product) gathers the windows straight into shared memory as the product's A operand -
+16 bytes a copy, each thread stepping its tap and channel through K rather than dividing them out of k at every load -
+and multiplies on mma.sync m16n8k16 bfloat16 with float32 sums, the bias added before the one rounding. The weights
+are reordered to [co, kt, kh, kw, ci] once at load (in place of the stored ones: no extra memory). It takes every
+convolution with at least 32 channels in; the encoder's first (12 channels) and the 1 x 1 x 1 ones stay on the shared
+kernels. 128 x 128 tiles of 4 warps and 3 stages were the fastest of nine shapes on a 49-frame decode (7.1 s; the
+others 7.3-8.4 s). Decode 40.9 -> 17.0 s; the convolutions now 13 s of it.
+
+Its numbers: each convolution against the shared one on a full decode, rel 2.7-3.4e-3 (one bfloat16 rounding: the
+shared path rounds the product, then the sum with the bias); the VAE alone on the reference's final latents of the
+official example, 121 x 480 x 832 against NVIDIA's frames, 51.40 dB (NS_SILO=0 51.73); the small cases 49.6-59.2 dB
+(49.7-60.1). NS_SILO=0 turns it off.
+
+Device buffers come from a pool (`pool.rs`): a free waits for the stream and cudaFree, and the VAE makes hundreds of
+large temporaries a latent frame.

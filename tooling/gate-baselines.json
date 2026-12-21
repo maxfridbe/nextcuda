@@ -64,6 +64,10 @@
     "crates/cosmos3/": [
       "image/cosmos3",
       "video/cosmos3"
+    ],
+    "kernels/video/cosmos3/": [
+      "image/cosmos3",
+      "video/cosmos3"
     ]
   },
   "engines": {

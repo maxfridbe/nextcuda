@@ -33,6 +33,8 @@ struct Conv {
     co: usize,
     ci: usize,
     k: (usize, usize, usize),
+    /// the silo's card when the weights are reordered for its convolution ([co, kt, kh, kw, ci])
+    silo: Option<Arc<Gpu>>,
 }
 
 impl Conv {
@@ -43,11 +45,37 @@ impl Conv {
             4 => (1, s[2] as usize, s[3] as usize),
             _ => return Err(Error(format!("{name}: shape {s:?}"))),
         };
-        Ok(Conv { w: wt.bf16(gpu, &format!("{name}.weight"))?, b: wt.f32_dev(gpu, &format!("{name}.bias"))?, co: s[0] as usize, ci: s[1] as usize, k })
+        let (co, ci) = (s[0] as usize, s[1] as usize);
+        let mut w = wt.bf16(gpu, &format!("{name}.weight"))?;
+        let mut silo = None;
+        if let Some(sl) = ffi::silo() {
+            // SAFETY: a pure check on two numbers.
+            if k != (1, 1, 1) && unsafe { (sl.conv3d_takes)(ci as i64, co as i64) } == 1 {
+                let r = DevBuf::new(gpu, w.len)?;
+                // SAFETY: w and r hold co * ci * k bfloat16 values on this card.
+                ffi::check(unsafe { (sl.conv3d_weights)(gpu.raw(), w.ptr(), co as i64, ci as i64, k.0 as i64, k.1 as i64, k.2 as i64, r.ptr()) }, "the silo's weights")?;
+                gpu.sync()?;
+                w = r;
+                silo = Some(gpu.clone());
+            }
+        }
+        Ok(Conv { w, b: wt.f32_dev(gpu, &format!("{name}.bias"))?, co, ci, k, silo })
     }
 
     /// No padding, strides s: x [t, h, w, ci] -> out
     fn run(&self, nsd: &Nsd, x: *const std::ffi::c_void, thw: (usize, usize, usize), s: (usize, usize, usize), out: *mut std::ffi::c_void) -> Result<()> {
+        if let (Some(g), Some(sl)) = (&self.silo, ffi::silo()) {
+            let (k, c) = (self.k, |v: usize| v as i64);
+            // SAFETY: x holds thw voxels of ci channels, out the output's, the weights reordered for the silo at load.
+            let rc = unsafe {
+                (sl.conv3d)(g.raw(), x, c(thw.0), c(thw.1), c(thw.2), c(self.ci), self.w.ptr(), c(self.co), c(k.0), c(k.1), c(k.2), c(s.0), c(s.1), c(s.2), self.b.ptr() as *const f32, out)
+            };
+            return match rc {
+                0 => Ok(()),
+                1 => Err(Error(format!("the silo's convolution refused {:?} x {} -> {} (its weights are reordered for it)", thw, self.ci, self.co))),
+                _ => ffi::check(rc, "the silo's convolution"),
+            };
+        }
         nsd.conv3d_ex(x, Dt::BF16, thw, self.ci, self.w.ptr(), self.co, self.k, s, self.b.ptr(), out)
     }
 
@@ -391,7 +419,16 @@ impl Vae {
         let u = Vol::new(&self.pool, x.t, 2 * x.h, 2 * x.w, x.c)?;
         ffi::up2(g, x.d.ptr(), x.t, x.h, x.w, x.c, u.d.ptr())?;
         let o = Vol::new(&self.pool, x.t, u.h, u.w, conv.co)?;
-        nsd.conv2d(u.d.ptr(), Dt::BF16, x.t, u.h, u.w, x.c, conv.w.ptr(), conv.co, 3, conv.b.ptr(), o.d.ptr())?;
+        let (u_h, u_w) = (u.h, u.w);
+        if conv.silo.is_some() {
+            // the silo's convolution has no padding: a zero border first (its weights are reordered for it)
+            let p = self.pool.get(x.t * (u.h + 2) * (u.w + 2) * x.c * 2)?;
+            ffi::pad_hw(g, u.d.ptr(), x.t, u.h, u.w, x.c, 1, 1, 1, 1, p.ptr())?;
+            drop(u);
+            conv.run(nsd, p.ptr(), (x.t, u_h + 2, u_w + 2), (1, 1, 1), o.d.ptr())?;
+        } else {
+            nsd.conv2d(u.d.ptr(), Dt::BF16, x.t, u.h, u.w, x.c, conv.w.ptr(), conv.co, 3, conv.b.ptr(), o.d.ptr())?;
+        }
         Ok(o)
     }
 
