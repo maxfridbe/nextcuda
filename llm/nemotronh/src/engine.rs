@@ -64,7 +64,7 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
         }
         // (all in VRAM: the decode staging and the expert cache's copies need no room)
         if std::env::var("NS_NH_RESERVE_MIB").is_err() {
-            opt.reserve_mib = 400;
+            opt.reserve_mib = 300;
         }
         let cuts = split(f, &g, gpus, &opt, log)?;
         let mut parts = Vec::new();
@@ -83,12 +83,15 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     Ok(Box::new(Served { m, work: Mutex::new(()), profile }))
 }
 
-/// Where the layers split over `gpus` (cut points, 0 first and the layer count last): NS_SPLIT=A[,B..] (each GPU's layers but
-/// the last's) pins them; else
-/// from the last card back, each takes as many of the last layers left (and the last the head) as fit whole in what it
-/// reports free, the first card whatever remains (its experts through the cache if they do not fit)
+/// Where the layers split over `gpus` (cut points, 0 first and the layer count last): NS_SPLIT=A[,B..] (each GPU's layers
+/// but the last's) pins them. Else two cards take the split that puts the most layers on the last (the head's) with both
+/// whole in what they report free (none: the first card as many as fit, the rest on the last, its experts through its
+/// cache); more cards from the last back, each as many of the last layers left as fit, the first whatever remains
 fn split(f: &Gguf, g: &crate::Geometry, gpus: &[Arc<Gpu>], o: &Options, log: &mut dyn FnMut(String)) -> Result<Vec<usize>> {
     let n = gpus.len();
+    let free: Vec<u64> = gpus.iter().map(|gp| gp.memory().map(|(t, f)| f.unwrap_or(t))).collect::<Result<_>>()?;
+    // (two cards: layers 0..c on the first, c.. and the head on the second, each part whole in what its card has free)
+    let fits = |c: usize| n == 2 && NemotronH::part_need(f, g, o, 0, c) <= free[0] && NemotronH::part_need(f, g, o, c, g.layers) <= free[1];
     let mut cuts = vec![0usize; n + 1];
     cuts[n] = g.layers;
     if let Ok(v) = std::env::var("NS_SPLIT").map(|v| v.trim().to_string()).and_then(|v| if v.is_empty() { Err(std::env::VarError::NotPresent) } else { Ok(v) }) {
@@ -100,10 +103,17 @@ fn split(f: &Gguf, g: &crate::Geometry, gpus: &[Arc<Gpu>], o: &Options, log: &mu
         for i in 0..n - 1 {
             cuts[i + 1] = cuts[i] + counts[i];
         }
+    } else if n == 2 {
+        // two cards: the most layers on the last that leaves the first room for the rest, both whole in VRAM; when no
+        // split fits both, the first card as many as fit whole and the last the rest, its experts through its cache (the
+        // last of --gpu the one with the fast link to host memory)
+        cuts[1] = match (1..g.layers).find(|&c| fits(c)) {
+            Some(c) => c,
+            None => (1..g.layers).rev().find(|&c| NemotronH::part_need(f, g, o, 0, c) <= free[0]).unwrap_or(1),
+        };
     } else {
         for i in (1..n).rev() {
-            let (total, free) = gpus[i].memory()?;
-            let free = free.unwrap_or(total);
+            let free = free[i];
             let hi = cuts[i + 1];
             // the most layers ending at hi that fit (at least one; and at least one left for each card before)
             let mut lo = hi - 1;
