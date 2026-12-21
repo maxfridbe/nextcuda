@@ -60,7 +60,7 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
         // it holds, whole), the hidden rows crossing between them; no expert profile (each part's experts by layer order)
         let g = crate::Geometry::read(f).map_err(e)?;
         if std::env::var("NS_NH_CHUNK").is_err() {
-            opt.chunk = 512;
+            opt.chunk = 1024;
         }
         // (all in VRAM: the decode staging and the expert cache's copies need no room)
         if std::env::var("NS_NH_RESERVE_MIB").is_err() {

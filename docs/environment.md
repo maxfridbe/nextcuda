@@ -458,7 +458,7 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
-| `NS_NH_CHUNK` | 2048 (512 over several GPUs) | A prompt pass's rows in the nemotronh engine (--opt-chunk) | llm nemotronh |
+| `NS_NH_CHUNK` | 2048 (1024 over several GPUs) | A prompt pass's rows in the nemotronh engine (--opt-chunk) | llm nemotronh |
 | `NS_NH_DRAFTS` | 2 | Tokens the nemotronh engine drafts a step with its MTP block (at most 7; 0: none; the MTP block needs its silo) (--opt-drafts) | llm nemotronh |
 | `NS_NH_HOST` | auto | MoE layers (from the last back) whose experts the nemotronh engine keeps in pinned host memory on one GPU (default: as few as fit; the draft block's first) | llm nemotronh |
 | `NS_NH_PIPELINE` | 1 | 0: a prompt of several chunks over several GPUs (the layers split, `NS_SPLIT`) chunk after chunk, not as a pipeline (each GPU on its own chunk at once: the same logits) | llm nemotronh |
@@ -522,7 +522,7 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NVIDIA_USERSPACE` | ~/nvdriver-assets/NVIDIA-580.178.04 | Reference (`reference/ergo`): `run.sh cuda`: the directory of the driver's libraries | llm ergo (check) |
 | `ERGO_REF` | ~/models/nextcuda/ergo/ref | Reference (`reference/ergo`): `build.sh`: where the patched llama.cpp is built | llm ergo (check) |
 | `ERGO_CONTAINER` | ergo-ref-PID | Reference (`reference/ergo`): `run.sh`: its container's name, so that a memory guard around it can end it | llm ergo (check) |
-| `NS_NH_RESERVE_MIB` | 700 (400 over several GPUs) | MiB of VRAM kept free beside the weights (--opt-reserve-mib) | llm nemotronh |
+| `NS_NH_RESERVE_MIB` | 700 (300 over several GPUs) | MiB of VRAM kept free beside the weights (--opt-reserve-mib) | llm nemotronh |
 | `NS_NH_RESIDENT_ROWS` | 128 | prompt rows a pass keeps resident without borrowing (at most the chunk) | llm nemotronh |
 | `NS_NH_RING` | 1 | 0: small uploads written directly, not through the pinned ring (8 MiB) without a sync each | llm nemotronh |
 | `NS_NH_TAIL_SKIP` | 8 | decode drops a chosen expert ranked after the first this many whose bytes are where NS_NH_TAIL_TIER says (0: off; measured KL 0.0037) | llm nemotronh |
