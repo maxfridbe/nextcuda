@@ -94,8 +94,11 @@ fn spec_of(r: &Value) -> Value {
     json!({
         "prompt": r["prompt"], "negative": r["negative"].as_str().unwrap_or(""), "width": r["width"], "height": r["height"], "frames": r["frames"],
         "fps": r["fps"], "steps": r["steps"], "cfg": r["cfg"], "shift": r["shift"], "seed": r["seed"], "templates": r["templates"],
-        "image": if r["mode"] == "i2v" { r["image"].clone() } else { Value::Null },
-        "video": if r["mode"] == "v2v" { r["video"].clone() } else { Value::Null },
+        "image": if matches!(r["mode"].as_str(), Some("i2v" | "fd" | "policy")) { r["image"].clone() } else { Value::Null },
+        "video": if r["mode"] == "v2v" || r["mode"] == "id" { r["video"].clone() } else { Value::Null },
+        "action": match r["mode"].as_str() { Some("fd") => json!("forward_dynamics"), Some("id") => json!("inverse_dynamics"), Some("policy") => json!("policy"), _ => Value::Null },
+        "chunk": r["chunk"], "domain": r["domain"], "tier": r["tier"], "view_point": r["view_point"], "actions": r["actions"],
+        "prompt_raw": r["prompt_raw"],
     })
 }
 
@@ -103,11 +106,16 @@ fn spec_of(r: &Value) -> Value {
 pub fn run(e: &Cosmos3, dir: &Path, log: &mut dyn FnMut(String)) -> Result<f64> {
     let rq: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("request.json")).map_err(|x| Error(format!("request.json: {x}")))?)
         .map_err(|x| Error(format!("request.json: {x}")))?;
-    let r = e.request(&spec_of(&rq))?;
+    let mut spec = spec_of(&rq);
+    // an action run's prompt is its description (the caption is built from it)
+    if let Some(p) = rq["prompt_raw"].as_str() {
+        spec["prompt"] = json!(p);
+    }
+    let r = e.request(&spec)?;
     let get = |n: &str| read_npy(&dir.join(format!("{n}.npy")));
     e.with_model(&mut |l| eprintln!("{l}"), |m| {
         // tokens
-        let (c, u) = m.tokens(&r);
+        let (c, u) = m.tokens(&nextcuda_cosmos3::Model::prepare(&r)?.0);
         let ids = |k: &str| -> Vec<u32> { rq[k].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()).unwrap_or_default() };
         for (name, got, want) in [("cond tokens", &c, ids("cond_ids")), ("uncond tokens", &u, ids("uncond_ids"))] {
             if *got == want {
@@ -146,6 +154,10 @@ pub fn run(e: &Cosmos3, dir: &Path, log: &mut dyn FnMut(String)) -> Result<f64> 
             note(&format!("latents (step {i})"), &o.latents, want, log);
         }
         // the frames: the reference's final latents through this VAE, then this engine's
+        if let (Some(a), Ok((_, want))) = (&o.actions, get("actions")) {
+            let got: Vec<f32> = a.iter().flatten().copied().collect();
+            note("actions", &got, &want, log);
+        }
         if let (Some((_, rl)), Ok((vs, want))) = (&last, get("video")) {
             let decode = |lat: &[f32]| -> Result<Vec<f32>> {
                 let out = nextcuda_cosmos3::Output { latents: lat.to_vec(), shape: o.shape, actions: None };

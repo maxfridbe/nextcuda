@@ -21,6 +21,7 @@ use nextcuda_core::{DevBuf, Error, Gpu, Result};
 use nextcuda_diffusion::kernels::{Dt, Nsd};
 
 use crate::ffi;
+use crate::pool::{PBuf, Pool};
 use crate::weights::{self, Weights};
 
 pub const Z: usize = 48;
@@ -58,7 +59,7 @@ impl Conv {
 
 /// A volume on the card: [t, h, w, c] bfloat16
 pub struct Vol {
-    pub d: DevBuf,
+    pub d: PBuf,
     pub t: usize,
     pub h: usize,
     pub w: usize,
@@ -66,8 +67,8 @@ pub struct Vol {
 }
 
 impl Vol {
-    fn new(gpu: &Arc<Gpu>, t: usize, h: usize, w: usize, c: usize) -> Result<Vol> {
-        Ok(Vol { d: DevBuf::new(gpu, t * h * w * c * 2)?, t, h, w, c })
+    fn new(pool: &Arc<Pool>, t: usize, h: usize, w: usize, c: usize) -> Result<Vol> {
+        Ok(Vol { d: pool.get(t * h * w * c * 2)?, t, h, w, c })
     }
     fn voxels(&self) -> usize {
         self.t * self.h * self.w
@@ -88,7 +89,7 @@ enum Slot {
     Empty,
     /// the decoder's temporal upsampler after the first chunk (no time convolution yet; zeros as its past)
     Rep,
-    Frames(DevBuf),
+    Frames(PBuf),
 }
 
 impl Cache {
@@ -157,6 +158,7 @@ struct Decoder {
 
 pub struct Vae {
     pub gpu: Arc<Gpu>,
+    pool: Arc<Pool>,
     enc: Option<Encoder>,
     dec: Decoder,
     quant: Conv,
@@ -265,7 +267,17 @@ impl Vae {
             conv_out: Conv::load(&wt, gpu, "decoder.conv_out")?,
         };
         let bytes = std::fs::metadata(dir.join("diffusion_pytorch_model.safetensors")).map(|m| m.len()).unwrap_or(0);
-        Ok(Vae { gpu: gpu.clone(), enc, dec, quant: Conv::load(&wt, gpu, "quant_conv")?, post_quant: Conv::load(&wt, gpu, "post_quant_conv")?, mean, std, bytes })
+        Ok(Vae { gpu: gpu.clone(), pool: Pool::new(gpu), enc, dec, quant: Conv::load(&wt, gpu, "quant_conv")?, post_quant: Conv::load(&wt, gpu, "post_quant_conv")?, mean, std, bytes })
+    }
+
+    /// The pool's buffers back to the card (after a decode)
+    pub fn release(&self) {
+        self.pool.clear();
+    }
+
+    /// What the pool holds free (bytes)
+    pub fn held(&self) -> usize {
+        self.pool.held()
     }
 
     pub fn has_encoder(&self) -> bool {
@@ -281,7 +293,7 @@ impl Vae {
         let (pt, ph) = (conv.k.0 - 1, conv.k.1 / 2);
         let (hp, wp) = (x.h + 2 * ph, x.w + 2 * ph);
         let fb = hp * wp * x.c * 2;
-        let p = DevBuf::new(g, (pt + x.t) * fb)?;
+        let p = self.pool.get((pt + x.t) * fb)?;
         match &cache.slots[slot] {
             Slot::Frames(h) => p.copy_within(0, h, 0, pt * fb)?,
             _ => {
@@ -298,10 +310,10 @@ impl Vae {
             let v = p.view(pt * fb, x.t * fb)?;
             v.copy_within(0, &x.d, 0, x.t * fb)?;
         }
-        let out = Vol::new(g, x.t, x.h, x.w, conv.co)?;
+        let out = Vol::new(&self.pool, x.t, x.h, x.w, conv.co)?;
         conv.run(nsd, p.ptr(), (pt + x.t, hp, wp), (1, 1, 1), out.d.ptr())?;
         if pt > 0 {
-            let h = DevBuf::new(g, pt * fb)?;
+            let h = self.pool.get(pt * fb)?;
             h.copy_within(0, &p, x.t * fb, pt * fb)?;
             cache.slots[slot] = Slot::Frames(h);
         }
@@ -309,13 +321,13 @@ impl Vae {
     }
 
     fn rms(&self, x: &Vol, gamma: &DevBuf, silu: bool) -> Result<Vol> {
-        let o = Vol::new(&self.gpu, x.t, x.h, x.w, x.c)?;
+        let o = Vol::new(&self.pool, x.t, x.h, x.w, x.c)?;
         ffi::rms_ch(&self.gpu, x.d.ptr(), x.voxels(), x.c, gamma.fp(), silu, o.d.ptr())?;
         Ok(o)
     }
 
     fn pointwise(&self, nsd: &Nsd, conv: &Conv, x: &Vol) -> Result<Vol> {
-        let o = Vol::new(&self.gpu, x.t, x.h, x.w, conv.co)?;
+        let o = Vol::new(&self.pool, x.t, x.h, x.w, conv.co)?;
         conv.pointwise(nsd, x.d.ptr(), x.voxels(), o.d.ptr())?;
         Ok(o)
     }
@@ -339,9 +351,9 @@ impl Vae {
         let g = &self.gpu;
         let (c, hw) = (x.c, x.h * x.w);
         let n = self.rms(x, &a.norm, false)?;
-        let qkv = DevBuf::new(g, hw * 3 * c * 2)?;
-        let o = DevBuf::new(g, hw * c * 2)?;
-        let out = Vol::new(g, x.t, x.h, x.w, c)?;
+        let qkv = self.pool.get(hw * 3 * c * 2)?;
+        let o = self.pool.get(hw * c * 2)?;
+        let out = Vol::new(&self.pool, x.t, x.h, x.w, c)?;
         for f in 0..x.t {
             let fb = hw * c * 2;
             // SAFETY: frame f of n and out
@@ -365,10 +377,10 @@ impl Vae {
     /// 3 x 3 spatial convolution after a zero border on the bottom and right, stride 2
     fn down2(&self, nsd: &Nsd, conv: &Conv, x: &Vol) -> Result<Vol> {
         let g = &self.gpu;
-        let p = DevBuf::new(g, x.t * (x.h + 1) * (x.w + 1) * x.c * 2)?;
+        let p = self.pool.get(x.t * (x.h + 1) * (x.w + 1) * x.c * 2)?;
         ffi::pad_hw(g, x.d.ptr(), x.t, x.h, x.w, x.c, 0, 1, 0, 1, p.ptr())?;
         let (ho, wo) = ((x.h + 1 - 3) / 2 + 1, (x.w + 1 - 3) / 2 + 1);
-        let o = Vol::new(g, x.t, ho, wo, conv.co)?;
+        let o = Vol::new(&self.pool, x.t, ho, wo, conv.co)?;
         conv.run(nsd, p.ptr(), (x.t, x.h + 1, x.w + 1), (1, 2, 2), o.d.ptr())?;
         Ok(o)
     }
@@ -376,9 +388,9 @@ impl Vae {
     /// nearest x2, then a 3 x 3 convolution (zero padded)
     fn up2(&self, nsd: &Nsd, conv: &Conv, x: &Vol) -> Result<Vol> {
         let g = &self.gpu;
-        let u = Vol::new(g, x.t, 2 * x.h, 2 * x.w, x.c)?;
+        let u = Vol::new(&self.pool, x.t, 2 * x.h, 2 * x.w, x.c)?;
         ffi::up2(g, x.d.ptr(), x.t, x.h, x.w, x.c, u.d.ptr())?;
-        let o = Vol::new(g, x.t, u.h, u.w, conv.co)?;
+        let o = Vol::new(&self.pool, x.t, u.h, u.w, conv.co)?;
         nsd.conv2d(u.d.ptr(), Dt::BF16, x.t, u.h, u.w, x.c, conv.w.ptr(), conv.co, 3, conv.b.ptr(), o.d.ptr())?;
         Ok(o)
     }
@@ -388,7 +400,7 @@ impl Vae {
         let mut y = x;
         let mut kept: Option<Vol> = None;
         if b.short.is_some() {
-            let k = Vol::new(g, y.t, y.h, y.w, y.c)?;
+            let k = Vol::new(&self.pool, y.t, y.h, y.w, y.c)?;
             k.d.copy_within(0, &y.d, 0, y.d.len)?;
             kept = Some(k);
         }
@@ -405,21 +417,21 @@ impl Vae {
                 let out = match &cache.slots[slot] {
                     Slot::Frames(last) => {
                         // the previous chunk's last frame before this one's, a (3, 1, 1) convolution of stride 2
-                        let p = DevBuf::new(g, (1 + s.t) * fb)?;
+                        let p = self.pool.get((1 + s.t) * fb)?;
                         p.copy_within(0, last, 0, fb)?;
                         p.view(fb, s.t * fb)?.copy_within(0, &s.d, 0, s.t * fb)?;
                         let to = (1 + s.t - 3) / 2 + 1;
-                        let o = Vol::new(g, to, s.h, s.w, tc.co)?;
+                        let o = Vol::new(&self.pool, to, s.h, s.w, tc.co)?;
                         tc.run(nsd, p.ptr(), (1 + s.t, s.h, s.w), (2, 1, 1), o.d.ptr())?;
                         o
                     }
                     _ => {
-                        let o = Vol::new(g, s.t, s.h, s.w, s.c)?;
+                        let o = Vol::new(&self.pool, s.t, s.h, s.w, s.c)?;
                         o.d.copy_within(0, &s.d, 0, s.d.len)?;
                         o
                     }
                 };
-                let last = DevBuf::new(g, fb)?;
+                let last = self.pool.get(fb)?;
                 last.copy_within(0, &s.d, (s.t - 1) * fb, fb)?;
                 cache.slots[slot] = Slot::Frames(last);
                 out
@@ -436,7 +448,7 @@ impl Vae {
                         // a causal (3, 1, 1) convolution to twice the channels, its past zeros after the first chunk
                         cache.at -= 1;
                         let t = self.causal(nsd, tc, &y, cache)?;
-                        let s = Vol::new(g, 2 * y.t, y.h, y.w, y.c)?;
+                        let s = Vol::new(&self.pool, 2 * y.t, y.h, y.w, y.c)?;
                         ffi::time_split(g, t.d.ptr(), y.t, y.h, y.w, y.c, s.d.ptr())?;
                         s
                     }
@@ -449,19 +461,19 @@ impl Vae {
                 // AvgDown3D: zero frames in front up to a multiple of ft
                 let padt = (ft - k.t % ft) % ft;
                 let src = if padt > 0 {
-                    let p = Vol::new(g, k.t + padt, k.h, k.w, k.c)?;
+                    let p = Vol::new(&self.pool, k.t + padt, k.h, k.w, k.c)?;
                     p.d.view(0, padt * k.frame_bytes())?.fill(0)?;
                     p.d.view(padt * k.frame_bytes(), k.d.len)?.copy_within(0, &k.d, 0, k.d.len)?;
                     p
                 } else {
                     k
                 };
-                let o = Vol::new(g, src.t / ft, src.h / fs, src.w / fs, co)?;
+                let o = Vol::new(&self.pool, src.t / ft, src.h / fs, src.w / fs, co)?;
                 ffi::avg_down(g, src.d.ptr(), src.t, src.h, src.w, ci, ft, fs, co, o.d.ptr())?;
                 o
             } else {
                 let drop = if first { ft - 1 } else { 0 };
-                let o = Vol::new(g, k.t * ft - drop, k.h * fs, k.w * fs, co)?;
+                let o = Vol::new(&self.pool, k.t * ft - drop, k.h * fs, k.w * fs, co)?;
                 ffi::dup_up(g, k.d.ptr(), k.t, k.h, k.w, ci, ft, fs, co, drop, o.d.ptr())?;
                 o
             };
@@ -478,7 +490,6 @@ impl Vae {
     /// Frames float32 [f, H, W, 3] in [-1, 1] (f = 1 + 4k) -> the normalized latents' means [48, 1 + k, H/16, W/16]
     pub fn encode(&self, nsd: &Nsd, frames: &[f32], f: usize, hh: usize, ww: usize) -> Result<Vec<f32>> {
         let e = self.enc.as_ref().ok_or("vae: loaded without its encoder")?;
-        let g = &self.gpu;
         if (f - 1) % 4 != 0 || hh % 16 != 0 || ww % 16 != 0 {
             return Err(Error(format!("vae: {f} frames of {ww}x{hh} (1 + 4k frames, sides multiples of 16)")));
         }
@@ -503,7 +514,8 @@ impl Vae {
                     }
                 }
             }
-            let x = Vol { d: weights::upload_bf16(g, &p)?, t: n, h: h2, w: w2, c: 12 };
+            let x = Vol::new(&self.pool, n, h2, w2, 12)?;
+            x.d.write(0, &weights::to_bf16_bytes(&p))?;
             cache.begin();
             let mut y = self.causal(nsd, &e.conv_in, &x, &mut cache)?;
             for b in &e.blocks {
@@ -517,7 +529,7 @@ impl Vae {
         // the chunks' frames together, quant_conv, the mean's 48 channels
         let (lh, lw) = (hh / 16, ww / 16);
         let lt: usize = outs.iter().map(|v| v.t).sum();
-        let all = Vol::new(g, lt, lh, lw, 2 * Z)?;
+        let all = Vol::new(&self.pool, lt, lh, lw, 2 * Z)?;
         let mut at = 0;
         for v in &outs {
             all.d.copy_within(at, &v.d, 0, v.d.len)?;
@@ -556,12 +568,13 @@ impl Vae {
                 }
             }
         }
-        let zv = Vol { d: weights::upload_bf16(g, &z)?, t, h, w, c: Z };
+        let zv = Vol::new(&self.pool, t, h, w, Z)?;
+        zv.d.write(0, &weights::to_bf16_bytes(&z))?;
         let zq = self.pointwise(nsd, &self.post_quant, &zv)?;
         let mut cache = Cache::default();
         let fb = zq.frame_bytes();
         for i in 0..t {
-            let x = Vol::new(g, 1, h, w, Z)?;
+            let x = Vol::new(&self.pool, 1, h, w, Z)?;
             x.d.copy_within(0, &zq.d, i * fb, fb)?;
             cache.begin();
             let mut y = self.causal(nsd, &d.conv_in, &x, &mut cache)?;

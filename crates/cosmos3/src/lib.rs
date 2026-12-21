@@ -7,9 +7,11 @@
 //! The reference is NVIDIA's Diffusers pipeline (`Cosmos3OmniPipeline`, diffusers 0a0bdb3) run by
 //! reference/cosmos3/ref.py; how the port matches it: docs/ports/cosmos3.md.
 
+pub mod action;
 pub mod dit;
 pub mod ffi;
 pub mod gen;
+pub mod pool;
 pub mod prompt;
 pub mod rope;
 pub mod sched;

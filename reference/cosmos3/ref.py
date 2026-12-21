@@ -39,7 +39,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
     ap.add_argument("out")
-    ap.add_argument("--mode", default="t2v", choices=["t2v", "i2v", "t2i", "v2v"])
+    ap.add_argument("--mode", default="t2v", choices=["t2v", "i2v", "t2i", "v2v", "fd", "id", "policy"])
+    ap.add_argument("--actions-file", help="fd: a JSON file of action rows [chunk, width] (or the model's example chunks file and --chunk-index)")
+    ap.add_argument("--chunk-index", type=int, default=0)
+    ap.add_argument("--chunk", type=int, default=16)
+    ap.add_argument("--domain", default="umi")
+    ap.add_argument("--tier", type=int, default=256)
+    ap.add_argument("--view", default="ego_view")
     ap.add_argument("--prompt", default="A red fox trots through fresh snow in a pine forest at dawn, its breath steaming.")
     ap.add_argument("--prompt-file")
     ap.add_argument("--negative", default=None)
@@ -82,8 +88,29 @@ def main():
 
     frames = 1 if a.mode == "t2i" else a.frames
     templates = not a.no_templates
+    action = None
+    acts = None
+    if a.mode in ("fd", "id", "policy"):
+        from diffusers import CosmosActionCondition
+        from diffusers.utils import load_image as _li, load_video as _lv
+        if a.actions_file:
+            j = json.load(open(a.actions_file))
+            acts = j["action_chunks"][a.chunk_index] if isinstance(j, dict) else j
+        mode = {"fd": "forward_dynamics", "id": "inverse_dynamics", "policy": "policy"}[a.mode]
+        action = CosmosActionCondition(mode=mode, chunk_size=a.chunk, domain_name=a.domain, resolution_tier=a.tier,
+                                       raw_actions=torch.tensor(acts, dtype=torch.float32) if acts is not None else None,
+                                       image=_li(a.image) if a.image and a.mode != "id" else None,
+                                       video=_lv(a.video) if a.mode == "id" else None, view_point=a.view)
+        frames = a.chunk + 1
+        probe = pipe.video_processor.preprocess_video([action.image] if action.image is not None else action.video)
+        from diffusers.video_processor import VideoProcessor
+        from diffusers.pipelines.cosmos.pipeline_cosmos3_omni import _ACTION_RESOLUTION_BINS
+        a.height, a.width = VideoProcessor.classify_height_width_bin(int(probe.shape[-2]), int(probe.shape[-1]), ratios=_ACTION_RESOLUTION_BINS[str(a.tier)])
+        templates = False
     cond_ids, uncond_ids = pipe.tokenize_prompt(prompt, negative, num_frames=frames, height=a.height, width=a.width, fps=a.fps,
-                                                add_resolution_template=templates, add_duration_template=templates)
+                                                add_resolution_template=templates, add_duration_template=templates,
+                                                action_mode=action.mode if action is not None else None,
+                                                action_view_point=a.view if action is not None else None)
 
     # the first cond pass's rows, by hooks (pass 0 of step 0 is cond, pass 1 uncond)
     calls = {"n": 0}
@@ -152,14 +179,18 @@ def main():
     gen = torch.Generator("cpu").manual_seed(a.seed)
     torch.cuda.synchronize()
     t0 = time.time()
-    res = pipe(prompt=prompt, negative_prompt=negative, image=image if a.mode == "i2v" else None,
-               video=video if a.mode == "v2v" else None, num_frames=frames, height=a.height, width=a.width, fps=a.fps,
+    act_kw = {"action": action, "num_frames": None, "height": None, "width": None} if action is not None else {
+        "image": image if a.mode == "i2v" else None, "video": video if a.mode == "v2v" else None, "num_frames": frames, "height": a.height,
+        "width": a.width}
+    res = pipe(prompt=prompt, negative_prompt=negative, fps=a.fps, **act_kw,
                num_inference_steps=a.steps, guidance_scale=a.cfg, generator=gen, output_type="np",
                add_resolution_template=templates, add_duration_template=templates, enable_safety_check=False,
                callback_on_step_end=on_step, callback_on_step_end_tensor_inputs=["latents"])
     torch.cuda.synchronize()
     secs = time.time() - t0
     vid = res.video  # [F, H, W, 3] float in [0, 1]
+    if res.action is not None:
+        save(a.out, "actions", res.action[0])
 
     # the conditioning latents: what the mask keeps of the start
     m = grab["mask"].float()
@@ -175,7 +206,8 @@ def main():
         from PIL import Image
         Image.fromarray((np.asarray(vid[0]) * 255).round().clip(0, 255).astype(np.uint8)).save(os.path.join(a.out, "out.png"))
     sched = pipe.scheduler
-    json.dump({"mode": a.mode, "prompt": prompt, "negative": negative, "width": a.width, "height": a.height, "frames": frames,
+    json.dump({"mode": a.mode, "prompt": prompt, "prompt_raw": prompt if action is not None else None, "chunk": a.chunk, "domain": a.domain,
+               "tier": a.tier, "view_point": a.view, "actions": acts, "negative": negative, "width": a.width, "height": a.height, "frames": frames,
                "fps": a.fps, "steps": a.steps, "cfg": a.cfg, "shift": a.shift, "seed": a.seed, "templates": templates,
                "image": os.path.abspath(a.image) if a.image else None, "video": os.path.abspath(a.video) if a.video else None,
                "cond_ids": list(map(int, cond_ids)), "uncond_ids": list(map(int, uncond_ids)),

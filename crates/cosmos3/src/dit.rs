@@ -25,6 +25,7 @@ use nextcuda_core::{DevBuf, Error, Gpu, Result};
 use nextcuda_diffusion::kernels::{none, Dt, Nsd};
 
 use crate::ffi;
+use crate::pool::{PBuf, Pool};
 use crate::weights::{self, Weights};
 
 pub const DIM: usize = 2048;
@@ -108,6 +109,7 @@ pub struct ActionHeads {
 
 pub struct Dit {
     pub gpu: Arc<Gpu>,
+    pub pool: Arc<Pool>,
     pub layers: Vec<Layer>,
     pub norm_und: DevBuf,
     pub norm_gen: DevBuf,
@@ -193,25 +195,25 @@ impl Half {
 
 /// Work buffers for a pass of `m` rows over `kv` key rows
 struct Work {
-    x: DevBuf,
-    n: DevBuf,
-    q: DevBuf,
-    k: DevBuf,
-    v: DevBuf,
-    a: DevBuf,
-    h: DevBuf,
+    x: PBuf,
+    n: PBuf,
+    q: PBuf,
+    k: PBuf,
+    v: PBuf,
+    a: PBuf,
+    h: PBuf,
 }
 
 impl Work {
-    fn new(gpu: &Arc<Gpu>, m: usize, kv: usize) -> Result<Work> {
+    fn new(pool: &Arc<Pool>, m: usize, kv: usize) -> Result<Work> {
         Ok(Work {
-            x: DevBuf::new(gpu, m * DIM * 2)?,
-            n: DevBuf::new(gpu, m * DIM * 2)?,
-            q: DevBuf::new(gpu, m * DIM * 2)?,
-            k: DevBuf::new(gpu, kv * KV * 2)?,
-            v: DevBuf::new(gpu, kv * KV * 2)?,
-            a: DevBuf::new(gpu, m * DIM * 2)?,
-            h: DevBuf::new(gpu, m * FFN * 2)?,
+            x: pool.get(m * DIM * 2)?,
+            n: pool.get(m * DIM * 2)?,
+            q: pool.get(m * DIM * 2)?,
+            k: pool.get(kv * KV * 2)?,
+            v: pool.get(kv * KV * 2)?,
+            a: pool.get(m * DIM * 2)?,
+            h: pool.get(m * FFN * 2)?,
         })
     }
 }
@@ -281,6 +283,7 @@ impl Dit {
         };
         let d = Dit {
             gpu: gpu.clone(),
+            pool: Pool::new(gpu),
             layers,
             norm_und: f32_dev(&wt, gpu, "norm.weight")?,
             norm_gen: f32_dev(&wt, gpu, "norm_moe_gen.weight")?,
@@ -326,7 +329,7 @@ impl Dit {
         }
         let pos = crate::rope::text(m);
         let cs = DevBuf::from_f32(g, &crate::rope::table(&pos))?;
-        let w = Work::new(g, m, m)?;
+        let w = Work::new(&self.pool, m, m)?;
         w.x.write(0, &self.embed(ids)?)?;
         let mut ks = Vec::with_capacity(LAYERS);
         let mut vs = Vec::with_capacity(LAYERS);
@@ -378,11 +381,11 @@ impl Dit {
     /// The generation pathway once: `tokens` bfloat16 [rows, 2048] (the latents' patches through proj_in, any action
     /// rows after them) with the timestep's embedding already on the noisy rows; returns the final norm's rows
     /// (bfloat16 [rows, 2048]) for the heads to read
-    pub fn gen_pass(&self, nsd: &Nsd, pre: &Prefix, tokens: &DevBuf, lay: &GenLayout, taps: &mut Taps) -> Result<DevBuf> {
+    pub fn gen_pass(&self, nsd: &Nsd, pre: &Prefix, tokens: &DevBuf, lay: &GenLayout, taps: &mut Taps) -> Result<PBuf> {
         let g = &self.gpu;
         let m = lay.rows;
         let kv = pre.rows + m;
-        let w = Work::new(g, m, kv)?;
+        let w = Work::new(&self.pool, m, kv)?;
         w.x.copy_within(0, tokens, 0, m * DIM * 2)?;
         if taps.want {
             taps.gen_in = weights::read_bf16(&w.x, m * DIM)?;
@@ -413,7 +416,7 @@ impl Dit {
                 taps.layers.push((li, weights::read_bf16(&w.x, m * DIM)?));
             }
         }
-        let out = DevBuf::new(g, m * DIM * 2)?;
+        let out = self.pool.get(m * DIM * 2)?;
         nsd.rms_norm_mod(w.x.ptr(), Dt::BF16, m, DIM, self.norm_gen.ptr(), EPS, none(), none(), none(), out.ptr(), Dt::BF16)?;
         if taps.want {
             taps.norm = weights::read_bf16(&out, m * DIM)?;
@@ -424,24 +427,47 @@ impl Dit {
     /// The latents' patch tokens through proj_in: `patches` float32 [n, 192] -> bfloat16 [n, 2048] into `out` at row 0
     pub fn embed_patches(&self, nsd: &Nsd, patches: &[f32], out: &DevBuf) -> Result<()> {
         let n = patches.len() / PATCH_IN;
-        let p = weights::upload_bf16(&self.gpu, patches)?;
+        let p = self.pool.get(patches.len() * 2)?;
+        p.write(0, &weights::to_bf16_bytes(patches))?;
         self.proj_in.apply(nsd, p.ptr(), n, out.ptr(), Dt::BF16)
     }
 
     /// proj_out over `n` rows from row `row0` of the final norm's: float32 [n, 192]
     pub fn velocity_rows(&self, nsd: &Nsd, h: &DevBuf, row0: usize, n: usize) -> Result<Vec<f32>> {
-        let o = DevBuf::new(&self.gpu, n * PATCH_IN * 2)?;
+        let o = self.pool.get(n * PATCH_IN * 2)?;
         // SAFETY: rows [row0, row0 + n) of h
         let src = unsafe { h.ptr().cast::<u8>().add(row0 * DIM * 2).cast::<std::ffi::c_void>() };
         self.proj_out.apply(nsd, src, n, o.ptr(), Dt::BF16)?;
         weights::read_bf16(&o, n * PATCH_IN)
     }
 
+    /// The actions [n, 64] float32 through a domain's input head, plus the action modality's embedding, into rows
+    /// [row0, row0 + n) of `out` (bfloat16)
+    pub fn embed_actions(&self, nsd: &Nsd, head: &Lin, embed: &[f32], acts: &[f32], out: &DevBuf, row0: usize) -> Result<()> {
+        let n = acts.len() / ACTION_DIM;
+        let p = self.pool.get(acts.len() * 2)?;
+        p.write(0, &weights::to_bf16_bytes(acts))?;
+        // SAFETY: rows [row0, row0 + n) of out
+        let dst = unsafe { out.ptr().cast::<u8>().add(row0 * DIM * 2).cast() };
+        head.apply(nsd, p.ptr(), n, dst, Dt::BF16)?;
+        self.add_t(out, row0, n, embed)
+    }
+
+    /// A domain's output head over rows [row0, row0 + n) of the final norm's: float32 [n, 64]
+    pub fn action_rows(&self, nsd: &Nsd, head: &Lin, h: &DevBuf, row0: usize, n: usize) -> Result<Vec<f32>> {
+        let o = self.pool.get(n * ACTION_DIM * 2)?;
+        // SAFETY: rows [row0, row0 + n) of h
+        let src = unsafe { h.ptr().cast::<u8>().add(row0 * DIM * 2).cast::<std::ffi::c_void>() };
+        head.apply(nsd, src, n, o.ptr(), Dt::BF16)?;
+        weights::read_bf16(&o, n * ACTION_DIM)
+    }
+
     /// The timestep's embedding added to the noisy rows of `x` (bfloat16 [rows, 2048])
     pub fn add_t(&self, x: &DevBuf, row0: usize, n: usize, temb: &[f32]) -> Result<()> {
-        let t = DevBuf::from_f32(&self.gpu, temb)?;
-        ffi::add_vec(&self.gpu, x.ptr(), DIM, row0, n, t.fp())?;
-        self.gpu.sync()
+        let t = self.pool.get(temb.len() * 4)?;
+        // SAFETY: plain floats as bytes
+        t.write(0, unsafe { std::slice::from_raw_parts(temb.as_ptr().cast::<u8>(), temb.len() * 4) })?;
+        ffi::add_vec(&self.gpu, x.ptr(), DIM, row0, n, t.fp())
     }
 
     /// One domain's action input head as a matrix nsd's linear takes: bfloat16 [2048, 64] (transposed from the

@@ -116,13 +116,15 @@ impl Cosmos3 {
         let t0 = std::time::Instant::now();
         let r = self.request(spec)?;
         let out = PathBuf::from(spec["out"].as_str().ok_or("generate: an output path (--out)")?);
-        let (w, h, fps) = (r.width, r.height, r.fps);
-        let (frames, denoise_s, decode_s) = self.with_model(log, |m| {
+        let fps = r.fps;
+        let (frames, denoise_s, decode_s, w, h) = self.with_model(log, |m| {
             let mut taps = Taps::default();
             let o = m.generate(&r, progress, cancel, &mut taps)?;
+            // the frames' size: the latents' (an action run's canvas cropped to its content)
+            let (w, h) = (o.shape.2 * 16, o.shape.1 * 16);
             let td = t0.elapsed().as_secs_f64();
             let t1 = std::time::Instant::now();
-            let frames = if r.frames == 1 {
+            let frames = if r.frames == 1 && r.action.is_none() {
                 let mut px = Vec::new();
                 m.decode(&o, progress, &mut |f| {
                     px = f;
@@ -136,7 +138,13 @@ impl Cosmos3 {
                 m.decode(&o, progress, &mut |f| mp4.push(&f))?;
                 mp4.finish()?
             };
-            Ok((frames, td, t1.elapsed().as_secs_f64()))
+            if let Some(a) = &o.actions {
+                let j = json!({"data": a, "shape": [a.len(), a.first().map_or(0, |r| r.len())], "action_mode": r.action.as_ref().map(|x| x.mode.name()),
+                               "domain": r.action.as_ref().map(|x| x.domain.clone())});
+                std::fs::write(out.with_extension("actions.json"), serde_json::to_string_pretty(&j).unwrap_or_default())
+                    .map_err(|e| Error(format!("{}: {e}", out.display())))?;
+            }
+            Ok((frames, td, t1.elapsed().as_secs_f64(), w, h))
         })?;
         log(format!("{ARCH}: {frames} frames {w}x{h} in {:.1} s (prompt + denoise {denoise_s:.1} s, decode {decode_s:.1} s) -> {}", t0.elapsed().as_secs_f64(),
                     out.display()));
@@ -156,8 +164,10 @@ impl Cosmos3 {
             _ => d.frames,
         };
         let json_prompt = prompt.trim_start().starts_with('{');
+        // the recommended negative prompt unless one is given (an action run's is empty, as the pipeline's examples)
         let negative = match spec["negative"].as_str() {
             Some(n) => Some(n.to_string()),
+            None if spec["action"].as_str().is_some_and(|s| !s.is_empty()) => None,
             None => self.default_negative(),
         };
         let image = match spec["image"].as_str().filter(|s| !s.is_empty()) {
@@ -177,6 +187,30 @@ impl Cosmos3 {
             Value::Bool(b) => *b,
             v => v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).map_or(!json_prompt, |x| x != 0.0),
         };
+        let action = match spec["action"].as_str().filter(|s| !s.is_empty()) {
+            Some(m) => {
+                let mode = nextcuda_cosmos3::action::Mode::parse(m)?;
+                // the actions: inline [[...], ...] or a JSON file of them
+                let acts: Vec<Vec<f32>> = match &spec["actions"] {
+                    Value::Array(a) => a.iter().map(|r| r.as_array().map(|r| r.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect()).unwrap_or_default()).collect(),
+                    Value::String(p) if !p.is_empty() => {
+                        let v: Value = serde_json::from_str(&std::fs::read_to_string(p).map_err(|e| Error(format!("{p}: {e}")))?).map_err(|e| Error(format!("{p}: {e}")))?;
+                        v.as_array().ok_or("actions: a JSON array of action rows")?.iter()
+                            .map(|r| r.as_array().map(|r| r.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect()).unwrap_or_default()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                Some(nextcuda_cosmos3::action::Action {
+                    mode,
+                    chunk: num("chunk").map_or(16, |v| v as usize),
+                    domain: spec["domain"].as_str().unwrap_or("umi").to_string(),
+                    tier: num("tier").map_or(480, |v| v as u32),
+                    actions: acts,
+                    view_point: spec["view_point"].as_str().unwrap_or("ego_view").to_string(),
+                })
+            }
+            None => None,
+        };
         Ok(Request {
             prompt,
             negative,
@@ -194,6 +228,7 @@ impl Cosmos3 {
             video,
             cond_frames,
             keep_last: spec["keep"].as_str() == Some("last"),
+            action,
         })
     }
 }
