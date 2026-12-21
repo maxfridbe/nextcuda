@@ -222,6 +222,11 @@ struct Moe {
     down: Experts,
     sh_up: Mat,
     sh_down: Mat,
+    /// NVFP4 experts' per-expert scales (ModelOpt's weight_scale_2: `ffn_up_exps.scale`, `ffn_down_exps.scale`): up's
+    /// applied to the up product's rows before relu^2 (unscaled they reach 1e9 there: past half and Q8_1's half scale),
+    /// down's folded into the combine's weight (none: 1)
+    up_scale: Option<Vec<f32>>,
+    fold: Option<Vec<f32>>,
 }
 
 enum Mix {
@@ -1172,6 +1177,8 @@ impl NemotronH {
                         down: experts(&f, &gpu, &w("ffn_down_exps"), homes[l], &loaded)?,
                         sh_up: read(&w("ffn_up_shexp"))?,
                         sh_down: read(&w("ffn_down_shexp"))?,
+                        up_scale: scales(&f, l, "ffn_up_exps", g.experts)?,
+                        fold: scales(&f, l, "ffn_down_exps", g.experts)?,
                     };
                     if m.router.rows != g.experts || m.bias.len() != g.experts || m.up.rows != g.n_ff_exp || m.up.cols != g.ew() || m.down.rows != g.ew() || m.down.cols != g.n_ff_exp {
                         return Err(e(format!("layer {l}: the experts' shapes ({} x {} up, {} x {} down, a router of {}) are not the metadata's", m.up.rows, m.up.cols, m.down.rows, m.down.cols, m.router.rows)));
@@ -1335,11 +1342,11 @@ impl NemotronH {
     }
 
     /// A split part's pass buffers for `rows` rows, from the model's widths (the Mamba mixer's projections and scan, the
-    /// attention's rows, the routed experts' rows and their activations' copies, each as float32 with a margin; a buffer
-    /// past them is allocated on its own, counted in the report's spills)
+    /// attention's rows, the routed experts' rows, as float32: Cascade-3 at 512 rows measured 147 MiB, this says 187; a
+    /// buffer past them is allocated on its own, counted in the report's spills)
     pub fn arena_need(g: &Geometry, rows: usize) -> u64 {
-        let row = 4 * (g.in_proj() + g.conv_dim() + 2 * g.inner + 6 * g.n_embd + 4 * g.used * g.n_ff_exp.max(g.ew()) + 3 * g.heads * g.head + g.n_ff_shared);
-        (96u64 << 20) + (rows * row) as u64 * 5 / 4
+        let row = 4 * (g.in_proj() + g.conv_dim() + 2 * g.inner + 4 * g.n_embd + 2 * g.used * g.n_ff_exp.max(g.ew()) + 2 * g.heads * g.head);
+        (32u64 << 20) + (rows * row) as u64
     }
 
     /// The bytes a session of `ctx` tokens takes on the card holding layers lo..hi
@@ -1444,6 +1451,17 @@ impl NemotronH {
         };
         // SAFETY: w's blocks, x's Q8_1, y [t, rows].
         self.op("mmvq", || unsafe { (k.mmvq)(self.raw(), w.ty.code() as i32, w.buf.ptr(), q.buf.ptr(), y.fp(), w.cols as i64, w.rows as i64, t as i64) })
+    }
+
+    /// Rows of y [f.len()][cols] each times its factor, in place (the combine with one entry a row)
+    fn scale_rows(&self, y: *mut f32, f: &[f32], cols: usize) -> Result<()> {
+        let n = f.len();
+        let tp: Vec<u8> = (0..=n as i32).flat_map(|x| x.to_le_bytes()).collect();
+        let (tb, wb) = (self.arena.bytes(tp.len())?, self.arena.bytes(n * 4)?);
+        self.up(&tb, &tp)?;
+        self.up(&wb, &f.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        // SAFETY: y holds n rows of cols floats; a row's thread reads each of its values before writing it.
+        self.op("scale rows", || unsafe { (self.k.moe_combine)(self.raw(), y, y.cast_const(), tb.ptr().cast(), wb.fp(), n as i64, cols as i64) })
     }
 
     /// `src` into the front of `dst`, queued on the GPU's stream from the pinned ring (no wait)
@@ -1651,7 +1669,7 @@ impl NemotronH {
                 }
             }
             for (i, x) in idx.into_iter().zip(w) {
-                ent.push((r, i, x * g.w_scale));
+                ent.push((r, i, x * g.w_scale * m.fold.as_ref().map_or(1.0, |f| f[i])));
             }
         }
         lap("cpu route");
@@ -1901,6 +1919,9 @@ impl NemotronH {
             self.op("expert up", || unsafe {
                 (k.mmvq_ptrs)(self.raw(), m.up.ty.code() as i32, up_p.cast(), rows_p, latq.buf.ptr(), ub, ew as i64, g.n_ff_exp as i64, nb as i64)
             })?;
+            if let Some(su) = &m.up_scale {
+                self.scale_rows(ub, &bt.iter().map(|x| su[x.1]).collect::<Vec<f32>>(), g.n_ff_exp)?;
+            }
             // SAFETY: n floats.
             self.op("relu2", || unsafe { (k.relu2)(self.raw(), ub, (nb * g.n_ff_exp) as i64) })?;
             let uq8 = self.quantize(ub, g.n_ff_exp, nb)?;
@@ -1999,6 +2020,9 @@ impl NemotronH {
                         (k.mmvq)(self.raw(), m.up.ty.code() as i32, w, xg.ptr().cast::<u8>().add(first * lq).cast(), u.fp().add(first * g.n_ff_exp), ew as i64, g.n_ff_exp as i64, n as i64)
                     })?;
                 }
+            }
+            if let Some(su) = &m.up_scale {
+                self.scale_rows(u.fp(), &order.iter().map(|&j| su[ent[j].1]).collect::<Vec<f32>>(), g.n_ff_exp)?;
             }
             lap("expert up");
             let uh = if big { Some(self.arena.bytes(n_e * g.n_ff_exp * 2)?) } else { None };
@@ -2338,6 +2362,17 @@ impl NemotronH {
     pub fn gpu(&self) -> &Arc<Gpu> {
         &self.gpu
     }
+}
+
+/// A layer's per-expert scales (`blk.L.NAME.scale`: NVFP4's weight_scale_2), when the file has them
+fn scales(f: &Gguf, l: usize, name: &str, n: usize) -> Result<Option<Vec<f32>>> {
+    let Some(t) = f.tensor(&format!("blk.{l}.{name}.scale")) else { return Ok(None) };
+    let raw = f.read(t).map_err(|x| e(x.0))?;
+    let v: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    if v.len() != n || v.iter().any(|x| !(*x > 0.0)) {
+        return Err(e(format!("layer {l}: {name}.scale is not {n} positive values")));
+    }
+    Ok(Some(v))
 }
 
 /// A matrix (or vector) onto the GPU in its blocks; float32 / half tensors expanded to float32

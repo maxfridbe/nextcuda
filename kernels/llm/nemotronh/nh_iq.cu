@@ -334,7 +334,7 @@ int ns_nh_dequant_f32(ns_gpu* g, int type, const void* src, int64_t n, float* ds
     const int64_t nsub = n / 32;
     switch (type) {
 #define NH_EXP(T) case T: expand_k<T, float><<<blocks_for(nsub, 128), 128, 0, g->q>>>((const uint8_t*) src, nsub, dst); break;
-        NSQ_TYPES(NH_EXP)
+        NSQ_TYPES_NH(NH_EXP)
 #undef NH_EXP
     }
     NS_LAUNCH_CHECK();
@@ -352,7 +352,7 @@ int ns_nh_dequant_f16(ns_gpu* g, int type, const void* src, int64_t n, void* dst
     switch (type) {
 #define NH_EXP(T) case T: if (((uintptr_t) dst & 15) == 0) expand_h_k<T><<<blocks_for(nsub, 128), 128, 0, g->q>>>((const uint8_t*) src, nsub, (__half*) dst); \
                                  else expand_k<T, __half><<<blocks_for(nsub, 128), 128, 0, g->q>>>((const uint8_t*) src, nsub, (__half*) dst); break;
-        NSQ_TYPES(NH_EXP)
+        NSQ_TYPES_NH(NH_EXP)
 #undef NH_EXP
     }
     NS_LAUNCH_CHECK();
@@ -386,7 +386,7 @@ int ns_nh_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, int
     const auto* X = (const Q8_1*) xq;
     switch (type) {
 #define NH_MV(T) case T: mmvq_launch<T>(W, X, y, (int) n_in, (int) n_out, (int) ncols, g->q); break;
-        NSQ_TYPES(NH_MV)
+        NSQ_TYPES_NH(NH_MV)
 #undef NH_MV
     }
     NS_LAUNCH_CHECK();
@@ -405,7 +405,7 @@ int ns_nh_mmvq_one(ns_gpu* g, int type, const void* w, const void* xq, float* y,
     const auto* X = (const Q8_1*) xq;
     switch (type) {
 #define NH_MV1(T) case T: mmvq_launch_one<T>(W, X, y, (int) n_in, (int) n_out, (int) ncols, g->q); break;
-        NSQ_TYPES(NH_MV1)
+        NSQ_TYPES_NH(NH_MV1)
 #undef NH_MV1
     }
     NS_LAUNCH_CHECK();
@@ -424,7 +424,7 @@ int ns_nh_mmvq_ptrs(ns_gpu* g, int type, const void* wptrs, const int32_t* xrow,
     const auto* wp = (const unsigned long long*) wptrs;
     switch (type) {
 #define NH_PT(T) case T: mmvq_ptrs_k<T><<<grid, block, 0, g->q>>>(wp, rb, xrow, (const Q8_1*) xq, y, (int) n_in, (int) n_out); break;
-        NSQ_TYPES(NH_PT)
+        NSQ_TYPES_NH(NH_PT)
 #undef NH_PT
     }
     NS_LAUNCH_CHECK();
@@ -445,7 +445,7 @@ int ns_nh_embed(ns_gpu* g, int type, const void* table, int64_t row_bytes, const
     const dim3 grid(blocks_for(n_embd / 32, 128), (unsigned) n_tok);
     switch (type) {
 #define NH_EM(T) case T: embed_k<T><<<grid, 128, 0, g->q>>>((const uint8_t*) table, (size_t) row_bytes, tokens, n_embd, out); break;
-        NSQ_TYPES(NH_EM)
+        NSQ_TYPES_NH(NH_EM)
 #undef NH_EM
     }
     NS_LAUNCH_CHECK();
