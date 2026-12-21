@@ -22,8 +22,8 @@ use serde_json::{json, Value};
 pub const ARCH: &str = "cosmos3";
 
 /// The files it takes, by role: the transformer's shards, the VAE (and its config), the tokenizer, the recommended
-/// negative prompt. The checkpoint's folder is the transformer's folder's parent.
-pub const ROLES: &[&str] = &["transformer", "transformer-2", "vae", "vae-config", "tokenizer", "negative-prompt"];
+/// negative prompt, the reasoner's vision tower. The checkpoint's folder is the transformer's folder's parent.
+pub const ROLES: &[&str] = &["transformer", "transformer-2", "vae", "vae-config", "tokenizer", "negative-prompt", "vision-encoder"];
 
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "image", env: "", value: "PNG", help: "image to video: the clip starts on this picture", at: At::Request },

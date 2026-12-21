@@ -60,6 +60,10 @@
     ],
     "cli/nextcuda/src/video/": [
       "video/*"
+    ],
+    "crates/cosmos3/": [
+      "image/cosmos3",
+      "video/cosmos3"
     ]
   },
   "engines": {
@@ -1336,6 +1340,45 @@
           "recorded": "b79822e (2026-11-30)"
         }
       }
+    },
+    "image/cosmos3": {
+      "run": "dist/nextcuda image gen \"a lighthouse on a rocky cliff at sunset, waves crashing below, oil painting\" --model cosmos3-edge-image --size 640x640 --steps 20 --seed 7 --local --gpu {gpu} --out {out}/img.png",
+      "outputs": [
+        "img.png"
+      ],
+      "speed": [
+        {
+          "name": "s",
+          "re": "^saved .*, ([0-9.]+) s, settings in the PNG\\)$",
+          "from": "stdout",
+          "better": "lower"
+        }
+      ],
+      "timeout_s": 900,
+      "gpus": [
+        "0"
+      ],
+      "cards": {},
+      "runs": 3
+    },
+    "video/cosmos3": {
+      "run": "dist/nextcuda video job generate --model cosmos3-edge --prompt \"A red fox trots through fresh snow in a pine forest at dawn, its breath steaming.\" --width 448 --height 256 --frames 33 --steps 8 --seed 7 --out {out}/clip.mp4 --here --gpu {gpu}",
+      "outputs": [
+        "frames:clip.mp4"
+      ],
+      "speed": [
+        {
+          "name": "s",
+          "re": "^cosmos3: .* in ([0-9.]+) s \\(prompt",
+          "from": "stderr",
+          "better": "lower"
+        }
+      ],
+      "timeout_s": 900,
+      "gpus": [
+        "0"
+      ],
+      "cards": {}
     }
   }
 }

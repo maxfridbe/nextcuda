@@ -1,0 +1,63 @@
+# Cosmos3-Edge (NVIDIA, 4B omni world model): text, image and video to video, robot and vehicle action modes, and a
+# reasoner - its two-pathway transformer and Wan 2.2's VAE in bfloat16 on one card (docs/ports/cosmos3.md)
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets
+id: cosmos3-edge
+kind: video
+arch: cosmos3
+title: 'Cosmos3-Edge (NVIDIA 4B world model: text, image and video to video, action modes, reasoning; Rust + CUDA)'
+about: 'NVIDIA''s Cosmos3-Edge, a 4B mixture-of-transformers world model: an understanding pathway reads the prompt once and a generation pathway denoises the latents with Wan 2.2''s 48-channel VAE (x16 space, x4 time). Text to video, image to video, video to video (continues a clip''s first frames), the robot and vehicle action modes (forward dynamics: a first frame and actions to video; inverse dynamics: video to actions; policy: both), and a reasoner over pictures (the reason job). 256p and 480p at 12 to 30 fps, 50 to 150 frames; bfloat16 on one card, nothing streamed'
+summary: 'NVIDIA''s 4B Cosmos3-Edge world model turns text, a picture or a clip into video at up to 480p, predicts robot and vehicle actions, and answers questions about pictures. A 5 s 832x480 clip takes about 100 s on the RTX 5070 in bfloat16 on that one card; OpenMDW licence, commercial use allowed.'
+license: openmdw-1.1
+commercial: true
+gpus: '0'
+vram_gib: 11.0                   # the card's at the decode's peak, measured (nvidia-smi, 832x480 for 121 frames): 5.3 GiB of transformer, 1.3 of VAE, the rest the decode's buffers
+headroom_gib: 4.4
+defaults:
+  steps: 20
+  cfg: 6.0
+  seconds: 5.0
+  size: 832x480
+env: {}
+files:
+  transformer:
+    key: cosmos3-edge-transformer-1
+    url: https://huggingface.co/nvidia/Cosmos3-Edge/resolve/09e9b1216e26fbd0e7e3e8472b0b5e5953335c81/transformer/diffusion_pytorch_model-00001-of-00002.safetensors
+    size: 5000040072
+    sha256: 116134e5492c514df79a2f07214e577c397aa961387dbe1c5dda488e7994ff6b
+    path: cosmos3-edge/transformer/diffusion_pytorch_model-00001-of-00002.safetensors
+  transformer-2:
+    key: cosmos3-edge-transformer-2
+    url: https://huggingface.co/nvidia/Cosmos3-Edge/resolve/09e9b1216e26fbd0e7e3e8472b0b5e5953335c81/transformer/diffusion_pytorch_model-00002-of-00002.safetensors
+    size: 1739335512
+    sha256: 3b4c0aafe2705c900ac7bc743085a8e9e09c906624331bc2baa21e172e5d48e4
+    path: cosmos3-edge/transformer/diffusion_pytorch_model-00002-of-00002.safetensors
+  vae:
+    key: cosmos3-edge-vae
+    url: https://huggingface.co/nvidia/Cosmos3-Edge/resolve/09e9b1216e26fbd0e7e3e8472b0b5e5953335c81/vae/diffusion_pytorch_model.safetensors
+    size: 1409400600
+    sha256: 230496cb59ff85bc9c040487737c4062480cb61c71e697b197b4c30142f2a0da
+    path: cosmos3-edge/vae/diffusion_pytorch_model.safetensors
+  vae-config:
+    key: cosmos3-edge-vae-config
+    url: https://huggingface.co/nvidia/Cosmos3-Edge/resolve/09e9b1216e26fbd0e7e3e8472b0b5e5953335c81/vae/config.json
+    size: 1755
+    sha256: 2af4752d63e8b308b8bfd29798ec6663886583ab228d7c643f559612c54df1ca
+    path: cosmos3-edge/vae/config.json
+  tokenizer:
+    key: cosmos3-edge-tokenizer
+    url: https://huggingface.co/nvidia/Cosmos3-Edge/resolve/09e9b1216e26fbd0e7e3e8472b0b5e5953335c81/text_tokenizer/tokenizer.json
+    size: 17077500
+    sha256: 4dc692a99dca6d92a44e9529ffb53541eb79bb260eec7281bc51268c05d7311c
+    path: cosmos3-edge/text_tokenizer/tokenizer.json
+  negative-prompt:
+    key: cosmos3-edge-negative-prompt
+    url: https://huggingface.co/nvidia/Cosmos3-Edge/resolve/09e9b1216e26fbd0e7e3e8472b0b5e5953335c81/assets/negative_prompt.json
+    size: 17578
+    sha256: c7ee5819ef689f9b64074e6aa058fb8c3f4b6671ae0bc8cd20ea3fda5f177fd1
+    path: cosmos3-edge/assets/negative_prompt.json
+  vision-encoder:
+    key: cosmos3-edge-vision-encoder
+    url: https://huggingface.co/nvidia/Cosmos3-Edge/resolve/09e9b1216e26fbd0e7e3e8472b0b5e5953335c81/vision_encoder/model.safetensors
+    size: 978739880
+    sha256: 2180ad739ecc96b5c1e9386892d3c5c08bfa42b9cdab9aabc53b028671db89b3
+    path: cosmos3-edge/vision_encoder/model.safetensors

@@ -443,15 +443,9 @@ impl Model {
         // the denoise's work buffers and scratch back to the card first: the decode needs the room
         self.dit.pool.clear();
         self.nsd.trim()?;
-        if std::env::var("C3_MEM").is_ok() {
-            eprintln!("cosmos3: before the decode {:?}", self.gpu.memory());
-        }
         let mut done = 0;
         let r = self.vae.decode(&self.nsd, &out.latents, lt, lh, lw, &mut |_n, px| {
             done += 1;
-            if done == 2 && std::env::var("C3_MEM").is_ok() {
-                eprintln!("cosmos3: after two latent frames {:?}, the pool holding {} MiB free", self.gpu.memory(), self.vae.held() >> 20);
-            }
             progress("decode", done, lt);
             frame(px.iter().map(|v| (v / 2.0 + 0.5).clamp(0.0, 1.0)).collect())
         });
