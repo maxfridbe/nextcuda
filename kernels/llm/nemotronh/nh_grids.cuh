@@ -818,3 +818,5 @@ NSQ_TABLE uint32_t nsq_iq1s_grid[2048] = {
     0x22202022, 0x22202220, 0x22202222, 0x22212121, 0x22222020, 0x22222022, 0x22222220, 0x22222222,
 };
 NSQ_TABLE __align__(16) int8_t nsq_iq4nl_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+// E2M1's sixteen codes as twice their values (ggml's kvalues_mxfp4: NVFP4 and MXFP4)
+NSQ_TABLE __align__(16) int8_t nsq_mxfp4_values[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};

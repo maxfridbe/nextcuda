@@ -20,11 +20,13 @@ namespace nsq {
 
 enum : int {
     Q4_0 = 2, Q4_1 = 3, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17,
-    IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, Q2_0 = 42
+    IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, NVFP4 = 40, Q2_0 = 42
 };
 
 // every type this header reads, for dispatch: X(type)
 #define NSQ_TYPES(X) X(2) X(3) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42)
+// and NVFP4, which only Nemotron-H's products (nh_iq.cu) dispatch so far: X(type)
+#define NSQ_TYPES_NH(X) NSQ_TYPES(X) X(40)
 
 // 32 values: v[8] (4 int8 each), the halves' scales and offsets
 struct Sub {
@@ -55,15 +57,16 @@ template<> struct Fmt<IQ2_S> { static constexpr int qk = 256, bytes = 82, mins =
 template<> struct Fmt<IQ4_XS> { static constexpr int qk = 256, bytes = 136, mins = 0; };
 template<> struct Fmt<IQ1_M> { static constexpr int qk = 256, bytes = 56, mins = 0; };
 template<> struct Fmt<Q2_0> { static constexpr int qk = 64, bytes = 18, mins = 0; };
+template<> struct Fmt<NVFP4> { static constexpr int qk = 64, bytes = 36, mins = 0; };
 
 // whether a type's two halves of 32 can have different scales (the tile products then scale each half's sum)
-template<int T> struct Halves { static constexpr bool v = T == Q2_K || T == Q3_K || T == Q6_K || T == IQ2_XS || T == IQ2_S || T == IQ1_M; };
+template<int T> struct Halves { static constexpr bool v = T == Q2_K || T == Q3_K || T == Q6_K || T == IQ2_XS || T == IQ2_S || T == IQ1_M || T == NVFP4; };
 
 // (values a block, bytes a block) of a type, on the host or the GPU; (0, 0) for one not here
 __host__ __device__ inline int2 fmt_of(int t) {
     switch (t) {
 #define NSQ_FMT(T) case T: return make_int2(Fmt<T>::qk, Fmt<T>::bytes);
-        NSQ_TYPES(NSQ_FMT)
+        NSQ_TYPES_NH(NSQ_FMT)
 #undef NSQ_FMT
         default: return make_int2(0, 0);
     }
@@ -211,6 +214,32 @@ template<> __device__ __forceinline__ void sub<IQ4_NL>(const uint8_t* b, int, Su
         const int2 v = levels8(u32_at(b + 2 + 4 * i), t);
         o.v[i] = v.x;
         o.v[i + 4] = v.y;
+    }
+}
+
+// NVFP4 (ggml's block_nvfp4, 64 values): 4 UE4M3 scales, one a 16 values, then each 16's 8 bytes - the low nibbles
+// its first 8 values, the high ones its last 8; an E2M1 code read as twice its value (MXFP4's table), the scale with
+// ggml's 0.5 (ggml_ue4m3_to_fp32). The model's per-tensor scale (`.scale`) is the engine's to apply
+__device__ __forceinline__ float ue4m3(uint32_t x) {
+    x &= 0xff;
+    if (x == 0 || x == 0x7f) return 0.f;
+    const int e = (x >> 3) & 15, m = x & 7;
+    return 0.5f * (e == 0 ? ldexpf((float) m, -9) : ldexpf(1.f + (float) m / 8.f, e - 7));
+}
+template<> __device__ __forceinline__ void sub<NVFP4>(const uint8_t* b, int s, Sub& o) {
+    const uint32_t* w = (const uint32_t*) nsq_mxfp4_values;
+    const uint32_t t[4] = {w[0], w[1], w[2], w[3]};
+    o.s0 = ue4m3(b[2 * s]);
+    o.s1 = ue4m3(b[2 * s + 1]);
+    o.m0 = o.m1 = 0.f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint8_t* q = b + 4 + 16 * s + 8 * h;
+        const int2 a = levels8(u32_at(q), t), c = levels8(u32_at(q + 4), t);
+        o.v[4 * h + 0] = a.x;   // values 0-3
+        o.v[4 * h + 1] = c.x;   // 4-7
+        o.v[4 * h + 2] = a.y;   // 8-11
+        o.v[4 * h + 3] = c.y;   // 12-15
     }
 }
 

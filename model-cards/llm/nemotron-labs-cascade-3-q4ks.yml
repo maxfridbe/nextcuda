@@ -1,0 +1,33 @@
+# NVIDIA Nemotron-Labs Cascade-3 30B-A3B Q4_K_S over the two 12 GB cards, whole
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# The engine (llm/nemotronh) splits the 52 layers over the cards by what each reports free (the 5070 last: the head and
+# as many layers as fit, measured 28..52), every weight resident, the rows crossing through host memory; a long prompt
+# pipelined over the two. Its attention of any length is the nemotronh silo's (the shared kernel holds 12,288 keys).
+# prithivMLmods' file: the hidden width (2,688) is not whole 256-blocks, so the K-quant names fall back to Q5_0 / Q5_1
+# (Q4_K only for ssm_out and attn_output). How it was ported and checked: docs/ports/nemotron-labs-cascade-3.md.
+id: nemotron-labs-cascade-3-q4ks
+kind: llm
+arch: nemotron_h_moe
+license: openmdw-1.1
+commercial: true
+title: Nemotron-Labs Cascade-3 30B-A3B Q4_K_S (two cards, whole)
+about: 'NVIDIA''s Nemotron-Labs Cascade-3: Nemotron 3 Nano''s hybrid 30B-A3B (23 Mamba-2, 23 MoE layers of 128 experts with 6 a token and a shared expert, 6 attention layers) post-trained with Cascade RL and on-policy distillation for agentic coding and tool use. prithivMLmods'' Q4_K_S GGUF (20.4 GiB: Q5_0 / Q5_1 in fact) split over the RTX 3060 and RTX 5070, nothing streamed. It thinks before it answers (reasoning); tool calls in the Qwen3-coder XML form. Text only'
+summary: 'NVIDIA''s Nemotron-Labs Cascade-3, a 30B mixture of experts (3B active) tuned for agentic coding and tool use, as a 5-bit GGUF over both cards with nothing streamed. About 110 tokens a second written and 700-900 read, 64K context; it thinks before it answers.'
+gpus: '1,0'                      # the order the engine takes them: the last (the 5070) has the head and the most layers
+split: true
+vram_gib: 11.0                   # each card at 64K (weights, the context, a 512-row pass's buffers; measured 10.5-11.3 GiB)
+ctx: '65536'                     # 128K fits only with both cards empty (the 3060 then has ~0.1 GiB left)
+tools: true
+tasks: true
+silo:                            # attention past 12,288 keys (kernels/llm/nemotronh/silo)
+  name: nemotronh
+  required: true
+env: {}
+files:
+  model:
+    key: nemotron-labs-cascade-3-q4ks
+    url: https://huggingface.co/prithivMLmods/NVIDIA-Nemotron-Labs-Cascade-3-30B-A3B-GGUF/resolve/f1eb2d156f9dfbb81db944eeb0c36205a4776176/nvidia-Nemotron-Labs-Cascade-3-30B-A3B.Q4_K_S.gguf
+    size: 21920550912
+    sha256: 3be50405c8f4e5824e693345b5aa4792e77fcabc2ce70a00273a9facba45492a
+    path: nemotron-labs-cascade-3/nvidia-Nemotron-Labs-Cascade-3-30B-A3B.Q4_K_S.gguf
+guide: guides/chat.md

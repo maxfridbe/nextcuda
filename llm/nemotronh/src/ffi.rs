@@ -100,3 +100,43 @@ pub fn check(r: c_int, what: &str) -> nextcuda_core::Result<()> {
     let msg = nextcuda_core::api().map(|a| a.error()).unwrap_or_default();
     Err(nextcuda_core::Error(format!("{what}: {msg}")))
 }
+
+/// The silo's kernels (`kernels/llm/nemotronh/silo/silo.h`: dist/silo/libnextcuda-nemotronh.so), when it is there
+pub struct Silo {
+    /// (gpu, T, Hkv, kv): the key splits of an attention pass
+    pub attn_splits: unsafe extern "C" fn(G, i64, i64, i64) -> i64,
+    /// (T, Hq, D, splits): its scratch bytes
+    pub attn_scratch: unsafe extern "C" fn(i64, i64, i64, i64) -> usize,
+    /// (gpu, q, qs, kc, vc, T, Hq, Hkv, D, cap, p0, out, scratch, splits): attention of any length
+    #[allow(clippy::type_complexity)]
+    pub attn: unsafe extern "C" fn(G, F, i64, P, P, i64, i64, i64, i64, i64, i64, FM, M, i64) -> c_int,
+}
+
+pub const SILO: &str = "nemotronh";
+
+/// GPU `gpu`'s silo when it has one (None: the engine's own kernels; NS_SILO=0 turns it off)
+pub fn silo_on(gpu: &nextcuda_core::Gpu) -> nextcuda_core::Result<Option<&'static Silo>> {
+    static BOUND: std::sync::Mutex<Vec<(usize, &'static Silo)>> = std::sync::Mutex::new(Vec::new());
+    let Some(lib) = nextcuda_core::silo_for(SILO, gpu.index)? else { return Ok(None) };
+    let key = lib as *const _ as usize;
+    let mut m = BOUND.lock().unwrap();
+    if let Some((_, s)) = m.iter().find(|(k, _)| *k == key) {
+        return Ok(Some(*s));
+    }
+    macro_rules! sym {
+        ($name:literal) => {{
+            let p = lib.symbol($name);
+            if p.is_null() {
+                return Err(nextcuda_core::Error(format!("{}: no {} (rebuild it: kernels/build.sh)", lib.path.display(), $name)));
+            }
+            // SAFETY: the symbol is declared in silo.h with the field's signature.
+            #[allow(clippy::missing_transmute_annotations)]
+            unsafe {
+                std::mem::transmute::<*mut c_void, _>(p)
+            }
+        }};
+    }
+    let s: &'static Silo = Box::leak(Box::new(Silo { attn_splits: sym!("ns_nhs_attn_splits"), attn_scratch: sym!("ns_nhs_attn_scratch"), attn: sym!("ns_nhs_attn") }));
+    m.push((key, s));
+    Ok(Some(s))
+}

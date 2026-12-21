@@ -222,16 +222,24 @@ struct Moe {
     down: Experts,
     sh_up: Mat,
     sh_down: Mat,
+    /// NVFP4 experts' per-expert scales (ModelOpt's weight_scale_2: `ffn_up_exps.scale`, `ffn_down_exps.scale`): up's
+    /// applied to the up product's rows before relu^2 (unscaled they reach 1e9 there: past half and Q8_1's half scale),
+    /// down's folded into the combine's weight (none: 1)
+    up_scale: Option<Vec<f32>>,
+    fold: Option<Vec<f32>>,
 }
 
 enum Mix {
     Mamba(Mamba),
     Moe(Box<Moe>),
     Attn(Attn),
+    /// a layer another part of a split model holds (another card's)
+    Absent,
 }
 
 struct Layer {
-    norm: DevBuf,
+    /// the pre-norm (none: an absent layer)
+    norm: Option<DevBuf>,
     mix: Mix,
 }
 
@@ -287,6 +295,7 @@ struct Q8 {
     buf: DevBuf,
 }
 
+#[derive(Clone)]
 pub struct Options {
     /// the card
     pub gpu: usize,
@@ -305,6 +314,9 @@ pub struct Options {
     pub scratch_mib: usize,
     /// decode passes copy the experts they use from pinned memory into VRAM before the products
     pub stage: bool,
+    /// the layers this part holds, [from, to) (none: every layer). A model split over two cards is two parts: the first
+    /// reads the embedding, the last has the head (`load_split`)
+    pub range: Option<(usize, usize)>,
 }
 
 impl Default for Options {
@@ -319,6 +331,7 @@ impl Default for Options {
             stage: env("NS_NH_STAGE").map_or(true, |v| v != "0"),
             scratch_mib: env("NS_NH_SCRATCH_MIB").and_then(|v| v.parse().ok()).unwrap_or(1024),
             chunk: env("NS_NH_CHUNK").and_then(|v| v.parse().ok()).unwrap_or(2048).clamp(1, CHUNK),
+            range: None,
         }
     }
 }
@@ -328,10 +341,17 @@ pub struct NemotronH {
     file: Gguf,
     gpu: Arc<Gpu>,
     k: &'static ffi::Api,
+    /// the card's silo (attention of any length), when there is one
+    silo: Option<&'static ffi::Silo>,
     layers: Vec<Layer>,
     embd: Tensor,
-    output_norm: DevBuf,
-    output: Mat,
+    /// the head (the last part's only)
+    output_norm: Option<DevBuf>,
+    output: Option<Mat>,
+    /// the layers this part holds, [lo, hi), and the part after it (the next card's layers and the head)
+    lo: usize,
+    hi: usize,
+    next: Option<Box<NemotronH>>,
     arena: Arena,
     /// the arena's own buffer (decode, short prompts), the rows it takes, and what a long prompt borrows from the hot set's tail
     arena_home: DevBuf,
@@ -618,7 +638,7 @@ impl NemotronH {
         let lg = self.arena.f32(g.experts * targets.len())?;
         for (i, &lt) in targets.iter().enumerate() {
             let Mix::Moe(mt) = &self.layers[lt].mix else { continue };
-            self.rms(x, &self.layers[lt].norm, &hh, 1, g.n_embd)?;
+            self.rms(x, self.layers[lt].norm.as_ref().ok_or_else(|| e("an absent layer"))?, &hh, 1, g.n_embd)?;
             self.matmul(&mt.router, &hh, None, 1, &lg.view(i * g.experts * 4, g.experts * 4)?)?;
         }
         Ok(Some((targets, lg)))
@@ -886,10 +906,12 @@ impl NemotronH {
     }
 
     pub fn cache_stats(&self) -> (u64, u64) {
-        self.cache.as_ref().map_or((0, 0), |c| {
+        let own = self.cache.as_ref().map_or((0, 0), |c| {
             let c = c.lock().unwrap();
             (c.hits + c.hot_hits, c.misses)
-        })
+        });
+        let rest = self.next.as_ref().map_or((0, 0), |n| n.cache_stats());
+        (own.0 + rest.0, own.1 + rest.1)
     }
 }
 
@@ -1053,28 +1075,44 @@ impl NemotronH {
         let gpu = Gpu::open(o.gpu)?;
         let (total, free) = gpu.memory()?;
         let free = free.unwrap_or(total);
+        // the layers this part holds (a split model's part: some layers on this card, the head with the last)
+        let (lo, hi) = o.range.unwrap_or((0, g.layers));
+        if lo >= hi || hi > g.layers {
+            return Err(e(format!("layers {lo}..{hi} of {}", g.layers)));
+        }
+        let head = hi == g.layers;
+        let mine = |l: usize| l >= lo && l < hi;
+        // a tensor this part loads: its layers' (the MTP block's never), the head's with the last part; the embedding stays in
+        // the file (rows read as needed) unless it is the head too
+        let tied = f.tensor("output.weight").is_none();
+        let owns = |name: &str| match name.strip_prefix("blk.") {
+            Some(r) => r.split('.').next().and_then(|v| v.parse::<usize>().ok()).is_some_and(mine),
+            None => head && (name != "token_embd.weight" || tied),
+        };
         // the plan: what is not an expert goes to VRAM; then layers' experts into what is left, pinned memory, disk
         let exp_names = |l: usize| [format!("blk.{l}.ffn_up_exps.weight"), format!("blk.{l}.ffn_down_exps.weight")];
-        let exp_bytes: Vec<u64> = (0..g.layers).map(|l| if g.kinds[l] == Kind::Moe { exp_names(l).iter().map(|n| f.tensor(n).map_or(0, |t| t.bytes)).sum() } else { 0 }).collect();
-        let nextn_prefix = format!("blk.{}.", g.layers);
-        let dense: u64 = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && !t.name.starts_with(&nextn_prefix)).map(|t| t.bytes).sum();
-        // the embedding stays in the file (rows read as needed)
-        let dense = dense - f.tensor("token_embd.weight").map_or(0, |t| t.bytes);
+        let exp_bytes: Vec<u64> = (0..g.layers).map(|l| if g.kinds[l] == Kind::Moe && mine(l) { exp_names(l).iter().map(|n| f.tensor(n).map_or(0, |t| t.bytes)).sum() } else { 0 }).collect();
+        let dense: u64 = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && owns(&t.name)).map(|t| t.bytes).sum();
         let reserve = o.reserve_mib << 20;
         // what the pass buffers take beside the weights: the arena, the biggest dense matrix as half, the decode staging
-        let w16_need = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && !t.name.starts_with(&nextn_prefix) && t.shape.len() >= 2 && !plain(t.ty)).map(|t| t.elements() * 2).max().unwrap_or(0);
+        let w16_need = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && owns(&t.name) && (o.range.is_none() || t.name.starts_with("blk.")) && t.shape.len() >= 2 && !plain(t.ty)).map(|t| t.elements() * 2).max().unwrap_or(0);
+        // a split model's part plans its sessions' state too (one session of o.ctx: the attention layers' keys and values
+        // as half, the Mamba layers' conv inputs and scan states)
+        let state_need = if o.range.is_some() { Self::state_bytes(&g, lo, hi, o.ctx) } else { 0 };
         let widest_pair = (0..g.layers).filter(|l| exp_bytes[*l] > 0).map(|l| exp_bytes[l] / g.experts as u64).max().unwrap_or(0);
         // a prompt pass's buffers for `rows` rows; with a profile (the VRAM then a hot set) only decode's and short prompts' stay
         // resident (NS_NH_RESIDENT_ROWS, 128) and a long prompt borrows the rest from the hot set's tail (Strata's trick: the
         // least wanted hot experts, read back after it)
-        let arena_bytes = |rows: usize| (96u64 << 20) + rows as u64 * 700_000 + (rows * g.used * 28_000) as u64;
+        let arena_bytes = |rows: usize| if o.range.is_some() { Self::arena_need(&g, rows) } else { (96u64 << 20) + rows as u64 * 700_000 + (rows * g.used * 28_000) as u64 };
         let has_profile = o.profile.as_ref().is_some_and(|p| p.exists()) && std::env::var("NS_NH_HOT").map_or(true, |v| v != "0");
         let resident_rows = if has_profile && std::env::var("NS_NH_BORROW").map_or(true, |v| v != "0") {
             std::env::var("NS_NH_RESIDENT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(128usize).min(o.chunk)
         } else {
             o.chunk
         };
-        let arena_need = arena_bytes(resident_rows) + w16_need + if o.stage { SMALL as u64 * g.used as u64 * widest_pair + 2 * g.used as u64 * widest_pair } else { 0 };
+        // (the decode staging only where some experts will not be in VRAM: a part that holds all its layers' plans none)
+        let all_fit = o.range.is_some() && exp_bytes.iter().sum::<u64>() + dense + reserve + state_need + arena_bytes(resident_rows) + w16_need <= free;
+        let arena_need = state_need + arena_bytes(resident_rows) + w16_need + if o.stage && !all_fit { SMALL as u64 * g.used as u64 * widest_pair + 2 * g.used as u64 * widest_pair } else { 0 };
         let mut vram_left = free.saturating_sub(dense + reserve + arena_need);
         let mut homes = vec![0u8; g.layers]; // 0 VRAM, 2 the cache
         // with a profile the VRAM is the hot experts' (of any layer), not the first layers' whole
@@ -1099,9 +1137,13 @@ impl NemotronH {
         let mut layers = Vec::with_capacity(g.layers);
         let loaded = std::cell::Cell::new(0u64);
         for l in 0..g.layers {
+            if !mine(l) {
+                layers.push(Layer { norm: None, mix: Mix::Absent });
+                continue;
+            }
             let w = |s: &str| format!("blk.{l}.{s}.weight");
             let read = |name: &str| -> Result<Mat> { mat(&f, &gpu, k, name, &loaded) };
-            let norm = read(&w("attn_norm"))?.buf;
+            let norm = Some(read(&w("attn_norm"))?.buf);
             let mix = match g.kinds[l] {
                 Kind::Mamba => {
                     let m = Mamba {
@@ -1135,6 +1177,8 @@ impl NemotronH {
                         down: experts(&f, &gpu, &w("ffn_down_exps"), homes[l], &loaded)?,
                         sh_up: read(&w("ffn_up_shexp"))?,
                         sh_down: read(&w("ffn_down_shexp"))?,
+                        up_scale: scales(&f, l, "ffn_up_exps", g.experts)?,
+                        fold: scales(&f, l, "ffn_down_exps", g.experts)?,
                     };
                     if m.router.rows != g.experts || m.bias.len() != g.experts || m.up.rows != g.n_ff_exp || m.up.cols != g.ew() || m.down.rows != g.ew() || m.down.cols != g.n_ff_exp {
                         return Err(e(format!("layer {l}: the experts' shapes ({} x {} up, {} x {} down, a router of {}) are not the metadata's", m.up.rows, m.up.cols, m.down.rows, m.down.cols, m.router.rows)));
@@ -1153,8 +1197,8 @@ impl NemotronH {
                 log(format!("nemotronh: layer {} of {} ({:.1} GiB, {:.0} s)", l + 1, g.layers, gib(loaded.get()), t0.elapsed().as_secs_f64()));
             }
         }
-        let output_norm = mat(&f, &gpu, k, "output_norm.weight", &loaded)?.buf;
-        let output = mat(&f, &gpu, k, if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" }, &loaded)?;
+        let output_norm = if head { Some(mat(&f, &gpu, k, "output_norm.weight", &loaded)?.buf) } else { None };
+        let output = if head { Some(mat(&f, &gpu, k, if tied { "token_embd.weight" } else { "output.weight" }, &loaded)?) } else { None };
         let embd = f.tensor("token_embd.weight").ok_or_else(|| e("no token_embd.weight"))?.clone();
         // the cache: a pool for each stride in use (up and down matrices of the layers outside VRAM), the pinned budget
         // shared by the bytes each stride's tensors hold; at least a pass's worth of slots each
@@ -1192,6 +1236,7 @@ impl NemotronH {
                 Mix::Mamba(m) => vec![&m.inp, &m.out],
                 Mix::Attn(a) => vec![&a.q, &a.k, &a.v, &a.o],
                 Mix::Moe(m) => [m.to_latent.as_ref(), m.from_latent.as_ref(), Some(&m.sh_up), Some(&m.sh_down)].into_iter().flatten().collect(),
+                Mix::Absent => Vec::new(),
             };
             for x in mats {
                 if x.ty != GType::F32 {
@@ -1234,20 +1279,28 @@ impl NemotronH {
         }
         gpu.sync()?;
         let load_s = t0.elapsed().as_secs_f64();
-        log(format!("nemotronh: loaded {:.1} GiB onto {} in {load_s:.0} s ({} layers: {} Mamba-2, {} MoE, {} attention)", gib(loaded.get()), gpu.name, g.layers, g.count(Kind::Mamba),
-                    g.count(Kind::Moe), g.count(Kind::Attn)));
+        log(format!("nemotronh: loaded {:.1} GiB onto {} in {load_s:.0} s ({} layers: {} Mamba-2, {} MoE, {} attention){}", gib(loaded.get()), gpu.name, g.layers, g.count(Kind::Mamba),
+                    g.count(Kind::Moe), g.count(Kind::Attn), if o.range.is_some() { format!("; this card's: {lo}..{hi}{}", if head { " and the head" } else { "" }) } else { String::new() }));
         let _ = o;
-        Ok(NemotronH { g, file: f, gpu, k, layers, embd, output_norm, output, arena, cache, io, inflight: Default::default(), chunk, resident_rows, borrow_bytes, arena_home, lent: Default::default(), predict: std::env::var("NS_NH_PREDICT").map_or(true, |v| v != "0"), pred: Default::default(), pred_ahead: std::env::var("NS_NH_PRED_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1), pred_k: std::env::var("NS_NH_PRED_K").ok().and_then(|v| v.parse().ok()).unwrap_or(22), w16, dense_gemm_min: std::env::var("NS_NH_DENSE_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16), times: Default::default(), load_s, cpu, cpu_frac, dyn_vram: std::env::var("NS_NH_DYN_VRAM").is_ok_and(|v| v == "1"), overlap: std::env::var("NS_NH_OVERLAP").map_or(true, |v| v != "0"), pre_k: std::env::var("NS_NH_PRE_K").ok().and_then(|v| v.parse().ok()).unwrap_or(8), tail_skip: std::env::var("NS_NH_TAIL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(8), tail_vram: std::env::var("NS_NH_TAIL_TIER").is_ok_and(|v| v == "vram"), copy_lane: std::env::var("NS_NH_COPY_LANE").map_or(true, |v| v != "0"), copy_batch, ring })
+        let silo = ffi::silo_on(&gpu)?;
+        if silo.is_some() {
+            log(format!("nemotronh: the silo's attention on {} (any length)", gpu.name));
+        }
+        Ok(NemotronH { g, file: f, gpu, k, silo, layers, embd, output_norm, output, lo, hi, next: None, arena, cache, io, inflight: Default::default(), chunk, resident_rows, borrow_bytes, arena_home, lent: Default::default(), predict: std::env::var("NS_NH_PREDICT").map_or(true, |v| v != "0"), pred: Default::default(), pred_ahead: std::env::var("NS_NH_PRED_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1), pred_k: std::env::var("NS_NH_PRED_K").ok().and_then(|v| v.parse().ok()).unwrap_or(22), w16, dense_gemm_min: std::env::var("NS_NH_DENSE_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16), times: Default::default(), load_s, cpu, cpu_frac, dyn_vram: std::env::var("NS_NH_DYN_VRAM").is_ok_and(|v| v == "1"), overlap: std::env::var("NS_NH_OVERLAP").map_or(true, |v| v != "0"), pre_k: std::env::var("NS_NH_PRE_K").ok().and_then(|v| v.parse().ok()).unwrap_or(8), tail_skip: std::env::var("NS_NH_TAIL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(8), tail_vram: std::env::var("NS_NH_TAIL_TIER").is_ok_and(|v| v == "vram"), copy_lane: std::env::var("NS_NH_COPY_LANE").map_or(true, |v| v != "0"), copy_batch, ring })
     }
 
     /// A new conversation of up to `max_ctx` tokens
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
         let g = &self.g;
-        if max_ctx as i64 > unsafe { (self.k.attn_max_keys)() } {
+        if self.parts().iter().any(|p| p.silo.is_none()) && max_ctx as i64 > unsafe { (self.k.attn_max_keys)() } {
             return Err(e(format!("a context of {max_ctx}: the plain attention holds scores for {}", unsafe { (self.k.attn_max_keys)() })));
         }
         let mut layers = Vec::with_capacity(g.layers);
         for l in 0..g.layers {
+            if l < self.lo || l >= self.hi {
+                layers.push(LState::None);
+                continue;
+            }
             layers.push(match g.kinds[l] {
                 Kind::Mamba => {
                     let (conv, s) = (DevBuf::f32(&self.gpu, (g.conv - 1) * g.conv_dim())?, DevBuf::f32(&self.gpu, g.inner * g.state)?);
@@ -1262,7 +1315,95 @@ impl NemotronH {
                 Kind::Moe => LState::None,
             });
         }
+        // a split model's: the next part's layers' state on its card
+        if let Some(nx) = &self.next {
+            let mut s2 = nx.session(max_ctx)?;
+            // (its own and those of the parts after it)
+            for l in nx.lo..g.layers {
+                layers[l] = std::mem::replace(&mut s2.layers[l], LState::None);
+            }
+        }
         Ok(Session { pos: 0, max_ctx, layers })
+    }
+
+    /// The VRAM a part holding layers lo..hi (and the head, if it ends at the last) takes with all its weights on the card,
+    /// as `load` plans it: the weights (the embedding stays in the file), a session of o.ctx, a pass's buffers, o.reserve_mib
+    pub fn part_need(f: &Gguf, g: &Geometry, o: &Options, lo: usize, hi: usize) -> u64 {
+        let head = hi == g.layers;
+        let tied = f.tensor("output.weight").is_none();
+        let owns = |name: &str| match name.strip_prefix("blk.") {
+            Some(r) => r.split('.').next().and_then(|v| v.parse::<usize>().ok()).is_some_and(|l| l >= lo && l < hi),
+            None => head && (name != "token_embd.weight" || tied),
+        };
+        let weights: u64 = f.tensors.iter().filter(|t| owns(&t.name)).map(|t| t.bytes).sum();
+        // (the half copy of the largest layer matrix: the head is multiplied from its blocks)
+        let w16 = f.tensors.iter().filter(|t| !t.name.contains("_exps.") && t.name.starts_with("blk.") && owns(&t.name) && t.shape.len() >= 2 && !plain(t.ty)).map(|t| t.elements() * 2).max().unwrap_or(0);
+        weights + w16 + Self::arena_need(g, o.chunk) + Self::state_bytes(g, lo, hi, o.ctx) + (o.reserve_mib << 20)
+    }
+
+    /// A split part's pass buffers for `rows` rows, from the model's widths (the Mamba mixer's projections and scan, the
+    /// attention's rows, the routed experts' rows, as float32: Cascade-3 at 512 rows measured 147 MiB, this says 187; a
+    /// buffer past them is allocated on its own, counted in the report's spills)
+    pub fn arena_need(g: &Geometry, rows: usize) -> u64 {
+        let row = 4 * (g.in_proj() + g.conv_dim() + 2 * g.inner + 4 * g.n_embd + 2 * g.used * g.n_ff_exp.max(g.ew()) + 2 * g.heads * g.head);
+        (32u64 << 20) + (rows * row) as u64
+    }
+
+    /// The bytes a session of `ctx` tokens takes on the card holding layers lo..hi
+    pub fn state_bytes(g: &Geometry, lo: usize, hi: usize, ctx: usize) -> u64 {
+        (lo..hi).map(|l| match g.kinds[l] {
+            Kind::Mamba => (((g.conv - 1) * g.conv_dim() + g.inner * g.state) * 4) as u64,
+            Kind::Attn => (2 * g.heads_kv * ctx * g.head * 2) as u64,
+            Kind::Moe => 0,
+        }).sum()
+    }
+
+    /// A model over several cards, a part each (`opts`: each part's card and layer range, in layer order: the first part reads
+    /// the embedding, the last has the head). A pass crosses from one card to the next through host memory (a token's row is
+    /// 4 bytes a width: decode crosses ~10 KB)
+    pub fn load_split(path: &std::path::Path, opts: &[Options], log: &mut dyn FnMut(String)) -> Result<NemotronH> {
+        let mut parts: Vec<NemotronH> = Vec::new();
+        for o in opts {
+            parts.push(NemotronH::load(path, o, log)?);
+        }
+        let mut m = parts.pop().ok_or_else(|| e("a split of no parts"))?;
+        if m.hi != m.g.layers {
+            return Err(e(format!("the last part ends at layer {}, not {}", m.hi, m.g.layers)));
+        }
+        while let Some(mut p) = parts.pop() {
+            if p.hi != m.lo {
+                return Err(e(format!("parts of layers ..{} and {}..: not adjacent", p.hi, m.lo)));
+            }
+            p.chunk = p.chunk.min(m.chunk);
+            m.chunk = p.chunk;
+            p.load_s += m.load_s;
+            p.next = Some(Box::new(m));
+            m = p;
+        }
+        if m.lo != 0 {
+            return Err(e(format!("the first part starts at layer {}", m.lo)));
+        }
+        Ok(m)
+    }
+
+    /// The parts of the model: this one and the ones after it (one card each)
+    pub fn parts(&self) -> Vec<&NemotronH> {
+        let mut v = vec![self];
+        while let Some(n) = &v.last().unwrap().next {
+            v.push(n);
+        }
+        v
+    }
+
+    /// The pass buffers' high-water mark (bytes) and how many buffers went past them
+    pub fn arena_stats(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.arena.peak.load(Relaxed), self.arena.spills.load(Relaxed))
+    }
+
+    /// The layers this part holds, [from, to)
+    pub fn range(&self) -> (usize, usize) {
+        (self.lo, self.hi)
     }
 
     fn raw(&self) -> *mut c_void {
@@ -1310,6 +1451,17 @@ impl NemotronH {
         };
         // SAFETY: w's blocks, x's Q8_1, y [t, rows].
         self.op("mmvq", || unsafe { (k.mmvq)(self.raw(), w.ty.code() as i32, w.buf.ptr(), q.buf.ptr(), y.fp(), w.cols as i64, w.rows as i64, t as i64) })
+    }
+
+    /// Rows of y [f.len()][cols] each times its factor, in place (the combine with one entry a row)
+    fn scale_rows(&self, y: *mut f32, f: &[f32], cols: usize) -> Result<()> {
+        let n = f.len();
+        let tp: Vec<u8> = (0..=n as i32).flat_map(|x| x.to_le_bytes()).collect();
+        let (tb, wb) = (self.arena.bytes(tp.len())?, self.arena.bytes(n * 4)?);
+        self.up(&tb, &tp)?;
+        self.up(&wb, &f.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        // SAFETY: y holds n rows of cols floats; a row's thread reads each of its values before writing it.
+        self.op("scale rows", || unsafe { (self.k.moe_combine)(self.raw(), y, y.cast_const(), tb.ptr().cast(), wb.fp(), n as i64, cols as i64) })
     }
 
     /// `src` into the front of `dst`, queued on the GPU's stream from the pinned ring (no wait)
@@ -1399,7 +1551,14 @@ impl NemotronH {
         // SAFETY: the rows and caches as named in nh.h.
         unsafe {
             self.op("kv store", || (k.kv_store)(self.raw(), kr.fp(), hki * di, vr.fp(), hki * di, ti, hki, di, ci, pi, kc.ptr(), vc.ptr()))?;
-            self.op("attention", || (k.attn)(self.raw(), q.fp(), hqi * di, kc.ptr(), vc.ptr(), ti, hqi, hki, di, ci, pi, att.fp()))?;
+            match self.silo {
+                Some(sl) => {
+                    let splits = (sl.attn_splits)(self.raw(), ti, hki, pi + ti);
+                    let scratch = self.arena.bytes((sl.attn_scratch)(ti, hqi, di, splits))?;
+                    self.op("attention", || (sl.attn)(self.raw(), q.fp(), hqi * di, kc.ptr(), vc.ptr(), ti, hqi, hki, di, ci, pi, att.fp(), scratch.ptr(), splits))?;
+                }
+                None => self.op("attention", || (k.attn)(self.raw(), q.fp(), hqi * di, kc.ptr(), vc.ptr(), ti, hqi, hki, di, ci, pi, att.fp()))?,
+            }
         }
         let out = self.arena.f32(t * g.n_embd)?;
         self.matmul(&a.o, &att, None, t, &out)?;
@@ -1510,7 +1669,7 @@ impl NemotronH {
                 }
             }
             for (i, x) in idx.into_iter().zip(w) {
-                ent.push((r, i, x * g.w_scale));
+                ent.push((r, i, x * g.w_scale * m.fold.as_ref().map_or(1.0, |f| f[i])));
             }
         }
         lap("cpu route");
@@ -1760,6 +1919,9 @@ impl NemotronH {
             self.op("expert up", || unsafe {
                 (k.mmvq_ptrs)(self.raw(), m.up.ty.code() as i32, up_p.cast(), rows_p, latq.buf.ptr(), ub, ew as i64, g.n_ff_exp as i64, nb as i64)
             })?;
+            if let Some(su) = &m.up_scale {
+                self.scale_rows(ub, &bt.iter().map(|x| su[x.1]).collect::<Vec<f32>>(), g.n_ff_exp)?;
+            }
             // SAFETY: n floats.
             self.op("relu2", || unsafe { (k.relu2)(self.raw(), ub, (nb * g.n_ff_exp) as i64) })?;
             let uq8 = self.quantize(ub, g.n_ff_exp, nb)?;
@@ -1859,6 +2021,9 @@ impl NemotronH {
                     })?;
                 }
             }
+            if let Some(su) = &m.up_scale {
+                self.scale_rows(u.fp(), &order.iter().map(|&j| su[ent[j].1]).collect::<Vec<f32>>(), g.n_ff_exp)?;
+            }
             lap("expert up");
             let uh = if big { Some(self.arena.bytes(n_e * g.n_ff_exp * 2)?) } else { None };
             if let Some(uh) = &uh {
@@ -1943,25 +2108,60 @@ impl NemotronH {
         if s.pos + t > s.max_ctx {
             return Err(e(format!("the context is full ({} of {})", s.pos + t, s.max_ctx)));
         }
-        let g = &self.g;
         let p0 = s.pos;
         self.arena.reset();
         let x = self.embed(tokens)?;
+        let out = self.run(s, x, t, n_out, p0)?;
+        s.pos += t;
+        Ok(out)
+    }
+
+    /// This part's layers on x [t, n_embd] (at positions from p0), then the next part's, or the head: the last `n_out` rows'
+    /// logits (0: none)
+    fn run(&self, s: &Session, x: DevBuf, t: usize, n_out: usize, p0: usize) -> Result<Vec<Vec<f32>>> {
+        let g = &self.g;
+        self.run_layers(s, &x, t, p0)?;
+        // the next card's part: the rows through host memory
+        if let Some(nx) = &self.next {
+            let rows = x.view(0, t * g.n_embd * 4)?.to_f32()?;
+            return nx.hand_on(&rows, s, t, n_out, p0);
+        }
+        if n_out == 0 {
+            self.gpu.sync()?;
+            return Ok(Vec::new());
+        }
+        let (Some(output_norm), Some(output)) = (&self.output_norm, &self.output) else { return Err(e("the last part has no head")) };
+        let n = n_out.clamp(1, t);
+        let th = Instant::now();
+        // the last n rows through the output norm and the head
+        let xl = x.view((t - n) * g.n_embd * 4, n * g.n_embd * 4)?;
+        let hn = self.arena.f32(n * g.n_embd)?;
+        self.rms(&xl, output_norm, &hn, n, g.n_embd)?;
+        let lg = self.arena.f32(n * g.vocab)?;
+        self.matmul(output, &hn, None, n, &lg)?;
+        let all = lg.to_f32()?;
+        self.times.lock().unwrap().head += th.elapsed().as_secs_f64();
+        Ok(all.chunks_exact(g.vocab).map(|c| c.to_vec()).collect())
+    }
+
+    /// This part's layers on x [t, n_embd] in place (at positions from p0)
+    fn run_layers(&self, s: &Session, x: &DevBuf, t: usize, p0: usize) -> Result<()> {
+        let g = &self.g;
         let h = self.arena.f32(t * g.n_embd)?;
         let prof = std::env::var("NS_NH_PROFILE").is_ok_and(|v| v == "1");
-        for l in 0..g.layers {
+        for l in self.lo..self.hi {
             let (ly, st) = (&self.layers[l], &s.layers[l]);
             let mark = self.arena.mark();
             let t1 = Instant::now();
-            self.rms(&x, &ly.norm, &h, t, g.n_embd)?;
-            let guess_x = (t == 1 && g.kinds[l] == Kind::Moe && self.predict).then_some(&x);
+            self.rms(x, ly.norm.as_ref().ok_or_else(|| e(format!("layer {l} is not on this card")))?, &h, t, g.n_embd)?;
+            let guess_x = (t == 1 && g.kinds[l] == Kind::Moe && self.predict).then_some(x);
             let out = match (&ly.mix, st) {
                 (Mix::Mamba(m), LState::Mamba { conv, s: ss }) => self.mamba(m, conv, ss, &h, t)?,
                 (Mix::Attn(a), LState::Attn { k, v }) => self.attention(a, k, v, s.max_ctx, &h, t, p0)?,
                 (Mix::Moe(m), LState::None) => self.moe(m, &h, t, guess_x)?,
                 _ => return Err(e(format!("layer {l}: its state and its weights disagree"))),
             };
-            self.add(&x, &out, t * g.n_embd)?;
+            self.add(x, &out, t * g.n_embd)?;
             if prof {
                 self.gpu.sync()?;
                 let d = t1.elapsed().as_secs_f64();
@@ -1975,22 +2175,7 @@ impl NemotronH {
             self.arena.rewind(mark);
         }
         self.times.lock().unwrap().passes += 1;
-        s.pos += t;
-        if n_out == 0 {
-            self.gpu.sync()?;
-            return Ok(Vec::new());
-        }
-        let n = n_out.clamp(1, t);
-        let th = Instant::now();
-        // the last n rows through the output norm and the head
-        let xl = x.view((t - n) * g.n_embd * 4, n * g.n_embd * 4)?;
-        let hn = self.arena.f32(n * g.n_embd)?;
-        self.rms(&xl, &self.output_norm, &hn, n, g.n_embd)?;
-        let lg = self.arena.f32(n * g.vocab)?;
-        self.matmul(&self.output, &hn, None, n, &lg)?;
-        let all = lg.to_f32()?;
-        self.times.lock().unwrap().head += th.elapsed().as_secs_f64();
-        Ok(all.chunks_exact(g.vocab).map(|c| c.to_vec()).collect())
+        Ok(())
     }
 
     /// Rows of any length: the passes, the logits of the last `n_out`
@@ -2019,11 +2204,78 @@ impl NemotronH {
             }
             Ok((done, out))
         };
-        let r = run();
+        // a split model's prompt of several passes: the cards as a pipeline (the next card on pass k while this one reads
+        // pass k + 1); one pass as before
+        let r = if self.next.is_some() && tokens.len() > rows && std::env::var("NS_NH_PIPELINE").map_or(true, |v| v != "0") { self.feed_pipe(s, tokens, rows, n_out, stop) } else { run() };
         if big {
             self.give_back()?;
         }
         r
+    }
+
+    /// `feed` over a split model, pipelined: this thread runs this part's layers on each pass and hands its rows on (through
+    /// host memory, two passes queued at most); another runs the parts after it. The same passes and the same arithmetic as
+    /// one after the other, so the same logits
+    fn feed_pipe(&self, s: &mut Session, tokens: &[u32], rows: usize, n_out: usize, stop: &dyn Fn(usize) -> bool) -> Result<(usize, Vec<Vec<f32>>)> {
+        let nx = self.next.as_deref().ok_or_else(|| e("no next part"))?;
+        let g = &self.g;
+        let start = s.pos;
+        if start + tokens.len() > s.max_ctx {
+            return Err(e(format!("the context is full ({} of {})", start + tokens.len(), s.max_ctx)));
+        }
+        let ss: &Session = s;
+        let (done, out) = std::thread::scope(|sc| -> Result<(usize, Vec<Vec<f32>>)> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<f32>, usize, usize)>(2);
+            let cons = sc.spawn(move || -> Result<Vec<Vec<f32>>> {
+                let mut out = Vec::new();
+                for (x, t, p0) in rx {
+                    out = nx.hand_on(&x, ss, t, n_out, p0)?;
+                }
+                Ok(out)
+            });
+            let mut done = 0;
+            let mut sent = Ok(());
+            for c in tokens.chunks(rows) {
+                if done > 0 && stop(done) {
+                    break;
+                }
+                let t = c.len();
+                let p0 = start + done;
+                let step = (|| -> Result<Vec<f32>> {
+                    self.arena.reset();
+                    let x = self.embed(c)?;
+                    self.run_layers(ss, &x, t, p0)?;
+                    x.view(0, t * g.n_embd * 4)?.to_f32()
+                })();
+                match step {
+                    Ok(x) => {
+                        if tx.send((x, t, p0)).is_err() {
+                            break; // the next part failed: its error is the answer
+                        }
+                    }
+                    Err(x) => {
+                        sent = Err(x);
+                        break;
+                    }
+                }
+                done += t;
+            }
+            drop(tx);
+            let out = cons.join().map_err(|_| e("the next card's thread panicked"))?;
+            sent?;
+            Ok((done, out?))
+        })?;
+        s.pos = start + done;
+        Ok((done, out))
+    }
+
+    /// This part (a next one) on rows handed on from the part before: uploaded, then `run`
+    fn hand_on(&self, rows: &[f32], s: &Session, t: usize, n_out: usize, p0: usize) -> Result<Vec<Vec<f32>>> {
+        self.arena.reset();
+        let x = self.arena.f32(t * self.g.n_embd)?;
+        // SAFETY: the floats viewed as their bytes.
+        self.up(&x, unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), rows.len() * 4) })?;
+        self.run(s, x, t, n_out, p0)
     }
 
     /// The hot set's tail as the arena: its matrices dropped from the hot set until `give_back`
@@ -2110,6 +2362,17 @@ impl NemotronH {
     pub fn gpu(&self) -> &Arc<Gpu> {
         &self.gpu
     }
+}
+
+/// A layer's per-expert scales (`blk.L.NAME.scale`: NVFP4's weight_scale_2), when the file has them
+fn scales(f: &Gguf, l: usize, name: &str, n: usize) -> Result<Option<Vec<f32>>> {
+    let Some(t) = f.tensor(&format!("blk.{l}.{name}.scale")) else { return Ok(None) };
+    let raw = f.read(t).map_err(|x| e(x.0))?;
+    let v: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    if v.len() != n || v.iter().any(|x| !(*x > 0.0)) {
+        return Err(e(format!("layer {l}: {name}.scale is not {n} positive values")));
+    }
+    Ok(Some(v))
 }
 
 /// A matrix (or vector) onto the GPU in its blocks; float32 / half tensors expanded to float32

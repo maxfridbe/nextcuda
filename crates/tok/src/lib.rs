@@ -271,6 +271,10 @@ impl Tokenizer {
     }
 
     pub fn from_gguf(g: &Gguf) -> Result<Tokenizer, String> {
+        // a Nemotron whose template is Cascade-3's: `nemotron_chat` writes that form from now on (one model a process)
+        if g.meta("tokenizer.chat_template").and_then(Value::as_str).is_some_and(is_cascade_template) {
+            NEMOTRON_CASCADE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Self::from_gguf_as(g, g.meta("tokenizer.ggml.pre").and_then(Value::as_str).unwrap_or(""))
     }
 
@@ -1691,11 +1695,101 @@ pub fn qwen4_chat(messages: &[Message], effort: Effort, tools: &[String]) -> Str
     s
 }
 
+/// Set when the process read a GGUF with Nemotron-Labs Cascade-3's chat template (`Tokenizer::from_gguf`)
+static NEMOTRON_CASCADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Cascade-3's template (Nemotron 3 Nano's line): its tool turns may be rendered as user turns, an option Nemotron
+/// 3.5's lacks
+fn is_cascade_template(t: &str) -> bool {
+    t.contains("render_tool_as_user") && t.contains("truncate_history_thinking") && !t.contains("reasoning effort")
+}
+
+/// Nemotron-Labs Cascade-3's chat template (its `chat_template.jinja`, defaults): ChatML with a system turn always
+/// (empty without one; the tools after its text), every assistant turn's thinking kept (`<think>R</think>` before the
+/// text, `<think></think>` without), tool results in a `tool` turn, then `<|im_start|>assistant\n<think>` - closed
+/// at once with no thinking asked (`Effort::Off`: the template's enable_thinking false). No effort levels.
+pub fn nemotron_cascade_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    let (sys, ms) = match messages.first() {
+        Some(m) if m.role == "system" => (m.content, &messages[1..]),
+        _ => ("", messages),
+    };
+    let mut s = String::from("<|im_start|>system\n");
+    s += sys;
+    if !tools.is_empty() {
+        if !sys.is_empty() {
+            s += "\n\n";
+        }
+        s += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+        for t in tools {
+            s += "\n";
+            s += t;
+        }
+        s += "\n</tools>";
+        s += QWEN_TOOL_FORMAT;
+    }
+    s += "<|im_end|>\n";
+    for (k, m) in ms.iter().enumerate() {
+        match m.role {
+            "assistant" => {
+                let content = match m.reasoning.filter(|r| !r.trim().is_empty()) {
+                    Some(r) => format!("<think>{}</think>{}", r.trim(), m.content.trim()),
+                    None if !m.content.contains("<think>") && !m.content.contains("</think>") => format!("<think></think>{}", m.content),
+                    None => m.content.to_string(),
+                };
+                s += "<|im_start|>assistant\n";
+                if m.calls.is_empty() {
+                    s += content.trim();
+                } else {
+                    s += content.trim();
+                    s += "\n";
+                    for call in m.calls {
+                        s += "<tool_call>\n<function=";
+                        s += &call.name;
+                        s += ">\n";
+                        for (k, v) in &call.args {
+                            s += "<parameter=";
+                            s += k;
+                            s += ">\n";
+                            s += v;
+                            s += "\n</parameter>\n";
+                        }
+                        s += "</function>\n</tool_call>\n";
+                    }
+                }
+                s += "<|im_end|>\n";
+            }
+            "tool" => {
+                if k > 0 && ms[k - 1].role != "tool" {
+                    s += "<|im_start|>tool\n";
+                }
+                s += "<tool_response>\n";
+                s += m.content;
+                s += "\n</tool_response>\n";
+                if k + 1 == ms.len() || ms[k + 1].role != "tool" {
+                    s += "<|im_end|>\n";
+                }
+            }
+            role => {
+                s += "<|im_start|>";
+                s += role;
+                s += "\n";
+                s += m.content;
+                s += "<|im_end|>\n";
+            }
+        }
+    }
+    s += if effort == Effort::Off { "<|im_start|>assistant\n<think></think>" } else { "<|im_start|>assistant\n<think>" };
+    s
+}
+
 /// Nemotron 3.5's chat template (`tokenizer.chat_template`, n5h): ChatML with a system turn always (empty without one),
 /// the tools in it after the system text, past assistant turns' thinking dropped (`<think></think>` kept in its place:
 /// truncate_history_thinking), tool results in one user turn, then `<|im_start|>assistant\n<think>\n`. Low effort is
 /// the template's medium_effort (`{reasoning effort: efficient}` after the last user turn).
 pub fn nemotron_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    if NEMOTRON_CASCADE.load(std::sync::atomic::Ordering::Relaxed) {
+        return nemotron_cascade_chat(messages, effort, tools);
+    }
     let effort = effort.level();
     let (sys, ms) = match messages.first() {
         Some(m) if m.role == "system" => (m.content, &messages[1..]),
@@ -2455,5 +2549,25 @@ mod nemochonk_tool_cases {
         assert_eq!((c[1].name.as_str(), c[1].id.as_str(), c[1].raw.as_deref()), ("time", "abc123XYZ", Some("{}")));
         // a call cut short (no JSON yet): no call, the text kept
         assert_eq!(tool_calls("Hm.[TOOL_CALLS]weather[ARGS]{\"ci").1.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod cascade_chat {
+    use super::*;
+
+    /// Cascade-3's chat_template.jinja rendered by jinja2 (trim_blocks, lstrip_blocks, as transformers does), byte for byte
+    #[test]
+    fn cascade_chat_matches_the_template() {
+        let m = |role, content| Message { role, content, ..Default::default() };
+        let chat = [m("system", "You are helpful."), m("user", "Hi"), Message { role: "assistant", content: "Hello!", reasoning: Some("Greet."), ..Default::default() },
+                    m("user", "Bye")];
+        let head = "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>Greet.</think>Hello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n";
+        assert_eq!(nemotron_cascade_chat(&chat, Effort::Default, &[]), format!("{head}<think>"));
+        assert_eq!(nemotron_cascade_chat(&chat, Effort::Off, &[]), format!("{head}<think></think>"));
+        let calls = [ToolCall { name: "weather".into(), args: vec![("city".into(), "Paris".into())], ..Default::default() }];
+        let tools = [m("user", "Weather?"), Message { role: "assistant", content: "", calls: &calls, ..Default::default() }, m("tool", "sunny")];
+        assert_eq!(nemotron_cascade_chat(&tools, Effort::Low, &[]),
+                   "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think></think>\n<tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n<|im_end|>\n<|im_start|>tool\n<tool_response>\nsunny\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\n<think>");
     }
 }

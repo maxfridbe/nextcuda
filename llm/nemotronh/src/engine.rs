@@ -21,7 +21,7 @@ pub const OPTIONS: &[EngineOption] = &[
 ];
 
 pub fn kind() -> EngineKind {
-    EngineKind { archs: &[ARCH], name: "Nemotron-H MoE (Mamba-2 + latent MoE + attention: Nemotron 3.5 Super 120B-A12B), one card, experts streamed", load, info,
+    EngineKind { archs: &[ARCH], name: "Nemotron-H MoE (Mamba-2 + MoE + attention: Nemotron 3.5 Super 120B-A12B, Nemotron 3 Nano 30B-A3B and Nemotron-Labs Cascade-3), one card with its experts streamed, or the layers split over several", load, info,
                  kernels: None, chat: nextcuda_tok::nemotron_chat, options: OPTIONS, prepare: None }
 }
 
@@ -54,11 +54,81 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
         }
     }
     let profile = std::env::var("NS_EXPERT_PROFILE").map(std::path::PathBuf::from).unwrap_or_else(|_| path.with_file_name("expert-profile.txt"));
-    opt.profile = Some(profile.clone());
     opt.ctx = o.kv.0.max(256);
+    if gpus.len() > 1 {
+        // over several cards: the layers split, each card its run of them (the last of --gpu the head's and the most layers
+        // it holds, whole), the hidden rows crossing between them; no expert profile (each part's experts by layer order)
+        let g = crate::Geometry::read(f).map_err(e)?;
+        if std::env::var("NS_NH_CHUNK").is_err() {
+            opt.chunk = 1024;
+        }
+        // (all in VRAM: the decode staging and the expert cache's copies need no room)
+        if std::env::var("NS_NH_RESERVE_MIB").is_err() {
+            opt.reserve_mib = 300;
+        }
+        let cuts = split(f, &g, gpus, &opt, log)?;
+        let mut parts = Vec::new();
+        for (i, gp) in gpus.iter().enumerate() {
+            parts.push(Options { gpu: gp.index, range: Some((cuts[i], cuts[i + 1])), profile: None, ..opt.clone() });
+        }
+        let m = NemotronH::load_split(&path, &parts, log)?;
+        for p in m.parts() {
+            p.preload(None, log)?;
+        }
+        return Ok(Box::new(Served { m, work: Mutex::new(()), profile }));
+    }
+    opt.profile = Some(profile.clone());
     let m = NemotronH::load(&path, &opt, log)?;
     m.preload(Some(&profile), log)?;
     Ok(Box::new(Served { m, work: Mutex::new(()), profile }))
+}
+
+/// Where the layers split over `gpus` (cut points, 0 first and the layer count last): NS_SPLIT=A[,B..] (each GPU's layers
+/// but the last's) pins them. Else two cards take the split that puts the most layers on the last (the head's) with both
+/// whole in what they report free (none: the first card as many as fit, the rest on the last, its experts through its
+/// cache); more cards from the last back, each as many of the last layers left as fit, the first whatever remains
+fn split(f: &Gguf, g: &crate::Geometry, gpus: &[Arc<Gpu>], o: &Options, log: &mut dyn FnMut(String)) -> Result<Vec<usize>> {
+    let n = gpus.len();
+    let free: Vec<u64> = gpus.iter().map(|gp| gp.memory().map(|(t, f)| f.unwrap_or(t))).collect::<Result<_>>()?;
+    // (two cards: layers 0..c on the first, c.. and the head on the second, each part whole in what its card has free)
+    let fits = |c: usize| n == 2 && NemotronH::part_need(f, g, o, 0, c) <= free[0] && NemotronH::part_need(f, g, o, c, g.layers) <= free[1];
+    let mut cuts = vec![0usize; n + 1];
+    cuts[n] = g.layers;
+    if let Ok(v) = std::env::var("NS_SPLIT").map(|v| v.trim().to_string()).and_then(|v| if v.is_empty() { Err(std::env::VarError::NotPresent) } else { Ok(v) }) {
+        // the common setting: the layers on each GPU but the last
+        let counts: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if counts.len() != n - 1 || counts.contains(&0) || counts.iter().sum::<usize>() >= g.layers {
+            return Err(e(format!("NS_SPLIT={v}: the layers of each GPU but the last ({} numbers, at least 1 each, fewer than {} in all)", n - 1, g.layers)));
+        }
+        for i in 0..n - 1 {
+            cuts[i + 1] = cuts[i] + counts[i];
+        }
+    } else if n == 2 {
+        // two cards: the most layers on the last that leaves the first room for the rest, both whole in VRAM; when no
+        // split fits both, the first card as many as fit whole and the last the rest, its experts through its cache (the
+        // last of --gpu the one with the fast link to host memory)
+        cuts[1] = match (1..g.layers).find(|&c| fits(c)) {
+            Some(c) => c,
+            None => (1..g.layers).rev().find(|&c| NemotronH::part_need(f, g, o, 0, c) <= free[0]).unwrap_or(1),
+        };
+    } else {
+        for i in (1..n).rev() {
+            let free = free[i];
+            let hi = cuts[i + 1];
+            // the most layers ending at hi that fit (at least one; and at least one left for each card before)
+            let mut lo = hi - 1;
+            while lo > i && NemotronH::part_need(f, g, o, lo - 1, hi) <= free {
+                lo -= 1;
+            }
+            cuts[i] = lo;
+        }
+    }
+    for i in 0..n {
+        let need = NemotronH::part_need(f, g, o, cuts[i], cuts[i + 1]);
+        log(format!("nemotronh: {} takes layers {}..{}{} ({:.1} GiB with its session of {} and passes of {})", gpus[i].name, cuts[i], cuts[i + 1],
+                    if i + 1 == n { " and the head" } else { "" }, need as f64 / (1u64 << 30) as f64, o.ctx, o.chunk));
+    }
+    Ok(cuts)
 }
 
 impl SessionState for crate::Session {
@@ -366,9 +436,12 @@ impl Engine for Served {
         Ok(Checkpoint::new(read_checkpoint(r)?))
     }
     fn gpu_info(&self) -> Vec<GpuInfo> {
-        let g = self.m.gpu();
-        let (total, free) = g.memory().unwrap_or((0, None));
-        vec![GpuInfo { index: g.index, name: g.name.clone(), pci: None, total, free, layers: (0, self.m.g.layers as u64), expert_slots: 0, host_slots: 0 }]
+        self.m.parts().iter().map(|p| {
+            let g = p.gpu();
+            let (total, free) = g.memory().unwrap_or((0, None));
+            let (lo, hi) = p.range();
+            GpuInfo { index: g.index, name: g.name.clone(), pci: None, total, free, layers: (lo as u64, hi as u64), expert_slots: 0, host_slots: 0 }
+        }).collect()
     }
     fn save_profile(&self, path: &std::path::Path) -> std::io::Result<usize> {
         self.m.save_profile(path)?;
@@ -376,6 +449,11 @@ impl Engine for Served {
     }
     fn report(&self, tokens: usize) -> Vec<String> {
         let (h, m) = self.m.cache_stats();
-        vec![format!("nemotronh: {tokens} tokens; expert cache hits {h}, misses {m}; profile {}", self.profile.display())]
+        let mut v = vec![format!("nemotronh: {tokens} tokens; expert cache hits {h}, misses {m}; profile {}", self.profile.display())];
+        for p in self.m.parts() {
+            let (peak, spills) = p.arena_stats();
+            v.push(format!("nemotronh: {} layers {}..{}: pass buffers {:.0} MiB at most, {spills} past them", p.gpu().name, p.range().0, p.range().1, peak as f64 / 1048576.0));
+        }
+        v
     }
 }
