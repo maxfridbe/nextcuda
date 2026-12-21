@@ -88,6 +88,11 @@ instead of the half GEMMs (`NS_NH_DENSE_GEMM_MIN` past the rows) 0.0202, the sil
 other (4.8K and 18.9K prompts). Between the two quants (llama.cpp's own logits): KL 0.136, top-1 82.4%; NVFP4's
 perplexity on this text is the lower (21.76 against 22.35).
 
+Through the OpenAI API (`llm serve` on the Q4_K_S file, both cards, 64K): the thinking comes back as `reasoning_content`
+and the answer as `content`; `reasoning_effort: none` closes the thinking in the prompt; a `tools` request answers with a
+`tool_calls` entry (`get_weather {"city": "Paris"}`, `finish_reason: tool_calls`) and the `tool` turn with its result is
+read and answered from; streaming as the other chat models.
+
 ## Speed (brainiac-nvidia)
 
 `llm generate --prompt-files`, greedy, 128 tokens written after each prompt (`docs/` text, the chat template); a run's
