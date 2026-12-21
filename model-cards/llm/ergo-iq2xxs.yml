@@ -13,13 +13,16 @@ about: 'Amazon''s 1.1T mixture of experts whole (256 experts a layer, none prune
 summary: 'Amazon''s 1.1T mixture-of-experts Ergo whole, none of its experts pruned, in a 2-bit quant (285 GB) on one 16 GB card. It has the knowledge of a very large model but answers slowly, about 2 tokens a second after 12 to 22 seconds, and needs about 128 GB of RAM and a fast NVMe drive; text only.'
 gpus: '0'
 vram_gib: 15.0
-ctx: '8192'
+ctx: '65536'
 tools: true
 tasks: false
 env:
   NS_ERGO_DENSE: q4k          # the dense matrices (21.6 GiB as stored) do not fit the card otherwise
   NS_ERGO_IMATRIX: '{imatrix}'
   NS_ERGO_DRAFTER: '{drafter}'
+  NS_ERGO_KV: turbo6           # the global layers' cache at 6 bits: 64K in 1.76 GiB, drift at f16's own run-to-run level (docs/ports/ergo.md)
+  NS_ERGO_KV_DRAFT: turbo4     # the drafter's cache (40 KiB a token in f16)
+  NS_ERGO_HOST_SMALL: '1'      # dense matrices with no room on the card kept as Q4_K in pinned memory, not Q8_0
 files:
   model:
     key: ergo-iq2xxs-1
