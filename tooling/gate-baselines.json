@@ -1383,6 +1383,93 @@
         "0"
       ],
       "cards": {}
+    },
+    "llm/nemotronh": {
+      "run": "dist/nextcuda llm generate /home/maxfridbe/nextcuda/models/nemotron-labs-cascade-3/nvidia-Nemotron-Labs-Cascade-3-30B-A3B.Q4_K_S.gguf --ctx 4096 --max 96 --temp 0 --top 3 --effort low --gpu {gpu} --prompt \"Explain, step by step and with a small worked example, how a hash map handles collisions with open addressing and with separate chaining, and when you would pick one over the other.\"",
+      "outputs": [
+        "stdout",
+        "lines:stderr:^\\[top\\]"
+      ],
+      "speed": [
+        {
+          "name": "pp",
+          "re": "^\\[prompt [0-9]+ tokens in [0-9.]+ s \\(([0-9.]+) tok/s\\).*",
+          "better": "higher"
+        },
+        {
+          "name": "tg",
+          "re": "^\\[prompt .* generated in [0-9.]+ s \\(([0-9.]+) tok/s\\).*",
+          "better": "higher"
+        }
+      ],
+      "timeout_s": 900,
+      "gpus": [
+        "1,0"
+      ],
+      "cards": {
+        "rtx-3060-28u-12g+rtx-5070-48u-11g": {
+          "exact": "ef82c0ef7e25ca3b",
+          "device": [
+            {
+              "name": "NVIDIA GeForce RTX 3060",
+              "units": 28,
+              "mhz": 1807,
+              "vram_mb": 11909,
+              "cc": 86
+            },
+            {
+              "name": "NVIDIA GeForce RTX 5070",
+              "units": 48,
+              "mhz": 2542,
+              "vram_mb": 11772,
+              "cc": 120
+            }
+          ],
+          "host": "brainiac-nvidia",
+          "recorded": "839b49a (2026-12-21)",
+          "pp": 29.0,
+          "tg": 110.12
+        }
+      }
+    },
+    "llm/nemotronh#nvfp4": {
+      "run": "dist/nextcuda llm generate /home/maxfridbe/nextcuda/models/nemotron-labs-cascade-3/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4.gguf --ctx 4096 --max 96 --temp 0 --top 3 --effort low --gpu {gpu} --prompt \"Explain, step by step and with a small worked example, how a hash map handles collisions with open addressing and with separate chaining, and when you would pick one over the other.\"",
+      "outputs": [
+        "stdout",
+        "lines:stderr:^\\[top\\]"
+      ],
+      "speed": [
+        {
+          "name": "pp",
+          "re": "^\\[prompt [0-9]+ tokens in [0-9.]+ s \\(([0-9.]+) tok/s\\).*",
+          "better": "higher"
+        },
+        {
+          "name": "tg",
+          "re": "^\\[prompt .* generated in [0-9.]+ s \\(([0-9.]+) tok/s\\).*",
+          "better": "higher"
+        }
+      ],
+      "timeout_s": 900,
+      "gpus": [
+        "0"
+      ],
+      "cards": {
+        "rtx-5070-48u-11g": {
+          "exact": "d43b3f8ab7970a43",
+          "device": {
+            "name": "NVIDIA GeForce RTX 5070",
+            "units": 48,
+            "mhz": 2542,
+            "vram_mb": 11772,
+            "cc": 120
+          },
+          "host": "brainiac-nvidia",
+          "recorded": "839b49a (2026-12-21)",
+          "pp": 31.3,
+          "tg": 34.41
+        }
+      }
     }
   }
 }

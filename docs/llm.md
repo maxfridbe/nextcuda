@@ -1,6 +1,6 @@
 # Running the LLMs
 
-Chat on the two 12 GB cards: Qwen3.8-27B and Inkling-2-Mini whole across both, Nemotron 3.5 Super (120B) on one with its experts streamed. The
+Chat on the two 12 GB cards: Qwen3.8-27B, Inkling-2-Mini and Nemotron-Labs Cascade-3 whole across both, Nemotron 3.5 Super (120B) on one with its experts streamed. The
 settings are in [environment.md](environment.md); the model cards in [models.md](models.md).
 
 ## Qwen3.8-27B over both cards
@@ -175,6 +175,22 @@ nextcuda llm generate ~/models/ergo/Ergo-IQ2_XXS-onecard-00001-of-00007.gguf --c
 
 How it works, what was checked against llama.cpp and what it costs: [ports/ergo.md](ports/ergo.md); its settings: `NS_ERGO_*` in
 [environment.md](environment.md).
+
+## Nemotron-Labs Cascade-3 over both cards
+
+**Nemotron-Labs Cascade-3 30B-A3B Q4_K_S** (`llm/nemotronh`; card `nemotron-labs-cascade-3-q4ks`): NVIDIA's agentic-coding
+post-train of Nemotron 3 Nano (Mamba-2, 128-expert MoE with 6 a token, attention) whole in the two cards: the 3060 layers
+0-27, the 5070 the rest and the head, a token crossing once; a long prompt pipelined over them. 64K context (the silo's
+attention: the shared kernel stops at 12,288 keys); ~115 tok/s written, ~1,100-1,300 tok/s read (llama.cpp on the same
+file: 134 and 2,400-3,400). It thinks before it answers; tools in the Qwen3-coder XML form. The NVFP4 card
+(`nemotron-labs-cascade-3-nvfp4-5070`) runs Xylolabs' calibrated FP4 experts on the 5070 alone with its experts in host
+memory (~35 tok/s), leaving the 3060 free. The port, its checks against llama.cpp and its numbers:
+[ports/nemotron-labs-cascade-3.md](ports/nemotron-labs-cascade-3.md).
+
+```sh
+curl -s http://127.0.0.1:8000/v1/chat/completions -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+     -d '{"model": "nemotron-labs-cascade-3-q4ks", "messages": [{"role": "user", "content": "Hello"}]}'
+```
 
 ## Nemotron 3.5 Super
 
