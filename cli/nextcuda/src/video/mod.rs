@@ -196,7 +196,10 @@ fn daemon(cfg: &Config, args: &[String]) -> Result<(), String> {
     let num = |v: &str, what: &str| v.parse::<usize>().map_err(|_| format!("{what} {v}: a number"));
     let file_of = |id: &str| -> Result<(String, PathBuf), String> {
         let (_, files) = model(cfg, Some(id))?;
-        Ok((id.to_string(), files.get("denoiser").cloned().ok_or_else(|| format!("{id}: no denoiser file"))?))
+        // the file status shows and the start checks: H3's and LTX's denoiser, a model of another shape its
+        // transformer (Cosmos3-Edge: its first shard); the worker finds every file by the id
+        let f = files.get("denoiser").or_else(|| files.get("transformer")).cloned();
+        Ok((id.to_string(), f.ok_or_else(|| format!("{id}: no denoiser or transformer file"))?))
     };
     let (name, path) = file_of(opt(args, "--model").ok_or("daemon needs --model ID")?)?;
     let engines = repeated(args, "--engine")?.iter().map(|e| file_of(e)).collect::<Result<Vec<_>, _>>()?;
