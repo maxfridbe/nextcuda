@@ -84,6 +84,8 @@ pub struct Model {
     pub vae: Vae,
     pub nsd: Nsd,
     pub gpu: Arc<Gpu>,
+    /// the reasoner's vision tower and lm_head, loaded on its first question
+    pub reasoner: std::sync::Mutex<Option<crate::reason::Reasoner>>,
 }
 
 /// What came out: frames in [0, 1] float32 [f, H, W, 3] (or handed to `frame` as they decode), and the latents
@@ -103,7 +105,19 @@ impl Model {
         let dit = Dit::load(&dir.join("transformer"), gpu, log)?;
         let vae = Vae::load(&dir.join("vae"), gpu, encoder)?;
         log(format!("cosmos3: VAE on {} ({:.2} GiB)", gpu.name, vae.bytes as f64 / (1u64 << 30) as f64));
-        Ok(Model { dir: dir.to_path_buf(), tok, dit, vae, nsd, gpu: gpu.clone() })
+        Ok(Model { dir: dir.to_path_buf(), tok, dit, vae, nsd, gpu: gpu.clone(), reasoner: std::sync::Mutex::new(None) })
+    }
+
+    /// A question about a picture (or none): the reasoner (crate::reason), loaded on first use. Returns (the whole
+    /// reply, the answer after its thinking, prompt tokens, tokens written)
+    #[allow(clippy::too_many_arguments)]
+    pub fn reason(&self, pic: Option<&Picture>, question: &str, max_tokens: usize, temperature: f32, top_p: f32, seed: u64, thinking: bool,
+                  on_token: &mut dyn FnMut(&str), taps: Option<&mut crate::reason::ReasonTaps>) -> Result<(String, String, usize, usize)> {
+        let mut g = self.reasoner.lock().unwrap();
+        if g.is_none() {
+            *g = Some(crate::reason::Reasoner::load(&self.dir, &self.dit, &self.gpu)?);
+        }
+        g.as_ref().unwrap().answer(&self.dit, &self.nsd, &self.tok, pic, question, max_tokens, temperature, top_p, seed, thinking, on_token, taps)
     }
 
     /// The prompt's and the negative's token ids, as the pipeline's tokenize_prompt makes them

@@ -946,6 +946,7 @@ dependencies = [
  "nextcuda-core",
  "nextcuda-gguf",
  "nextcuda-image",
+ "nextcuda-image-cosmos3",
  "nextcuda-image-depthanything",
  "nextcuda-image-flashvsr",
  "nextcuda-image-janus",
@@ -1316,6 +1317,15 @@ dependencies = [
  "nextcuda-core",
  "nextcuda-diffusion",
  "roxmltree",
+]
+
+[[package]]
+name = "nextcuda-image-cosmos3"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-cosmos3",
+ "nextcuda-image",
 ]
 
 [[package]]

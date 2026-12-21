@@ -31,6 +31,7 @@ nextcuda-image-mingimage.workspace = true
 nextcuda-image-mossimage.workspace = true
 nextcuda-image-ph3image.workspace = true
 nextcuda-image-zimage.workspace = true
+nextcuda-image-cosmos3.workspace = true
 nextcuda-image-svgrender.workspace = true
 nextcuda-image-upscale.workspace = true
 nextcuda-image-flashvsr.workspace = true

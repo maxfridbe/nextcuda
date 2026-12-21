@@ -105,6 +105,25 @@ impl Cosmos3 {
                 };
                 self.generate_spec(spec, &mut *ctl.log, &mut p, &cancel)
             }
+            "reason" => {
+                // a question about a picture: {prompt, image, max_tokens, temperature, top_p, seed, thinking}
+                let q = spec["prompt"].as_str().ok_or("reason: a question (--prompt)")?.to_string();
+                let pic = match spec["image"].as_str().filter(|s| !s.is_empty()) {
+                    Some(p) => Some(media::read_picture(Path::new(p))?),
+                    None => None,
+                };
+                let num = |k: &str| spec[k].as_f64().or_else(|| spec[k].as_str().and_then(|s| s.parse().ok()));
+                let max = num("max_tokens").map_or(4096, |v| v as usize);
+                let temp = num("temperature").map_or(1.0, |v| v as f32);
+                let top_p = num("top_p").map_or(1.0, |v| v as f32);
+                let seed = num("seed").map_or(0, |v| v as u64);
+                let thinking = !matches!(&spec["thinking"], Value::Bool(false)) && spec["thinking"].as_str() != Some("0") && spec["thinking"].as_f64() != Some(0.0);
+                let t0 = std::time::Instant::now();
+                let (full, answer, pt, n) = self.with_model(&mut *ctl.log, |m| m.reason(pic.as_ref(), &q, max, temp, top_p, seed, thinking, &mut |_| {}, None))?;
+                let s = t0.elapsed().as_secs_f64();
+                (ctl.log)(format!("{ARCH}: reasoned {pt} prompt tokens, wrote {n} in {s:.1} s ({:.1} tokens/s)", n as f64 / s.max(1e-9)));
+                Ok(json!({"answer": answer, "text": full, "prompt_tokens": pt, "tokens": n, "seconds": s}))
+            }
             k => Err(Error(format!("{ARCH}: no job {k}"))),
         }
     }
@@ -305,7 +324,7 @@ impl VideoEngine for Cosmos3 {
         OPTIONS
     }
     fn jobs(&self) -> &'static [&'static str] {
-        &["generate", "check"]
+        &["generate", "reason", "check"]
     }
     fn run_job(&self, spec: &Value, ctl: &mut JobCtl) -> nextcuda_video::Result<Value> {
         self.job(spec, ctl).map_err(ve)

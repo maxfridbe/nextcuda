@@ -1,0 +1,11 @@
+[package]
+name = "nextcuda-image-cosmos3"
+description = "Cosmos3-Edge (NVIDIA) text to image: its two-pathway transformer and Wan 2.2's VAE for one frame; Rust and CUDA"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-image.workspace = true
+nextcuda-cosmos3.workspace = true

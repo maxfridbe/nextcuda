@@ -13,6 +13,7 @@ pub mod ffi;
 pub mod gen;
 pub mod pool;
 pub mod prompt;
+pub mod reason;
 pub mod rope;
 pub mod sched;
 pub mod vae;

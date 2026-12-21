@@ -102,8 +102,46 @@ fn spec_of(r: &Value) -> Value {
     })
 }
 
+/// The reasoner against reference/cosmos3/ref_reason.py's dumps: the prompt's ids, the image's tokens, the first
+/// logits, the greedy tokens
+pub fn run_reason(e: &Cosmos3, dir: &Path, log: &mut dyn FnMut(String)) -> Result<f64> {
+    let rq: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("reason.json")).map_err(|x| Error(format!("reason.json: {x}")))?)
+        .map_err(|x| Error(format!("reason.json: {x}")))?;
+    let pic = match rq["image"].as_str() {
+        Some(p) => Some(crate::media::read_picture(Path::new(p))?),
+        None => None,
+    };
+    let ids = |k: &str| -> Vec<u32> { rq[k].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()).unwrap_or_default() };
+    e.with_model(&mut |l| eprintln!("{l}"), |m| {
+        let mut t = nextcuda_cosmos3::reason::ReasonTaps::default();
+        let t0 = std::time::Instant::now();
+        let max = rq["max_tokens"].as_u64().unwrap_or(64) as usize;
+        let (full, _, _, n) = m.reason(pic.as_ref(), rq["prompt"].as_str().unwrap_or(""), max, 0.0, 1.0, 0, rq["thinking"].as_bool().unwrap_or(true), &mut |_| {}, Some(&mut t))?;
+        log(format!("answered in {:.1} s ({n} tokens)", t0.elapsed().as_secs_f64()));
+        let want = ids("ids");
+        if t.ids == want {
+            log(format!("{:<20} exact ({} tokens)", "prompt ids", want.len()));
+        } else {
+            let at = t.ids.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(t.ids.len().min(want.len()));
+            log(format!("{:<20} DIFFERENT: {} vs {}, first at {at}", "prompt ids", t.ids.len(), want.len()));
+        }
+        if let Ok((_, img)) = read_npy(&dir.join("image_embeds.npy")) {
+            note("image tokens", &t.image, &img, log);
+        }
+        let rel = note("first logits", &t.logits0, &read_npy(&dir.join("logits0.npy"))?.1, log);
+        let wt = ids("tokens");
+        let same = t.tokens.iter().zip(&wt).take_while(|(a, b)| a == b).count();
+        log(format!("{:<20} the first {same} of {} the same", "greedy tokens", wt.len()));
+        log(format!("ours: {}", full.chars().take(400).collect::<String>()));
+        Ok(rel)
+    })
+}
+
 /// Every stage against the dumps in `dir`; the worst relative error of the first step's velocities
 pub fn run(e: &Cosmos3, dir: &Path, log: &mut dyn FnMut(String)) -> Result<f64> {
+    if dir.join("reason.json").is_file() {
+        return run_reason(e, dir, log);
+    }
     let rq: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("request.json")).map_err(|x| Error(format!("request.json: {x}")))?)
         .map_err(|x| Error(format!("request.json: {x}")))?;
     let mut spec = spec_of(&rq);
