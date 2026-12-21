@@ -31,6 +31,8 @@ pub fn kind() -> ImageKind {
 }
 
 fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], _o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn ImageEngine>> {
+    // the video model's silo (kernels/video/cosmos3/silo: the VAE's convolutions)
+    nextcuda_cosmos3::ffi::bind_silo(nextcuda_core::silo("cosmos3").map_err(ce)?);
     Ok(Box::new(Cosmos3Image::load(files, gpus, log)?))
 }
 

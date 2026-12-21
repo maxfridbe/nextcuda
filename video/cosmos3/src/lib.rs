@@ -42,6 +42,8 @@ fn ve(e: Error) -> nextcuda_video::Error {
 }
 
 fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> nextcuda_video::Result<Box<dyn VideoEngine>> {
+    // the model's silo (kernels/video/cosmos3/silo: the VAE's convolutions), opened here and handed to the model
+    nextcuda_cosmos3::ffi::bind_silo(nextcuda_core::silo("cosmos3").map_err(ve)?);
     Ok(Box::new(Cosmos3::new(files, gpus, o, log).map_err(ve)?))
 }
 

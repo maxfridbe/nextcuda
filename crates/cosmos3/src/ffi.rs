@@ -169,10 +169,19 @@ pub struct Silo {
 unsafe impl Send for Silo {}
 unsafe impl Sync for Silo {}
 
+/// The silo library its engine opened (video/cosmos3 and image/cosmos3 call `bind_silo` at load, rule 5: the engine
+/// owns its silo); unbound - a load that has not run, or no silo - the shared kernels
+static LIB: OnceLock<Option<&'static nextcuda_core::Silo>> = OnceLock::new();
+
+/// The engine's silo, `nextcuda_core::silo("cosmos3")`, before the model loads (the first binding is kept)
+pub fn bind_silo(lib: Option<&'static nextcuda_core::Silo>) {
+    let _ = LIB.set(lib);
+}
+
 pub fn silo() -> Option<&'static Silo> {
     static S: OnceLock<Option<Silo>> = OnceLock::new();
     S.get_or_init(|| {
-        let lib = nextcuda_core::silo("cosmos3").ok().flatten()?;
+        let lib = (*LIB.get()?)?;
         let (t, w, c) = (lib.symbol("ns_video_cosmos3_silo_conv3d_takes"), lib.symbol("ns_video_cosmos3_silo_conv3d_weights"), lib.symbol("ns_video_cosmos3_silo_conv3d"));
         if t.is_null() || w.is_null() || c.is_null() {
             return None;

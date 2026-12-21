@@ -331,9 +331,10 @@ impl Studio {
             .unwrap_or_default();
         super::queue::learn_engines(&raw.iter().filter_map(|e| e["name"].as_str().map(str::to_string)).collect::<Vec<_>>());
         let ltx_raw: Vec<&Value> = raw.iter().filter(|e| e["name"].as_str().is_some_and(|n| n.starts_with("ltx"))).collect();
+        let c3_raw: Vec<&Value> = raw.iter().filter(|e| e["name"].as_str().is_some_and(|n| n.starts_with("cosmos3"))).collect();
         let listed: Vec<Value> = raw
             .iter()
-            .filter(|e| !e["name"].as_str().is_some_and(|n| n.starts_with("ltx")))
+            .filter(|e| !e["name"].as_str().is_some_and(|n| n.starts_with("ltx") || n.starts_with("cosmos3")))
             .filter_map(|e| {
                 let path = e["path"].as_str()?;
                 let mut row = json!({"quant": super::queue::engine_quant(e["name"].as_str().unwrap_or("")), "file": path.rsplit('/').next().unwrap_or(path), "path": path,
@@ -349,7 +350,11 @@ impl Studio {
         let ltx_rows = super::queue::ltx_rows(&ltx_raw.iter().map(|e| (e["name"].as_str().unwrap_or("").to_string(), e["path"].as_str().unwrap_or("").to_string(),
                                                                      e["gib"].as_f64().unwrap_or(0.0))).collect::<Vec<_>>(),
                                               &ltx_raw.iter().filter_map(|e| e["name"].as_str().and_then(super::queue::licence_of)).next());
-        if listed.is_empty() && ltx_rows.is_empty() {
+        // Cosmos3-Edge: the engine cosmos3, a row of its own
+        let c3_rows = super::queue::cosmos3_rows(&c3_raw.iter().map(|e| (e["name"].as_str().unwrap_or("").to_string(), e["path"].as_str().unwrap_or("").to_string(),
+                                                                       e["gib"].as_f64().unwrap_or(0.0))).collect::<Vec<_>>(),
+                                                 &c3_raw.iter().filter_map(|e| e["name"].as_str().and_then(super::queue::licence_of)).next());
+        if listed.is_empty() && ltx_rows.is_empty() && c3_rows.is_empty() {
             return vec![json!({"quant": "INT8", "file": "minimax_h3_fl2va_pruned_int8_convrot.safetensors", "path": "", "gib": 19.53, "ready": true, "default": true,
                                "inputs": super::queue::inputs_of("INT8"), "engine": "minimax_h3", "stage": "shots"})];
         }
@@ -364,6 +369,11 @@ impl Studio {
         let ltx_default = ltx_raw.iter().any(|e| e["default"] == true);
         v.extend(ltx_rows.into_iter().map(|mut r| {
             r["default"] = json!(ltx_default && r["engine"] == super::queue::LTX);
+            r
+        }));
+        let c3_default = c3_raw.iter().any(|e| e["default"] == true) && v.iter().all(|r| r["default"] != true);
+        v.extend(c3_rows.into_iter().map(|mut r| {
+            r["default"] = json!(c3_default);
             r
         }));
         v

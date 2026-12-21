@@ -24,3 +24,23 @@ files:
   vae: cosmos3-edge-vae
   vae-config: cosmos3-edge-vae-config
   tokenizer: cosmos3-edge-tokenizer
+# what a front end offers (model-cards/README.md): text to image alone (no edits, references or LoRAs), NVIDIA's
+# served 640 x 640 at guidance 7; trained at 480p and below, so the sides stop at 1024
+controls:
+  version: 1
+  steps: {min: 1, max: 60, default: 35}
+  cfg: {min: 1, max: 20, default: 7}
+  negative: true
+  size:
+    min_side: 256
+    max_side: 1024
+    multiple: 32
+    max_pixels: 1048576
+    default: 640x640
+    sizes: ['640x640', '832x480', '480x832', '768x768']
+  seed: true
+  n: 4
+  loras: false
+  edit: null
+  transparent: false
+  note: 'Cosmos3-Edge is trained at 256p and 480p: 640 x 640 and 832 x 480 draw best; flow shift 3 (NVIDIA''s) is the engine''s own.'

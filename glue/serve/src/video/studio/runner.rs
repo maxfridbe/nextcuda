@@ -83,6 +83,9 @@ impl Studio {
         if super::queue::is_ltx(&engine) {
             return (self.ltx_spec(item, name, &engine), json!({}));
         }
+        if engine == super::queue::COSMOS3 {
+            return (self.cosmos3_spec(item, name), json!({}));
+        }
         let mut spec = json!({
             "kind": "generate", "prompt": item["prompt"], "width": item["width"], "height": item["height"], "seconds": item["seconds"],
             "steps": item["steps"], "seed": item["seed"], "out": format!("{}/{name}.mp4", self.out_in),
@@ -222,6 +225,29 @@ impl Studio {
         spec
     }
 
+    /// A Cosmos3 item -> the engine's `generate` job: the negative as `negative` (none: the model's recommended one),
+    /// the first frame as `image`, a source clip as `video`
+    fn cosmos3_spec(&self, item: &Value, name: &str) -> Value {
+        let model = super::queue::cosmos3_ids().into_iter().next().unwrap_or_else(|| "cosmos3-edge".into());
+        let mut spec = json!({"kind": "generate", "engine": model, "prompt": item["prompt"], "width": item["width"], "height": item["height"],
+                              "frames": item["frames"], "fps": item["fps"], "steps": item["steps"], "cfg": item["cfg"], "shift": item["shift"],
+                              "seed": item["seed"], "out": format!("{}/{name}.mp4", self.out_in)});
+        if let Some(n) = item["negative"].as_str().filter(|n| !n.is_empty()) {
+            spec["negative"] = json!(n);
+        }
+        if let Some(f) = item["first_frame"].as_str() {
+            spec["image"] = json!(format!("{}/{f}", self.out_in));
+        }
+        if let Some(c) = item["source_clip"].as_str() {
+            spec["video"] = json!(format!("{}/{c}", self.out_in));
+            if !item["cond_frames"].is_null() {
+                spec["cond_frames"] = item["cond_frames"].clone();
+            }
+            spec["keep"] = item["keep"].clone();
+        }
+        spec
+    }
+
     /// Start an item on the engine.
     pub(super) fn launch(&self, st: &mut State, item: Value) -> Result<(), String> {
         let name = super::stamp();
@@ -322,6 +348,20 @@ impl Studio {
                 stage = "waiting for the engine (loading or another job)".into();
             }
         }
+        if s(&job.rec, "engine") == super::queue::COSMOS3 {
+            // Cosmos3 reports its denoise steps; the prompt runs before them, the decode after
+            let (d, t) = (j["progress"]["done"].as_u64().unwrap_or(0), j["progress"]["total"].as_u64().unwrap_or(0));
+            (pct, stage, steps_done) = if t == 0 {
+                (2.0, "loading, the prompt".into(), 0)
+            } else if d < t {
+                (5.0 + 75.0 * d as f64 / t as f64, format!("sampling {}/{t}", d + 1), d.min(steps_total))
+            } else {
+                (85.0, "sampling done, decoding".into(), steps_total)
+            };
+            if state == "queued" {
+                stage = "waiting for the engine (loading or another job)".into();
+            }
+        }
         let done = state == "done";
         let failed = matches!(state, "failed" | "cancelled");
         let name = s(&job.rec, "name");
@@ -391,7 +431,7 @@ impl Studio {
             stage = "failed".into();
         }
         let elapsed = now() - job.rec["started"].as_f64().unwrap_or(now());
-        let frames = job.rec["frames"].as_u64().filter(|_| super::queue::is_ltx(&s(&job.rec, "engine"))).unwrap_or_else(|| frames_of(job.rec["seconds"].as_f64().unwrap_or(5.0)));
+        let frames = job.rec["frames"].as_u64().filter(|_| super::queue::is_ltx(&s(&job.rec, "engine")) || s(&job.rec, "engine") == super::queue::COSMOS3).unwrap_or_else(|| frames_of(job.rec["seconds"].as_f64().unwrap_or(5.0)));
         let eta = if done || failed {
             0.0
         } else if ltx {

@@ -294,6 +294,7 @@ pub fn engine_name(e: Option<&str>) -> String {
     match e.map(|e| e.trim().to_lowercase()).as_deref() {
         Some("ltx2" | "ltx-2.5" | "ltx-2.5-fast" | "ltx-2.5-dev") => return LTX.into(),
         Some("ltx2_upscale" | "ltx-2.5-upscale") => return LTX_UPSCALE.into(),
+        Some("cosmos3" | "cosmos3-edge") => return COSMOS3.into(),
         _ => {}
     }
     match e.map(|e| e.trim().to_uppercase()).filter(|e| !e.is_empty()).as_deref() {
@@ -346,6 +347,9 @@ fn engine_pairs() -> Vec<(String, String)> {
 pub fn quant_of(id: &str) -> &'static str {
     if id.starts_with("ltx") {
         return LTX;
+    }
+    if id.starts_with("cosmos3") {
+        return COSMOS3;
     }
     match id.rsplit('-').next().unwrap_or("") {
         "q6k" => "Q6_K",
@@ -525,12 +529,78 @@ pub fn ltx_upscale_inputs() -> Value {
            "stage": "upscale"})
 }
 
+/// Cosmos3-Edge's engine id (NVIDIA's 4B world model, video/cosmos3): text, image and video to video, one silent clip
+/// a shot. The registry's cosmos3-* video models are this one engine.
+pub const COSMOS3: &str = "cosmos3";
+/// Its frames: 1 + 4k (the VAE's x4 in time), one clip, no chain
+pub const COSMOS3_FRAMES: (u64, u64) = (9, 241);
+/// The canvas side: a multiple of 32 (the VAE's x16 and the 2 x 2 patches)
+pub const COSMOS3_SIDE: (i64, i64) = (256, 1280);
+/// Latent tokens a clip may take ((w/32) x (h/32) x ((frames - 1)/4 + 1)): NVIDIA's served 832 x 480 x 121 is 12,090,
+/// 11.0 GiB at the decode on the 5070 - the most that fits a 12 GB card
+pub const COSMOS3_MAX_TOKENS: i64 = 12_090;
+/// Defaults: NVIDIA's served ones
+pub const COSMOS3_DEFAULTS: (i64, i64, u64, f64, i64, f64, f64) = (832, 480, 121, 24.0, 20, 6.0, 12.0);
+
+pub fn cosmos3_tokens(w: i64, h: i64, frames: u64) -> i64 {
+    (w / 32) * (h / 32) * ((frames.max(1) as i64 - 1) / 4 + 1)
+}
+
+/// The daemon's Cosmos3 model ids
+pub fn cosmos3_ids() -> Vec<String> {
+    engine_pairs().into_iter().filter(|(q, _)| q == COSMOS3).map(|(_, id)| id).collect()
+}
+
+/// The keys Cosmos3 does not read: refused by name
+pub const COSMOS3_NOT: [&str; 27] = ["guide_clip", "first_audio", "first_audio_s", "last_frame", "exposure_ref", "soundtrack", "soundtrack_start", "ref_audios",
+                                     "ref_images", "ref_videos", "ref_image_size", "ref_video_sound", "te_pictures", "control_video", "control_mask",
+                                     "control_source", "source", "regen", "regen_box", "shift_video", "shift_audio", "cond_noise_aug", "loras", "sampler",
+                                     "schedule", "knots", "speed"];
+
+/// What video.engines.list says Cosmos3 takes
+pub fn cosmos3_inputs() -> Value {
+    let (w, h, f, fps, steps, cfg, shift) = COSMOS3_DEFAULTS;
+    json!({"takes": ["prompt", "negative_prompt", "frames", "seconds", "fps", "steps", "cfg", "shift", "seed", "width", "height", "first_frame", "source_clip",
+                     "cond_frames", "keep", "label", "title", "reentrant_id", "project", "batch", "clip", "camera", "priority", "queue"],
+           "not": COSMOS3_NOT.iter().chain(["upscale", "upscaler", "variant", "te"].iter()).collect::<Vec<_>>(),
+           "chosen": "engine: cosmos3", "ignored": ["chain.pin_renorm"],
+           "options": {
+               "frames": {"min": COSMOS3_FRAMES.0, "max": COSMOS3_FRAMES.1, "step": 4, "default": f, "help": "1 + 4k; seconds x fps made 1 + 4k when frames are not given"},
+               "fps": {"min": 8, "max": 30, "default": fps, "help": "trained at 12 to 30"},
+               "width": {"min": COSMOS3_SIDE.0, "max": COSMOS3_SIDE.1, "multiple_of": 32, "default": w},
+               "height": {"min": COSMOS3_SIDE.0, "max": COSMOS3_SIDE.1, "multiple_of": 32, "default": h},
+               "tokens": {"max": COSMOS3_MAX_TOKENS, "help": "width/32 x height/32 x ((frames - 1)/4 + 1) at most; 832x480 for 121 frames is 12090"},
+               "steps": {"min": 1, "max": 50, "default": steps}, "cfg": {"min": 1.0, "max": 20.0, "default": cfg}, "shift": {"min": 0.5, "max": 30.0, "default": shift},
+               "seed": {"min": 0, "max": 4294967295u64, "default": 0},
+               "negative_prompt": {"help": "none: the model's recommended negative prompt"},
+               "first_frame": {"help": "a picture (a file in out/, video.upload): the clip starts on it (image to video)"},
+               "source_clip": {"help": "a clip (an .mp4 in out/): video to video, the clip carried on from its frames (instead of first_frame)"},
+               "cond_frames": {"default": [0, 1], "help": "the source clip's latent frames held (0, 1: its first five frames)"},
+               "keep": {"values": ["first", "last"], "default": "first", "help": "first: the source's first frames are held, the rest made again; last: carried on from its end"}},
+           "audio": "none (Cosmos3-Edge has no sound)"})
+}
+
+/// The row video.engines.list gives Cosmos3 from the daemon's cosmos3 models ((id, path, gib)); none without one
+pub fn cosmos3_rows(models: &[(String, String, f64)], licence: &Option<Value>) -> Vec<Value> {
+    let Some(first) = models.first() else { return Vec::new() };
+    let file = first.1.rsplit('/').next().unwrap_or(&first.1).to_string();
+    let mut row = json!({"quant": COSMOS3, "engine": COSMOS3, "stage": "shots", "file": file, "path": first.1, "gib": (first.2 * 100.0).round() / 100.0, "ready": true,
+                         "default": false, "inputs": cosmos3_inputs(), "models": models.iter().map(|m| m.0.clone()).collect::<Vec<_>>()});
+    if let Some(l) = licence.as_ref().and_then(|l| l.as_object()) {
+        row.as_object_mut().unwrap().extend(l.clone());
+    }
+    vec![row]
+}
+
 impl Studio {
     /// A request -> a queue item, checked (the legacy `build_item`, plus the engine's new options).
     pub fn build_item(&self, p: &Value) -> Result<Value, RpcError> {
         let engine = engine_name(p.get("engine").and_then(|v| v.as_str()));
         if is_ltx(&engine) {
             return self.build_ltx_item(p, &engine);
+        }
+        if engine == COSMOS3 {
+            return self.build_cosmos3_item(p);
         }
         let prompt = p.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if prompt.is_empty() {
@@ -870,6 +940,136 @@ impl Studio {
     }
 }
 
+impl Studio {
+    /// A request for Cosmos3 -> a queue item, checked: a prompt and a canvas, a first frame (image to video) or a
+    /// source clip (video to video); anything it does not read is refused by name.
+    fn build_cosmos3_item(&self, p: &Value) -> Result<Value, RpcError> {
+        let _ = self.engines();
+        if !engine_known(COSMOS3) {
+            return Err(RpcError::param(&format!("engine cosmos3? (this box has no Cosmos3 model: nextcuda models pull cosmos3-edge; video.engines.list: {})",
+                                                engine_names().join(", "))));
+        }
+        let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null() && *v != json!("") && *v != json!(false) && *v != json!([]));
+        if let Some(k) = COSMOS3_NOT.iter().chain(["upscaler", "variant"].iter()).find(|k| given(k)) {
+            return Err(RpcError::param(&format!("{k}: not a key cosmos3 takes (video.engines.list: its inputs)")));
+        }
+        if p.get("upscale").and_then(|v| v.as_f64()).is_some_and(|u| u > 1.0) {
+            return Err(RpcError::param("upscale: not a key cosmos3 takes"));
+        }
+        if let Some(c) = p.get("chain").filter(|c| !c.is_null()) {
+            return Err(RpcError::param(&format!("chain {c}: not a key cosmos3 takes - first_frame or source_clip carries a clip on")));
+        }
+        let prompt = p.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if prompt.is_empty() {
+            return Err(RpcError::param("prompt is required"));
+        }
+        let (dw, dh, df, dfps, dsteps, dcfg, dshift) = COSMOS3_DEFAULTS;
+        let fps = num(p, "fps", dfps, 8.0, 30.0, false)?.as_f64().unwrap_or(dfps);
+        let frames = match p.get("frames").filter(|v| !v.is_null()) {
+            Some(f) => {
+                let f = f.as_u64().ok_or_else(|| RpcError::param("frames: a whole number"))?;
+                if !(COSMOS3_FRAMES.0..=COSMOS3_FRAMES.1).contains(&f) || (f - 1) % 4 != 0 {
+                    return Err(RpcError::param(&format!("frames {f}: cosmos3 makes 1 + 4k frames, {} to {} (121: 5 s at 24 fps)", COSMOS3_FRAMES.0, COSMOS3_FRAMES.1)));
+                }
+                f
+            }
+            None if given("seconds") => {
+                let sec = num(p, "seconds", 5.0, 0.3, 30.0, false)?.as_f64().unwrap_or(5.0);
+                let k = ((sec * fps - 1.0) / 4.0).round().max(2.0) as u64;
+                (1 + 4 * k).clamp(COSMOS3_FRAMES.0, COSMOS3_FRAMES.1)
+            }
+            None => df,
+        };
+        let (w, h) = (num(p, "width", dw as f64, 0.0, 1e6, true)?.as_i64().unwrap_or(0), num(p, "height", dh as f64, 0.0, 1e6, true)?.as_i64().unwrap_or(0));
+        if w % 32 != 0 || h % 32 != 0 {
+            return Err(RpcError::param("width and height must be multiples of 32"));
+        }
+        if !(COSMOS3_SIDE.0..=COSMOS3_SIDE.1).contains(&w) || !(COSMOS3_SIDE.0..=COSMOS3_SIDE.1).contains(&h) {
+            return Err(RpcError::param(&format!("width and height must be between {} and {}", COSMOS3_SIDE.0, COSMOS3_SIDE.1)));
+        }
+        let t = cosmos3_tokens(w, h, frames);
+        if t > COSMOS3_MAX_TOKENS {
+            return Err(RpcError::param(&format!("{w}x{h} for {frames} frames is {t} tokens; cosmos3 takes at most {COSMOS3_MAX_TOKENS} on a 12 GB card (832x480 for 121 frames): a smaller canvas or fewer frames")));
+        }
+        let mut it = Map::new();
+        // a first frame is a picture in out/; a source clip an .mp4 in out/
+        let ff = p.get("first_frame").and_then(|v| v.as_str()).map(basename).unwrap_or_default();
+        let src = p.get("source_clip").and_then(|v| v.as_str()).map(basename).unwrap_or_default();
+        if !ff.is_empty() && !src.is_empty() {
+            return Err(RpcError::param("first_frame and source_clip: one or the other (image to video, or video to video)"));
+        }
+        if !ff.is_empty() {
+            if MAGIC.contains(&ff.as_str()) || ![".png", ".jpg", ".jpeg", ".webp"].iter().any(|e| ff.to_lowercase().ends_with(e)) {
+                return Err(RpcError::param(&format!("first_frame {ff}: cosmos3 starts a clip on a picture (png, jpg, webp - video.upload it); a clip goes as source_clip")));
+            }
+            if !self.out.join(&ff).exists() {
+                return Err(RpcError::not_found(&format!("first_frame {ff} not found")));
+            }
+        }
+        let src = if src.is_empty() || src.contains('.') { src } else { format!("{src}.mp4") };
+        if !src.is_empty() && (!src.ends_with(".mp4") || !self.out.join(&src).exists()) {
+            return Err(RpcError::not_found(&format!("source_clip {src} not found in out/ (an .mp4)")));
+        }
+        let cond = match p.get("cond_frames").filter(|v| !v.is_null()) {
+            None => Value::Null,
+            Some(Value::Array(a)) if !a.is_empty() && a.iter().all(|x| x.as_u64().is_some_and(|x| x < 64)) => json!(a),
+            Some(_) => return Err(RpcError::param("cond_frames: a list of the source clip's latent frames to hold (0, 1: its first five frames)")),
+        };
+        let keep = match p.get("keep").and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()) {
+            None => "first",
+            Some(k @ ("first" | "last")) => k,
+            Some(k) => return Err(RpcError::param(&format!("keep {k}? (first, last)"))),
+        };
+        if src.is_empty() && (cond != Value::Null || given("keep")) {
+            return Err(RpcError::param("cond_frames and keep are about a source_clip (video to video)"));
+        }
+        it.insert("first_frame".into(), if ff.is_empty() { Value::Null } else { json!(ff) });
+        it.insert("source_clip".into(), if src.is_empty() { Value::Null } else { json!(src) });
+        it.insert("cond_frames".into(), cond);
+        it.insert("keep".into(), if src.is_empty() { Value::Null } else { json!(keep) });
+        it.insert("prompt".into(), json!(prompt));
+        it.insert("negative".into(), json!(p.get("negative_prompt").and_then(|v| v.as_str()).unwrap_or("").trim()));
+        it.insert("seed".into(), num(p, "seed", 0.0, 0.0, 4294967295.0, true)?);
+        it.insert("steps".into(), num(p, "steps", dsteps as f64, 1.0, 50.0, true)?);
+        it.insert("cfg".into(), num(p, "cfg", dcfg, 1.0, 20.0, false)?);
+        it.insert("shift".into(), num(p, "shift", dshift, 0.5, 30.0, false)?);
+        it.insert("fps".into(), json!(fps));
+        it.insert("frames".into(), json!(frames));
+        it.insert("seconds".into(), json!(frames as f64 / fps));
+        it.insert("width".into(), json!(w));
+        it.insert("height".into(), json!(h));
+        it.insert("variant".into(), Value::Null);
+        it.insert("steps_given".into(), json!(given("steps")));
+        it.insert("sampler".into(), Value::Null);
+        it.insert("schedule".into(), Value::Null);
+        it.insert("reentrant_id".into(), reentrant(p).map_or(Value::Null, |r| json!(r)));
+        match p.get("clip").filter(|v| !v.is_null()) {
+            Some(c) => match c.as_u64().filter(|c| (1..=100_000).contains(c)) {
+                Some(c) => it.insert("clip".into(), json!(c)),
+                None => return Err(RpcError::param("clip: a whole number from 1 (the clip's place in its project's timeline)")),
+            },
+            None => it.insert("clip".into(), Value::Null),
+        };
+        it.insert("te".into(), json!("teacher"));
+        it.insert("label".into(), json!(clean_label(&p.get("label").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default())));
+        it.insert("title".into(), crate::home::life::clean_title(p));
+        it.insert("engine".into(), json!(COSMOS3));
+        it.insert("priority".into(), num(p, "priority", 0.0, -9.0, 9.0, true)?);
+        it.insert("chain_mode".into(), json!("none"));
+        for k in ["camera", "last_frame", "exposure_ref", "first_audio", "first_audio_s", "upscale", "upscaler", "guide_clip", "cond_noise_aug", "shift_video",
+                  "shift_audio", "source", "regen", "regen_box", "ref_images", "ref_videos", "ref_audios", "soundtrack", "soundtrack_start", "ref_image_size",
+                  "ref_video_sound", "te_pictures"] {
+            it.insert(k.into(), p.get(k).filter(|_| k == "camera").cloned().unwrap_or(Value::Null));
+        }
+        for k in ["project", "batch"] {
+            let v = p.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            it.insert(k.into(), json!(v.chars().take(60).collect::<String>().trim()));
+        }
+        it.insert("loras".into(), json!([]));
+        Ok(Value::Object(it))
+    }
+}
+
 /// A request's reentrant_id (reentrantid is read too)
 pub fn reentrant(p: &Value) -> Option<String> {
     ["reentrant_id", "reentrantid"].iter().find_map(|k| p.get(*k).and_then(|v| v.as_str())).map(str::trim).filter(|r| !r.is_empty()).map(|r| r.chars().take(200).collect())
@@ -952,6 +1152,25 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cosmos3-Edge: its models are the one engine cosmos3, with its own row and NVIDIA's limits
+    #[test]
+    fn cosmos3_engine() {
+        assert_eq!(quant_of("cosmos3-edge"), COSMOS3);
+        assert_eq!(engine_name(Some("cosmos3")), COSMOS3);
+        assert_eq!(engine_name(Some("Cosmos3-Edge")), COSMOS3);
+        assert_eq!(cosmos3_tokens(832, 480, 121), 12_090, "NVIDIA's served clip: the most a 12 GB card takes");
+        assert!(cosmos3_tokens(1280, 704, 121) > COSMOS3_MAX_TOKENS && cosmos3_tokens(448, 256, 241) <= COSMOS3_MAX_TOKENS);
+        let rows = cosmos3_rows(&[("cosmos3-edge".into(), "/m/cosmos3-edge/transformer/a.safetensors".into(), 8.5)],
+                                &Some(json!({"license": "openmdw-1.1", "commercial": true})));
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!((r["quant"].as_str(), r["engine"].as_str(), r["stage"].as_str()), (Some("cosmos3"), Some("cosmos3"), Some("shots")));
+        assert_eq!(r["license"], "openmdw-1.1");
+        assert_eq!(r["inputs"]["options"]["frames"]["default"], 121);
+        assert!(r["inputs"]["takes"].as_array().unwrap().iter().any(|k| k == "source_clip"));
+        assert!(cosmos3_rows(&[], &None).is_empty());
+    }
 
     #[test]
     fn labels() {

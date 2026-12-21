@@ -316,6 +316,8 @@ pub(crate) fn capabilities(m: &Value) -> (Vec<&'static str>, Vec<&'static str>) 
         "image" if arch == "z-image" => (vec!["generate", "few_step"], vec!["image.generate"]),
         // Jeveration: text to a 512 x 512 picture in one forward pass (no edits, LoRAs or guidance)
         "image" if arch == "jeveration" => (vec!["generate", "few_step"], vec!["image.generate"]),
+        // Cosmos3-Edge's picture mode: text to image alone (one latent frame of the video model)
+        "image" if arch == "cosmos3-image" => (vec!["generate"], vec!["image.generate"]),
         "image" if arch == "moss-image" => {
             let mut c = vec!["generate", "loras"];
             if m["files"]["turbo-lora"].is_string() {

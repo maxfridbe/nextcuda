@@ -261,8 +261,11 @@ impl Studio {
         let (p, mut ignored) = queue::unchain(p)?;
         let p = &p;
         // LTX-2.5 reads the negative prompt (its guidance has an empty-prompt branch to steer); H3 does not
-        let ltx = queue::is_ltx(&queue::engine_name(p.get("engine").and_then(|v| v.as_str())));
-        for k in queue::IGNORED.iter().filter(|k| !(ltx && **k == "negative_prompt")) {
+        // Cosmos3 reads both: a guided sampler with a negative prompt
+        let engine = queue::engine_name(p.get("engine").and_then(|v| v.as_str()));
+        let ltx = queue::is_ltx(&engine);
+        let cosmos3 = engine == queue::COSMOS3;
+        for k in queue::IGNORED.iter().filter(|k| !cosmos3 && !(ltx && **k == "negative_prompt")) {
             if p.get(*k).is_some_and(|v| !v.is_null() && *v != json!("")) {
                 ignored.push(k.to_string());
             }
