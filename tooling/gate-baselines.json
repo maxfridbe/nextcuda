@@ -1,6 +1,6 @@
 {
   "about": "tooling/gate.sh's baselines: each engine's quick run on a fixed seed - `outputs` hashed (exact: a file's bytes, `frames:FILE` a clip's decoded frames, `lines:FILE:REGEX` lines of it) and its throughputs (`speed`: a number read from the run's stderr or stdout by `re`, `better` lower or higher; the best of its runs: two, or `runs` (pictures 3)) - per card, keyed by the card's id (`nextcuda silo`: its name, SM count and memory, rtx-3060-28u-12g; a run over several GPUs: their ids joined by +, in the order the run takes them) with what the card reports (`device`) and the box it was recorded on (`host`). `gpus` are the GPUs (or sets) the run takes on brainiac-nvidia (GPU 0 the RTX 5070, 1 the RTX 3060; NS_GATE_GPUS elsewhere), `run` its paths there (NS_GATE_PATHS maps them elsewhere; {gpu}, {out} the run's directory, {in} the copy's inputs: `setup` makes them), and the shared parts' engines. Recorded with NS_GATE_RECORD=1 on the commit named; a change that moves a number on purpose records it again in its pull request, and a contributor's card gets its own entry recorded on that card.",
-  "recorded": "72acce0 (2026-12-20)",
+  "recorded": "f445c99 (2026-12-21)",
   "tolerance": 0.03,
   "shared": {
     "crates/": [
@@ -1362,7 +1362,21 @@
       "gpus": [
         "0"
       ],
-      "cards": {},
+      "cards": {
+        "rtx-5070-48u-11g": {
+          "exact": "28e2e5fb058c0e85",
+          "device": {
+            "name": "NVIDIA GeForce RTX 5070",
+            "units": 48,
+            "mhz": 2542,
+            "vram_mb": 11772,
+            "cc": 120
+          },
+          "host": "brainiac-nvidia",
+          "recorded": "f445c99 (2026-12-21)",
+          "s": 1.4
+        }
+      },
       "runs": 3
     },
     "video/cosmos3": {
@@ -1373,7 +1387,7 @@
       "speed": [
         {
           "name": "s",
-          "re": "^cosmos3: .* in ([0-9.]+) s \\(prompt",
+          "re": "^cosmos3: .* in ([0-9.]+) s \\(prompt.*$",
           "from": "stderr",
           "better": "lower"
         }
@@ -1382,7 +1396,21 @@
       "gpus": [
         "0"
       ],
-      "cards": {}
+      "cards": {
+        "rtx-5070-48u-11g": {
+          "exact": "450a7cd22e48a8a3",
+          "device": {
+            "name": "NVIDIA GeForce RTX 5070",
+            "units": 48,
+            "mhz": 2542,
+            "vram_mb": 11772,
+            "cc": 120
+          },
+          "host": "brainiac-nvidia",
+          "recorded": "f445c99 (2026-12-21)",
+          "s": 12.2
+        }
+      }
     }
   }
 }
