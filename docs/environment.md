@@ -201,6 +201,11 @@ load takes them.
 | `NC_EMBD` | 3072 | nc-vis-ref: the width of a picture row (the model's embedding width) it writes | reference/nemochonk |
 | `NC_GEN_RE` | none | nc-ref: a pattern of graph tensor names to write for the generated rows | reference/nemochonk |
 | `NC_LIST` | none | nc-ref: the texts, name<TAB>file<TAB>tokens to generate<TAB>logits | reference/nemochonk |
+| `NC_MAX_TOKENS` | mtmd's own | nc-vis-ref: the most rows a picture takes (mtmd's image_max_tokens) | reference/nemochonk |
+| `NC_OUT` | none (nc-vis-ref: `.`) | nc-ref and nc-vis-ref: the directory they write to | reference/nemochonk |
+| `NC_RE` | none | nc-ref: a pattern of graph tensor names to write for the text's rows | reference/nemochonk |
+| `NC_REF` | ~/models/nextcuda/nemochonk-q3km/work/ref | Where nc-ref is built (beside the llama.cpp image's libraries) | reference/nemochonk |
+| `NC_STRINGS` | none | nc-ref: a JSON list of strings to tokenize | reference/nemochonk |
 | `NS_DS41_CHUNK` | 1024 | Rows a prompt pass takes at most (16 to 2048), and the plan sets work buffers aside for: a pass reads every expert a layer routes to once, so bigger passes read the experts not in VRAM fewer times, at the cost of VRAM expert slots (on a 16 GB card 512 rows leave 855 slots, 1024 rows 777: decode 9.85 against 9.78 tok/s over 1000 tokens, a 10K prompt 39.1 against 48.1 tok/s) (--opt-chunk) | llm deepseek41 |
 | `NS_DS41_COMP1` | unset | `1`: a one-row pass's compressors (ratio past 1) make their kv and gate rows in place in the pending block (one launch for both on the silo) and pool the block from there at its last row, in place of the copies through a scratch block and the history copy (up to 2 x 128 rows a layer): the same values. A rollback of such a pass restores nothing for those layers (it never wrote the rows before its own) | llm deepseek41 |
 | `NS_DS41_CPU_SILO` | unset | `1`: the host's expert products take the engine's tuned CPU kernels (`llm/deepseek41/src/cpu/silo.rs`: IQ1_M with the block delta folded into a 4096-entry codebook) where they have one, the plain ones (x86.rs, the reference) elsewhere; the same bits. `NS_SILO=0` keeps the plain ones | llm deepseek41 |
