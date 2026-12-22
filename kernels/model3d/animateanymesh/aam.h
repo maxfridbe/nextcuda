@@ -33,15 +33,23 @@ int ns_model3d_aam_geglu(ns_gpu* g, const float* x, int64_t M, int64_t C, float*
 int ns_model3d_aam_attention(ns_gpu* g, const float* q, int64_t q_row, int64_t q_head, const float* k, int64_t k_row, int64_t k_head,
                              const float* v, int64_t v_row, int64_t v_head, int64_t B, int64_t Sq, int64_t Skv, int64_t H, int64_t D,
                              int64_t Dv, float scale, int causal, float* scratch, int64_t scratch_n, float* out, int64_t out_row);
+/* Unmasked attention of 64-wide heads in one fused pass: B sequences, q [B Sq, H 64] (rows qs floats apart) over k and
+ * v [B Skv, H 64] (rows kvs apart; 16-byte aligned, kvs a multiple of 4), scores scaled by `scale`; out [B Sq, H 64]. */
+int ns_model3d_aam_flash64(ns_gpu* g, const float* q, int64_t qs, const float* k, const float* v, int64_t kvs, int64_t B, int64_t Sq,
+                           int64_t Skv, int64_t H, float scale, float* out);
 /* Attention over a graph's neighbours (one head): row i of q [N, D] over the rows cols[rowptr[i] .. rowptr[i+1]) of k
  * and v [*, D]; a row without neighbours gives zeros (what the reference's fully masked rows give). D at most 1024,
  * at most 1024 neighbours a row. out [N, D]. */
 int ns_model3d_aam_csr_attention(ns_gpu* g, const float* q, const float* k, const float* v, int64_t N, int64_t D, const int32_t* rowptr,
                                  const int32_t* cols, float scale, float* out);
 /* Farthest point sampling of x [N, D] (pytorch3d's: start at row 0; each next the row farthest, by squared distance
- * summed feature by feature in float32, from those taken; the first such row on ties). idx [K] int32 (K <= N);
- * dist: N floats of scratch. One work-group. */
-int ns_model3d_aam_fps(ns_gpu* g, const float* x, int64_t N, int64_t D, int64_t K, float* dist, int32_t* idx);
+ * summed feature by feature in float32, from those taken; the first such row on ties) into idx [K] int32 (K <= N), in
+ * steps a caller can stop between: fps_begin readies `work` (fps_work(N, D, K) floats: x transposed, the distances,
+ * each pick's key); fps_steps makes the picks [from, to) (1 <= from <= to <= K, called in order from 1) over the whole
+ * card, one launch a pick, writing idx[from - 1, to - 1) and, when to = K, idx[K - 1]. */
+int64_t ns_model3d_aam_fps_work(int64_t N, int64_t D, int64_t K);
+int ns_model3d_aam_fps_begin(ns_gpu* g, const float* x, int64_t N, int64_t D, int64_t K, float* work);
+int ns_model3d_aam_fps_steps(ns_gpu* g, int64_t N, int64_t D, int64_t K, float* work, int32_t* idx, int64_t from, int64_t to);
 /* out [R, C] = x[idx[r]] for idx int32 [R] */
 int ns_model3d_aam_gather(ns_gpu* g, const float* x, const int32_t* idx, int64_t R, int64_t C, float* out);
 /* The flow's model input, both halves of the CFG batch: out [2K, C] rows k and K + k = (f0[k] [F] | y[k][F:]) */

@@ -30,6 +30,7 @@ nextcuda model3d rig dragon.glb --model animateanymesh --prompt "the dragon flap
 ## Meshes
 
 - Any triangle mesh; identical vertices (UV seams) are merged for the model and split again in the result.
-- A few thousand to some tens of thousands of vertices; the time grows with the vertex count (a 7.6K-vertex
-  humanoid: 3.7 s on a B70).
+- A few thousand to well over a hundred thousand vertices; the time grows with the vertex count (a 7.6K-vertex
+  humanoid: 3.7 s on a B70; on an RTX 5070, 30K vertices: 16 s, 121K: 140 s - the flow's attention over the
+  trajectory tokens grows with their square). A cancel stops it within a second or two, in any phase.
 - The motion is relative to the mesh's own shape: thin parts (tails, fingers) far from the rest move most freely.

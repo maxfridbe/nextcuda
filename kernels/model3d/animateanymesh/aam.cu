@@ -12,6 +12,7 @@
 #include <cfloat>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 
 namespace {
 
@@ -38,16 +39,6 @@ __device__ float block_max(float v, float* red) {
     __syncthreads();
     float t = red[0];
     for (int i = 1; i < (int) (blockDim.x >> 5); ++i) t = fmaxf(t, red[i]);
-    __syncthreads();
-    return t;
-}
-
-__device__ int block_min_int(int v, int* red) {
-    for (int o = 16; o > 0; o >>= 1) v = min(v, __shfl_xor_sync(0xffffffffu, v, o));
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
-    __syncthreads();
-    int t = red[0];
-    for (int i = 1; i < (int) (blockDim.x >> 5); ++i) t = min(t, red[i]);
     __syncthreads();
     return t;
 }
@@ -170,6 +161,78 @@ __global__ void __launch_bounds__(ATT_WG) attention_k(const float* q, int64_t q_
     }
 }
 
+constexpr int FA_Q = 128, FA_K = 32, FA_D = 64;
+
+// Attention of 64-wide heads in one pass (FlashAttention's online softmax, float32): a thread a query row, its q and
+// its sums in registers, the keys and values a tile of FA_K rows at a time in shared memory (read by every thread at
+// once: broadcasts). The scores never leave the chip; the score table a cuBLAS attention writes and reads back was
+// two thirds of the flow's time at 30,000 vertices.
+__global__ void __launch_bounds__(FA_Q) flash64_k(const float* q, int64_t qs, const float* k, const float* v, int64_t kvs, int64_t Sq,
+                                                  int64_t Skv, int64_t H, float scale, float* out) {
+    __shared__ float4 ks[FA_K][FA_D / 4];
+    __shared__ float4 vs[FA_K][FA_D / 4];
+    const int64_t b = blockIdx.y / H, h = blockIdx.y % H;
+    const int64_t i = (int64_t) blockIdx.x * FA_Q + threadIdx.x;
+    const bool live = i < Sq;
+    float qr[FA_D], acc[FA_D];
+#pragma unroll
+    for (int d = 0; d < FA_D; ++d) {
+        qr[d] = live ? q[(b * Sq + i) * qs + h * FA_D + d] : 0.0f;
+        acc[d] = 0.0f;
+    }
+    float m = -INFINITY, l = 0.0f;
+    const float* kb = k + b * Skv * kvs + h * FA_D;
+    const float* vb = v + b * Skv * kvs + h * FA_D;
+    for (int64_t j0 = 0; j0 < Skv; j0 += FA_K) {
+        for (int t = threadIdx.x; t < FA_K * FA_D / 4; t += FA_Q) {
+            const int r = t / (FA_D / 4), c = t % (FA_D / 4);
+            const bool in = j0 + r < Skv;
+            ks[r][c] = in ? *(const float4*) (kb + (j0 + r) * kvs + 4 * c) : make_float4(0, 0, 0, 0);
+            vs[r][c] = in ? *(const float4*) (vb + (j0 + r) * kvs + 4 * c) : make_float4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        float sc[FA_K];
+        float mt = -INFINITY;
+#pragma unroll
+        for (int r = 0; r < FA_K; ++r) {
+            float s = 0.0f;
+#pragma unroll
+            for (int c = 0; c < FA_D / 4; ++c) {
+                const float4 kv = ks[r][c];
+                s += qr[4 * c] * kv.x + qr[4 * c + 1] * kv.y + qr[4 * c + 2] * kv.z + qr[4 * c + 3] * kv.w;
+            }
+            s = j0 + r < Skv ? s * scale : -INFINITY;
+            sc[r] = s;
+            mt = fmaxf(mt, s);
+        }
+        const float mn = fmaxf(m, mt);
+        const float corr = m == -INFINITY ? 0.0f : expf(m - mn);
+        l *= corr;
+#pragma unroll
+        for (int d = 0; d < FA_D; ++d) acc[d] *= corr;
+#pragma unroll
+        for (int r = 0; r < FA_K; ++r) {
+            const float p = sc[r] == -INFINITY ? 0.0f : expf(sc[r] - mn);
+            l += p;
+#pragma unroll
+            for (int c = 0; c < FA_D / 4; ++c) {
+                const float4 vv = vs[r][c];
+                acc[4 * c] += p * vv.x;
+                acc[4 * c + 1] += p * vv.y;
+                acc[4 * c + 2] += p * vv.z;
+                acc[4 * c + 3] += p * vv.w;
+            }
+        }
+        m = mn;
+        __syncthreads();
+    }
+    if (!live) return;
+    const float inv = 1.0f / l;
+    float* o = out + (b * Sq + i) * H * FA_D + h * FA_D;
+#pragma unroll
+    for (int d = 0; d < FA_D; ++d) o[d] = acc[d] * inv;
+}
+
 constexpr int CSR_WG = 128, CSR_MAXN = 1024;
 
 __global__ void __launch_bounds__(CSR_WG) csr_attention_k(const float* q, const float* k, const float* v, int64_t D, const int32_t* rowptr,
@@ -199,44 +262,75 @@ __global__ void __launch_bounds__(CSR_WG) csr_attention_k(const float* q, const 
     }
 }
 
-constexpr int FPS_WG = 1024, FPS_MAXD = 1024;
+constexpr int FPS_WG = 256, FPS_MAXD = 1024;
 
-// one block; the squared distances summed feature by feature with neither fusion nor reordering (_rn intrinsics)
-__global__ void __launch_bounds__(FPS_WG) fps_k(const float* x, int64_t N, int64_t D, int64_t K, float* dist, int32_t* idx) {
+// Farthest point sampling over the whole card, one launch a pick: a thread a row, its squared distance summed feature
+// by feature with neither fusion nor reordering (_rn intrinsics: the one-work-group kernel's arithmetic, so the same
+// picks), the rows read from x transposed [D, N] (a feature's reads coalesced across the rows). Each block's farthest
+// row goes into the pick's key by one atomicMax: the distance's bits above (non-negative floats order as their bits),
+// the row's complement below (the first row wins a tie).
+__device__ __forceinline__ unsigned long long fps_key(float d, int64_t p) {
+    return ((unsigned long long) __float_as_uint(d) << 32) | (unsigned long long) (0xffffffffu - (unsigned) p);
+}
+
+__device__ __forceinline__ int64_t fps_row(unsigned long long key) {
+    return (int64_t) (0xffffffffu - (unsigned) (key & 0xffffffffull));
+}
+
+__global__ void fps_t_k(const float* x, int64_t N, int64_t D, float* xt, int64_t n) {
+    const int64_t id = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= n) return;
+    xt[(id % D) * N + id / D] = x[id];
+}
+
+__global__ void fps_init_k(float* dist, int64_t N, unsigned long long* keys, int64_t K) {
+    const int64_t id = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (id < N) dist[id] = FLT_MAX;
+    if (id < K) keys[id] = id == 0 ? fps_key(0.0f, 0) : 0ull;
+}
+
+__global__ void __launch_bounds__(FPS_WG) fps_step_k(const float* xt, int64_t N, int64_t D, float* dist, unsigned long long* keys, int32_t* idx,
+                                                     int64_t kk) {
     __shared__ float sel[FPS_MAXD];
-    __shared__ float redf[32];
-    __shared__ int redi[32];
-    const int l = threadIdx.x;
-    for (int64_t p = l; p < N; p += FPS_WG) dist[p] = FLT_MAX;
-    if (l == 0) idx[0] = 0;
-    int64_t cur = 0;
-    for (int64_t kk = 1; kk < K; ++kk) {
-        for (int64_t d = l; d < D; d += FPS_WG) sel[d] = x[cur * D + d];
-        __syncthreads();
-        float best = -1.0f;
-        int bi = INT_MAX;
-        for (int64_t p = l; p < N; p += FPS_WG) {
-            const float* xp = x + p * D;
-            float s = 0.0f;
-            for (int64_t d = 0; d < D; ++d) {
-                const float diff = __fsub_rn(sel[d], xp[d]);
-                const float sq = __fmul_rn(diff, diff);
-                s = __fadd_rn(s, sq);
-            }
-            const float dd = fminf(s, dist[p]);
-            dist[p] = dd;
-            if (dd > best) {
-                best = dd;
-                bi = (int) p;
-            }
+    __shared__ unsigned long long red[FPS_WG / 32];
+    const int64_t cur = fps_row(keys[kk - 1]);
+    for (int64_t d = threadIdx.x; d < D; d += FPS_WG) sel[d] = xt[d * N + cur];
+    if (blockIdx.x == 0 && threadIdx.x == 0) idx[kk - 1] = (int32_t) cur;
+    __syncthreads();
+    const int64_t p = (int64_t) blockIdx.x * FPS_WG + threadIdx.x;
+    unsigned long long best = 0;
+    if (p < N) {
+        float s = 0.0f;
+        for (int64_t d = 0; d < D; ++d) {
+            const float diff = __fsub_rn(sel[d], xt[d * N + p]);
+            const float sq = __fmul_rn(diff, diff);
+            s = __fadd_rn(s, sq);
         }
-        const float m = block_max(best, redf);
-        const int c = block_min_int(best == m ? bi : INT_MAX, redi);
-        cur = c;
-        if (l == 0) idx[kk] = c;
-        __syncthreads();
+        const float dd = fminf(s, dist[p]);
+        dist[p] = dd;
+        best = fps_key(dd, p);
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const unsigned long long t = __shfl_xor_sync(0xffffffffu, best, o);
+        best = t > best ? t : best;
+    }
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = best;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < FPS_WG / 32; ++i) best = red[i] > best ? red[i] : best;
+        atomicMax(keys + kk, best);
     }
 }
+
+__global__ void fps_last_k(const unsigned long long* keys, int32_t* idx, int64_t K) {
+    idx[K - 1] = (int32_t) fps_row(keys[K - 1]);
+}
+
+// the work's parts: x transposed [D, N], the distances [N], then (8-byte aligned) the picks' keys [K]
+int64_t fps_keys_at(int64_t N, int64_t D) {
+    return (N * D + N + 1) / 2 * 2;
+}
+
 
 __global__ void gather_k(const float* x, const int32_t* idx, int64_t C, float* out, int64_t n) {
     const int64_t id = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -330,6 +424,18 @@ int ns_model3d_aam_attention(ns_gpu* g, const float* q, int64_t q_row, int64_t q
     return 0;
 }
 
+int ns_model3d_aam_flash64(ns_gpu* g, const float* q, int64_t qs, const float* k, const float* v, int64_t kvs, int64_t B, int64_t Sq,
+                           int64_t Skv, int64_t H, float scale, float* out) {
+    if (B <= 0 || Sq <= 0 || H <= 0) return 0;
+    if (Skv <= 0 || kvs % 4 || ((uintptr_t) k | (uintptr_t) v) % 16)
+        return ns_fail("ns_model3d_aam_flash64: Skv > 0, k and v 16-byte aligned with rows a multiple of 4 floats apart");
+    if (B * H > 65535) return ns_fail("ns_model3d_aam_flash64: at most 65535 sequences x heads");
+    NS_CU(cudaSetDevice(g->dev));
+    flash64_k<<<dim3(blocks(Sq, FA_Q), (unsigned) (B * H)), FA_Q, 0, g->q>>>(q, qs, k, v, kvs, Sq, Skv, H, scale, out);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
 int ns_model3d_aam_csr_attention(ns_gpu* g, const float* q, const float* k, const float* v, int64_t N, int64_t D, const int32_t* rowptr,
                                  const int32_t* cols, float scale, float* out) {
     if (D <= 0 || D > 1024) return ns_fail("ns_model3d_aam_csr_attention: 0 < D <= 1024");
@@ -340,12 +446,35 @@ int ns_model3d_aam_csr_attention(ns_gpu* g, const float* q, const float* k, cons
     return 0;
 }
 
-int ns_model3d_aam_fps(ns_gpu* g, const float* x, int64_t N, int64_t D, int64_t K, float* dist, int32_t* idx) {
+int64_t ns_model3d_aam_fps_work(int64_t N, int64_t D, int64_t K) {
+    return fps_keys_at(N, D) + 2 * K;
+}
+
+int ns_model3d_aam_fps_begin(ns_gpu* g, const float* x, int64_t N, int64_t D, int64_t K, float* work) {
     if (K <= 0 || N <= 0) return 0;
-    if (K > N || D <= 0 || D > FPS_MAXD) return ns_fail("ns_model3d_aam_fps: K <= N, 0 < D <= 1024");
+    if (K > N || N > INT_MAX || D <= 0 || D > FPS_MAXD) return ns_fail("ns_model3d_aam_fps_begin: K <= N <= 2^31 - 1, 0 < D <= 1024");
     NS_CU(cudaSetDevice(g->dev));
-    fps_k<<<1, FPS_WG, 0, g->q>>>(x, N, D, K, dist, idx);
+    fps_t_k<<<blocks(N * D), 256, 0, g->q>>>(x, N, D, work, N * D);
     NS_LAUNCH_CHECK();
+    fps_init_k<<<blocks(N), 256, 0, g->q>>>(work + N * D, N, (unsigned long long*) (work + fps_keys_at(N, D)), K);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+int ns_model3d_aam_fps_steps(ns_gpu* g, int64_t N, int64_t D, int64_t K, float* work, int32_t* idx, int64_t from, int64_t to) {
+    if (K <= 0 || N <= 0) return 0;
+    if (from < 1 || from > to || to > K || K > N || D <= 0 || D > FPS_MAXD)
+        return ns_fail("ns_model3d_aam_fps_steps: 1 <= from <= to <= K <= N, 0 < D <= 1024");
+    NS_CU(cudaSetDevice(g->dev));
+    auto* keys = (unsigned long long*) (work + fps_keys_at(N, D));
+    for (int64_t kk = from; kk < to; ++kk) {
+        fps_step_k<<<blocks(N, FPS_WG), FPS_WG, 0, g->q>>>(work, N, D, work + N * D, keys, idx, kk);
+        NS_LAUNCH_CHECK();
+    }
+    if (to == K) {
+        fps_last_k<<<1, 1, 0, g->q>>>(keys, idx, K);
+        NS_LAUNCH_CHECK();
+    }
     return 0;
 }
 

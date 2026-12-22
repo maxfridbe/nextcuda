@@ -19,8 +19,11 @@ struct Api {
     act: unsafe extern "C" fn(G, O, i64, c_int) -> c_int,
     geglu: unsafe extern "C" fn(G, F, i64, i64, O) -> c_int,
     attention: unsafe extern "C" fn(G, F, i64, i64, F, i64, i64, F, i64, i64, i64, i64, i64, i64, i64, i64, f32, c_int, O, i64, O, i64) -> c_int,
+    flash64: unsafe extern "C" fn(G, F, i64, F, F, i64, i64, i64, i64, i64, f32, O) -> c_int,
     csr_attention: unsafe extern "C" fn(G, F, F, F, i64, i64, I, I, f32, O) -> c_int,
-    fps: unsafe extern "C" fn(G, F, i64, i64, i64, O, *mut i32) -> c_int,
+    fps_work: unsafe extern "C" fn(i64, i64, i64) -> i64,
+    fps_begin: unsafe extern "C" fn(G, F, i64, i64, i64, O) -> c_int,
+    fps_steps: unsafe extern "C" fn(G, i64, i64, i64, O, *mut i32, i64, i64) -> c_int,
     gather: unsafe extern "C" fn(G, F, I, i64, i64, O) -> c_int,
     flow_in: unsafe extern "C" fn(G, F, F, i64, i64, i64, O) -> c_int,
     cfg: unsafe extern "C" fn(G, F, i64, f32, O) -> c_int,
@@ -54,8 +57,11 @@ fn api() -> Result<&'static Api> {
             act: sym!("ns_model3d_aam_act"),
             geglu: sym!("ns_model3d_aam_geglu"),
             attention: sym!("ns_model3d_aam_attention"),
+            flash64: sym!("ns_model3d_aam_flash64"),
             csr_attention: sym!("ns_model3d_aam_csr_attention"),
-            fps: sym!("ns_model3d_aam_fps"),
+            fps_work: sym!("ns_model3d_aam_fps_work"),
+            fps_begin: sym!("ns_model3d_aam_fps_begin"),
+            fps_steps: sym!("ns_model3d_aam_fps_steps"),
             gather: sym!("ns_model3d_aam_gather"),
             flow_in: sym!("ns_model3d_aam_flow_in"),
             cfg: sym!("ns_model3d_aam_cfg"),
@@ -182,6 +188,22 @@ impl K {
         check(unsafe { (self.k.geglu)(self.g, x.fp(), m as i64, c as i64, out.fp()) }, "geglu")
     }
 
+    /// Fused attention of 64-wide heads (aam.h's flash64): q rows `qs` floats apart, k and v rows `kvs` apart, out
+    /// [b sq, h 64]
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash64(&self, q: &DevBuf, qs: usize, k: &DevBuf, v: &DevBuf, kvs: usize, b: usize, sq: usize, skv: usize, h: usize, scale: f32,
+                   out: &DevBuf) -> Result<()> {
+        // SAFETY: the caller's buffers hold the rows its strides and counts name.
+        check(unsafe { (self.k.flash64)(self.g, q.fp(), qs as i64, k.fp(), v.fp(), kvs as i64, b as i64, sq as i64, skv as i64, h as i64, scale,
+                                        out.fp()) }, "attention (fused, 64-wide heads)")
+    }
+
+    /// Whether the silo (when there is one) takes attention of these head sizes
+    pub fn silo_attends(&self, d: usize, dv: usize, causal: bool) -> bool {
+        // SAFETY: a query of sizes only.
+        self.silo.is_some_and(|s| unsafe { (s.attention_supported)(d as i64, dv as i64, causal as c_int) } == 1)
+    }
+
     /// Attention (see aam.h): `(buffer, row stride, head stride)` for q, k, v; B sequences of Sq queries over Skv keys
     #[allow(clippy::too_many_arguments)]
     pub fn attention(&self, q: (&DevBuf, usize, usize), k: (&DevBuf, usize, usize), v: (&DevBuf, usize, usize), b: usize, sq: usize, skv: usize,
@@ -210,10 +232,27 @@ impl K {
         }, "neighbour attention")
     }
 
-    /// Farthest points of x [N, D]: `k` int32 indices into `idx` (dist: N floats of scratch)
-    pub fn fps(&self, x: &DevBuf, n: usize, d: usize, k: usize, dist: &DevBuf, idx: &DevBuf) -> Result<()> {
-        // SAFETY: x holds n d floats, dist n, idx k int32.
-        check(unsafe { (self.k.fps)(self.g, x.fp(), n as i64, d as i64, k as i64, dist.fp(), idx.ptr().cast()) }, "farthest point sampling")
+    /// Floats of work farthest point sampling of N rows of D features into K takes
+    pub fn fps_work(&self, n: usize, d: usize, k: usize) -> usize {
+        // SAFETY: arithmetic only.
+        unsafe { (self.k.fps_work)(n as i64, d as i64, k as i64) as usize }
+    }
+
+    /// Farthest point sampling begun: x [n, d] into `work` (fps_work floats)
+    pub fn fps_begin(&self, x: &DevBuf, n: usize, d: usize, k: usize, work: &DevBuf) -> Result<()> {
+        if work.floats() < self.fps_work(n, d, k) {
+            return Err(Error(format!("farthest point sampling: {} floats of work, not {}", work.floats(), self.fps_work(n, d, k))));
+        }
+        // SAFETY: x holds n d floats, work fps_work(n, d, k).
+        check(unsafe { (self.k.fps_begin)(self.g, x.fp(), n as i64, d as i64, k as i64, work.fp()) }, "farthest point sampling")
+    }
+
+    /// Picks [from, to) of a sampling begun on `work`, written to idx (k int32)
+    #[allow(clippy::too_many_arguments)]
+    pub fn fps_steps(&self, n: usize, d: usize, k: usize, work: &DevBuf, idx: &DevBuf, from: usize, to: usize) -> Result<()> {
+        // SAFETY: work holds fps_work(n, d, k) floats (fps_begin checked), idx k int32.
+        check(unsafe { (self.k.fps_steps)(self.g, n as i64, d as i64, k as i64, work.fp(), idx.ptr().cast(), from as i64, to as i64) },
+              "farthest point sampling")
     }
 
     pub fn gather(&self, x: &DevBuf, idx: &DevBuf, r: usize, c: usize, out: &DevBuf) -> Result<()> {

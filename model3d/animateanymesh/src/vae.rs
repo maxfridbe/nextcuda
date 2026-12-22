@@ -204,7 +204,6 @@ impl Vae {
         let (tq, tk, tv) = (o.buf(k * DIM)?, o.buf(l * DIM)?, o.buf(l * DIM)?);
         let (qq, kk, vv, a) = (o.buf(k * DIM)?, o.buf(l * DIM)?, o.buf(l * DIM)?, o.buf(k * DIM)?);
         let (u, g) = (o.buf(k * 8 * DIM)?, o.buf(k * 4 * DIM)?);
-        let scratch = o.buf((k * l).min(32 << 20).max(l))?;
         for b in &self.enc {
             o.ln(&q0, k, DIM, 1e-5, b.norm_q.norm(), &tq)?;
             o.ln(&sh.embed, l, DIM, 1e-5, b.norm_k.norm(), &tk)?;
@@ -212,8 +211,7 @@ impl Vae {
             o.linear(&tq, k, &b.to_q, &qq)?;
             o.linear(&tk, l, &b.to_k, &kk)?;
             o.linear(&tv, l, &b.to_v1, &vv)?;
-            o.k.attention((&qq, DIM, DIM), (&kk, DIM, DIM), (&vv, DIM, DIM), 1, k, l, 1, DIM, DIM, 1.0 / (DIM as f32).sqrt(), false, &scratch,
-                          (&a, DIM))?;
+            o.attend(&qq, DIM, &kk, &vv, DIM, 1, k, l, 1, DIM, &a)?;
             o.linear(&a, k, &b.to_out1, &tq)?;
             o.k.gated_add(&q0, &tq, k, DIM, 1, 1, None, None)?;
             b.ffn1.add(o, &q0, k, &tq, &u, &g)?;
@@ -234,7 +232,6 @@ impl Vae {
         let p: Vec<DevBuf> = (0..4).map(|_| o.buf(k * inner)).collect::<Result<_>>()?;
         let (a1, a2) = (o.buf(k * inner)?, o.buf(k * inner)?);
         let (u, g) = (o.buf(k * 8 * DIM)?, o.buf(k * 4 * DIM)?);
-        let scratch = o.buf((DEC_HEADS * k * k).min(32 << 20).max(k))?;
         for b in &self.dec {
             o.ln(&x0, k, DIM, 1e-5, b.norm_q.norm(), &t[0])?;
             o.ln(&x0, k, DIM, 1e-5, b.norm_k.norm(), &t[1])?;
@@ -244,9 +241,8 @@ impl Vae {
             o.linear(&t[1], k, &b.to_k, &p[1])?;
             o.linear(&t[2], k, &b.to_v1, &p[2])?;
             o.linear(&t[3], k, &b.to_v2, &p[3])?;
-            let sc = 1.0 / 8.0;
-            o.k.attention((&p[0], inner, 64), (&p[1], inner, 64), (&p[2], inner, 64), 1, k, k, DEC_HEADS, 64, 64, sc, false, &scratch, (&a1, inner))?;
-            o.k.attention((&p[0], inner, 64), (&p[1], inner, 64), (&p[3], inner, 64), 1, k, k, DEC_HEADS, 64, 64, sc, false, &scratch, (&a2, inner))?;
+            o.attend(&p[0], inner, &p[1], &p[2], inner, 1, k, k, DEC_HEADS, 64, &a1)?;
+            o.attend(&p[0], inner, &p[1], &p[3], inner, 1, k, k, DEC_HEADS, 64, &a2)?;
             o.linear(&a1, k, &b.to_out1, &t[0])?;
             o.linear(&a2, k, &b.to_out2, &t[1])?;
             o.k.gated_add(&x0, &t[0], k, DIM, 1, 1, None, None)?;
@@ -265,8 +261,7 @@ impl Vae {
         let (kk, vv) = (o.buf(k * d2)?, o.buf(k * d2)?);
         o.linear(&t[0], k, &self.fin_k, &kk)?;
         o.linear(&t[1], k, &self.fin_v, &vv)?;
-        let scratch = o.buf((n * k).min(32 << 20).max(k))?;
-        o.k.attention((&q, d2, d2), (&kk, d2, d2), (&vv, d2, d2), 1, n, k, 1, d2, d2, 1.0 / (d2 as f32).sqrt(), false, &scratch, (&att, d2))?;
+        o.attend(&q, d2, &kk, &vv, d2, 1, n, k, 1, d2, &att)?;
         o.linear(&att, n, &self.fin_out, &qn)?;
         let out = o.buf(n * 3 * FRAMES)?;
         o.linear(&qn, n, &self.to_outputs, &out)?;

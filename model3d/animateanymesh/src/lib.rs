@@ -54,6 +54,8 @@ pub const OPTIONS: &[EngineOption] = &[EngineOption {
 const MIN_TRAJ: usize = 512;
 /// Padded rows the reference's VAE always sees
 const MIN_ROWS: usize = 4096;
+/// Farthest points picked between waits (a cancel is seen between them): about a tenth of a second at 160,000 vertices
+const FPS_CHUNK: usize = 256;
 
 pub fn kind() -> Model3dKind {
     Model3dKind {
@@ -147,10 +149,29 @@ impl AnimateAnyMesh {
     /// random vertex (as the reference's replace_negative_indices does: it takes index 0 for "none"), and random
     /// vertices past the vertex count
     pub fn sample_tokens(&self, sh: &vae::Shape, k: usize, seed: u64) -> Result<(Vec<i32>, Vec<i32>)> {
+        self.sample_tokens_with(sh, k, seed, &mut |_, _| Ok(()))
+    }
+
+    /// sample_tokens, `picked(done, of)` told after each chunk of farthest points (its error stops the sampling: a
+    /// cancel)
+    pub fn sample_tokens_with(&self, sh: &vae::Shape, k: usize, seed: u64, picked: &mut dyn FnMut(usize, usize) -> Result<()>)
+                              -> Result<(Vec<i32>, Vec<i32>)> {
         let kk = k.min(sh.n);
-        let dist = self.ops.buf(sh.n)?;
-        let idx = DevBuf::new(&self.ops.gpu, kk * 4)?;
-        self.ops.k.fps(&sh.embed, sh.n, vae::DIM, kk, &dist, &idx)?;
+        let work = self.ops.buf(self.ops.k.fps_work(sh.n, vae::DIM, kk))?;
+        let idx = DevBuf::new(&self.ops.gpu, kk.max(1) * 4)?;
+        self.ops.k.fps_begin(&sh.embed, sh.n, vae::DIM, kk, &work)?;
+        let mut at = 1;
+        loop {
+            let to = (at + FPS_CHUNK).min(kk);
+            self.ops.k.fps_steps(sh.n, vae::DIM, kk, &work, &idx, at, to)?;
+            self.ops.gpu.sync()?;
+            picked(to, kk)?;
+            at = to;
+            if at >= kk {
+                break;
+            }
+        }
+        drop(work);
         let mut b = vec![0u8; kk * 4];
         idx.read(0, &mut b)?;
         let raw: Vec<i32> = b.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -295,12 +316,15 @@ impl Model3dEngine for AnimateAnyMesh {
             Some(v) => v.parse::<usize>().map_err(|_| Error(format!("traj: {v:?} is not a count")))?,
             None => self.traj.unwrap_or_else(|| MIN_TRAJ.max(n / 8)),
         }.max(1);
-        progress(Step { phase: "encode", at: 0, of: 1, seconds: t0.elapsed().as_secs_f64() })?;
+        progress(Step { phase: "encode", at: 0, of: k.min(n) as u32 + 1, seconds: t0.elapsed().as_secs_f64() })?;
         let (sh, _) = self.shape(&p)?;
-        let (_, idx) = self.sample_tokens(&sh, k, req.seed)?;
+        let kk = k.min(n) as u32;
+        let (_, idx) = self.sample_tokens_with(&sh, k, req.seed, &mut |at, _| {
+            progress(Step { phase: "encode", at: at as u32, of: kk + 1, seconds: t0.elapsed().as_secs_f64() })
+        })?;
         let f0 = self.f0(&sh, &idx)?;
         let text = self.text(prompt)?;
-        progress(Step { phase: "encode", at: 1, of: 1, seconds: t0.elapsed().as_secs_f64() })?;
+        progress(Step { phase: "encode", at: kk + 1, of: kk + 1, seconds: t0.elapsed().as_secs_f64() })?;
         let noise = ops::noise(req.seed, k * dit::CHANNELS);
         let y = self.sample(&text, &f0, &noise, steps, cfg, progress, t0, &mut |_, _| Ok(()))?;
         // the result: f0 for the rest channels, the flow's for the motion

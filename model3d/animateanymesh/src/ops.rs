@@ -95,6 +95,36 @@ impl Ops {
         self.nsd.linear(x.ptr(), Dt::F32, m, l.k, l.w.ptr(), l.n, b, out.ptr(), Dt::F32)
     }
 
+    /// Unmasked attention scaled by 1 / sqrt(d) over `b` sequences, the h heads side by side in each row: q [b sq,
+    /// h d] (rows `qs` floats apart) over k and v [b skv, h d] (rows `kvs` apart), out [b sq, h d]. 64-wide heads:
+    /// this engine's fused kernel (the scores kept on the chip); others: the shared kernels' cuBLAS products, a
+    /// sequence and a block of query rows at a time (the vertices' attention is tens of thousands of rows over as
+    /// many). The silo's kernel instead when it has one for d, and this engine's own one-block-a-row kernel where
+    /// cuBLAS is not.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend(&self, q: &DevBuf, qs: usize, k: &DevBuf, v: &DevBuf, kvs: usize, b: usize, sq: usize, skv: usize, h: usize, d: usize,
+                  out: &DevBuf) -> Result<()> {
+        if !self.k.silo_attends(d, d, false) && d == 64 {
+            return self.k.flash64(q, qs, k, v, kvs, b, sq, skv, h, 1.0 / (d as f32).sqrt(), out);
+        }
+        if !self.k.silo_attends(d, d, false) && self.cublas_attends(q, qs, k, v, kvs, b, sq, skv, h, d, out).is_ok() {
+            return Ok(());
+        }
+        let scratch = self.buf((b * h * sq * skv).min(64 << 20).max(skv))?;
+        self.k.attention((q, qs, d), (k, kvs, d), (v, kvs, d), b, sq, skv, h, d, d, 1.0 / (d as f32).sqrt(), false, &scratch, (out, h * d))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cublas_attends(&self, q: &DevBuf, qs: usize, k: &DevBuf, v: &DevBuf, kvs: usize, b: usize, sq: usize, skv: usize, h: usize, d: usize,
+                      out: &DevBuf) -> Result<()> {
+        for i in 0..b {
+            let (qo, ko, oo) = (i * sq * qs * 4, i * skv * kvs * 4, i * sq * h * d * 4);
+            let at = |x: &DevBuf, off: usize| -> *mut std::ffi::c_void { (x.ptr() as *mut u8).wrapping_add(off).cast() };
+            self.nsd.attention_qk(at(q, qo), sq, qs, at(k, ko), at(v, ko), skv, kvs, Dt::F32, h, d, at(out, oo), Dt::F32)?;
+        }
+        Ok(())
+    }
+
     /// out [m, c] = layer norm (one stream)
     pub fn ln(&self, x: &DevBuf, m: usize, c: usize, eps: f32, n: Norm, out: &DevBuf) -> Result<()> {
         self.k.ln(x, m, c, eps, 1, 1, n, n, out)

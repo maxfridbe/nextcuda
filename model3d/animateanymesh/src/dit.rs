@@ -57,7 +57,6 @@ pub struct Work {
     mods: DevBuf,
     xin: DevBuf,
     xo: DevBuf,
-    scratch: DevBuf,
 }
 
 impl Dit {
@@ -67,7 +66,7 @@ impl Dit {
         for l in 0..LAYERS {
             let p = format!("backbone.resblocks.{l}");
             blocks.push(Block {
-                c_qkv: w.lin(&format!("{p}.attn.c_qkv"), 3 * WIDTH, WIDTH, true)?,
+                c_qkv: grouped_qkv(w, &format!("{p}.attn.c_qkv"))?,
                 c_proj: w.lin(&format!("{p}.attn.c_proj"), WIDTH, WIDTH, true)?,
                 fc: w.lin(&format!("{p}.mlp.c_fc"), 4 * WIDTH, WIDTH, true)?,
                 proj: w.lin(&format!("{p}.mlp.c_proj"), WIDTH, 4 * WIDTH, true)?,
@@ -128,8 +127,6 @@ impl Dit {
             mods: o.buf(LAYERS * 2 * 6 * WIDTH)?,
             xin: o.buf(2 * k * WIDTH)?,
             xo: o.buf(2 * k * WIDTH)?,
-            // the scores of every (sequence, head, query) at once
-            scratch: o.buf((2 * HEADS * s * s).min(64 << 20))?,
         })
     }
 
@@ -166,11 +163,10 @@ impl Dit {
             mark(&o.nsd, "dit norm")?;
             o.linear(&w.n, m, &bl.c_qkv, &w.qkv)?;
             mark(&o.nsd, "dit qkv")?;
-            // per head: q, k, v of 64 each, side by side (the qkv row viewed as [heads, 3 * 64])
-            let qkv_k = w.qkv.view(hd * 4, w.qkv.len - hd * 4)?;
-            let qkv_v = w.qkv.view(2 * hd * 4, w.qkv.len - 2 * hd * 4)?;
-            o.k.attention((&w.qkv, 3 * WIDTH, 3 * hd), (&qkv_k, 3 * WIDTH, 3 * hd), (&qkv_v, 3 * WIDTH, 3 * hd), 2, s, s, HEADS, hd, hd,
-                          1.0 / (hd as f32).sqrt(), false, &w.scratch, (&w.a, WIDTH))?;
+            // the qkv row as [q | k | v], each [heads, 64] (grouped_qkv)
+            let qkv_k = w.qkv.view(WIDTH * 4, w.qkv.len - WIDTH * 4)?;
+            let qkv_v = w.qkv.view(2 * WIDTH * 4, w.qkv.len - 2 * WIDTH * 4)?;
+            o.attend(&w.qkv, 3 * WIDTH, &qkv_k, &qkv_v, 3 * WIDTH, 2, s, s, HEADS, hd, &w.a)?;
             mark(&o.nsd, "dit attention")?;
             o.linear(&w.a, m, &bl.c_proj, &w.p)?;
             mark(&o.nsd, "dit proj")?;
@@ -196,6 +192,35 @@ impl Dit {
     }
 }
 
+/// A block's c_qkv with its output rows regrouped: the checkpoint's are [heads, 3, 64] (q, k, v of a head side by
+/// side), these [3, heads, 64] (every head's q, then the k, then the v), so the attention reads q, k and v as rows of
+/// heads (what the cuBLAS attention takes)
+fn grouped_qkv(w: &Weights, name: &str) -> Result<Lin> {
+    let (sw, vw) = w.host(&format!("{name}.weight"))?;
+    let (sb, vb) = w.host(&format!("{name}.bias"))?;
+    if sw != [3 * WIDTH, WIDTH] || sb != [3 * WIDTH] {
+        return Err(nextcuda_model3d::Error(format!("{name}: {sw:?} / {sb:?}, not [1536, 512] / [1536]")));
+    }
+    let (gw, gb) = regroup_qkv(&vw, &vb);
+    Ok(Lin { w: DevBuf::from_f32(w.gpu, &gw)?, b: Some(DevBuf::from_f32(w.gpu, &gb)?), n: 3 * WIDTH, k: WIDTH })
+}
+
+/// Rows [heads, 3, hd] of (weight [3 WIDTH, WIDTH], bias [3 WIDTH]) as [3, heads, hd]
+fn regroup_qkv(w: &[f32], b: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let hd = WIDTH / HEADS;
+    let (mut gw, mut gb) = (vec![0f32; w.len()], vec![0f32; b.len()]);
+    for h in 0..HEADS {
+        for j in 0..3 {
+            for e in 0..hd {
+                let (from, to) = (h * 3 * hd + j * hd + e, j * WIDTH + h * hd + e);
+                gb[to] = b[from];
+                gw[to * WIDTH..(to + 1) * WIDTH].copy_from_slice(&w[from * WIDTH..(from + 1) * WIDTH]);
+            }
+        }
+    }
+    (gw, gb)
+}
+
 /// The sinusoidal embedding of time t (networks/util.py: cosines, then sines; float32 as the reference)
 pub fn timestep_embedding(t: f32, dim: usize) -> Vec<f32> {
     let half = dim / 2;
@@ -206,4 +231,28 @@ pub fn timestep_embedding(t: f32, dim: usize) -> Vec<f32> {
 
 pub fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qkv_rows_regroup_by_q_k_v_then_head() {
+        // row r's values all r: the regrouped row j WIDTH + h hd + e holds the checkpoint's row h 3 hd + j hd + e
+        let hd = WIDTH / HEADS;
+        let n = 3 * WIDTH;
+        let w: Vec<f32> = (0..n).flat_map(|r| std::iter::repeat(r as f32).take(WIDTH)).collect();
+        let b: Vec<f32> = (0..n).map(|r| r as f32).collect();
+        let (gw, gb) = regroup_qkv(&w, &b);
+        for (j, h, e) in [(0, 0, 0), (1, 0, 0), (2, 0, 5), (0, 7, 63), (1, 3, 1), (2, 7, 63)] {
+            let to = j * WIDTH + h * hd + e;
+            let from = (h * 3 * hd + j * hd + e) as f32;
+            assert_eq!(gb[to], from);
+            assert!(gw[to * WIDTH..(to + 1) * WIDTH].iter().all(|&x| x == from));
+        }
+        let mut sorted = gb.clone();
+        sorted.sort_by(f32::total_cmp);
+        assert_eq!(sorted, b);
+    }
 }
