@@ -830,6 +830,10 @@ struct NCheckpoint {
     bytes: usize,
 }
 
+/// The context, in tokens, a session keeps on the card and the default expert cache leaves room for (NS_NC_KV_VRAM,
+/// NS_NC_CACHE_CTX): a count of rows, not a card's size - the bytes it costs come from the model's widths and the plan
+/// takes them out of what the device reports free
+const CTX_ROWS: usize = 32768;
 const MAGIC: &[u8; 8] = b"NSNEMOC1";
 
 impl CheckpointState for NCheckpoint {
@@ -1239,9 +1243,9 @@ impl Nc {
         let down_at = ub.next_multiple_of(256);
         let slot_bytes = (down_at + db).next_multiple_of(256);
         let free0 = gpu.free_or_guess()? as usize;
-        // a session's own rows on the card: NS_NC_KV_VRAM (32768) at most; a longer context goes to host memory
-        let kv_vram = env_usize("NS_NC_KV_VRAM").unwrap_or(32768).max(4096);
-        let ctx_room = if o.kv.0 != usize::MAX && o.kv.0 > 0 { o.kv.0.min(kv_vram) } else { env_usize("NS_NC_CACHE_CTX").unwrap_or(32768) };
+        // a session's own rows on the card: NS_NC_KV_VRAM (CTX_ROWS) at most; a longer context goes to host memory
+        let kv_vram = env_usize("NS_NC_KV_VRAM").unwrap_or(CTX_ROWS).max(4096);
+        let ctx_room = if o.kv.0 != usize::MAX && o.kv.0 > 0 { o.kv.0.min(kv_vram) } else { env_usize("NS_NC_CACHE_CTX").unwrap_or(CTX_ROWS) };
         let want = match env_usize("NS_NC_CACHE_MIB") {
             Some(m) => m << 20,
             None => free0.saturating_sub(reserve + fixed + ctx_room * per_token + (256 << 20)),
