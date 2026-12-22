@@ -52,7 +52,7 @@ nextsycl's, kept until phase 2 replaces it.)
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
-| `TOOLCHAIN_IMAGE` | localhost/nextcuda-toolchain | the debian:trixie image the Rust program is built in (made from `tooling/Containerfile` when missing) | build |
+| `TOOLCHAIN_IMAGE` | localhost/nextcuda-toolchain:<Containerfile hash> | the debian:trixie image the Rust program is built and tested in (made from `tooling/Containerfile` when missing: a changed Containerfile makes a new one; it has ffmpeg and procps for the tests) | build |
 | `CONTAINER_TOOL` | podman, else docker | the container program for that build | build |
 | `CUDA_HOME` | /usr/local/cuda | the CUDA toolkit | build (kernels) |
 | `NVCC` | $CUDA_HOME/bin/nvcc | the CUDA compiler | build (kernels) |

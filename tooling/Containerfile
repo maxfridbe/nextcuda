@@ -10,8 +10,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME=/opt/cargo \
     PATH=/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin
 
+# ffmpeg and procps are for the test suite run in this image: the audio stream tests encode through ffmpeg (as the
+# server does on the GPU host), and the model pulls' cancel signals the process group with /usr/bin/kill. Without
+# them 11 tests failed here though the code was right (deepthought1, 2026-12-22). A pure-Rust stand-in (rff 0.9.13)
+# was tried and does not do it: no raw f32le/s16le pipes, no adts muxer, no atempo.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential pkg-config curl ca-certificates git file nodejs \
+        build-essential pkg-config curl ca-certificates git file nodejs ffmpeg procps \
     && rm -rf /var/lib/apt/lists/*
 
 # Rust, pinned so a build is the same build next month.
