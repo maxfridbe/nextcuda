@@ -1,0 +1,34 @@
+# NVIDIA Nemotron-Labs Cascade-3 30B-A3B NVFP4 over both cards, whole (the 5070 alone: nemotron-labs-cascade-3-nvfp4-5070)
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# Xylolabs' ModelOpt checkpoint (the 5,888 routed experts' matrices NVFP4 with Hessian-calibrated scales, the rest
+# bfloat16) converted on the box by llama.cpp's converter (tooling/nemotron-labs-cascade-3/convert-nvfp4.sh: the experts
+# repacked as ggml's NVFP4 blocks with their weight_scale_2, the bfloat16 tensors as Q8_0). The engine (llm/nemotronh)
+# splits the layers over the 3060 and the 5070 as the Q4_K_S card does (17.6 GiB: every weight resident, decode routed
+# and replayed as CUDA graphs on the GPUs); the products decode E2M1 to int8 against 8-bit activations (W4A8), which the
+# 3060 runs as well. How it was ported and checked: docs/ports/nemotron-labs-cascade-3.md.
+id: nemotron-labs-cascade-3-nvfp4
+kind: llm
+arch: nemotron_h_moe
+license: openmdw-1.1
+commercial: true
+title: Nemotron-Labs Cascade-3 30B-A3B NVFP4 (two cards, whole)
+about: 'NVIDIA''s Nemotron-Labs Cascade-3 (Nemotron 3 Nano''s hybrid 30B-A3B: Mamba-2, 128-expert MoE with 6 a token, attention; post-trained for agentic coding and tool use) in Xylolabs'' NVFP4 checkpoint: Hessian-calibrated FP4 experts (W4A16 mean KL 0.048 to bfloat16 by its card), the rest kept at 8 bits here (17.6 GiB), split over the RTX 3060 and RTX 5070 with nothing streamed. Thinks before it answers; tool calls in the Qwen3-coder XML form. Text only'
+summary: 'NVIDIA''s Nemotron-Labs Cascade-3 (30B mixture of experts, 3B active, for agentic coding and tools) as Xylolabs'' calibrated NVFP4 quant over both cards with nothing streamed. About 133 tokens a second written (124 after a 22K prompt) and 800-1,300 read, 64K context; a slightly lower perplexity than the Q4_K_S card.'
+gpus: '1,0'                      # the order the engine takes them: the last (the 5070) has the head and the most layers
+split: true
+vram_gib: 11.0
+ctx: '65536'
+tools: true
+tasks: true
+silo:
+  name: nemotronh
+  required: true
+env: {}
+files:
+  model:
+    key: nemotron-labs-cascade-3-nvfp4
+    made: 'tooling/nemotron-labs-cascade-3/convert-nvfp4.sh <the repository downloaded: hf download Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4 --revision 302439fd26b8a5fd845969037ca078ecada93ab8> <models folder>/nemotron-labs-cascade-3'
+    size: 18898144000
+    sha256: 7a81f1109d1cc5a5d712d9a40b4310cb12a431c7a3754e5d3057efd9f645b2a6
+    path: nemotron-labs-cascade-3/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4.gguf
+guide: guides/chat.md

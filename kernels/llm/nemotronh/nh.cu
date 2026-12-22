@@ -14,6 +14,8 @@
 #include <string>
 #include <cstdio>
 #include <cmath>
+#include <cstdlib>
+#include <algorithm>
 
 namespace {
 
@@ -90,6 +92,42 @@ __global__ void ssm_k(const float* xbc, int64_t xs, const float* dt, int64_t dts
         if (n == 0) y[t * xd + h * P + p] = acc + dd * xv;
     }
     if (n < N) sp[n] = s;
+}
+
+// the scan for decode rows (N = 128): a warp a (head, p), its 128 state values four a lane in registers, the dot with C
+// by shuffles - no block-wide sums (ssm_k's two barriers a row cost more than the row's arithmetic at T = 1)
+__global__ void __launch_bounds__(256) ssm_warp_k(const float* xbc, int64_t xs, const float* dt, int64_t dts, const float* dt_bias, const float* A, const float* Dp,
+                                                   float* S, float* y, int64_t T, int64_t H, int64_t P, int64_t G) {
+    constexpr int N = 128;
+    const int64_t hp = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (hp >= H * P) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t h = hp / P, gr = h / (H / G), xd = H * P;
+    float* sp = S + hp * N;
+    float s[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s[i] = sp[lane + 32 * i];
+    const float a = A[h], dd = Dp[h], bias = dt_bias[h];
+    for (int64_t t = 0; t < T; ++t) {
+        const float* row = xbc + t * xs;
+        float d = dt[t * dts + h] + bias;
+        d = d <= 20.0f ? log1pf(expf(d)) : d;
+        const float dA = expf(d * a);
+        const float xv = row[hp];
+        const float* B = row + xd + gr * N;
+        const float* C = row + xd + G * N + gr * N;
+        float part = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int n = lane + 32 * i;
+            s[i] = s[i] * dA + B[n] * (xv * d);
+            part += s[i] * C[n];
+        }
+        part = warp_sum(part);
+        if (lane == 0) y[t * xd + hp] = part + dd * xv;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) sp[lane + 32 * i] = s[i];
 }
 
 // the scan for prompt rows: a block a head (P = 64 p, N = 128), 256 threads: thread (p, q) holds 32 of the state's N values of
@@ -221,6 +259,22 @@ __global__ void rms_k(const float* x, const float* w, float* y, int64_t C, float
     for (int64_t i = threadIdx.x; i < C; i += blockDim.x) yr[i] = xr[i] * inv * w[i];
 }
 
+// y = rms_norm(x += a) * w, a block a row: the residual add and the next layer's norm in one kernel (decode)
+__global__ void add_rms_k(float* x, const float* a, const float* w, float* y, int64_t C, float eps) {
+    float* xr = x + (int64_t) blockIdx.x * C;
+    const float* ar = a + (int64_t) blockIdx.x * C;
+    float ss = 0.0f;
+    for (int64_t i = threadIdx.x; i < C; i += blockDim.x) {
+        const float v = xr[i] + ar[i];
+        xr[i] = v;
+        ss += v * v;
+    }
+    ss = block_sum(ss);
+    const float inv = rsqrtf(ss / (float) C + eps);
+    float* yr = y + (int64_t) blockIdx.x * C;
+    for (int64_t i = threadIdx.x; i < C; i += blockDim.x) yr[i] = xr[i] * inv * w[i];
+}
+
 __global__ void add_k(float* y, const float* x, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += x[i];
@@ -267,10 +321,101 @@ __global__ void __launch_bounds__(256) gemv_f32_rows_k(const float* W, const flo
 
 __global__ void combine_k(float* out, const float* dn, const int32_t* tp, const float* w, int64_t L) {
     const int64_t t = blockIdx.x;
-    for (int64_t i = threadIdx.x; i < L; i += blockDim.x) {
+    for (int64_t i = (int64_t) blockIdx.y * blockDim.x + threadIdx.x; i < L; i += (int64_t) blockDim.x * gridDim.y) {
         float s = 0.0f;
         for (int e = tp[t]; e < tp[t + 1]; ++e) s += w[e] * dn[(int64_t) e * L + i];
         out[t * L + i] = s;
+    }
+}
+
+// The router's choice on the device (decode with every expert resident: no read back to the host). A block a token,
+// a thread an expert: p = sigmoid(logit), the K highest of p + bias (the lower index on a tie, as the host's sort), their
+// p renormalized (w_norm) and scaled (w_scale, fold[e]); entry j = t*K + i. Out: the experts' up and down addresses,
+// each entry's token row, its place (seq: 0..T*K, one past for the row scaler), its weight, up's per-expert scale (us),
+// and the tokens' first entries (tp [T + 1]).
+__global__ void route_k(const float* logits, const float* bias, const float* fold, const float* up_scale, int E, int K, int w_norm, float w_scale,
+                        const uint8_t* up_base, int64_t up_stride, const uint8_t* down_base, int64_t down_stride,
+                        unsigned long long* up_ptrs, unsigned long long* down_ptrs, int32_t* rows, int32_t* seq, float* ws, float* us, int32_t* tp, int T) {
+    extern __shared__ float sh[];
+    float* key = sh;               // [E]
+    float* prob = sh + E;          // [E]
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    __shared__ int pick[64];
+    const int t = blockIdx.x;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        const float v = logits[(int64_t) t * E + e];
+        const float p = 1.0f / (1.0f + expf(-v));
+        prob[e] = p;
+        key[e] = p + bias[e];
+    }
+    __syncthreads();
+    for (int i = 0; i < K; ++i) {
+        float best = -FLT_MAX;
+        int at = 0x7fffffff;
+        for (int e = threadIdx.x; e < E; e += blockDim.x) {
+            const float v = key[e];
+            if (v > best || (v == best && e < at)) { best = v; at = e; }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, at, o);
+            if (ov > best || (ov == best && oi < at)) { best = ov; at = oi; }
+        }
+        const int w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
+        if ((threadIdx.x & 31) == 0) { bv[w] = best; bi[w] = at; }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float b = bv[0];
+            int a = bi[0];
+            for (int j = 1; j < nw; ++j)
+                if (bv[j] > b || (bv[j] == b && bi[j] < a)) { b = bv[j]; a = bi[j]; }
+            pick[i] = a;
+            key[a] = -FLT_MAX;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < K; ++i) sum += prob[pick[i]];
+        for (int i = 0; i < K; ++i) {
+            const int x = pick[i], j = t * K + i;
+            float wt = prob[x];
+            if (w_norm && sum > 0.0f) wt /= sum;
+            ws[j] = wt * w_scale * (fold ? fold[x] : 1.0f);
+            us[j] = up_scale ? up_scale[x] : 1.0f;
+            up_ptrs[j] = (unsigned long long) (up_base + (int64_t) x * up_stride);
+            down_ptrs[j] = (unsigned long long) (down_base + (int64_t) x * down_stride);
+            rows[j] = t;
+            seq[j] = j;
+        }
+        tp[t] = t * K;
+        if (t == T - 1) { tp[T] = T * K; seq[T * K] = T * K; }
+    }
+}
+
+// a row's largest value's index (the lowest on a tie): a block of 1,024 a row (greedy decode, the logits left on the GPU)
+__global__ void argmax_k(const float* x, int32_t* out, int64_t n) {
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    const float* xr = x + (int64_t) blockIdx.x * n;
+    float best = -FLT_MAX;
+    int at = 0x7fffffff;
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = xr[i];
+        if (v > best) { best = v; at = (int) i; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, at, o);
+        if (ov > best || (ov == best && oi < at)) { best = ov; at = oi; }
+    }
+    if ((threadIdx.x & 31) == 0) { bv[threadIdx.x >> 5] = best; bi[threadIdx.x >> 5] = at; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < (int) (blockDim.x >> 5); ++w)
+            if (bv[w] > best || (bv[w] == best && bi[w] < at)) { best = bv[w]; at = bi[w]; }
+        out[blockIdx.x] = at == 0x7fffffff ? 0 : at;
     }
 }
 
@@ -427,6 +572,12 @@ int ns_nh_conv(ns_gpu* g, const float* x, int64_t xs, float* state, const float*
     NS_CATCH
 }
 
+// NS_NH_SSM_WARP=0: decode's scan by ssm_k (a block a row)
+static bool ssm_warp_on() {
+    static const bool on = [] { const char* v = std::getenv("NS_NH_SSM_WARP"); return !(v && v[0] == '0'); }();
+    return on;
+}
+
 int ns_nh_ssm(ns_gpu* g, const float* xbc, int64_t xs, const float* dt, int64_t dts, const float* dt_bias, const float* A, const float* Dp, float* S,
               float* y, int64_t T, int64_t H, int64_t P, int64_t N, int64_t G) {
     NS_TRY
@@ -434,6 +585,7 @@ int ns_nh_ssm(ns_gpu* g, const float* xbc, int64_t xs, const float* dt, int64_t 
     if (T <= 0) return 0;
     if (N % 32 != 0 || N > 256 || H % G != 0) return ns_fail("ns_nh_ssm: d_state a multiple of 32 up to 256, the heads a multiple of the groups");
     if (T >= 8 && P == 64 && N == 128) ssm_tile_k<<<(unsigned) H, 256, 0, g->q>>>(xbc, xs, dt, dts, dt_bias, A, Dp, S, y, T, H, G);
+    else if (N == 128 && ssm_warp_on()) ssm_warp_k<<<(unsigned) ((H * P + 7) / 8), 256, 0, g->q>>>(xbc, xs, dt, dts, dt_bias, A, Dp, S, y, T, H, P, G);
     else ssm_k<<<(unsigned) (H * P), (unsigned) N, 0, g->q>>>(xbc, xs, dt, dts, dt_bias, A, Dp, S, y, T, H, P, N, G);
     NS_LAUNCH_CHECK();
     return 0;
@@ -504,6 +656,29 @@ int ns_nh_rms_norm(ns_gpu* g, const float* x, const float* w, float* y, int64_t 
     NS_CATCH
 }
 
+// nemotronh's decode rows: rms_k at 1,024 threads (ns_nh_rms_norm stays at 256 for the other engines that share it)
+int ns_nh_rms_norm_wide(ns_gpu* g, const float* x, const float* w, float* y, int64_t T, int64_t C, float eps) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    rms_k<<<(unsigned) T, 1024, 0, g->q>>>(x, w, y, C, eps);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_nh_add_rms(ns_gpu* g, float* x, const float* a, const float* w, float* y, int64_t T, int64_t C, float eps) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    // decode's few rows a block of 1,024 (a row of 2,688 at 256 threads: eleven dependent loads a pass, 6.4 us on the 3060;
+    // ns_nh_rms_norm keeps 256: the other engines' norms the same bits)
+    add_rms_k<<<(unsigned) T, T <= 8 ? 1024 : WG, 0, g->q>>>(x, a, w, y, C, eps);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
 int ns_nh_add(ns_gpu* g, float* y, const float* x, int64_t n) {
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
@@ -534,7 +709,34 @@ int ns_nh_moe_combine(ns_gpu* g, float* out, const float* dn, const int32_t* tp,
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (T <= 0) return 0;
-    combine_k<<<(unsigned) T, 256, 0, g->q>>>(out, dn, tp, w, L);
+    // a block a token and 256 columns (one block a token left the card nearly idle at decode: 13 us for 6 x 2,688)
+    combine_k<<<dim3((unsigned) T, (unsigned) std::min<int64_t>((L + 255) / 256, 64)), 256, 0, g->q>>>(out, dn, tp, w, L);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_nh_route(ns_gpu* g, const float* logits, const float* bias, const float* fold, const float* up_scale, int64_t T, int64_t E, int64_t K, int w_norm,
+                float w_scale, const void* up_base, int64_t up_stride, const void* down_base, int64_t down_stride, uint64_t* up_ptrs, uint64_t* down_ptrs,
+                int32_t* rows, int32_t* seq, float* ws, float* us, int32_t* tp) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    if (E < 1 || E > 4096 || K < 1 || K > 64 || K > E) return ns_fail("ns_nh_route: 1 to 4096 experts, 1 to 64 chosen");
+    const unsigned th = (unsigned) (E >= 1024 ? 1024 : ((E + 31) / 32) * 32);
+    route_k<<<(unsigned) T, th, (size_t) E * 2 * sizeof(float), g->q>>>(logits, bias, fold, up_scale, (int) E, (int) K, w_norm, w_scale,
+        (const uint8_t*) up_base, up_stride, (const uint8_t*) down_base, down_stride, (unsigned long long*) up_ptrs, (unsigned long long*) down_ptrs,
+        rows, seq, ws, us, tp, (int) T);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_nh_argmax(ns_gpu* g, const float* x, int32_t* out, int64_t T, int64_t n) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    argmax_k<<<(unsigned) T, 1024, 0, g->q>>>(x, out, n);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

@@ -19,10 +19,17 @@ pub struct Api {
     pub attn: unsafe extern "C" fn(G, F, i64, P, P, i64, i64, i64, i64, i64, i64, FM) -> c_int,
     pub rms_norm: unsafe extern "C" fn(G, F, F, FM, i64, i64, f32) -> c_int,
     pub add: unsafe extern "C" fn(G, FM, F, i64) -> c_int,
+    pub argmax: unsafe extern "C" fn(G, F, *mut i32, i64, i64) -> c_int,
+    pub add_rms: unsafe extern "C" fn(G, FM, F, F, FM, i64, i64, f32) -> c_int,
+    pub rms_norm_wide: unsafe extern "C" fn(G, F, F, FM, i64, i64, f32) -> c_int,
     pub gemv_f32: unsafe extern "C" fn(G, F, F, FM, i64, i64, i64) -> c_int,
     pub moe_combine: unsafe extern "C" fn(G, FM, F, *const i32, F, i64, i64) -> c_int,
     pub gather_rows: unsafe extern "C" fn(G, P, *const i32, M, i64, i64) -> c_int,
     pub moe_combine_ids: unsafe extern "C" fn(G, FM, F, *const i32, *const i32, F, i64, i64) -> c_int,
+    /// route(gpu, logits, bias, fold, up_scale, T, E, K, w_norm, w_scale, up_base, up_stride, down_base, down_stride,
+    /// up_ptrs, down_ptrs, rows, seq, ws, us, tp): the router's choice on the device (nh.h)
+    #[allow(clippy::type_complexity)]
+    pub route: unsafe extern "C" fn(G, F, F, F, F, i64, i64, i64, c_int, f32, P, i64, P, i64, *mut u64, *mut u64, *mut i32, *mut i32, FM, FM, *mut i32) -> c_int,
     pub to_half: unsafe extern "C" fn(G, F, M, i64) -> c_int,
     pub relu2_half: unsafe extern "C" fn(G, F, M, i64) -> c_int,
     pub gather_half: unsafe extern "C" fn(G, F, *const i32, M, i64, i64) -> c_int,
@@ -33,9 +40,14 @@ pub struct Api {
     pub dequant_f32: unsafe extern "C" fn(G, c_int, P, i64, FM) -> c_int,
     pub q8_1_bytes: unsafe extern "C" fn(i64, i64) -> usize,
     pub quantize: unsafe extern "C" fn(G, F, i64, i64, M) -> c_int,
+    pub quantize_relu2: unsafe extern "C" fn(G, F, i64, i64, M) -> c_int,
     pub mmvq: unsafe extern "C" fn(G, c_int, P, P, FM, i64, i64, i64) -> c_int,
     pub mmvq_ptrs: unsafe extern "C" fn(G, c_int, P, *const i32, P, FM, i64, i64, i64) -> c_int,
     pub embed: unsafe extern "C" fn(G, c_int, P, i64, *const i32, i64, i64, FM) -> c_int,
+    /// a decode pass's layers as one CUDA graph: capture, then launch (the instantiated graph kept and updated), or abort
+    pub capture_begin: unsafe extern "C" fn(G) -> c_int,
+    pub capture_launch_keep: unsafe extern "C" fn(G, *mut *mut c_void) -> c_int,
+    pub capture_abort: unsafe extern "C" fn(G) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -69,10 +81,14 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             attn: sym!("ns_nh_attn"),
             rms_norm: sym!("ns_nh_rms_norm"),
             add: sym!("ns_nh_add"),
+            argmax: sym!("ns_nh_argmax"),
+            add_rms: sym!("ns_nh_add_rms"),
+            rms_norm_wide: sym!("ns_nh_rms_norm_wide"),
             gemv_f32: sym!("ns_nh_gemv_f32"),
             moe_combine: sym!("ns_nh_moe_combine"),
             gather_rows: sym!("ns_nh_gather_rows"),
             moe_combine_ids: sym!("ns_nh_moe_combine_ids"),
+            route: sym!("ns_nh_route"),
             to_half: sym!("ns_nh_to_half"),
             relu2_half: sym!("ns_nh_relu2_half"),
             gather_half: sym!("ns_nh_gather_half"),
@@ -83,9 +99,13 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             dequant_f32: sym!("ns_nh_dequant_f32"),
             q8_1_bytes: sym!("ns_nh_q8_1_bytes"),
             quantize: sym!("ns_nh_quantize"),
+            quantize_relu2: sym!("ns_nh_quantize_relu2"),
             mmvq: sym!("ns_nh_mmvq"),
             mmvq_ptrs: sym!("ns_nh_mmvq_ptrs"),
             embed: sym!("ns_nh_embed"),
+            capture_begin: sym!("ns_capture_begin"),
+            capture_launch_keep: sym!("ns_capture_launch_keep"),
+            capture_abort: sym!("ns_capture_abort"),
         })
     })
     .as_ref()

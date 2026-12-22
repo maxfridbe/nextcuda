@@ -181,10 +181,11 @@ How it works, what was checked against llama.cpp and what it costs: [ports/ergo.
 **Nemotron-Labs Cascade-3 30B-A3B Q4_K_S** (`llm/nemotronh`; card `nemotron-labs-cascade-3-q4ks`): NVIDIA's agentic-coding
 post-train of Nemotron 3 Nano (Mamba-2, 128-expert MoE with 6 a token, attention) whole in the two cards: the 3060 layers
 0-27, the 5070 the rest and the head, a token crossing once; a long prompt pipelined over them. 64K context (the silo's
-attention: the shared kernel stops at 12,288 keys); ~115 tok/s written, ~1,100-1,300 tok/s read (llama.cpp on the same
-file: 134 and 2,400-3,400). It thinks before it answers; tools in the Qwen3-coder XML form. The NVFP4 card
-(`nemotron-labs-cascade-3-nvfp4-5070`) runs Xylolabs' calibrated FP4 experts on the 5070 alone with its experts in host
-memory (~35 tok/s), leaving the 3060 free. The port, its checks against llama.cpp and its numbers:
+attention: the shared kernel stops at 12,288 keys); ~154 tok/s written (139 after 22K), ~700-1,300 tok/s read (llama.cpp
+on the same file and cards: 150 / 141 and 2,400-3,400) - decode routed on the GPUs and replayed as CUDA graphs. It thinks
+before it answers; tools in the Qwen3-coder XML form. The NVFP4 cards run Xylolabs' calibrated FP4 experts: over both
+cards (`nemotron-labs-cascade-3-nvfp4`, ~133 tok/s; llama.cpp 125), or on the 5070 alone with its experts in host memory
+(`nemotron-labs-cascade-3-nvfp4-5070`, ~36 tok/s), leaving the 3060 free. The port, its checks against llama.cpp and its numbers:
 [ports/nemotron-labs-cascade-3.md](ports/nemotron-labs-cascade-3.md).
 
 ```sh

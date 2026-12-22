@@ -13,7 +13,7 @@ license: openmdw-1.1
 commercial: true
 title: Nemotron-Labs Cascade-3 30B-A3B NVFP4 (the RTX 5070, experts in host memory)
 about: 'NVIDIA''s Nemotron-Labs Cascade-3 (Nemotron 3 Nano''s hybrid 30B-A3B: Mamba-2, 128-expert MoE with 6 a token, attention; post-trained for agentic coding and tool use) in Xylolabs'' NVFP4 checkpoint: Hessian-calibrated FP4 experts (W4A16 mean KL 0.048 to bfloat16 by its card), the rest kept at 8 bits here (17.6 GiB). On the 5070 alone: the dense weights and as many experts as fit on the card, the others in pinned host memory. Thinks before it answers; tool calls in the Qwen3-coder XML form. Text only'
-summary: 'NVIDIA''s Nemotron-Labs Cascade-3 (30B mixture of experts, 3B active, for agentic coding and tools) as Xylolabs'' calibrated NVFP4 quant on the RTX 5070 alone, the experts that do not fit in host memory. It leaves the 3060 free and writes and reads slower than the two-card Q4_K_S card.'
+summary: 'NVIDIA''s Nemotron-Labs Cascade-3 (30B mixture of experts, 3B active, for agentic coding and tools) as Xylolabs'' calibrated NVFP4 quant on the RTX 5070 alone, the experts that do not fit in host memory. It leaves the 3060 free; about 36 tokens a second written, as llama.cpp with its experts on the CPU (the two-card NVFP4 card writes 133).'
 gpus: '0'
 vram_gib: 11.0
 ctx: '65536'

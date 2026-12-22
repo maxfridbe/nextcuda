@@ -40,10 +40,22 @@ int ns_nh_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void
 int ns_nh_rms_norm(ns_gpu* g, const float* x, const float* w, float* y, int64_t T, int64_t C, float eps);
 /* y += x */
 int ns_nh_add(ns_gpu* g, float* y, const float* x, int64_t n);
+// out [T] = each row of x [T, n]'s largest value's index (the lowest on a tie)
+int ns_nh_argmax(ns_gpu* g, const float* x, int32_t* out, int64_t T, int64_t n);
+// as ns_nh_rms_norm at 1,024 threads a row (decode's few rows)
+int ns_nh_rms_norm_wide(ns_gpu* g, const float* x, const float* w, float* y, int64_t T, int64_t C, float eps);
+// x [T, C] += a, then y = rms_norm(x) * w (a layer's residual add and the next layer's pre-norm in one kernel)
+int ns_nh_add_rms(ns_gpu* g, float* x, const float* a, const float* w, float* y, int64_t T, int64_t C, float eps);
 /* y [T][R] = x [T][C] . W [R][C]^T with W float32 (the router) */
 int ns_nh_gemv_f32(ns_gpu* g, const float* W, const float* x, float* y, int64_t T, int64_t R, int64_t C);
 /* out [T][L] = sum over the token's entries e in [tp[t], tp[t+1]) of w[e] * dn[e][L] (entries in token order) */
 int ns_nh_moe_combine(ns_gpu* g, float* out, const float* dn, const int32_t* tp, const float* w, int64_t T, int64_t L);
+// The router's choice on the device (decode, every expert resident): a token's K highest of sigmoid(logit) + bias, their
+// weights renormalized (w_norm) and scaled (w_scale, fold[e] or 1), the chosen experts' up and down addresses (base +
+// e * stride), entry rows (the token), seq (0..T*K inclusive), weights ws, up's scales us (up_scale[e] or 1), tp [T + 1]
+int ns_nh_route(ns_gpu* g, const float* logits, const float* bias, const float* fold, const float* up_scale, int64_t T, int64_t E, int64_t K, int w_norm,
+                float w_scale, const void* up_base, int64_t up_stride, const void* down_base, int64_t down_stride, uint64_t* up_ptrs, uint64_t* down_ptrs,
+                int32_t* rows, int32_t* seq, float* ws, float* us, int32_t* tp);
 
 /* out row j = x row rows[j] (rows of row_bytes, a multiple of 4) */
 int ns_nh_gather_rows(ns_gpu* g, const void* x, const int32_t* rows, void* out, int64_t row_bytes, int64_t n);
@@ -69,6 +81,8 @@ int ns_nh_dequant_f32(ns_gpu* g, int type, const void* src, int64_t n, float* ds
 /* Q8_1 blocks (36 bytes a 32 values, fp16 scale and sum) of rows x [T][C] (C a multiple of 32) */
 size_t ns_nh_q8_1_bytes(int64_t C, int64_t T);
 int ns_nh_quantize(ns_gpu* g, const float* x, int64_t T, int64_t C, void* out);
+// as ns_nh_quantize, of relu^2(x) (x left as it is)
+int ns_nh_quantize_relu2(ns_gpu* g, const float* x, int64_t T, int64_t C, void* out);
 /* y [ncols][n_out] = W [n_out][n_in] . xq [ncols] (W stored blocks of `type`, rows of n_in) */
 int ns_nh_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols);
 /* ns_nh_mmvq with the k-split one column takes, for any column count: each row's sums the same bits as one-column products */

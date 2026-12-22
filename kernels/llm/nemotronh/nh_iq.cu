@@ -364,6 +364,32 @@ size_t ns_nh_q8_1_bytes(int64_t C, int64_t T) {
     return (size_t) (C / 32) * sizeof(Q8_1) * (size_t) T;
 }
 
+// as q8_1_k, of relu^2(x) (x unchanged): the experts' up rows straight to the down product's input
+__global__ void q8_1_relu2_k(const float* __restrict__ x, Q8_1* __restrict__ y, int64_t nblk) {
+    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (b >= nblk) return;
+    const float r = fmaxf(x[b * 32 + lane], 0.0f);
+    const float v = r * r;
+    float amax = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float sum = warp_sum(v);
+    const float d = amax / 127.f;
+    y[b].qs[lane] = (int8_t) (amax == 0.f ? 0 : (int) roundf(v / d));
+    if (lane == 0) y[b].ds = __floats2half2_rn(d, sum);
+}
+
+int ns_nh_quantize_relu2(ns_gpu* g, const float* x, int64_t T, int64_t C, void* out) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (C % 32 != 0) return ns_fail("ns_nh_quantize_relu2: the columns a multiple of 32");
+    const int64_t nblk = T * C / 32;
+    if (nblk > 0) q8_1_relu2_k<<<blocks_for(nblk * 32, 256), 256, 0, g->q>>>(x, (Q8_1*) out, nblk);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
 int ns_nh_quantize(ns_gpu* g, const float* x, int64_t T, int64_t C, void* out) {
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));

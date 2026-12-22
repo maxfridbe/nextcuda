@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 
@@ -130,24 +131,177 @@ __global__ void __launch_bounds__(NT) attn_part_k(const float* __restrict__ q, i
     }
 }
 
-// out [T][Hq][D]: a block (D threads) a (row, query head), its splits merged
-__global__ void attn_merge_k(const float* __restrict__ part, int64_t splits, float* __restrict__ out) {
-    const int64_t rh = blockIdx.x;
-    const float* pr = part + rh * splits * (D + 2);
-    float m = -INFINITY;
-    for (int64_t s = 0; s < splits; ++s) m = fmaxf(m, pr[s * (D + 2) + D]);
-    float l = 0.0f, a = 0.0f;
-    for (int64_t s = 0; s < splits; ++s) {
-        const float ms = pr[s * (D + 2) + D];
-        if (ms == -INFINITY) continue;
-        const float f = expf(ms - m);
-        l += pr[s * (D + 2) + D + 1] * f;
-        a += pr[s * (D + 2) + threadIdx.x] * f;
+// Decode (one row): a block (128 threads) a (key head, split). Its keys in chunks of DK: a thread a key scores it against
+// the G query heads (the key's row read once, 16 bytes at a time; the queries broadcast from shared memory), a warp a head
+// takes the chunk's softmax (running max and sum), then a thread a dim sums the chunk's values for all G heads (the value
+// row read once, coalesced). The same partial results as attn_part_k (merged by attn_merge_k).
+constexpr int DK = 256, DT = 128, SCS = DK + 4;
+template <int G>
+__global__ void __launch_bounds__(DT) attn_dec_k(const float* __restrict__ q, int64_t qs, const __half* __restrict__ kc, const __half* __restrict__ vc,
+                                                 int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0, int64_t splits, int64_t per, float* __restrict__ part) {
+    __shared__ __align__(16) float qsh[G][D];
+    __shared__ __align__(16) float sc[G][SCS];
+    __shared__ float fac[G], lsum[G], mrun[G];
+    const int64_t hk = blockIdx.x, sp = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int64_t kv = p0 + 1;
+    const int64_t j0 = sp * per, j1 = min(kv, j0 + per);
+    const float scale = rsqrtf((float) D);
+    for (int i = tid; i < G * D; i += DT) qsh[i / D][i % D] = q[(hk * G + i / D) * D + i % D] * scale;
+    if (tid < G) {
+        mrun[tid] = -INFINITY;
+        lsum[tid] = 0.0f;
     }
-    out[rh * D + threadIdx.x] = a / l;
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    const __half* kb = kc + hk * cap * D;
+    const __half* vb = vc + hk * cap * D;
+    for (int64_t c0 = j0; c0 < j1; c0 += DK) {
+        const int nk = (int) min((int64_t) DK, j1 - c0);
+        __syncthreads();
+        // scores: two keys a thread, the queries read four at a time (each read used for both keys)
+        for (int kk = 2 * tid; kk < nk; kk += 2 * DT) {
+            const bool two = kk + 1 < nk;
+            const uint4* ka = reinterpret_cast<const uint4*>(kb + (c0 + kk) * D);
+            const uint4* kb2 = reinterpret_cast<const uint4*>(kb + (c0 + kk + (two ? 1 : 0)) * D);
+            float s0[G], s1[G];
+#pragma unroll
+            for (int h = 0; h < G; ++h) s0[h] = s1[h] = 0.0f;
+#pragma unroll 2
+            for (int c = 0; c < D / 8; ++c) {
+                const uint4 ua = ka[c], ub = kb2[c];
+                const __half2* ha = reinterpret_cast<const __half2*>(&ua);
+                const __half2* hb = reinterpret_cast<const __half2*>(&ub);
+                float fa[8], fb[8];
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const float2 x = __half22float2(ha[w]), y = __half22float2(hb[w]);
+                    fa[2 * w] = x.x;
+                    fa[2 * w + 1] = x.y;
+                    fb[2 * w] = y.x;
+                    fb[2 * w + 1] = y.y;
+                }
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const float4 q0 = *reinterpret_cast<const float4*>(&qsh[h][c * 8]);
+                    const float4 q1 = *reinterpret_cast<const float4*>(&qsh[h][c * 8 + 4]);
+                    const float qv[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        s0[h] = __fmaf_rn(qv[i], fa[i], s0[h]);
+                        s1[h] = __fmaf_rn(qv[i], fb[i], s1[h]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                sc[h][kk] = s0[h];
+                if (two) sc[h][kk + 1] = s1[h];
+            }
+        }
+        __syncthreads();
+        const int nk4 = (nk + 3) & ~3;
+        for (int h = warp; h < G; h += DT / 32) {
+            float m = -INFINITY;
+            for (int kk = lane; kk < nk; kk += 32) m = fmaxf(m, sc[h][kk]);
+            m = warp_max(m);
+            const float mo = mrun[h], mn = fmaxf(mo, m);
+            float sum = 0.0f;
+            for (int kk = lane; kk < nk4; kk += 32) {
+                const float e = kk < nk ? expf(sc[h][kk] - mn) : 0.0f;
+                sc[h][kk] = e;
+                sum += e;
+            }
+            sum = warp_sum(sum);
+            if (lane == 0) {
+                const float f = mo == -INFINITY ? 0.0f : expf(mo - mn);
+                fac[h] = f;
+                lsum[h] = lsum[h] * f + sum;
+                mrun[h] = mn;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] *= fac[h];
+        // values: a thread a dim for all G heads, four keys at a time (the probabilities read four at a time)
+        for (int kk = 0; kk < nk4; kk += 4) {
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = kk + i < nk ? __half2float(vb[(c0 + kk + i) * D + tid]) : 0.0f;
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float4 p = *reinterpret_cast<const float4*>(&sc[h][kk]);
+                acc[h] = __fmaf_rn(p.x, v[0], acc[h]);
+                acc[h] = __fmaf_rn(p.y, v[1], acc[h]);
+                acc[h] = __fmaf_rn(p.z, v[2], acc[h]);
+                acc[h] = __fmaf_rn(p.w, v[3], acc[h]);
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        float* pr = part + ((hk * G + h) * splits + sp) * (D + 2);
+        pr[tid] = acc[h];
+        if (tid == 0) {
+            pr[D] = mrun[h];
+            pr[D + 1] = lsum[h];
+        }
+    }
+}
+
+// out [T][Hq][D]: a block (D threads) a (row, query head), its splits merged - the splits' weights exp(m_s - m) found
+// once (the threads over the splits), then a thread a dim sums the splits' outputs (independent loads)
+constexpr int MS = 1024;
+__global__ void attn_merge_k(const float* __restrict__ part, int64_t splits, float* __restrict__ out) {
+    __shared__ float wsh[MS];
+    __shared__ float red[D / 32];
+    const int64_t rh = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float* pr = part + rh * splits * (D + 2);
+    const int ns = (int) (splits < MS ? splits : MS);
+    float m = -INFINITY;
+    for (int s = tid; s < ns; s += D) m = fmaxf(m, pr[(int64_t) s * (D + 2) + D]);
+    m = warp_max(m);
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    m = red[0];
+#pragma unroll
+    for (int w = 1; w < D / 32; ++w) m = fmaxf(m, red[w]);
+    __syncthreads();
+    float l = 0.0f;
+    for (int s = tid; s < ns; s += D) {
+        const float ms = pr[(int64_t) s * (D + 2) + D];
+        const float f = ms == -INFINITY ? 0.0f : expf(ms - m);
+        wsh[s] = f;
+        l += pr[(int64_t) s * (D + 2) + D + 1] * f;
+    }
+    l = warp_sum(l);
+    if (lane == 0) red[warp] = l;
+    __syncthreads();
+    l = 0.0f;
+#pragma unroll
+    for (int w = 0; w < D / 32; ++w) l += red[w];
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    int s = 0;
+    for (; s + 4 <= ns; s += 4) {
+        a0 = __fmaf_rn(wsh[s], pr[(int64_t) s * (D + 2) + tid], a0);
+        a1 = __fmaf_rn(wsh[s + 1], pr[(int64_t) (s + 1) * (D + 2) + tid], a1);
+        a2 = __fmaf_rn(wsh[s + 2], pr[(int64_t) (s + 2) * (D + 2) + tid], a2);
+        a3 = __fmaf_rn(wsh[s + 3], pr[(int64_t) (s + 3) * (D + 2) + tid], a3);
+    }
+    for (; s < ns; ++s) a0 = __fmaf_rn(wsh[s], pr[(int64_t) s * (D + 2) + tid], a0);
+    out[rh * D + tid] = ((a0 + a1) + (a2 + a3)) / l;
 }
 
 }  // namespace
+
+// NS_NHS_ATTN_DEC=0: decode rows by attn_part_k as prompts
+static bool dec_on() {
+    static const bool on = [] { const char* v = std::getenv("NS_NHS_ATTN_DEC"); return !(v && v[0] == '0'); }();
+    return on;
+}
 
 extern "C" {
 
@@ -155,11 +309,23 @@ int64_t ns_nhs_attn_splits(ns_gpu* g, int64_t T, int64_t Hkv, int64_t kv) {
     int sms = 0;
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, g->dev) != cudaSuccess || sms <= 0) sms = 32;
     const int64_t blocks = T * Hkv;
-    // two blocks an SM at least; a split at least 128 keys
-    int64_t s = (2 * sms + blocks - 1) / blocks;
-    const int64_t most = (kv + 127) / 128;
+    if (T == 1 && dec_on()) {
+        // decode (attn_dec_k): splits of DK keys or fewer, at least four blocks an SM while there are keys for them
+        int64_t s = (kv + DK - 1) / DK;
+        const int64_t want = (4 * sms + blocks - 1) / blocks, most = (kv + KT - 1) / KT;
+        const int64_t w = want < most ? want : most;
+        if (s < w) s = w;
+        if (s > 1024) s = 1024;   // (attn_merge_k's MS)
+        return s < 1 ? 1 : s;
+    }
+    // a split at least a tile of keys (at 128 a decode row of a few hundred keys ran as six
+    // blocks of four tiles each: 49 us on the 3060)
+    // eight blocks an SM (a decode row is two blocks of key heads: at two an SM, 22K keys were 25 tiles a block in turn and
+    // the attention a quarter of the token)
+    int64_t s = (8 * sms + blocks - 1) / blocks;
+    const int64_t most = (kv + KT - 1) / KT;
     if (s > most) s = most;
-    if (s > 64) s = 64;
+    if (s > 256) s = 256;
     return s < 1 ? 1 : s;
 }
 
@@ -176,6 +342,19 @@ int ns_nhs_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const voi
     const int64_t per = ((kv + splits - 1) / splits + KT - 1) / KT * KT;
     float* part = (float*) scratch;
     const dim3 grid((unsigned) (T * Hkv), (unsigned) splits);
+    if (T == 1 && dec_on()) {
+        switch (Hq / Hkv) {
+            case 16: attn_dec_k<16><<<grid, DT, 0, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, Hq, Hkv, cap, p0, splits, per, part); break;
+            case 8: attn_dec_k<8><<<grid, DT, 0, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, Hq, Hkv, cap, p0, splits, per, part); break;
+            case 4: attn_dec_k<4><<<grid, DT, 0, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, Hq, Hkv, cap, p0, splits, per, part); break;
+            case 2: attn_dec_k<2><<<grid, DT, 0, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, Hq, Hkv, cap, p0, splits, per, part); break;
+            default: return ns_fail("ns_nhs_attn: 2, 4, 8 or 16 query heads a key head");
+        }
+        NS_LAUNCH_CHECK();
+        attn_merge_k<<<(unsigned) Hq, D, 0, g->q>>>(part, splits, out);
+        NS_LAUNCH_CHECK();
+        return 0;
+    }
     switch (Hq / Hkv) {
         case 16: attn_part_k<16><<<grid, NT, 0, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, Hq, Hkv, cap, p0, splits, per, part); break;
         case 8: attn_part_k<8><<<grid, NT, 0, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, Hq, Hkv, cap, p0, splits, per, part); break;

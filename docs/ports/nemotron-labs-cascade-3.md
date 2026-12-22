@@ -8,8 +8,9 @@ builds, two cards:
 
 - **`nemotron-labs-cascade-3-q4ks`**: prithivMLmods' Q4_K_S GGUF (20.4 GiB) over the RTX 3060 and the RTX 5070 of
   brainiac-nvidia, every weight resident, 64K context.
-- **`nemotron-labs-cascade-3-nvfp4-5070`**: Xylolabs' ModelOpt NVFP4 checkpoint, converted on the box, on the RTX 5070
-  alone with the experts that do not fit in pinned host memory.
+- **`nemotron-labs-cascade-3-nvfp4`**: Xylolabs' ModelOpt NVFP4 checkpoint, converted on the box, over the same two
+  cards (17.6 GiB); **`nemotron-labs-cascade-3-nvfp4-5070`** the same file on the RTX 5070 alone with the experts that do
+  not fit in pinned host memory.
 
 ## The model
 
@@ -95,25 +96,66 @@ read and answered from; streaming as the other chat models.
 
 ## Speed (brainiac-nvidia)
 
-`llm generate --prompt-files`, greedy, 128 tokens written after each prompt (`docs/` text, the chat template); a run's
-second prompt onward (the first of a run pays the first passes' setup: 671 tokens in 2.1 s cold, 0.6 s warm). llama.cpp:
-`llama-bench -fa 1` (pp: a prompt of that many tokens, tg: 128 tokens written).
+`llm generate`, greedy, 256 tokens written after the gate's prompt (53 tokens), or 128 after a 22,624-token prompt of
+`docs/` text; llama.cpp 6afa9a3 built with CUDA for sm_86 and sm_120: `llama-bench -fa 1 -p 0 -n 256` (tg; `-d 22624`
+for the long one). Both programs the 3060 first and the 5070 last with the head (`--gpu 1,0`; llama.cpp `-dev
+CUDA1/CUDA0` - its default order, the 5070 first, writes 134 with the Q4_K_S file and 114 with the NVFP4 one).
 
-| | pp 0.7K | pp 4.8K | pp 11K | pp 18.9K | tg after 0.7K | tg after 4.8K | tg after 11K | tg after 18.9K |
-|---|---|---|---|---|---|---|---|---|
-| nextcuda Q4_K_S, 3060 + 5070 | 1,100 | 1,308 | 1,035 | 807 | 118 | 114 | 106 | 99 |
-| llama.cpp Q4_K_S, both cards | 2,448 (pp512) | 3,320 (pp4096) | | 3,426 (pp16384) | 134 | | | |
-| nextcuda NVFP4, the 5070 alone | 920 | 1,286 | 1,169 | 991 | 35 | 35 | 35 | 35 |
-| llama.cpp NVFP4, the 5070, experts on the CPU (`-ncmoe 99`) | 616 (pp512) | 629 (pp4096) | | | 36 (± 13) | | | |
-| llama.cpp NVFP4, both cards | 2,040 | 2,437 | | 2,463 | 114 | | | |
+| written (tok/s) | short | after 22.6K |
+|---|---|---|
+| nextcuda Q4_K_S, both cards | **154** | 139 |
+| llama.cpp Q4_K_S, both cards | 150 | 141 |
+| nextcuda NVFP4, both cards (`nemotron-labs-cascade-3-nvfp4`) | **133** | **124** |
+| llama.cpp NVFP4, both cards | 125 | 119 |
+| nextcuda NVFP4, the 5070 alone (experts in pinned memory) | 36 | |
+| llama.cpp NVFP4, the 5070, experts on the CPU (`-ncmoe 99`) | 36 (± 13) | |
 
-Before the silo's attention the two-card build read 11K tokens at 270 tok/s and wrote 51 tok/s after them, and refused
-past 12,288; before the pipeline a 4.8K prompt read at 449 (pipelined: 694, both cold); passes of 512 rows read 4.8K at
-963, of 1,024 at 1,308.
+Read: 22,624 tokens in 33 s (690 tok/s) with Q4_K_S, 26.5 s (850) with NVFP4, as before; llama.cpp's prompt speed stays
+2.5-4x ahead (below).
 
-The NVFP4 build on one card keeps 9 of 23 MoE layers' experts on the 5070 and reads the rest from pinned memory over
-gen4 x16 as decode asks (14 layers' worth): 35 tok/s, as llama.cpp with its experts on the CPU. Its prompts read faster
-than the two-card build's (the 3060 is half of every two-card pass).
+### Decode: what closed the gap (2026-12-21)
+
+The port wrote 118 (Q4_K_S) and fell to 94 by 22K. nsys on the decode (`--cuda-graph-trace=node`; llama.cpp's the same
+way) put it down to the time between kernels, not the products - every product ran at 80-95% of its card's bandwidth,
+the same as llama.cpp's to the microsecond on each shape:
+
+| | 3060 span | 5070 span | between tokens |
+|---|---|---|---|
+| the port | 4.89 ms (busy 4.60) | 3.17 ms (busy 2.77) | 0.25 ms |
+| llama.cpp | 3.92 ms (busy 3.89) | 2.68 ms | 0.41 ms |
+| now | 4.05 ms (busy 3.99) | 2.55 ms (busy 2.51) | 0.11 ms |
+
+- **The routing on the GPU** (`ns_nh_route`, decode with a layer's experts in VRAM): the router's logits were read back at
+  every MoE layer (23 waits a token) to choose and upload the experts' addresses; a block a token now picks the six
+  (sigmoid plus the bias, the lower index on a tie as the host's sort), writes the addresses, rows and weights, and the
+  products read them. 117 -> 123.
+- **The rows to the next card ordered on the GPUs** (`copy_from_peer_async`): the host no longer waits for the 3060 before
+  queueing the 5070's work.
+- **The decode scan a warp a row** (`ssm_warp_k`: the 128 state values four a lane, the dot with C by shuffles): 28.8 ->
+  12 us a layer on the 3060; **the MoE combine over columns too** (one block a token was 13 us on the 3060). 123 -> 130.
+- **The decode layers as CUDA graphs** (`ns_capture_launch_keep`: captured each token, the kept graph updated): ~350
+  kernels a token on the 3060 back to back. One graph of the card's layers kept the 3060 idle while the host captured it
+  (0.9 ms); a graph of four layers, the first of one, lets it start at once. 130 -> 145.
+- **Fewer, quicker small kernels**: the residual add and the next layer's norm in one kernel, at 1,024 threads for
+  decode rows (the norm alone was 6.4 us on the 3060 at 256; `ns_nh_rms_norm` keeps 256 - other engines share it), a
+  plain MoE's experts reading the layer input's Q8_1 (it was quantized twice), relu^2 inside the quantize before each
+  down product. 145 -> 150.
+- **The greedy pick on the GPU** (`Sampler::greedy`: the argmax there, 4 bytes back instead of 512 KB of logits and the
+  host's argmax): 150 -> 154.
+- **Attention for decode rows** (the silo's `attn_dec_k`): the prompt kernel took 470 us a call at 22K keys on the 3060
+  (3% of its arithmetic: 32-key tiles, four barriers each). A thread a key now scores it against the 16 query heads (the
+  row read once, the queries four at a time from shared memory, two keys a thread), a warp a head keeps the softmax, a
+  thread a dim sums the values for all 16 heads; splits of 256 keys, merged in parallel. 138 us a call; after 22K, 94 ->
+  139 (NVFP4 107 -> 124).
+
+Each has its switch (`NS_NH_DEV_ROUTE`, `NS_NH_PEER_HAND`, `NS_NH_SSM_WARP`, `NS_NH_GRAPH`, `NS_NH_GRAPH_LAYERS`,
+`NS_NH_ADD_RMS`, `NS_NH_GPU_PICK`, `NS_NHS_ATTN_DEC`: docs/environment.md). Their numbers, against llama.cpp's logits on
+512 tokens of the model's own text teacher-forced a token a pass (decode's kernels): Q4_K_S KL 0.0220 (0.0206 before),
+top-1 94.7% (94.7%); NVFP4 0.0168 (0.0174), 96.1% (95.9%); 64-row passes the same bits as before. The greedy text is the
+same with each switch off as on, but for the routing (the device's `expf`) and the norm's summation order.
+
+The NVFP4 file on the 5070 alone stays at 36: 14 layers' experts cross gen4 x16 every token (llama.cpp's CPU experts
+the same). Over both cards it is the fastest NVFP4 here: the 3060 runs its W4A8 products as the 5070 does.
 
 ## Gate
 
@@ -122,14 +164,16 @@ than the two-card build's (the 3060 is half of every two-card pass).
 
 ## What is left
 
-- **Prompt speed against llama.cpp** (2.5-4x behind). The silo's attention is float32 on the CUDA cores (its cost grows
-  with the context: 1,308 tok/s at 4.8K, 807 at 18.9K, where llama.cpp's tensor-core flash attention holds 3,400); the
-  experts' prompt products expand each expert to half and run one GEMM an expert. A tensor-core attention and grouped
-  expert GEMMs (inkling2's `pattn.cu` / `pgemm.cu` designs) are the next steps, in the silo.
-- **Decode on two cards** is 118 against llama.cpp's 134: the router's choice is read back to the host every MoE layer
-  (23 waits a token), as the engine always did; on-device top-k and CUDA graphs (the MoE playbook's items 5 and 7).
+- **Prompt speed against llama.cpp** (2.5-4x behind). The silo's prompt attention is float32 on the CUDA cores (its cost
+  grows with the context); the experts' prompt products expand each expert to half and run one GEMM an expert. A
+  tensor-core attention and grouped expert GEMMs (inkling2's `pattn.cu` / `pgemm.cu` designs) are the next steps, in the
+  silo.
+- **Long-context decode**: 139 against llama.cpp's 141 after 22K. The decode attention reads its keys at about half the
+  3060's bandwidth (138 us against 64); a tile of keys through shared memory, coalesced, is the next step.
+- **Sampling with a temperature** reads the logits back and samples on the host (`Sampler::device` is not taken yet).
+- **The split**: llama.cpp puts 26 layers on each card, this engine 28 on the 3060 - a prompt pass's buffers (1,024 rows,
+  ~340 MiB a card) leave the 5070 no room for one more MoE layer at 64K.
 - **NVFP4 on the 5070's FP4 tensor cores**: the products here decode E2M1 to int8 against 8-bit activations (W4A8, the
   same arithmetic as llama.cpp's). Native FP4 MMA (qwen4's silo) would quantize the activations to FP4 too - Xylolabs
-  measured W4A4 at KL 0.121 against W4A16's 0.048 - and decode is bound by the PCIe reads of the host experts, not the
-  products. The cache's hit rate (an expert profile saved by the server, `expert-profile.txt`) is the lever there.
+  measured W4A4 at KL 0.121 against W4A16's 0.048.
 - Drafts: these files carry no MTP block, so decode writes a token a pass.

@@ -415,8 +415,13 @@ impl Engine for Served {
             (Some(l), _) => smp.sample(&l),
             (None, Some(x)) => {
                 let _w = self.work.lock().unwrap();
-                let l = self.m.pass(sess_mut(s)?, &[x], 1)?.pop().unwrap_or_default();
-                smp.sample(&l)
+                if smp.greedy() && std::env::var("NS_NH_GPU_PICK").map_or(true, |v| v != "0") {
+                    // nothing reads the logits: the argmax on the GPU, 4 bytes back instead of the vocabulary's 512 KB
+                    self.m.pass_greedy(sess_mut(s)?, x)?
+                } else {
+                    let l = self.m.pass(sess_mut(s)?, &[x], 1)?.pop().unwrap_or_default();
+                    smp.sample(&l)
+                }
             }
             (None, None) => return Err(e("a decoder with nothing to draw from")),
         };

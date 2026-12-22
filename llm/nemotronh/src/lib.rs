@@ -227,6 +227,30 @@ struct Moe {
     /// down's folded into the combine's weight (none: 1)
     up_scale: Option<Vec<f32>>,
     fold: Option<Vec<f32>>,
+    /// bias, fold and up_scale on the device, for the router's choice there (decode with the experts resident)
+    dev: RouteDev,
+}
+
+/// The instantiated CUDA graphs of a decode pass's layer chunks (ns_capture_launch_keep's), null before a chunk's first capture
+struct GraphExec(Vec<*mut c_void>);
+// SAFETY: a handle the driver owns, used under its mutex from one thread at a time.
+unsafe impl Send for GraphExec {}
+
+struct RouteDev {
+    bias: DevBuf,
+    fold: Option<DevBuf>,
+    up_scale: Option<DevBuf>,
+}
+
+impl RouteDev {
+    fn new(gpu: &Arc<Gpu>, bias: &[f32], fold: Option<&[f32]>, up_scale: Option<&[f32]>) -> Result<RouteDev> {
+        let put = |v: &[f32]| -> Result<DevBuf> {
+            let b = DevBuf::f32(gpu, v.len())?;
+            b.write(0, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+            Ok(b)
+        };
+        Ok(RouteDev { bias: put(bias)?, fold: fold.map(put).transpose()?, up_scale: up_scale.map(put).transpose()? })
+    }
 }
 
 enum Mix {
@@ -368,6 +392,18 @@ pub struct NemotronH {
     predict: bool,
     /// decode multiplies the experts it has while the misses are read, the missed ones in a second batch (NS_NH_OVERLAP=0: all after the reads)
     overlap: bool,
+    /// decode routes resident experts on the device (NS_NH_DEV_ROUTE=0: on the host)
+    dev_route: bool,
+    /// a decode pass's rows to the next card ordered on the GPUs (the host goes on queueing the next card's work), through
+    /// this pinned staging (NS_NH_PEER_HAND=0: read back to the host, then up)
+    hand_stage: std::sync::Mutex<Option<HostBuf>>,
+    /// a decode pass's layers on this card replayed as one CUDA graph (the exec kept, its arguments updated each token):
+    /// the ~350 small kernels a token back to back with no launch gaps between them (NS_NH_GRAPH=0: launched one by one)
+    graph: std::sync::Mutex<GraphExec>,
+    graph_off: std::sync::atomic::AtomicBool,
+    /// the head part: the next pass's token picked here (argmax on the GPU, 4 bytes read back, not the logits)
+    pick: std::sync::atomic::AtomicBool,
+    picked: std::sync::atomic::AtomicU32,
     /// NS_NH_DYN_VRAM=1: decode's copies up go into the VRAM tier's slots (LRU) instead of a per-pass buffer. Off: measured, 48K copies
     /// in gave 7 % more VRAM hits and twice the misses (what it gives up is not in pinned memory), decode 9.2 -> 7.0 tok/s
     dyn_vram: bool,
@@ -1179,7 +1215,10 @@ impl NemotronH {
                         sh_down: read(&w("ffn_down_shexp"))?,
                         up_scale: scales(&f, l, "ffn_up_exps", g.experts)?,
                         fold: scales(&f, l, "ffn_down_exps", g.experts)?,
+                        dev: RouteDev { bias: DevBuf::f32(&gpu, 1)?, fold: None, up_scale: None },
                     };
+                    let mut m = m;
+                    m.dev = RouteDev::new(&gpu, &m.bias, m.fold.as_deref(), m.up_scale.as_deref())?;
                     if m.router.rows != g.experts || m.bias.len() != g.experts || m.up.rows != g.n_ff_exp || m.up.cols != g.ew() || m.down.rows != g.ew() || m.down.cols != g.n_ff_exp {
                         return Err(e(format!("layer {l}: the experts' shapes ({} x {} up, {} x {} down, a router of {}) are not the metadata's", m.up.rows, m.up.cols, m.down.rows, m.down.cols, m.router.rows)));
                     }
@@ -1286,7 +1325,7 @@ impl NemotronH {
         if silo.is_some() {
             log(format!("nemotronh: the silo's attention on {} (any length)", gpu.name));
         }
-        Ok(NemotronH { g, file: f, gpu, k, silo, layers, embd, output_norm, output, lo, hi, next: None, arena, cache, io, inflight: Default::default(), chunk, resident_rows, borrow_bytes, arena_home, lent: Default::default(), predict: std::env::var("NS_NH_PREDICT").map_or(true, |v| v != "0"), pred: Default::default(), pred_ahead: std::env::var("NS_NH_PRED_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1), pred_k: std::env::var("NS_NH_PRED_K").ok().and_then(|v| v.parse().ok()).unwrap_or(22), w16, dense_gemm_min: std::env::var("NS_NH_DENSE_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16), times: Default::default(), load_s, cpu, cpu_frac, dyn_vram: std::env::var("NS_NH_DYN_VRAM").is_ok_and(|v| v == "1"), overlap: std::env::var("NS_NH_OVERLAP").map_or(true, |v| v != "0"), pre_k: std::env::var("NS_NH_PRE_K").ok().and_then(|v| v.parse().ok()).unwrap_or(8), tail_skip: std::env::var("NS_NH_TAIL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(8), tail_vram: std::env::var("NS_NH_TAIL_TIER").is_ok_and(|v| v == "vram"), copy_lane: std::env::var("NS_NH_COPY_LANE").map_or(true, |v| v != "0"), copy_batch, ring })
+        Ok(NemotronH { g, file: f, gpu, k, silo, layers, embd, output_norm, output, lo, hi, next: None, arena, cache, io, inflight: Default::default(), chunk, resident_rows, borrow_bytes, arena_home, lent: Default::default(), predict: std::env::var("NS_NH_PREDICT").map_or(true, |v| v != "0"), pred: Default::default(), pred_ahead: std::env::var("NS_NH_PRED_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1), pred_k: std::env::var("NS_NH_PRED_K").ok().and_then(|v| v.parse().ok()).unwrap_or(22), w16, dense_gemm_min: std::env::var("NS_NH_DENSE_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16), times: Default::default(), load_s, cpu, cpu_frac, dyn_vram: std::env::var("NS_NH_DYN_VRAM").is_ok_and(|v| v == "1"), overlap: std::env::var("NS_NH_OVERLAP").map_or(true, |v| v != "0"), dev_route: std::env::var("NS_NH_DEV_ROUTE").map_or(true, |v| v != "0"), hand_stage: std::sync::Mutex::new(None), graph: std::sync::Mutex::new(GraphExec(Vec::new())), graph_off: Default::default(), pick: Default::default(), picked: Default::default(), pre_k: std::env::var("NS_NH_PRE_K").ok().and_then(|v| v.parse().ok()).unwrap_or(8), tail_skip: std::env::var("NS_NH_TAIL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(8), tail_vram: std::env::var("NS_NH_TAIL_TIER").is_ok_and(|v| v == "vram"), copy_lane: std::env::var("NS_NH_COPY_LANE").map_or(true, |v| v != "0"), copy_batch, ring })
     }
 
     /// A new conversation of up to `max_ctx` tokens
@@ -1422,6 +1461,15 @@ impl NemotronH {
         Ok(Q8 { buf })
     }
 
+    /// relu^2(x) as Q8_1 (x unchanged)
+    fn quantize_relu2(&self, x: *const f32, cols: usize, t: usize) -> Result<Q8> {
+        // SAFETY: arithmetic only.
+        let buf = self.arena.bytes(unsafe { (self.k.q8_1_bytes)(cols as i64, t as i64) })?;
+        // SAFETY: t rows of cols floats at x, the Q8_1 buffer sized for them.
+        self.op("quantize relu2", || unsafe { (self.k.quantize_relu2)(self.raw(), x, t as i64, cols as i64, buf.ptr()) })?;
+        Ok(Q8 { buf })
+    }
+
     /// y [t, rows] = w . x [t, cols]; `xq`: x's Q8_1 when the caller has it
     fn matmul(&self, w: &Mat, x: &DevBuf, xq: Option<&Q8>, t: usize, y: &DevBuf) -> Result<()> {
         let k = self.k;
@@ -1485,8 +1533,10 @@ impl NemotronH {
     }
 
     fn rms(&self, x: &DevBuf, w: &DevBuf, y: &DevBuf, rows: usize, c: usize) -> Result<()> {
+        // (decode's few rows at 1,024 threads a row)
+        let f = if rows <= 8 { self.k.rms_norm_wide } else { self.k.rms_norm };
         // SAFETY: rows of c floats.
-        self.op("rms", || unsafe { (self.k.rms_norm)(self.raw(), x.fp(), w.fp(), y.fp(), rows as i64, c as i64, self.g.eps) })
+        self.op("rms", || unsafe { f(self.raw(), x.fp(), w.fp(), y.fp(), rows as i64, c as i64, self.g.eps) })
     }
 
     fn add(&self, y: &DevBuf, x: &DevBuf, n: usize) -> Result<()> {
@@ -1638,6 +1688,13 @@ impl NemotronH {
             None => h,
         };
         lap("router+latent");
+        // decode with this layer's experts resident: the choice made on the device, nothing read back to the host (the
+        // host's choice below waits for the router at every MoE layer); NS_NH_DEV_ROUTE=0: the host's
+        if let (true, Home::Vram(ub), Home::Vram(db)) = (t <= SMALL && self.dev_route, &m.up.home, &m.down.home) {
+            let mo = self.moe_dev(m, &logits, lat, t, ub, db, m.to_latent.is_none().then_some(&hq8))?;
+            lap("expert up+down");
+            return self.moe_tail(m, h, &hq8, mo, t);
+        }
         let guess = match x {
             Some(x) => self.predict_launch(m.layer, x)?,
             None => None,
@@ -2078,6 +2135,13 @@ impl NemotronH {
                 c.pre_done[b] = tk;
             }
         }
+        lap("cpu done");
+        self.moe_tail(m, h, &hq8, mo, t)
+    }
+
+    /// The routed experts' sum `mo` [t, latent] back to the full width (a latent MoE), plus the shared expert
+    fn moe_tail(&self, m: &Moe, h: &DevBuf, hq8: &Q8, mo: DevBuf, t: usize) -> Result<DevBuf> {
+        let (g, k) = (&self.g, self.k);
         let out = match &m.from_latent {
             Some(fl) => {
                 let o = self.arena.f32(t * g.n_embd)?;
@@ -2086,17 +2150,75 @@ impl NemotronH {
             }
             None => mo,
         };
-        lap("combine+latent up");
         // the shared expert on the full width
         let su = self.arena.f32(t * g.n_ff_shared)?;
-        self.matmul(&m.sh_up, h, Some(&hq8), t, &su)?;
-        // SAFETY: n floats.
-        self.op("relu2", || unsafe { (k.relu2)(self.raw(), su.fp(), (t * g.n_ff_shared) as i64) })?;
+        self.matmul(&m.sh_up, h, Some(hq8), t, &su)?;
         let sd = self.arena.f32(t * g.n_embd)?;
-        self.matmul(&m.sh_down, &su, None, t, &sd)?;
+        if t < self.dense_gemm_min && m.sh_down.ty != GType::F32 {
+            // the down product reads the Q8_1 rows alone: relu^2 taken as they are made
+            let sq = self.quantize_relu2(su.fp(), g.n_ff_shared, t)?;
+            self.matmul(&m.sh_down, &su, Some(&sq), t, &sd)?;
+        } else {
+            // SAFETY: n floats.
+            self.op("relu2", || unsafe { (k.relu2)(self.raw(), su.fp(), (t * g.n_ff_shared) as i64) })?;
+            self.matmul(&m.sh_down, &su, None, t, &sd)?;
+        }
         self.add(&out, &sd, t * g.n_embd)?;
-        lap("shared expert");
         Ok(out)
+    }
+
+    /// A decode pass's routed experts with the layer's experts in VRAM, all on the device: the router's choice
+    /// (`ns_nh_route`) writes the chosen experts' addresses, the entries' rows and weights, and the products read them
+    /// `hq8`: the layer's input as Q8_1 already (a plain MoE's experts read the token itself)
+    #[allow(clippy::too_many_arguments)]
+    fn moe_dev(&self, m: &Moe, logits: &DevBuf, lat: &DevBuf, t: usize, ub: &DevBuf, db: &DevBuf, hq8: Option<&Q8>) -> Result<DevBuf> {
+        let (g, k) = (&self.g, self.k);
+        let (n, ew, nf) = (t * g.used, g.ew(), g.n_ff_exp);
+        let ptrs = self.arena.bytes(n * 16)?;
+        // rows [n] | seq [n + 1] | tp [t + 1]
+        let ints = self.arena.bytes((2 * n + t + 2) * 4)?;
+        let fl = self.arena.f32(2 * n)?;
+        // SAFETY: offsets inside the buffers just sized.
+        let (up_p, down_p) = (ptrs.ptr().cast::<u64>(), unsafe { ptrs.ptr().cast::<u64>().add(n) });
+        let (rows_p, seq_p, tp_p) = unsafe {
+            let b = ints.ptr().cast::<i32>();
+            (b, b.add(n), b.add(2 * n + 1))
+        };
+        let (ws_p, us_p) = (fl.fp(), unsafe { fl.fp().add(n) });
+        let opt = |b: &Option<DevBuf>| b.as_ref().map_or(std::ptr::null(), |b| b.fp().cast_const());
+        // SAFETY: logits [t, experts]; the device copies of bias, fold and up_scale [experts]; the outputs as sized above.
+        self.op("route", || unsafe {
+            (k.route)(self.raw(), logits.fp(), m.dev.bias.fp(), opt(&m.dev.fold), opt(&m.dev.up_scale), t as i64, g.experts as i64, g.used as i64,
+                      g.w_norm as i32, g.w_scale, ub.ptr().cast_const(), m.up.stride as i64, db.ptr().cast_const(), m.down.stride as i64,
+                      up_p, down_p, rows_p, seq_p, ws_p, us_p, tp_p)
+        })?;
+        let latq_own;
+        let latq = match hq8 {
+            Some(q) => q,
+            None => {
+                latq_own = self.quantize(lat.fp(), ew, t)?;
+                &latq_own
+            }
+        };
+        let u = self.arena.f32(n * nf)?;
+        let dn = self.arena.f32(n * ew)?;
+        // SAFETY: n experts' up [n_ff, latent] by address, the tokens' Q8_1 rows by `rows`, u [n][n_ff].
+        self.op("expert up", || unsafe {
+            (k.mmvq_ptrs)(self.raw(), m.up.ty.code() as i32, up_p.cast_const().cast(), rows_p.cast_const(), latq.buf.ptr(), u.fp(), ew as i64, nf as i64, n as i64)
+        })?;
+        if m.up_scale.is_some() {
+            // SAFETY: u holds n rows of n_ff; seq is 0..n (each row its own entry), us the rows' scales.
+            self.op("scale rows", || unsafe { (k.moe_combine)(self.raw(), u.fp(), u.fp().cast_const(), seq_p.cast_const(), us_p.cast_const(), n as i64, nf as i64) })?;
+        }
+        let uq8 = self.quantize_relu2(u.fp(), nf, n)?;
+        // SAFETY: n experts' down [latent, n_ff] by address, entry j's Q8_1 row (seq), dn [n][latent].
+        self.op("expert down", || unsafe {
+            (k.mmvq_ptrs)(self.raw(), m.down.ty.code() as i32, down_p.cast_const().cast(), seq_p.cast_const(), uq8.buf.ptr(), dn.fp(), nf as i64, ew as i64, n as i64)
+        })?;
+        let mo = self.arena.f32(t * ew)?;
+        // SAFETY: mo [t, latent], dn [n, latent], tp [t + 1] and the weights [n].
+        self.op("moe combine", || unsafe { (k.moe_combine)(self.raw(), mo.fp(), dn.fp(), tp_p.cast_const(), ws_p.cast_const(), t as i64, ew as i64) })?;
+        Ok(mo)
     }
 
     /// One pass of at most DEC rows: the last `n_out` rows' logits (0: none - a prompt chunk before the last)
@@ -2116,6 +2238,23 @@ impl NemotronH {
         Ok(out)
     }
 
+    /// A decode pass of one token whose next token is the argmax, picked on the GPU (the logits not read back)
+    pub fn pass_greedy(&self, s: &mut Session, token: u32) -> Result<u32> {
+        let mut last = self;
+        while let Some(nx) = &last.next {
+            last = nx;
+        }
+        last.pick.store(true, std::sync::atomic::Ordering::Relaxed);
+        let r = self.pass(s, &[token], 1);
+        // (a pass that failed before the head leaves no pick behind)
+        let was = last.pick.swap(false, std::sync::atomic::Ordering::Relaxed);
+        r?;
+        if was {
+            return Err(e("a greedy pass ended without its pick"));
+        }
+        Ok(last.picked.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// This part's layers on x [t, n_embd] (at positions from p0), then the next part's, or the head: the last `n_out` rows'
     /// logits (0: none)
     fn run(&self, s: &Session, x: DevBuf, t: usize, n_out: usize, p0: usize) -> Result<Vec<Vec<f32>>> {
@@ -2123,6 +2262,20 @@ impl NemotronH {
         self.run_layers(s, &x, t, p0)?;
         // the next card's part: the rows through host memory
         if let Some(nx) = &self.next {
+            if t <= SMALL && std::env::var("NS_NH_PEER_HAND").map_or(true, |v| v != "0") {
+                // the next card waits for the copy on its stream; nothing here waits (the staging is free again before the
+                // next decode pass: that pass starts after this one's logits were read)
+                let bytes = t * g.n_embd * 4;
+                let mut st = self.hand_stage.lock().unwrap();
+                if st.as_ref().is_none_or(|b| b.len < bytes) {
+                    *st = Some(HostBuf::new(&self.gpu, SMALL * g.n_embd * 4)?);
+                }
+                nx.arena.reset();
+                let xn = nx.arena.f32(t * g.n_embd)?;
+                xn.copy_from_peer_async(&x.view(0, bytes)?, st.as_mut().unwrap())?;
+                drop(st);
+                return nx.run(s, xn, t, n_out, p0);
+            }
             let rows = x.view(0, t * g.n_embd * 4)?.to_f32()?;
             return nx.hand_on(&rows, s, t, n_out, p0);
         }
@@ -2139,21 +2292,107 @@ impl NemotronH {
         self.rms(&xl, output_norm, &hn, n, g.n_embd)?;
         let lg = self.arena.f32(n * g.vocab)?;
         self.matmul(output, &hn, None, n, &lg)?;
+        if n == 1 && self.pick.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let ib = self.arena.bytes(4)?;
+            // SAFETY: lg one row of vocab floats, ib one int.
+            self.op("argmax", || unsafe { (self.k.argmax)(self.raw(), lg.fp(), ib.ptr().cast(), 1, g.vocab as i64) })?;
+            let mut b = [0u8; 4];
+            ib.read(0, &mut b)?;
+            self.picked.store(u32::from_le_bytes(b), std::sync::atomic::Ordering::Relaxed);
+            self.times.lock().unwrap().head += th.elapsed().as_secs_f64();
+            return Ok(Vec::new());
+        }
         let all = lg.to_f32()?;
         self.times.lock().unwrap().head += th.elapsed().as_secs_f64();
         Ok(all.chunks_exact(g.vocab).map(|c| c.to_vec()).collect())
     }
 
-    /// This part's layers on x [t, n_embd] in place (at positions from p0)
+    /// This part's layers on x [t, n_embd] in place (at positions from p0): a decode pass captured as one graph when
+    /// every layer's work stays on the device (the experts resident, routed there)
     fn run_layers(&self, s: &Session, x: &DevBuf, t: usize, p0: usize) -> Result<()> {
+        if t == 1 && self.graphable() {
+            // a graph every few layers (NS_NH_GRAPH_LAYERS, 4): the card starts on the first while the host captures the
+            // next (one graph of the card's ~28 layers kept the card idle for the whole capture, ~0.9 ms a token)
+            let k = self.k;
+            let per = std::env::var("NS_NH_GRAPH_LAYERS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(4);
+            let h = self.arena.f32(t * self.g.n_embd)?;
+            let mut ex = self.graph.lock().unwrap();
+            let mut lo = self.lo;
+            let mut ci = 0;
+            while lo < self.hi {
+                // the first chunk a single layer: the card waits only for its capture
+                let hi = (lo + if ci == 0 { 1 } else { per }).min(self.hi);
+                if ex.0.len() <= ci {
+                    ex.0.push(std::ptr::null_mut());
+                }
+                // SAFETY: a live handle.
+                ffi::check(unsafe { (k.capture_begin)(self.raw()) }, "starting a graph capture")?;
+                let r = self.layer_range(s, x, &h, t, p0, lo, hi);
+                let r = match r {
+                    // SAFETY: a live handle, capturing; the slot holds this chunk's exec or null.
+                    Ok(()) => ffi::check(unsafe { (k.capture_launch_keep)(self.raw(), &mut ex.0[ci]) }, "launching the decode graph"),
+                    Err(err) => {
+                        // SAFETY: a live handle, capturing.
+                        unsafe { (k.capture_abort)(self.raw()) };
+                        Err(err)
+                    }
+                };
+                if let Err(err) = r {
+                    // the chunks launched so far ran; this one did not: the rest uncaptured, and no graphs from now on
+                    eprintln!("nemotronh: the decode graph failed ({}): launching kernel by kernel from now on", err.0);
+                    self.graph_off.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.layer_range(s, x, &h, t, p0, lo, self.hi)?;
+                    break;
+                }
+                lo = hi;
+                ci += 1;
+            }
+            self.times.lock().unwrap().passes += 1;
+            return Ok(());
+        }
+        self.run_layers_plain(s, x, t, p0)
+    }
+
+    /// Whether a decode pass here can be one graph: no expert cache or CPU share (those wait on the host), every MoE
+    /// layer's experts in VRAM and routed on the device, no profiling syncs
+    fn graphable(&self) -> bool {
+        if self.graph_off.load(std::sync::atomic::Ordering::Relaxed) || !self.dev_route || self.cache.is_some() || self.cpu.is_some() {
+            return false;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("NS_NH_GRAPH").map_or(true, |v| v != "0") && std::env::var("NS_NH_PROFILE").map_or(true, |v| v != "1")) {
+            return false;
+        }
+        self.layers[self.lo..self.hi].iter().all(|l| match &l.mix {
+            Mix::Moe(m) => matches!((&m.up.home, &m.down.home), (Home::Vram(_), Home::Vram(_))),
+            _ => true,
+        })
+    }
+
+    fn run_layers_plain(&self, s: &Session, x: &DevBuf, t: usize, p0: usize) -> Result<()> {
+        let h = self.arena.f32(t * self.g.n_embd)?;
+        self.layer_range(s, x, &h, t, p0, self.lo, self.hi)?;
+        self.times.lock().unwrap().passes += 1;
+        Ok(())
+    }
+
+    /// Layers lo..hi on x in place, h their pre-norm's rows
+    #[allow(clippy::too_many_arguments)]
+    fn layer_range(&self, s: &Session, x: &DevBuf, h: &DevBuf, t: usize, p0: usize, lo: usize, hi: usize) -> Result<()> {
         let g = &self.g;
-        let h = self.arena.f32(t * g.n_embd)?;
+        let h = h.view(0, h.len)?;
         let prof = std::env::var("NS_NH_PROFILE").is_ok_and(|v| v == "1");
-        for l in self.lo..self.hi {
+        // decode: a layer's residual add and the next one's norm in one kernel (NS_NH_ADD_RMS=0: two)
+        let fuse = t <= SMALL && !prof && std::env::var("NS_NH_ADD_RMS").map_or(true, |v| v != "0");
+        let mut normed = false;
+        for l in lo..hi {
             let (ly, st) = (&self.layers[l], &s.layers[l]);
             let mark = self.arena.mark();
             let t1 = Instant::now();
-            self.rms(x, ly.norm.as_ref().ok_or_else(|| e(format!("layer {l} is not on this card")))?, &h, t, g.n_embd)?;
+            let norm = ly.norm.as_ref().ok_or_else(|| e(format!("layer {l} is not on this card")))?;
+            if !normed {
+                self.rms(x, norm, &h, t, g.n_embd)?;
+            }
             let guess_x = (t == 1 && g.kinds[l] == Kind::Moe && self.predict).then_some(x);
             let out = match (&ly.mix, st) {
                 (Mix::Mamba(m), LState::Mamba { conv, s: ss }) => self.mamba(m, conv, ss, &h, t)?,
@@ -2161,7 +2400,15 @@ impl NemotronH {
                 (Mix::Moe(m), LState::None) => self.moe(m, &h, t, guess_x)?,
                 _ => return Err(e(format!("layer {l}: its state and its weights disagree"))),
             };
-            self.add(x, &out, t * g.n_embd)?;
+            normed = false;
+            match self.layers.get(l + 1).and_then(|n| n.norm.as_ref()).filter(|_| fuse && l + 1 < hi) {
+                Some(next) => {
+                    // SAFETY: x and out [t, n_embd], the next layer's norm weights, h [t, n_embd].
+                    self.op("add+rms", || unsafe { (self.k.add_rms)(self.raw(), x.fp(), out.fp(), next.fp(), h.fp(), t as i64, g.n_embd as i64, g.eps) })?;
+                    normed = true;
+                }
+                None => self.add(x, &out, t * g.n_embd)?,
+            }
             if prof {
                 self.gpu.sync()?;
                 let d = t1.elapsed().as_secs_f64();
@@ -2174,7 +2421,6 @@ impl NemotronH {
             }
             self.arena.rewind(mark);
         }
-        self.times.lock().unwrap().passes += 1;
         Ok(())
     }
 

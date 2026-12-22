@@ -12,7 +12,7 @@ license: openmdw-1.1
 commercial: true
 title: Nemotron-Labs Cascade-3 30B-A3B Q4_K_S (two cards, whole)
 about: 'NVIDIA''s Nemotron-Labs Cascade-3: Nemotron 3 Nano''s hybrid 30B-A3B (23 Mamba-2, 23 MoE layers of 128 experts with 6 a token and a shared expert, 6 attention layers) post-trained with Cascade RL and on-policy distillation for agentic coding and tool use. prithivMLmods'' Q4_K_S GGUF (20.4 GiB: Q5_0 / Q5_1 in fact) split over the RTX 3060 and RTX 5070, nothing streamed. It thinks before it answers (reasoning); tool calls in the Qwen3-coder XML form. Text only'
-summary: 'NVIDIA''s Nemotron-Labs Cascade-3, a 30B mixture of experts (3B active) tuned for agentic coding and tool use, as a 5-bit GGUF over both cards with nothing streamed. About 110 tokens a second written and 700-900 read, 64K context; it thinks before it answers.'
+summary: 'NVIDIA''s Nemotron-Labs Cascade-3, a 30B mixture of experts (3B active) tuned for agentic coding and tool use, as a 5-bit GGUF over both cards with nothing streamed. About 150 tokens a second written (139 after a 22K prompt) and 700-1,300 read, 64K context; it thinks before it answers.'
 gpus: '1,0'                      # the order the engine takes them: the last (the 5070) has the head and the most layers
 split: true
 vram_gib: 11.0                   # each card at 64K (weights, the context, a 512-row pass's buffers; measured 10.5-11.3 GiB)
