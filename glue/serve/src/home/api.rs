@@ -1189,7 +1189,7 @@ impl Home {
                 let mut body = b.clone();
                 body["model"] = json!(id);
                 body["response_format"] = json!("url");
-                relay(&t, "POST", &format!("/v1/model3d/{}", m.name), Some(&body), 7200)
+                relay(&t, "POST", &format!("/internal_api/model3d/{}", m.name), Some(&body), 7200)
             }
             ("image" | "audio" | "model3d", "info") => {
                 let id = self.pick(m.kind, b, &all)?;
