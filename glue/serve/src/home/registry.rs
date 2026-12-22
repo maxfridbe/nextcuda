@@ -110,6 +110,11 @@ pub fn paths(m: &Value) -> Vec<PathBuf> {
             }
         }
     }
+    // each once: a catalog entry names its weights as `file` and again by role (`files.model`), and a sum over these
+    // (the room check's files_mb) counted them twice - olmOCR-2 (split over two 12 GB cards) was refused as 12.6 GiB a
+    // card on 2026-12-22, its weights counted twice
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|p| seen.insert(p.clone()));
     v
 }
 

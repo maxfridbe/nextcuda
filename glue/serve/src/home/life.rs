@@ -2124,6 +2124,19 @@ mod tests {
         let mut split = one(11.3, "0,1");
         split["split"] = json!(true);
         assert!(cards_it_fits(&split, &[0, 1], 0, &mixed).is_err());
+        // olmOCR-2's entry as pulled from the catalog (2026-12-22): its weights named as `file` and again as `files.model`;
+        // counted once, 7.5 + 1.3 GiB over the two 12 GB cards fits (twice, it was refused as 12.6 GiB a card)
+        let dir = std::env::temp_dir().join(format!("ns-olmocr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, mm) = (dir.join("olmOCR-2-7B-1025-Q8_0.gguf"), dir.join("mmproj.gguf"));
+        std::fs::File::create(&w).unwrap().set_len(8_098_523_680).unwrap();
+        std::fs::File::create(&mm).unwrap().set_len(1_354_162_944).unwrap();
+        let olm = json!({"id": "olmocr-2-7b-q8", "kind": "image", "gpus": "0,1", "split": true, "file": w,
+                         "files": {"model": w, "mmproj": mm}});
+        assert_eq!(files_mb(&olm), 7723 + 1291, "each file once");
+        let twelve = |g: usize| Some(if g == 0 { 11_926 } else { 12_288 });
+        assert_eq!(cards_it_fits(&olm, &[0, 1], files_mb(&olm), &twelve).unwrap(), vec![0, 1]);
+        std::fs::remove_dir_all(&dir).unwrap();
         // its files are shared over its cards when no figure is given
         let files = json!({"id": "f", "kind": "image", "gpus": "0,1", "split": true});
         assert!(cards_it_fits(&files, &[0, 1], 2 * 7000, &c(C5070)).is_ok());
