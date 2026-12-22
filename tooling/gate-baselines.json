@@ -1,6 +1,6 @@
 {
   "about": "tooling/gate.sh's baselines: each engine's quick run on a fixed seed - `outputs` hashed (exact: a file's bytes, `frames:FILE` a clip's decoded frames, `lines:FILE:REGEX` lines of it) and its throughputs (`speed`: a number read from the run's stderr or stdout by `re`, `better` lower or higher; the best of its runs: two, or `runs` (pictures 3)) - per card, keyed by the card's id (`nextcuda silo`: its name, SM count and memory, rtx-3060-28u-12g; a run over several GPUs: their ids joined by +, in the order the run takes them) with what the card reports (`device`) and the box it was recorded on (`host`). `gpus` are the GPUs (or sets) the run takes on brainiac-nvidia (GPU 0 the RTX 5070, 1 the RTX 3060; NS_GATE_GPUS elsewhere), `run` its paths there (NS_GATE_PATHS maps them elsewhere; {gpu}, {out} the run's directory, {in} the copy's inputs: `setup` makes them), and the shared parts' engines. Recorded with NS_GATE_RECORD=1 on the commit named; a change that moves a number on purpose records it again in its pull request, and a contributor's card gets its own entry recorded on that card.",
-  "recorded": "fb8a474 (2026-12-21)",
+  "recorded": "3dabd71 (2026-12-22)",
   "tolerance": 0.03,
   "shared": {
     "crates/": [
@@ -181,19 +181,19 @@
         "0"
       ],
       "cards": {
-        "rtx-a5000-laptop-gpu-0u-16g": {
-          "exact": "3a41ae868b61913b",
+        "rtx-a5000-laptop-gpu-48u-15g": {
+          "exact": "2738acbfcf468249",
           "device": {
             "name": "NVIDIA RTX A5000 Laptop GPU",
-            "units": 0,
-            "mhz": 0,
-            "vram_mb": 16384,
-            "cc": null
+            "units": 48,
+            "mhz": 1575,
+            "vram_mb": 15557,
+            "cc": 86
           },
           "host": "deepthought",
-          "recorded": "cdfc636 (2026-12-19)",
-          "pp": 27.0,
-          "tg": 42.97
+          "recorded": "3dabd71 (2026-12-22)",
+          "pp": 26.9,
+          "tg": 45.62
         }
       }
     },
