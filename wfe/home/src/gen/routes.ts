@@ -26,6 +26,14 @@ export interface Action {
 /** What a page button does */
 export type ActionDo = "enable" | "disable" | "gpus" | "load" | "unload" | "pin" | "unpin" | "config" | "restart" | "maintenance" | "restart_when_idle" | "drain_and_shutdown" | "measure" | "move" | "move_cancel" | "pull" | "pull_cancel" | "auto_pull";
 
+/** An archived model's record (`nextcuda models archive`): the folder or file recorded, where its files went, the day (YYYY-MM-DD), a note */
+export interface Archived {
+  path: string;
+  where: string;
+  date: string;
+  note?: string | null;
+}
+
 /** A model a card offers that is not here yet */
 export interface Available {
   id: string;
@@ -55,6 +63,8 @@ export interface Available {
   released?: string | null;
   /** its functionality, as words for the page's filter (home/tags.rs: derived from its entry and card, then the card's own tags) */
   tags?: string[];
+  /** no longer in service: its files were moved off this box (`nextcuda models archive`) - where, when; none: not archived */
+  archived?: Archived | null;
 }
 
 /** A card: its readings, its processes, the memory vouched for */

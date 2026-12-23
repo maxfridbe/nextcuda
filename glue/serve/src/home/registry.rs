@@ -28,6 +28,12 @@ pub trait Store: Send + Sync {
     }
     /// a card's files as `nextcuda models pull` lays them out: (path under the models folder, bytes); empty: no such
     /// card (pulls.rs: what a download is and how far it is)
+    /// A card that is not registered, whose files (as `card_files` names them) are recorded as moved off this machine
+    /// (nextcuda-models' archive.rs: `nextcuda models archive`): its record {path, where, date, note}; None when some
+    /// file is not recorded (the program keeps the rule; the glue only shows it)
+    fn archived(&self, _files: &[String]) -> Option<Value> {
+        None
+    }
     fn card_files(&self, _id: &str) -> Vec<(String, u64)> {
         Vec::new()
     }
@@ -57,6 +63,9 @@ impl<T: Store + ?Sized> Store for Box<T> {
     }
     fn cards(&self) -> Vec<Value> {
         (**self).cards()
+    }
+    fn archived(&self, files: &[String]) -> Option<Value> {
+        (**self).archived(files)
     }
     fn card_files(&self, id: &str) -> Vec<(String, u64)> {
         (**self).card_files(id)

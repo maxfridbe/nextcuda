@@ -113,6 +113,7 @@ Where the program, its libraries, its models and its sockets are.
 | `NEXTCUDA_HOME` | ~/nextcuda | where tooling/open-webui.sh finds serve.json (the front door's token) | tooling (open-webui.sh) |
 | `OWUI_PORT` | 3000 | the port tooling/open-webui.sh publishes Open WebUI on | tooling (open-webui.sh) |
 | `OWUI_IMAGE` | ghcr.io/open-webui/open-webui:main | the Open WebUI image tooling/open-webui.sh runs | tooling (open-webui.sh) |
+| `NS_ARCHIVE` | archive.json beside `NS_REGISTRY` | the archived models' record: files moved off this box (`nextcuda models archive`; docs/models.md, Archived models) - an archived card shows as such on the page and in `models search` | cli (models), serve |
 | `NS_AUDIO_PORT` | 8087 | the audio server's port, as the front door reaches it | serve |
 | `NS_AUDIO_PORT2` | 8097 | the second audio server's port (`audio start --slot 1`): a model enabled on two cards runs on both while its work keeps the first busy; 0: one server | serve |
 | `NS_SPEECH_NORMALIZE` | 1 | 0: speech's text as sent (by default math and code symbols are said as words - âˆš "square root of", = "equals", d_k "d sub k" - and markdown's marks dropped; a request's `normalize: false` too) | serve (audio) |

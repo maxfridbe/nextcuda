@@ -129,6 +129,36 @@ qwen-image-2.1-q8 (card qwen-image-2.1-q8): 2 field(s) from the card
 dry run: 1 entry would change; nothing written (/var/lib/nextcuda/models.json)
 ```
 
+## Archived models: `models archive`
+
+A model taken out of service can have its files moved to another machine's disk (by hand: rsync with its
+SHA256SUMS - hardac1's retired models go to brainiac's HDD, `/var/mnt/24tb/nextcuda-models-archive/<folder>/`). The
+serving box cannot see that disk, so the move is recorded on it, in `archive.json` beside the registry (`NS_ARCHIVE`
+names another file):
+
+```sh
+nextcuda models archive deepseek-v4.1-flash-q3kxl --where "brainiac HDD /var/mnt/24tb/nextcuda-models-archive" --note "retired"
+nextcuda models archive deepseek-v4.1-flash-1017-unsloth-q3kxl --where "..."   # a folder under the models folders, as the cards name it
+nextcuda models archive                                                         # the records, and the cards each makes archived
+nextcuda models unarchive deepseek-v4.1-flash-q3kxl                             # the record removed (the files are back)
+```
+
+Each record is a folder (or a file) under the models folders as the cards' `files.<role>.path` name it, where the
+files went, the day, a note; a card id records the folders its files are in. `archive` moves and deletes nothing, and
+refuses a card that is registered, or a folder a registered model uses (in service), unless `--force`.
+
+A card is **archived** when it is not registered and every file it needs (its `files`; optional files do not count)
+lies under a record: partly archived is not archived, and a registered model never is. Then:
+
+- `nextcuda models search` says `archived` in its INSTALLED column; `pull` of it says where the files are (copied
+  back, `--from DIR` links them instead of downloading).
+- the front door's `system.models` (and the page's state, `available`) carries `archived: {path, where, date, note}`
+  on its row (null when not archived; its `state` stays `not_downloaded`), and a request for it is refused
+  `model_not_downloaded` saying where its files are - never downloaded again on its own, even with `NS_AUTO_PULL`.
+  `system.models.pull` still downloads it anew.
+- the page's "Not downloaded" panel lists it after the others with an **archived** tag and where and when; its
+  download is a secondary "download again" button that asks first.
+
 ## Image controls (schema 1)
 
 Every picture-making image card (Qwen-Image 2.1 / 2512, Z-Image, P-H3, Ming, MOSS) carries `controls:` - the request

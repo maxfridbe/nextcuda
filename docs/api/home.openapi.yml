@@ -188,6 +188,24 @@ components:
       - pull_cancel
       - auto_pull
       description: What a page button does
+    Archived:
+      type: object
+      properties:
+        path:
+          type: string
+        where:
+          type: string
+        date:
+          type: string
+        note:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - path
+      - where
+      - date
+      description: 'An archived model''s record (`nextcuda models archive`): the folder or file recorded, where its files went, the day (YYYY-MM-DD), a note'
     Available:
       type: object
       properties:
@@ -263,6 +281,11 @@ components:
           items:
             type: string
           description: 'its functionality, as words for the page''s filter (home/tags.rs: derived from its entry and card, then the card''s own tags)'
+        archived:
+          anyOf:
+          - $ref: '#/components/schemas/Archived'
+          - type: 'null'
+          description: 'no longer in service: its files were moved off this box (`nextcuda models archive`) - where, when; none: not archived'
       required:
       - id
       - kind

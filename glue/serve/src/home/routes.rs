@@ -449,6 +449,18 @@ pub struct PullView {
     pub run: i64,
 }
 
+/// An archived model's record (`nextcuda models archive`): the folder or file recorded, where its files went, the day
+/// (YYYY-MM-DD), a note
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct Archived {
+    pub path: String,
+    #[serde(rename = "where")]
+    pub place: String,
+    pub date: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 /// A model a card offers that is not here yet
 #[derive(Serialize, Deserialize, Rpc)]
 pub struct Available {
@@ -489,6 +501,9 @@ pub struct Available {
     /// own tags)
     #[serde(default)]
     pub tags: Vec<String>,
+    /// no longer in service: its files were moved off this box (`nextcuda models archive`) - where, when; none: not archived
+    #[serde(default)]
+    pub archived: Option<Archived>,
 }
 
 /// The box at a glance (the page polls it)

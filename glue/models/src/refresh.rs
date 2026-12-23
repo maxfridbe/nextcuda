@@ -86,6 +86,19 @@ fn named(list: &[String], field: &str) -> bool {
     list.iter().any(|l| l == field || (l == "env" && field.starts_with("env.")))
 }
 
+/// The models folders a card's paths are relative to: NS_MODELS, then NS_MODEL_DIRS (commas or spaces)
+pub fn model_roots(cfg: &Config) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    let more: Vec<String> = cfg.get("NS_MODEL_DIRS").iter().flat_map(|m| m.split([',', ' '])).map(str::to_string).collect();
+    for d in cfg.get("NS_MODELS").into_iter().chain(more) {
+        let d = d.trim().trim_end_matches('/');
+        if d.starts_with('/') && !v.iter().any(|x| x == Path::new(d)) {
+            v.push(PathBuf::from(d));
+        }
+    }
+    v
+}
+
 /// `cur` brought up to `card`: the new entry, each field that differs, and notes (files its card names that it lacks)
 pub fn refresh_entry(cat: &Catalog, card: &Value, cur: &Value, cards: &str, keep: &[String], reset: &[String]) -> (Value, Vec<Change>, Vec<String>) {
     refresh_with(cat, card, cur, cards, keep, reset)

@@ -91,6 +91,12 @@ impl nextcuda_serve::home::registry::Store for Store {
     fn cards(&self) -> Vec<serde_json::Value> {
         nextcuda_models::catalog::Catalog::load(&self.0).map(|c| c.models).unwrap_or_default()
     }
+    fn archived(&self, files: &[String]) -> Option<serde_json::Value> {
+        // the front door asks only for cards not registered
+        let records = nextcuda_models::archive::load(&nextcuda_models::archive::file(&self.0)).ok()?;
+        nextcuda_models::archive::state(false, files, &records)
+            .map(|r| serde_json::json!({"path": r["path"], "where": r["where"], "date": r["date"], "note": r["note"]}))
+    }
     fn card_files(&self, id: &str) -> Vec<(String, u64)> {
         nextcuda_models::catalog::Catalog::load(&self.0).ok().and_then(|c| c.model(id).map(|m| c.file_list(m))).unwrap_or_default()
     }

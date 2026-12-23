@@ -3,7 +3,7 @@
 import { jsx } from "../jsx.js";
 import { act, autoPull, copy, maintenance, render, setTab, since, toggleKind, toggleRsvp, toggleSummary, ui } from "../main.js";
 import { agesText, unloadText } from "../ages.js";
-import type { Available, Card, Model, Proc, Service } from "../types.js";
+import type { Archived, Available, Card, Model, Proc, Service } from "../types.js";
 import { Api } from "./Api.js";
 import { ConfigView } from "./Config.js";
 import { NonCommercial } from "./Licence.js";
@@ -382,20 +382,31 @@ const eta = (s: number | null) => s == null ? "" : s >= 3600 ? `${(s / 3600).toF
 
 /** A model a card offers that is not here: its size and where it would go, a Download button - or its download's
  *  progress with a cancel, or the last one's error */
+/** An archived model's words: where its files went, since when, the note */
+const archivedText = (r: Archived) => `archived ${r.date}: its files are on ${r.where}${r.note ? ` · ${r.note}` : ""}`;
+
 function AvailableRow(a: Available) {
   const p = ui.pending[a.id];
+  // an archived one (no longer in service, its files moved off this box) says where they went and when; downloading it
+  // again is a secondary button that asks first
+  const arch = a.archived ?? null;
+  const download = () => {
+    if (arch && !window.confirm(`${a.id} is archived: its files are on ${arch.where} (${arch.path}). Copying them back is faster; download all ${size(a.bytes)} again from the internet into ${a.folder}?`)) return;
+    void act("pull", a.id);
+  };
   const d = a.pull;
   const last = (ui.state?.pulls ?? []).find((x) => x.model === a.id);
   const failed = !d && last && last.state === "failed" ? last : null;
   const going = !!d && !["done", "failed", "cancelled"].includes(d.state);
   return (
-    <div class="mrow off">
+    <div class={{ mrow: true, off: true, archived: !!arch }}>
       <span class={{ dot: true, off: !going, busy: going }} />
       <div class="mname">
         {Above(a)}
         <div class="name">{a.title ?? a.id}{NonCommercial(a)}</div>
         {Summary(a.id, a.summary)}
-        <div class="sub">{a.id} · {size(a.bytes)} · to {a.drive}{a.fits ? "" : <span class="bad"> - not enough room ({size(a.free)} free)</span>}</div>
+        <div class="sub">{a.id} · {size(a.bytes)}{arch ? "" : <span> · to {a.drive}</span>}{a.fits || arch ? "" : <span class="bad"> - not enough room ({size(a.free)} free)</span>}</div>
+        {arch ? <div class="hint archived" attrs={{ title: `recorded on this box (nextcuda models archive): ${arch.path} moved to ${arch.where}; nextcuda models unarchive ${a.id} clears it` }}>{archivedText(arch)}</div> : null}
         {a.runs_here === false ? <div class="hint bad">won't run here: {a.why_not}</div> : null}
         {going && d
           ? <div>
@@ -409,15 +420,17 @@ function AvailableRow(a: Available) {
           : null}
         {failed ? <div class="hint bad" attrs={{ title: failed.error ?? "" }}>the last download failed: {failed.error}</div> : null}
       </div>
-      <div class="mstate"><span class="tag">{going ? (d?.state ?? "downloading") : a.runs_here === false ? "won't run here" : "not downloaded"}</span></div>
+      <div class="mstate"><span class={{ tag: true, archived: !!arch && !going }} attrs={{ title: arch ? archivedText(arch) : "" }}>{going ? (d?.state ?? "downloading") : arch ? "archived" : a.runs_here === false ? "won't run here" : "not downloaded"}</span></div>
       <div class="acts">
         {going
           ? <button class="ghost" attrs={{ disabled: !!p, title: "stop it: what was fetched is kept, a download again resumes it" }}
               on={{ click: () => void act("pull_cancel", a.id) }}>{p ? <span class="bspin" /> : null}cancel</button>
-          : <button attrs={{ disabled: !!p || !a.fits || a.runs_here === false,
+          : <button class={{ ghost: !!arch, small: !!arch }} attrs={{ disabled: !!p || !a.fits || a.runs_here === false,
                              title: a.runs_here === false ? `these cards cannot run it (${a.why_not}); system.models.pull still fetches it`
-                               : a.fits ? `download ${size(a.bytes)} into ${a.folder}, check it, and register it (enabled)` : "no models folder has the room (NS_MODEL_DIRS adds folders)" }}
-              on={{ click: () => void act("pull", a.id) }}>{p ? <span class="bspin" /> : <span class="i" props={{ innerHTML: "&#xf019;" }} />} {failed ? "retry" : "download"}</button>}
+                               : !a.fits ? "no models folder has the room (NS_MODEL_DIRS adds folders)"
+                               : arch ? `archived on ${arch.where}: copy the files back instead, or download ${size(a.bytes)} again into ${a.folder} (asks first)`
+                               : `download ${size(a.bytes)} into ${a.folder}, check it, and register it (enabled)` }}
+              on={{ click: download }}>{p ? <span class="bspin" /> : <span class="i" props={{ innerHTML: "&#xf019;" }} />} {failed ? "retry" : arch ? "download again" : "download"}</button>}
       </div>
     </div>
   );
@@ -439,12 +452,18 @@ function NotDownloaded() {
         </label>
       </div>
       <div class="pbody">
-        {kinds.map((k) => (
-          <div class="kind">
-            <h4 style={{ color: color(k) }}>{KIND_TITLE[k] ?? k}<span class="hint"> {list.filter((a) => a.kind === k).length} to download</span></h4>
-            {sorted(k, list.filter((a) => a.kind === k)).map(AvailableRow)}
-          </div>
-        ))}
+        {kinds.map((k) => {
+          // the archived ones (no longer in service, their files moved off this box) after the rest
+          const of = sorted(k, list.filter((a) => a.kind === k));
+          const archived = of.filter((a) => a.archived);
+          const rest = of.filter((a) => !a.archived);
+          return (
+            <div class="kind">
+              <h4 style={{ color: color(k) }}>{KIND_TITLE[k] ?? k}<span class="hint"> {rest.length} to download{archived.length ? ` · ${archived.length} archived` : ""}</span></h4>
+              {[...rest, ...archived].map(AvailableRow)}
+            </div>
+          );
+        })}
       </div>
     </section>
   );
