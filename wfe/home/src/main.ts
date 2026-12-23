@@ -134,7 +134,8 @@ async function poll(): Promise<void> {
   }
   render();
   const pulling = (ui.state?.pulls ?? []).some((p) => !["done", "failed", "cancelled"].includes(p.state));
-  const busy = Object.keys(ui.pending).length > 0 || ui.state?.runs.some((x) => x.rc === null) || pulling;
+  const busy = Object.keys(ui.pending).length > 0 || ui.state?.runs.some((x) => x.rc === null)
+    || !!(ui.state?.drives?.move as { running?: boolean } | null | undefined)?.running || !!ui.state?.drives?.measuring || pulling;
   setTimeout(() => void poll(), busy ? 1000 : 2500);
 }
 
@@ -176,6 +177,17 @@ export async function act(what: string, model: string, extra: Record<string, unk
   } catch (e) {
     ui.error = e instanceof Error ? e.message : String(e);
     delete ui.pending[model];
+  }
+  render();
+  void poll();
+}
+
+/** A drive action (measure, move, move_cancel): answered at once, its progress in the state's drives */
+export async function driveAct(body: Record<string, unknown>): Promise<void> {
+  try {
+    await api.action(body as unknown as Action);
+  } catch (e) {
+    ui.error = e instanceof Error ? e.message : String(e);
   }
   render();
   void poll();

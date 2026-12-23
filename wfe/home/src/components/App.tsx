@@ -7,6 +7,7 @@ import type { Archived, Available, Card, Model, Proc, Service } from "../types.j
 import { Api } from "./Api.js";
 import { ConfigView } from "./Config.js";
 import { NonCommercial } from "./Licence.js";
+import { DrivesPanel, ModelDisk } from "./Drives.js";
 import { Spinner } from "./Spinner.js";
 import { Above, passes, SortPick, sorted, TagBar } from "./Sort.js";
 import { StatsIcon, StatsPanel, trainedText } from "./Stats.js";
@@ -325,6 +326,7 @@ function ModelRow(m: Model) {
             ]
           : null}
       </div>
+      {ModelDisk(m)}
     </div>
   );
 }
@@ -518,6 +520,7 @@ function Status() {
           </button></div>
         <div class="pbody"><div class="cards">{(st?.cards ?? []).map(CardView)}</div></div>
       </section>
+      <DrivesPanel />
       <Models />
       <StatsPanel />
       <NotDownloaded />
