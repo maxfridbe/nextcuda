@@ -1251,6 +1251,12 @@ components:
           anyOf:
           - $ref: '#/components/schemas/Maintenance'
           - type: 'null'
+        restart_pending:
+          type: boolean
+          description: 'system.restart_when_idle or system.drain_and_shutdown stands: serve ends at the first idle moment'
+        draining:
+          type: boolean
+          description: 'system.drain_and_shutdown stands: new work is refused with code draining'
         drives:
           $ref: '#/components/schemas/DrivesView'
         available:

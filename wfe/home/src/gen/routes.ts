@@ -450,6 +450,10 @@ export interface State {
   idle_minutes: number;
   ports: Ports;
   maintenance?: Maintenance | null;
+  /** system.restart_when_idle or system.drain_and_shutdown stands: serve ends at the first idle moment */
+  restart_pending?: boolean;
+  /** system.drain_and_shutdown stands: new work is refused with code draining */
+  draining?: boolean;
   drives: DrivesView;
   available: Available[];
   pulls: PullView[];

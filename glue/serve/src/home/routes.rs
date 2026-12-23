@@ -539,6 +539,12 @@ pub struct State {
     pub idle_minutes: i64,
     pub ports: Ports,
     pub maintenance: Option<Maintenance>,
+    /// system.restart_when_idle or system.drain_and_shutdown stands: serve ends at the first idle moment
+    #[serde(default)]
+    pub restart_pending: bool,
+    /// system.drain_and_shutdown stands: new work is refused with code draining
+    #[serde(default)]
+    pub draining: bool,
     pub drives: DrivesView,
     pub available: Vec<Available>,
     pub pulls: Vec<PullView>,
