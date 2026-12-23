@@ -37,6 +37,8 @@ pub const ARCH: &str = "moss-image";
 pub const ROLES: &[&str] = &["transformer", "text-encoder", "vae"];
 /// a turbo entry's few-step LoRA (merged at load; its defaults 4 steps, cfg 1)
 pub const TURBO: &str = "turbo-lora";
+/// the optional role of a stand-in text encoder's Plato key (te.rs): the `text-encoder` is then the smaller model
+pub const TE_KEY: &str = "te-key";
 /// MOSSImageScheduler's shift, and its training grid's steps
 const SHIFT: f32 = 5.0;
 const TRAIN_STEPS: usize = 1000;
@@ -179,7 +181,8 @@ impl MossImage {
                                       free as f64 / (1u64 << 30) as f64)));
         }
         // the text encoder first on its card: on one card, a full one says so before the DiT is read
-        let te = te::TextEncoder::load(role(files, "text-encoder")?, &te_gpu, log)?;
+        // (`te-key`: the text encoder is a smaller stand-in, its rows mapped into the 9B's)
+        let te = te::TextEncoder::load(role(files, "text-encoder")?, files.get(TE_KEY).map(|p| p.as_path()), &te_gpu, log)?;
         let nsd = Nsd::new(&gpu)?;
         // the int8 tensor cores unless NS_MOSS_INT8=0 (the matrices as stored: slower, a hair closer to the reference)
         let int8 = std::env::var("NS_MOSS_INT8").map_or(true, |v| v != "0");

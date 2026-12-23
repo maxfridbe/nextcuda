@@ -1,0 +1,61 @@
+# MOSS-Image SFT Turbo 8 Q8_0 with a Qwen3.5-2B stand-in text encoder (one card; 8 steps, no guidance; Rust + CUDA)
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# moss-image-sft-turbo8-q8 with Qwen3.5-2B (Q8_0) in the 9B's place, its rows mapped into the 9B's by Goghor/PlatoKeys'
+# closed-form ridge key (image/mossimage/src/te.rs): the DiT, the VAE and the encoder fit one 16 GB card together.
+id: moss-image-sft-turbo8-2b-q8
+kind: image
+arch: moss-image
+license: apache-2.0
+commercial: true
+title: 'MOSS-Image SFT Turbo 8 Q8_0, Qwen3.5-2B stand-in encoder (one card; 8 steps, no guidance; Rust + CUDA)'
+about: 'MOSS-Image-SFT with lodestones'' 8-step DMD LoRA merged at load, and Qwen3.5-2B (Apache-2.0) in the 9B text encoder''s place: its last hidden rows mapped into the 9B''s by Goghor/PlatoKeys'' ridge key (Apache-2.0; token cosine 0.898 in its calibration). 8 steps at cfg 1, about 10 s a 1024 x 1024 picture on an RTX A5000 Laptop; headlines crisp, small print can slip a letter'
+summary: 'MOSS-Image-SFT 8-step turbo on one 16 GB card: Qwen3.5-2B reads the prompt in place of the 9B, mapped into its space by a Plato key. About 10 seconds a 1024x1024 picture; small print a little less exact than with the 9B.'
+gpus: '0'
+vram_gib: 11.0                   # the DiT, the VAE and their activations at 1024 x 1024 (~8), the 2B encoder (1.9 GiB) beside them
+defaults:
+  steps: 8
+  cfg: 1.0
+  sampler: euler
+  schedule: shift
+  size: 1024x1024
+env:
+  NS_MOSS_STEPS: '8'
+files:
+  transformer: moss-image-sft-q80
+  text-encoder:
+    key: qwen35-2b-q80
+    url: https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q8_0.gguf
+    size: 2012012800
+    sha256: 1b04acba824817554f4ce23639bc8495ff70453b8fcb047900c731521021f2c1
+    path: moss-image-sft/te-standin/Qwen3.5-2B-Q8_0.gguf
+  te-key:
+    key: platokeys-qwen35-2b-to-9b-moss
+    url: https://huggingface.co/Goghor/PlatoKeys/resolve/ce6c09adaa54c9a797aacf4144d29757edd3ed66/moss_image/qwen35_2b_to_qwen35_9b_moss_image_ridge.safetensors
+    size: 16803436
+    sha256: f38d9545188a600acf6d5726d6966042420f53f3e226977bbff42ed64a1b57df
+    path: moss-image-sft/te-standin/qwen35_2b_to_qwen35_9b_moss_image_ridge.safetensors
+  vae: moss-image-sft-vae
+  turbo-lora: moss-image-sft-8step-dmd-lora
+guide: guides/moss-image.md
+
+# The request rules the platform's image control enforces (docs/models.md "Image controls", schema 1). The engine
+# (image/mossimage/src/lib.rs) refuses sides outside 64..4096, off 16s or above 4,220,160 pixels, and pictures; it
+# merges LoRAs at load. The turbo LoRA is distilled at cfg 1 and its own shift, which the engine reports; the steps kept few.
+controls:
+  version: 1
+  steps: {min: 1, max: 16, default: 8}
+  cfg: null
+  negative: false
+  size:
+    min_side: 64
+    max_side: 4096
+    multiple: 16
+    max_pixels: 4220160
+    default: 1024x1024
+    presets: {ratios: ['1:8', '1:4', '1:3', '1:2', '9:16', '2:3', '3:4', '1:1', '4:3', '3:2', '16:9', '2:1', '3:1', '4:1', '8:1'], pixels: [262144, 1048576, 1572864, 2097152, 4194304]}
+  seed: true
+  n: 8
+  loras: true
+  edit: null
+  transparent: false
+
