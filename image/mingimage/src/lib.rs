@@ -137,7 +137,9 @@ impl MingImage {
                                       free as f64 / (1u64 << 30) as f64)));
         }
         // the text encoder first on its card: on one card, a full one says so before the DiT is read
-        let te = te::TextEncoder::load(role(files, "text-encoder")?, &te_gpu, log)?;
+        // (one card: the DiT's room kept free, the encoder's experts read from host memory when it does not fit beside)
+        let keep = if Arc::ptr_eq(&te_gpu, &gpu) { need } else { 0 };
+        let te = te::TextEncoder::load(role(files, "text-encoder")?, &te_gpu, keep, log)?;
         let nsd = Nsd::new(&gpu)?;
         // inclusionAI's reference masks the padding rows out (Z-Image's attends to its pad tokens)
         let dit = dit::Dit::load(&f, &nsd, dit::Pad::Masked, log)?;

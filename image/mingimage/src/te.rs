@@ -18,7 +18,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use nextcuda_core::{DevBuf, Error, Gpu, Result};
+use nextcuda_core::{DevBuf, Error, Gpu, HostBuf, Result};
 use nextcuda_diffusion::kernels::{none, Dt, Nsd};
 use nextcuda_gguf::{GType, Gguf};
 use nextcuda_tok::Tokenizer;
@@ -144,6 +144,8 @@ pub struct TextEncoder {
     direct: Mat,
     direct_b: DevBuf,
     pub bytes: u64,
+    /// the pinned host memory the experts are read from in place (`load` with `keep`: they did not fit beside the DiT)
+    _host: Vec<HostBuf>,
 }
 
 /// The thinker's states for a check: each layer's output, each MoE layer's experts per token (sorted), the final
@@ -174,7 +176,10 @@ fn host_vec(f: &Gguf, name: &str) -> Result<Vec<f32>> {
 }
 
 impl TextEncoder {
-    pub fn load(path: &Path, gpu: &Arc<Gpu>, log: &mut dyn FnMut(String)) -> Result<TextEncoder> {
+    /// `keep` above 0: that many bytes of the card left free for the DiT beside it - the MoE layers' experts (most of the
+    /// encoder) then read in place from pinned host memory when the whole does not fit (the same kernels over the same
+    /// bytes, a prompt's pass reading them over the bus)
+    pub fn load(path: &Path, gpu: &Arc<Gpu>, keep: u64, log: &mut dyn FnMut(String)) -> Result<TextEncoder> {
         let t0 = std::time::Instant::now();
         let f = Gguf::open(path).map_err(ge)?;
         let tensor = |name: &str| f.tensor(name).ok_or_else(|| Error(format!("{}: no tensor {name}", path.display())));
@@ -187,10 +192,14 @@ impl TextEncoder {
         };
         let tok = Tokenizer::from_hf_json_text(&tj).map_err(Error)?;
         let bytes: u64 = f.tensors.iter().filter(|t| t.name != "tokenizer_json").map(|t| t.bytes).sum();
+        let expert_b: u64 = f.tensors.iter().filter(|t| t.name.contains(".mlp.experts.")).map(|t| t.bytes).sum();
         let (_, free) = gpu.memory()?;
+        let free = free.map(|fr| fr.saturating_sub(keep));
+        let host = keep > 0 && free.is_some_and(|fr| bytes + (1u64 << 30) > fr);
+        let card_b = if host { bytes - expert_b } else { bytes };
         if let Some(fr) = free {
-            if bytes + (1u64 << 30) > fr {
-                return Err(Error(format!("the text encoder needs about {:.1} GiB on {}; {:.1} GiB are free", (bytes + (1 << 30)) as f64 / (1u64 << 30) as f64,
+            if card_b + (1u64 << 30) > fr {
+                return Err(Error(format!("the text encoder needs about {:.1} GiB on {}; {:.1} GiB are free", (card_b + (1 << 30)) as f64 / (1u64 << 30) as f64,
                                           gpu.name, fr as f64 / (1u64 << 30) as f64)));
             }
         }
@@ -208,6 +217,21 @@ impl TextEncoder {
             Ok(Mat { w: up(&f.read(t).map_err(ge)?)?, qtype: t.ty.code(), rows: t.shape[0] as usize, k: t.shape[1] as usize })
         };
         let vecd = |name: &str| -> Result<DevBuf> { DevBuf::from_f32(gpu, &host_vec(&f, name)?) };
+        // an expert stack: on the card, or (host) in pinned host memory the kernels read in place
+        let pinned = std::cell::RefCell::new(Vec::new());
+        let experts = |b: &[u8]| -> Result<DevBuf> {
+            if !host {
+                return up(b);
+            }
+            let mut h = HostBuf::new(gpu, b.len())?;
+            if !h.pinned() {
+                return Err(Error("the text encoder's experts: host memory not pinned".into()));
+            }
+            h.as_mut_slice().copy_from_slice(b);
+            let v = h.device_view(0, b.len())?;
+            pinned.borrow_mut().push(h);
+            Ok(v)
+        };
         let mut layers = Vec::with_capacity(LAYERS);
         for i in 0..LAYERS {
             let p = format!("thinker.layers.{i}.");
@@ -224,8 +248,8 @@ impl TextEncoder {
                     gate_bias: host_vec(&f, &format!("{p}mlp.gate.expert_bias"))?,
                     image_gate: vecd(&format!("{p}mlp.image_gate.proj.weight"))?,
                     image_bias: host_vec(&f, &format!("{p}mlp.image_gate.expert_bias"))?,
-                    gate_up: up(&f.read(gu).map_err(ge)?)?,
-                    down: up(&f.read(dn).map_err(ge)?)?,
+                    gate_up: experts(&f.read(gu).map_err(ge)?)?,
+                    down: experts(&f.read(dn).map_err(ge)?)?,
                     qtype_gu: gu.ty.code(),
                     qtype_down: dn.ty.code(),
                     expert_bytes_gu: (gu.bytes / EXPERTS as u64) as usize,
@@ -281,10 +305,13 @@ impl TextEncoder {
             nsd,
             tok,
             bytes,
+            _host: pinned.into_inner(),
         };
         te.nsd.wait()?;
-        log(format!("ming-image text encoder: {LAYERS} layers ({EXPERTS} experts), the {C_LAYERS}-layer connector, {:.1} GiB on {} in {:.1} s",
-                    bytes as f64 / (1u64 << 30) as f64, gpu.name, t0.elapsed().as_secs_f64()));
+        log(format!("ming-image text encoder: {LAYERS} layers ({EXPERTS} experts), the {C_LAYERS}-layer connector, {:.1} GiB on {}{} in {:.1} s",
+                    card_b as f64 / (1u64 << 30) as f64, gpu.name,
+                    if host { format!(", the experts' {:.1} GiB read from host memory", expert_b as f64 / (1u64 << 30) as f64) } else { String::new() },
+                    t0.elapsed().as_secs_f64()));
         Ok(te)
     }
 
