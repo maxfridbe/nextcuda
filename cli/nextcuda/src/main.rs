@@ -10,6 +10,7 @@
 //!                                     the forward pass on a reference dump's prompt (reference/llama-dump), every
 //!                                     step compared: cosine and relative error per tensor, then the next token
 
+mod audit;
 mod bench;
 mod modelbench;
 mod client;
@@ -102,6 +103,10 @@ language models (nextcuda llm ...; the names without `llm` still work):
   nextcuda llm chat <text> [--effort E] [--max N] [--temp T]     one request, streamed
   nextcuda llm cache [ls | clear]     the prompt cache's checkpoints
   nextcuda llm logs [--no-follow]     the server's log, followed
+  nextcuda llm audit <model.gguf> (--prompts FILE [--n N] | --follow RECORD) --out RECORD [--note TEXT] [--gpu 0,1] [--no-mtp] [--mirror-gib G]
+                                a reference's greedy run recorded, or a quant's teacher-forced on such a record
+  nextcuda llm audit-report --ref RECORD --run RECORD [--gates 0.1,0.45,0.9,inf] [--exact]
+                                agreement token by token, at each gate, the differences by margin band
   nextcuda llm bench [--sizes 20,2185,8000,40000] [--new 256] [--parallel 1,2,4] [--out DIR]
   nextcuda llm bench --needle [--sizes 32768,131072,250000] [--depths 10,50,90] [--out DIR]
   nextcuda llm engines          the architectures this build serves
@@ -1116,6 +1121,8 @@ fn llm(cfg: &nextcuda_models::Config, args: &[String]) -> Result<(), String> {
         Some("info") if args.len() == 2 => info(Path::new(&args[1])),
         Some("tokenize") if args.len() == 3 => tokenize(Path::new(&args[1]), &args[2]),
         Some("generate") => generate(args),
+        Some("audit") => audit::run(args),
+        Some("audit-report") => audit::report(args),
         Some("spec-check") => spec_check(args),
         Some("batch-check") => batch_check(args),
         // the files an engine makes beside a model (as after a pull: deepseek4's draft block from its shard)
