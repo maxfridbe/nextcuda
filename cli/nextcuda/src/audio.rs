@@ -27,6 +27,9 @@ nextcuda audio voice add NAME --sample FILE [--text \"what it says\"] [--descrip
                    a voice cloned from a recording (WAV, MP3, FLAC, Ogg, M4A; 3-15 s of one speaker)
 nextcuda audio voice design NAME --instructions \"the voice\" [--text \"what the sample says\"] [--language L] [--seed N] [--replace]
                    a voice made up from a description (the front door's voice-design model reads a sample)
+nextcuda audio voice enroll NAME [--arch libra-tts] [--gpu N] [--steps 150] [--lr 0.01] [--residual 0.5] [--init-voice V]
+                   Libra-TTS's voice row fitted for a saved voice on GPU N (its recording and transcript; kept with the voice:
+                   Libra speaks it as \"voice\": NAME with NS_LIBRA_CLONING=1)
 nextcuda audio voice rm NAME            (addvoice / clonevoice NAME ... = voice add; designvoice = voice design)
 nextcuda audio transcribe FILE [--model ID | --dir DIR] [--language L] [--translate] [--no-words] [--prompt TEXT] [--opt-NAME VALUE]...
                    [--json] [--gpu N]   (speech to text: a recogniser, whisper-large-v3-turbo; any rate, WAV, MP3, FLAC, Ogg, M4A)
@@ -675,9 +678,11 @@ fn voice(cfg: &Config, args: &[String]) -> Result<(), String> {
             }
             for v in list {
                 let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-                println!("{:<16} {:<6} {:>5.1} s  {}{}", s("name"), s("kind"), v["seconds"].as_f64().unwrap_or(0.0),
+                let enrolled = lib.enrolled(&s("name"));
+                println!("{:<16} {:<6} {:>5.1} s  {}{}{}", s("name"), s("kind"), v["seconds"].as_f64().unwrap_or(0.0),
                          if s("description").is_empty() { String::new() } else { format!("{} - ", s("description")) },
-                         if s("text").is_empty() { "(no transcript: an x-vector clone)".into() } else { format!("\"{}\"", s("text")) });
+                         if s("text").is_empty() { "(no transcript: an x-vector clone)".into() } else { format!("\"{}\"", s("text")) },
+                         if enrolled.is_empty() { String::new() } else { format!("  [enrolled: {}]", enrolled.join(", ")) });
             }
             Ok(())
         }
@@ -715,6 +720,7 @@ fn voice(cfg: &Config, args: &[String]) -> Result<(), String> {
                      r["voice"]["text"].as_str().unwrap_or(""));
             Ok(())
         }
+        Some("enroll") => enroll_libra(cfg, &lib, name, args),
         Some("rm" | "remove" | "delete") => {
             lib.remove(name)?;
             println!("removed voice {name}");
@@ -722,6 +728,104 @@ fn voice(cfg: &Config, args: &[String]) -> Result<(), String> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// A saved voice's language as Libra's code (en unless the record says another it speaks)
+fn libra_lang(rec: &Value) -> &'static str {
+    match rec["language"].as_str().unwrap_or("").to_lowercase().as_str() {
+        "chinese" | "zh" => "zh",
+        "japanese" | "ja" => "ja",
+        "korean" | "ko" => "ko",
+        "german" | "de" => "de",
+        "french" | "fr" => "fr",
+        "spanish" | "es" => "es",
+        "italian" | "it" => "it",
+        "portuguese" | "pt" => "pt",
+        "russian" | "ru" => "ru",
+        _ => "en",
+    }
+}
+
+/// Libra's files for an enrolment: --dir or --model, else NS_LIBRA_CHECKPOINT's download, else the first registered
+/// libra-tts model
+fn libra_files(cfg: &Config, args: &[String]) -> Result<ModelFiles, String> {
+    let arch = nextcuda_audio_libratts::libra::ARCH;
+    if opt(args, "--dir").is_some() || opt(args, "--model").is_some() {
+        let (m, f) = model(cfg, args)?;
+        if m["arch"] != arch {
+            return Err(format!("{}: not a {arch} model", m["id"].as_str().unwrap_or("?")));
+        }
+        return Ok(f);
+    }
+    if let Some(d) = cfg.get("NS_LIBRA_CHECKPOINT").map(PathBuf::from).filter(|p| p.is_dir()) {
+        return nextcuda_audio_libratts::libra::files_in(&d).map_err(|e| e.0);
+    }
+    let m = models::all(cfg)?.into_iter().find(|m| m["arch"] == arch)
+        .ok_or_else(|| format!("no {arch} model: --dir DOWNLOAD, --model ID or NS_LIBRA_CHECKPOINT"))?;
+    Ok(m["files"].as_object().into_iter().flatten().filter_map(|(r, p)| Some((r.clone(), PathBuf::from(p.as_str()?)))).collect())
+}
+
+/// `nextcuda audio voice enroll NAME [--arch libra-tts] [--gpu N] [--steps 400] [--lr 0.01] [--residual 0.5]
+/// [--frames-per-step N] [--seed N] [--init-voice V] [--init-scale X] [--init ROW.npy] [--plan FILE]`: a saved voice's
+/// row fitted for Libra-TTS on a GPU (libra::enrol: the frozen model's backward pass) - its recording's codes from the
+/// codec's encoder, its transcript as the prompt, started from the recording's x-vector when
+/// `<voice>/enrolled/libra-tts.xvec.npy` is there, else from the nearest built-in voice; kept as
+/// `<voice>/enrolled/libra-tts.npy` with its report beside it. Libra then speaks it as `"voice": NAME` (cloning on:
+/// NS_LIBRA_CLONING=1). As nextsycl's `enroll_libra`, run here on the card (no container step).
+fn enroll_libra(cfg: &Config, lib: &nextcuda_serve::voices::Library, name: &str, args: &[String]) -> Result<(), String> {
+    use nextcuda_audio_libratts::libra::{enrol, read_row, ARCH};
+    if let Some(a) = opt(args, "--arch").filter(|a| *a != ARCH) {
+        return Err(format!("--arch {a}: only {ARCH} enrolls voices here"));
+    }
+    let sample = lib.sample_path(name).ok_or_else(|| format!("no saved voice {name:?} (nextcuda audio voice list)"))?;
+    let rec = lib.get(name).ok_or_else(|| format!("no saved voice {name:?}"))?;
+    let text = rec["text"].as_str().filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| format!("voice {name}: no transcript (nextcuda audio voice add {name} --sample ... --text ... --replace)"))?.to_string();
+    let files = libra_files(cfg, args)?;
+    let out = sample.parent().ok_or("the voice's directory")?.join("enrolled");
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let mut o = enrol::Options { frames_per_step: 400, ..Default::default() };
+    o.steps = num(args, "--steps")?.unwrap_or(o.steps);
+    o.lr = num(args, "--lr")?.unwrap_or(o.lr);
+    o.residual = num(args, "--residual")?.unwrap_or(o.residual);
+    o.frames_per_step = num(args, "--frames-per-step")?.unwrap_or(o.frames_per_step);
+    o.seed = num(args, "--seed")?.unwrap_or(o.seed);
+    o.init_scale = num(args, "--init-scale")?.unwrap_or(o.init_scale);
+    o.init = opt(args, "--init-voice").map(str::to_string);
+    if let Some(p) = opt(args, "--plan") {
+        o.plan = Some(enrol::read_plan(Path::new(p)).map_err(|e| e.0)?);
+    }
+    let mut row = match opt(args, "--init") {
+        Some(p) => {
+            o.init = Some(p.to_string());
+            Some(read_row(Path::new(p)).map_err(|e| e.0)?)
+        }
+        None => None,
+    };
+    let xvec = out.join(format!("{ARCH}.xvec.npy"));
+    if row.is_none() && o.init.is_none() && xvec.is_file() {
+        row = Some(read_row(&xvec).map_err(|e| e.0)?);
+        o.init = Some(xvec.display().to_string());
+    }
+    let b = std::fs::read(&sample).map_err(|e| format!("{}: {e}", sample.display()))?;
+    let (samples, rate) = nextcuda_audio::decode_audio(&b).map_err(|e| format!("{}: {e}", sample.display()))?;
+    let clips = vec![enrol::ClipIn { wav: sample.display().to_string(), samples, rate, text, lang: libra_lang(&rec).into(), codes: None }];
+    nextcuda_core::use_kind("audio");
+    let g = gpu(args)?;
+    eprintln!("enrolling {name} for {ARCH} on {} ({} steps) ...", g.name, o.steps);
+    let t0 = std::time::Instant::now();
+    let (v, rep) = enrol::enroll(&files, &g, &clips, &o, row, &mut |s| eprintln!("{s}"), &mut |l| println!("{l}")).map_err(|e| e.0)?;
+    // written beside, then moved in: a speech request never reads half a row
+    let (tmp, tmp_rep) = (out.join(format!(".{ARCH}.npy")), out.join(format!(".{ARCH}.json")));
+    enrol::write_row(&tmp, &v).map_err(|e| e.0)?;
+    std::fs::write(&tmp_rep, serde_json::to_string_pretty(&rep).unwrap_or_default()).map_err(|e| format!("{}: {e}", tmp_rep.display()))?;
+    for ext in ["npy", "json"] {
+        let (from, to) = (out.join(format!(".{ARCH}.{ext}")), out.join(format!("{ARCH}.{ext}")));
+        std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
+    println!("enrolled {name} for {ARCH} on {} in {:.1} s (fit {} s): {} (Libra speaks it as \"voice\": \"{name}\" with NS_LIBRA_CLONING=1)",
+             g.name, t0.elapsed().as_secs_f64(), rep["seconds"], out.join(format!("{ARCH}.npy")).display());
+    Ok(())
 }
 
 /// `nextcuda audio <command>`

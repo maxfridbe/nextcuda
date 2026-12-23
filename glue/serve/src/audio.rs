@@ -898,6 +898,8 @@ impl AudioServer {
         let frames_per_s = if speech { 12.5 } else { 25.0 };
         let seconds = num(&["seconds", "duration", "audio_duration"]).or_else(|| num(&["max_new_tokens"]).map(|f| f / frames_per_s)).map(|v| v as f32);
         let mut saved: Option<String> = None;
+        // a saved voice's enrolment for this model's architecture (its fitted voice), handed to the engine as an option
+        let mut enrolled: Option<String> = None;
         let mut req = AudioRequest {
             prompt: prompt.clone(),
             lyrics: lyrics.clone(),
@@ -936,10 +938,22 @@ impl AudioServer {
                     known.extend(lib.list().iter().filter_map(|x| x["name"].as_str().map(str::to_string)));
                     return Err(bad(format!("voice {v}: none such ({})", known.join(", "))));
                 }
-                if !sp.clone {
-                    return Err(bad(format!("voice {v} is a saved voice: speak it with a model that clones (qwen3-tts-base)")));
+                // a model that speaks enrolled voices (Libra-TTS) takes the enrolment when there is one
+                let enrolled_file = if sp.enrolled { lib.enrolled_path(&v, engine.arch()) } else { None };
+                if !sp.clone && enrolled_file.is_none() {
+                    return Err(bad(match sp.enrolled {
+                        true => format!("voice {v} is a saved voice not enrolled for {}: nextcuda audio voice enroll {v} --arch {}, or a model that \
+                                         clones (qwen3-tts-base)", engine.arch(), engine.arch()),
+                        false => format!("voice {v} is a saved voice: speak it with a model that clones (qwen3-tts-base)"),
+                    }));
                 }
-                if req.reference.is_none() {
+                if let Some(f) = enrolled_file {
+                    enrolled = Some(f.to_string_lossy().into_owned());
+                    // and its recording with its transcript, for a model that reads it too (Libra-TTS: in context)
+                    if sp.clone_takes_text && req.reference.is_none() {
+                        req.reference = Some(lib.reference(&v).map_err(bad)?);
+                    }
+                } else if req.reference.is_none() {
                     req.reference = Some(lib.reference(&v).map_err(bad)?);
                 }
                 req.voice = None;
@@ -970,8 +984,15 @@ impl AudioServer {
             req.voice = None;
         }
         if !given.is_empty() {
+            // a file path the server reads: only a saved voice's enrolment names it (a request names the voice)
+            if given.keys().any(|k| k == "enrolled" || k.ends_with("_ENROLLED")) {
+                return Err(bad("options.enrolled: not a request's (name the enrolled saved voice in voice)".into()));
+            }
             nextcuda_core::options::resolve(&given, engine.options(), nextcuda_core::At::Request, &self.model).map_err(bad)?;
             req.extra = nextcuda_core::options::by_name(&given, engine.options());
+        }
+        if let Some(f) = enrolled {
+            req.extra.insert("enrolled".into(), f);
         }
         let d = engine.defaults();
         let (steps, cfg) = (req.steps.unwrap_or(d.steps), req.cfg.unwrap_or(d.cfg));

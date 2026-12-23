@@ -1239,6 +1239,8 @@ impl Home {
                 let list: Vec<Value> = lib.list().into_iter().filter(|v| owner.is_empty() || v["owner"] == owner.as_str()).map(|mut v| {
                     let name = s(&v, "name");
                     v["sample"] = json!(format!("http://nextcuda/v1/audio/voices/{name}.wav"));
+                    // the architectures it was enrolled for (nextcuda audio voice enroll: Libra-TTS's fitted row)
+                    v["enrolled"] = json!(lib.enrolled(&name));
                     // ready: its sample is there and reads, and an enabled model can speak it now
                     let reads = lib.sample_path(&name).is_some_and(|f| nextcuda_audio::wav_info(&f).is_ok_and(|(_, secs)| secs > 0.0));
                     // a voice that does not say what its sample says: not the models that clone only with the transcript

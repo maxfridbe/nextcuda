@@ -6,6 +6,8 @@
 //!                                /voice.json    {name, text (what it says), description, language, kind: clone |
 //!                                               design, seconds, rate, created, from; words [{start, end, text}]
 //!                                               and transcribed {model, at, text} once Whisper has heard it}
+//!                                /enrolled/<arch>.npy   the voice fitted for a model (Libra-TTS: its voice row,
+//!                                               `nextcuda audio voice enroll NAME --arch libra-tts`), its report beside it
 //! ```
 //!
 //! A voice without its words' times (saved with no text, or with a text but never heard) is heard once by the front
@@ -76,6 +78,29 @@ impl Library {
         p.exists().then_some(p)
     }
 
+    /// Where a voice's enrolment for an architecture goes (`<voice>/enrolled/<arch>.npy`)
+    pub fn enrolled_file(&self, name: &str, arch: &str) -> Option<PathBuf> {
+        check_name(name).ok()?;
+        let ok = !arch.is_empty() && arch.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        ok.then(|| self.dir.join(name).join("enrolled").join(format!("{arch}.npy")))
+    }
+
+    /// A voice's enrolment for an architecture, when it has one
+    pub fn enrolled_path(&self, name: &str, arch: &str) -> Option<PathBuf> {
+        self.enrolled_file(name, arch).filter(|p| p.is_file())
+    }
+
+    /// The architectures a voice is enrolled for
+    pub fn enrolled(&self, name: &str) -> Vec<String> {
+        if check_name(name).is_err() {
+            return Vec::new();
+        }
+        let mut v: Vec<String> = std::fs::read_dir(self.dir.join(name).join("enrolled")).into_iter().flatten().flatten()
+            .filter_map(|e| e.file_name().to_str()?.strip_suffix(".npy").filter(|n| !n.starts_with('.')).map(str::to_string)).collect();
+        v.sort();
+        v
+    }
+
     /// A voice as a request's reference: the recording and its transcript
     pub fn reference(&self, name: &str) -> Result<Reference, String> {
         let v = self.get(name).ok_or_else(|| format!("no saved voice {name:?} (nextcuda audio voice list)"))?;
@@ -126,6 +151,8 @@ impl Library {
         let keep = samples.len().min((MAX_S * rate as f64) as usize);
         let a = Audio { rate, channels: 1, samples: samples[..keep].to_vec() };
         std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        // a new recording: the enrolments fitted to the old one no longer hold
+        let _ = std::fs::remove_dir_all(d.join("enrolled"));
         a.write_wav(&d.join("sample.wav"), &[("INAM", name)])?;
         let rec = json!({
             "name": name, "text": text.map(str::trim).filter(|t| !t.is_empty()), "description": description, "language": language,
