@@ -1278,6 +1278,7 @@ name = "nextcuda-audio-voxtraltts"
 version = "0.0.0"
 dependencies = [
  "nextcuda-audio",
+ "nextcuda-codec12hz",
  "nextcuda-core",
  "nextcuda-diffusion",
  "nextcuda-gguf",

@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+nextcuda-codec12hz.workspace = true
 nextcuda-core.workspace = true
 nextcuda-diffusion.workspace = true
 nextcuda-gguf.workspace = true

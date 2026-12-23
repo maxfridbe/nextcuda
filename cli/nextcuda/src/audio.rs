@@ -27,9 +27,14 @@ nextcuda audio voice add NAME --sample FILE [--text \"what it says\"] [--descrip
                    a voice cloned from a recording (WAV, MP3, FLAC, Ogg, M4A; 3-15 s of one speaker)
 nextcuda audio voice design NAME --instructions \"the voice\" [--text \"what the sample says\"] [--language L] [--seed N] [--replace]
                    a voice made up from a description (the front door's voice-design model reads a sample)
-nextcuda audio voice enroll NAME [--arch libra-tts] [--gpu N] [--steps 150] [--lr 0.01] [--residual 0.5] [--init-voice V]
-                   Libra-TTS's voice row fitted for a saved voice on GPU N (its recording and transcript; kept with the voice:
-                   Libra speaks it as \"voice\": NAME with NS_LIBRA_CLONING=1)
+nextcuda audio voice enroll NAME [--arch voxtral-tts|libra-tts] [--gpu N] [--steps 2000]
+                   a saved voice fitted for Voxtral TTS (experimental: no encoder in its open weights; its codes fitted through the
+                   decoder on GPU N, Rust + CUDA; [--relax 0.5] [--lr 0.05] [--commit 0.25] [--seconds 15] [--seed 0]); --arch
+                   libra-tts: Libra-TTS's voice row fitted on GPU N ([--steps 150] [--lr 0.01] [--residual 0.5] [--init-voice V];
+                   Libra speaks it with NS_LIBRA_CLONING=1). Kept with the voice; spoken as \"voice\": NAME
+nextcuda audio voxtral-fit --audio FILE --out CODES.npy [--report R.json] [--steps 2000] [--relax 0.5] [--lr 0.05] [--seconds 15] [--seed 0]
+                   [--mode 0] [--gpu N] [--dir D | --model ID | --gguf FILE]   (Voxtral's enrolment of any recording; CODES.wav: the decoder's
+                   speech of the codes) | --decode CODES.npy --out FILE.wav [--audio REF] (the fit's decoder on given codes) | --check-kernels
 nextcuda audio voice rm NAME            (addvoice / clonevoice NAME ... = voice add; designvoice = voice design)
 nextcuda audio transcribe FILE [--model ID | --dir DIR] [--language L] [--translate] [--no-words] [--prompt TEXT] [--opt-NAME VALUE]...
                    [--json] [--gpu N]   (speech to text: a recogniser, whisper-large-v3-turbo; any rate, WAV, MP3, FLAC, Ogg, M4A)
@@ -720,7 +725,7 @@ fn voice(cfg: &Config, args: &[String]) -> Result<(), String> {
                      r["voice"]["text"].as_str().unwrap_or(""));
             Ok(())
         }
-        Some("enroll") => enroll_libra(cfg, &lib, name, args),
+        Some("enroll") => enroll(cfg, &lib, name, args),
         Some("rm" | "remove" | "delete") => {
             lib.remove(name)?;
             println!("removed voice {name}");
@@ -728,6 +733,128 @@ fn voice(cfg: &Config, args: &[String]) -> Result<(), String> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// Voxtral's files for an enrolment: --gguf FILE, --dir or --model, else the first registered voxtral-tts model
+fn vxt_files(cfg: &Config, args: &[String]) -> Result<ModelFiles, String> {
+    let arch = nextcuda_audio_voxtraltts::ARCH;
+    if let Some(f) = opt(args, "--gguf") {
+        return Ok([("model".to_string(), PathBuf::from(f))].into_iter().collect());
+    }
+    if opt(args, "--dir").is_some() || opt(args, "--model").is_some() {
+        let (m, f) = model(cfg, args)?;
+        if m["arch"] != arch {
+            return Err(format!("{}: not a {arch} model", m["id"].as_str().unwrap_or("?")));
+        }
+        return Ok(f);
+    }
+    let m = models::all(cfg)?.into_iter().find(|m| m["arch"] == arch).ok_or_else(|| format!("no {arch} model: --gguf FILE, --dir DIR or --model ID"))?;
+    Ok(m["files"].as_object().into_iter().flatten().filter_map(|(r, p)| Some((r.clone(), PathBuf::from(p.as_str()?)))).collect())
+}
+
+/// Voxtral's fit settings from the command line (enroll.py's flags)
+fn vxt_options(args: &[String]) -> Result<nextcuda_audio_voxtraltts::enrol::Options, String> {
+    let mut o = nextcuda_audio_voxtraltts::enrol::Options::default();
+    o.steps = num(args, "--steps")?.unwrap_or(o.steps);
+    o.relax = num(args, "--relax")?.unwrap_or(o.relax);
+    o.lr = num(args, "--lr")?.unwrap_or(o.lr);
+    o.commit = num(args, "--commit")?.unwrap_or(o.commit);
+    o.seconds = num(args, "--seconds")?.unwrap_or(o.seconds);
+    o.seed = num(args, "--seed")?.unwrap_or(o.seed);
+    o.mode = num(args, "--mode")?.unwrap_or(o.mode);
+    if o.steps == 0 || !(0.0..=1.0).contains(&o.relax) || o.lr <= 0.0 || o.seconds <= 0.0 || !(0..=3).contains(&o.mode) {
+        return Err("--steps above 0, --relax 0 to 1, --lr and --seconds above 0, --mode 0 to 3".into());
+    }
+    Ok(o)
+}
+
+/// The GGUF of Voxtral's files
+fn vxt_gguf(files: &ModelFiles) -> Result<PathBuf, String> {
+    files.get("model").cloned().ok_or_else(|| format!("{}: no model file", nextcuda_audio_voxtraltts::ARCH))
+}
+
+/// `nextcuda audio voice enroll NAME [--arch voxtral-tts | libra-tts]`: a saved voice fitted for Voxtral TTS
+/// (experimental; no encoder in its open weights) - its codes fitted through the codec's decoder on a GPU in Rust
+/// (voxtraltts::enrol: the frozen decoder's backward pass on the voxtraltts silo's kernels), kept with the voice
+/// (`<voice>/enrolled/voxtral-tts.npy`, the report and the decoder's reconstruction beside them); or Libra-TTS's row.
+/// Run here on the card (hold the GPU run lock around it by hand: nextcuda's front door has no enrolment job).
+fn enroll(cfg: &Config, lib: &nextcuda_serve::voices::Library, name: &str, args: &[String]) -> Result<(), String> {
+    let arch = opt(args, "--arch").unwrap_or(nextcuda_audio_voxtraltts::ARCH);
+    if arch == nextcuda_audio_libratts::libra::ARCH {
+        return enroll_libra(cfg, lib, name, args);
+    }
+    if arch != nextcuda_audio_voxtraltts::ARCH {
+        return Err(format!("--arch {arch}: only {} and {} enroll voices", nextcuda_audio_voxtraltts::ARCH, nextcuda_audio_libratts::libra::ARCH));
+    }
+    let sample = lib.sample_path(name).ok_or_else(|| format!("no saved voice {name:?} (nextcuda audio voice list)"))?;
+    let o = vxt_options(args)?;
+    let gguf = vxt_gguf(&vxt_files(cfg, args)?)?;
+    let out = sample.parent().ok_or("the voice's directory")?.join("enrolled");
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let b = std::fs::read(&sample).map_err(|e| format!("{}: {e}", sample.display()))?;
+    let (samples, rate) = nextcuda_audio::decode_audio(&b).map_err(|e| format!("{}: {e}", sample.display()))?;
+    nextcuda_core::use_kind("audio");
+    let g = gpu(args)?;
+    eprintln!("enrolling {name} for {arch} on {} ({} steps) ...", g.name, o.steps);
+    let t0 = std::time::Instant::now();
+    let (codes, wave, rep) = nextcuda_audio_voxtraltts::enrol::enroll(&gguf, &g, &samples, rate, &o, &mut |s| eprintln!("{s}"), &mut |l| println!("{l}"))
+        .map_err(|e| e.0)?;
+    // written beside, then moved in: a speech request never reads half a file
+    let (tmp, tmp_rep, tmp_wav) = (out.join(format!(".{arch}.npy")), out.join(format!(".{arch}.json")), out.join(format!(".{arch}.wav")));
+    nextcuda_audio_voxtraltts::enrol::write_codes(&tmp, &codes).map_err(|e| e.0)?;
+    std::fs::write(&tmp_rep, serde_json::to_string_pretty(&rep).unwrap_or_default()).map_err(|e| format!("{}: {e}", tmp_rep.display()))?;
+    nextcuda_audio::Audio { rate: nextcuda_audio_voxtraltts::RATE, channels: 1, samples: wave }.write_wav(&tmp_wav, &[])?;
+    for ext in ["npy", "json", "wav"] {
+        let (from, to) = (out.join(format!(".{arch}.{ext}")), out.join(format!("{arch}.{ext}")));
+        std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
+    println!("enrolled {name} for {arch} on {} in {:.1} s (fit {} s): {} (experimental: Voxtral speaks it as \"voice\": \"{name}\")", g.name,
+             t0.elapsed().as_secs_f64(), rep["fit_s"], out.join(format!("{arch}.npy")).display());
+    Ok(())
+}
+
+/// `nextcuda audio voxtral-fit ...`: Voxtral's enrolment of any recording (enroll.py's command line on the GPU: the
+/// codes, the report, the decoder's speech of them), the fit's decoder on given codes (`--decode`: a check against
+/// enroll.py's reconstruction), or the fit's kernels against the host's (`--check-kernels`)
+fn voxtral_fit(cfg: &Config, args: &[String]) -> Result<(), String> {
+    use nextcuda_audio_voxtraltts::enrol;
+    nextcuda_core::use_kind("audio");
+    let g = gpu(args)?;
+    if args.iter().any(|a| a == "--check-kernels") {
+        let r = enrol::check_kernels(&g, &mut |s| eprintln!("{s}")).map_err(|e| e.0)?;
+        println!("{r}");
+        return Ok(());
+    }
+    let read = |p: &str| -> Result<(Vec<f32>, u32), String> {
+        let b = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+        nextcuda_audio::decode_audio(&b).map_err(|e| format!("{p}: {e}"))
+    };
+    let gguf = vxt_gguf(&vxt_files(cfg, args)?)?;
+    let out = PathBuf::from(opt(args, "--out").ok_or("--out FILE")?);
+    if let Some(c) = opt(args, "--decode") {
+        let codes = enrol::read_codes(Path::new(c)).map_err(|e| e.0)?;
+        let reference = opt(args, "--audio").map(read).transpose()?;
+        let (w, parts) = enrol::decode_codes(&gguf, &g, &codes, reference.as_ref().map(|(s, r)| (s.as_slice(), *r)), num(args, "--mode")?.unwrap_or(0))
+            .map_err(|e| e.0)?;
+        nextcuda_audio::Audio { rate: nextcuda_audio_voxtraltts::RATE, channels: 1, samples: w }.write_wav(&out, &[])?;
+        if let Some(p) = parts {
+            println!("{}", serde_json::json!({"wave": p.wave, "stft": p.stft, "mel": p.mel}));
+        }
+        return Ok(());
+    }
+    let (samples, rate) = read(opt(args, "--audio").ok_or("--audio FILE: the recording")?)?;
+    let o = vxt_options(args)?;
+    let (codes, wave, mut rep) = enrol::enroll(&gguf, &g, &samples, rate, &o, &mut |s| eprintln!("{s}"), &mut |l| println!("{l}")).map_err(|e| e.0)?;
+    enrol::write_codes(&out, &codes).map_err(|e| e.0)?;
+    nextcuda_audio::Audio { rate: nextcuda_audio_voxtraltts::RATE, channels: 1, samples: wave }.write_wav(&out.with_extension("wav"), &[])?;
+    if let Some(r) = opt(args, "--report") {
+        std::fs::write(r, serde_json::to_string_pretty(&rep).unwrap_or_default()).map_err(|e| format!("{r}: {e}"))?;
+    }
+    if let Some(h) = rep.as_object_mut() {
+        h.remove("history");
+    }
+    eprintln!("{}: {rep}", out.display());
+    Ok(())
 }
 
 /// A saved voice's language as Libra's code (en unless the record says another it speaks)
@@ -842,6 +969,7 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
         Some("isolate") => isolate(cfg, rest),
         Some("check") => check(cfg, rest),
         Some("voice" | "voices") => voice(cfg, rest),
+        Some("voxtral-fit") => voxtral_fit(cfg, rest),
         Some("addvoice" | "clonevoice") => voice(cfg, &[&["add".to_string()], rest].concat()),
         Some("designvoice") => voice(cfg, &[&["design".to_string()], rest].concat()),
         Some("serve") => serve(cfg, rest, false),
