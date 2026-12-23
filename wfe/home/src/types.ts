@@ -1,7 +1,7 @@
 /** What the front door answers: its routes' types (src/gen/routes.ts, made from glue/serve/src/home/routes.rs), and
  *  the page's own views of them. */
 
-export type { Archived, Available, Config, Maintenance, ModelState, Proc, Service, SettingRow, State } from "./gen/routes.js";
+export type { Archived, Available, Trained, Config, Maintenance, ModelState, Proc, Service, SettingRow, State } from "./gen/routes.js";
 import type { CardState, ModelView, SpeedFigure, Spec as SpecAnswer } from "./gen/routes.js";
 
 /** One of a model's speed figures (system.models rows' speed) */

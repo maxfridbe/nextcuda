@@ -662,6 +662,14 @@ impl Home {
                     let body = splash::page(id, m["description"].as_str().or_else(|| m["summary"].as_str()).unwrap_or(""));
                     return http::respond_bytes(s, 200, "text/html; charset=utf-8", body.as_bytes(), "Cache-Control: no-store\r\n");
                 }
+                // what the model was trained at (its card's trained_resolution), for the page's size picker: this door's
+                // answer, not the page's server's (which does not read the cards)
+                if sub == "internal_api/trained" {
+                    let cards = self.o.cfg.cards();
+                    let card = cards.iter().find(|c| [m["catalog"].as_str(), m["id"].as_str()].into_iter().flatten().any(|i| !i.is_empty() && c["id"] == i));
+                    let tr = m.get("trained_resolution").filter(|v| !v.is_null()).or_else(|| card.and_then(|c| c.get("trained_resolution"))).cloned().unwrap_or(Value::Null);
+                    return http::respond(s, 200, &json!({"model": id, "kind": kind, "trained_resolution": tr}));
+                }
                 // the splash's question: up, loading, or why not (GET); start the load (POST)
                 if sub == "internal_api/ready" {
                     return http::respond(s, 200, &self.ready(id, kind, req.method == "POST"));

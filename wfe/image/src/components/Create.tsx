@@ -5,6 +5,7 @@ import { addPicture, capSide, generate, movePicture, randomSeed, removePicture, 
 import { panelOpen, render, saveForm, state, togglePanel } from "../state.js";
 import type { Form } from "../types.js";
 import { ASPECTS, clamp, fitSize, pixelLabel, ratioOf, snap } from "../util.js";
+import { trainedLine } from "../trained.js";
 
 type Key = keyof Form;
 
@@ -227,6 +228,10 @@ export function Create() {
       {followsPictures
         ? <div class="row"><label>size</label><span class="hint">follows the pictures (untick "size from the pictures" to set it)</span></div>
         : <div class="row"><label>size</label>{info?.sizes ? <Presets ratios={info.sizes.ratios} pixels={info.sizes.pixels} /> : <Aspects />}</div>}
+      {(() => {
+        const t = trainedLine(f.width, f.height);
+        return t ? <div class={{ hint: true, warn: t.warn }} attrs={{ title: t.title }}>{t.warn ? "\u26a0 " : ""}{t.text}</div> : null;
+      })()}
       <div class="row">
         {followsPictures ? null : <label>width {num("width", { min: lo, max: hi, step: grid, snap: true })}</label>}
         {followsPictures ? null : <label>height {num("height", { min: lo, max: hi, step: grid, snap: true })}</label>}

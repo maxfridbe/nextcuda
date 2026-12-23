@@ -32,6 +32,10 @@ defaults:
   sampler: lcm                   # eta 1; euler is eta 0
   size: 1024x1024
 env: {}
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['2912x2912', '3360x2496', '3552x2368', '3872x2176']
+  min_pixels: 8388608
+  note: 'Best at 8 MP (the four sizes and their transposes); 4 MP and below work but show more artifacts in faces, hands and small details (the guide).'
 files:
   denoiser: p-h3-image-q4km
   text-encoder: p-h3-image-te-q80

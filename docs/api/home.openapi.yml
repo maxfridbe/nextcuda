@@ -267,11 +267,15 @@ components:
           anyOf:
           - type: string
           - type: 'null'
+        trained_resolution:
+          anyOf:
+          - $ref: '#/components/schemas/Trained'
+          - type: 'null'
+          description: 'its model card''s family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its Hugging Face repository''s createdAt); none: not stated what an image, video or 3D model was trained at or is best at (its model card''s trained_resolution); none: not stated'
         family:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'its model card''s family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its Hugging Face repository''s createdAt); none: not stated'
         released:
           anyOf:
           - type: string
@@ -844,11 +848,15 @@ components:
           items:
             $ref: '#/components/schemas/Instance'
           description: 'its loaded copies, each with its card and clocks (empty: not loaded)'
+        trained_resolution:
+          anyOf:
+          - $ref: '#/components/schemas/Trained'
+          - type: 'null'
+          description: 'its model card''s family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its Hugging Face repository''s createdAt); none: not stated what an image, video or 3D model was trained at or is best at (its model card''s trained_resolution); none: not stated'
         family:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'its model card''s family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its Hugging Face repository''s createdAt); none: not stated'
         released:
           anyOf:
           - type: string
@@ -1270,6 +1278,30 @@ components:
       - pulls
       - auto_pull
       description: The box at a glance (the page polls it)
+    Trained:
+      type: object
+      properties:
+        sizes:
+          anyOf:
+          - type: array
+            items:
+              type: string
+          - type: 'null'
+        pixels:
+          anyOf:
+          - type: array
+            items:
+              type: integer
+          - type: 'null'
+        min_pixels:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        note:
+          type: string
+      required:
+      - note
+      description: 'A model card''s trained_resolution: sizes (WxH) and / or areas, the area below which it is worse, where it comes from'
     Vouched:
       type: object
       properties:

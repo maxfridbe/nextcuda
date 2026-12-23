@@ -23,6 +23,9 @@ defaults:
   schedule: shift
   size: 1024x1024
 env: {}
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['1024x1024', '2048x2048']
+  note: 'Trained in a 1024 and a 2048 bucket, each a table of aspects; other sizes are drawn at the nearest bucket and resized, and 2048 is the recommended quality (the guide).'
 files:
   transformer:
     key: ming-image-01-design-q80

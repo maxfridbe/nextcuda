@@ -264,6 +264,10 @@ pub struct ModelView {
     pub instances: Vec<Instance>,
     /// its model card's family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its
     /// Hugging Face repository's createdAt); none: not stated
+    /// what an image, video or 3D model was trained at or is best at (its model card's trained_resolution); none: not
+    /// stated
+    #[serde(default)]
+    pub trained_resolution: Option<Trained>,
     #[serde(default)]
     pub family: Option<String>,
     #[serde(default)]
@@ -279,6 +283,18 @@ pub struct ModelView {
     /// (home/stats.rs speed_figures); none: no runs that say
     #[serde(default)]
     pub speed: Option<Vec<SpeedFigure>>,
+}
+
+/// A model card's trained_resolution: sizes (WxH) and / or areas, the area below which it is worse, where it comes from
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct Trained {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixels: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_pixels: Option<i64>,
+    pub note: String,
 }
 
 /// One of a model's speed figures (home/stats.rs speed_of)
@@ -493,6 +509,10 @@ pub struct Available {
     pub license_note: Option<String>,
     /// its model card's family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its
     /// Hugging Face repository's createdAt); none: not stated
+    /// what an image, video or 3D model was trained at or is best at (its model card's trained_resolution); none: not
+    /// stated
+    #[serde(default)]
+    pub trained_resolution: Option<Trained>,
     #[serde(default)]
     pub family: Option<String>,
     #[serde(default)]

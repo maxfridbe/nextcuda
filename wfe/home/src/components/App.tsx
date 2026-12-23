@@ -9,7 +9,7 @@ import { ConfigView } from "./Config.js";
 import { NonCommercial } from "./Licence.js";
 import { Spinner } from "./Spinner.js";
 import { Above, passes, SortPick, sorted, TagBar } from "./Sort.js";
-import { StatsIcon, StatsPanel } from "./Stats.js";
+import { StatsIcon, StatsPanel, trainedText } from "./Stats.js";
 
 /** A model's summary under its name: a small "about" toggle, folded by default, that shows its card's two sentences
  *  (none when its card has no summary) */
@@ -285,6 +285,7 @@ function ModelRow(m: Model) {
       <div class="mname">
         {Above(m)}
         <div class="name">{m.title ?? m.id}{NonCommercial(m)}</div>
+        {m.trained_resolution ? <div class="hint trained" attrs={{ title: m.trained_resolution.note }}>{trainedText(m.trained_resolution)}</div> : null}
         {Summary(m.id, m.summary)}
         <div class="sub">{m.id} · <span attrs={{ title: m.concurrency.status === "measured" ? `measured: up to ${m.max_copies_per_card} copies a card, ${m.recommended_copies} worth running; ${m.coexistence.mode === "exclusive" ? "exclusive: " + m.coexistence.exclusive_reason : "shares a card"}` : "unmeasured: one copy, shared with anything that fits (nextcuda models bench measures it)" }}>
           {m.concurrency.status === "measured" ? `${m.copies_now}/${m.recommended_copies} copies${m.coexistence.mode === "exclusive" ? " · exclusive" : ""}` : "unmeasured"}</span> · <span attrs={{ title: m.measured ? "as seen while it ran" : "an estimate from its files, until it has run" }}>{vouch}{m.measured ? "" : " (est.)"}</span></div>
@@ -404,6 +405,7 @@ function AvailableRow(a: Available) {
       <div class="mname">
         {Above(a)}
         <div class="name">{a.title ?? a.id}{NonCommercial(a)}</div>
+        {a.trained_resolution ? <div class="hint trained" attrs={{ title: a.trained_resolution.note }}>{trainedText(a.trained_resolution)}</div> : null}
         {Summary(a.id, a.summary)}
         <div class="sub">{a.id} · {size(a.bytes)}{arch ? "" : <span> · to {a.drive}</span>}{a.fits || arch ? "" : <span class="bad"> - not enough room ({size(a.free)} free)</span>}</div>
         {arch ? <div class="hint archived" attrs={{ title: `recorded on this box (nextcuda models archive): ${arch.path} moved to ${arch.where}; nextcuda models unarchive ${a.id} clears it` }}>{archivedText(arch)}</div> : null}

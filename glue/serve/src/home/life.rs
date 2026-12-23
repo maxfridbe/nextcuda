@@ -902,7 +902,7 @@ impl Home {
             row.as_object_mut().unwrap().extend(licence);
             // its family and the day its original model was published (its entry's, else its card's), its functionality
             // tags: the page's sort and filter (its measured speed, `speed`, is statistics.db's)
-            for k in ["family", "released"] {
+            for k in ["family", "released", "trained_resolution"] {
                 row[k] = m.get(k).filter(|v| !v.is_null()).or_else(|| card.and_then(|c| c.get(k))).cloned().unwrap_or(Value::Null);
             }
             row["tags"] = json!(super::tags::tags(m, card));

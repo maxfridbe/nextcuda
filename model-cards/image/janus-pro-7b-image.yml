@@ -23,6 +23,9 @@ defaults:
   cfg: 5.0
   size: 384x384
 env: {}
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['384x384']
+  note: 'Its 24 x 24 token grid: 384 x 384 is what it was trained on and the only size it makes.'
 files:
   lm: janus-pro-7b-lm-q4km
   gen:

@@ -6,7 +6,7 @@
  *  snapshot in their tooltip. Hand-drawn SVG, no chart library. */
 import { jsx } from "../jsx.js";
 import { render, rpc, RpcFailed, ui } from "../main.js";
-import type { Model, StatsAnswer, StatsRun } from "../types.js";
+import type { Model, StatsAnswer, StatsRun, Trained } from "../types.js";
 
 /** The series' colours: distinct in both themes */
 const PALETTE = ["#06b6d4", "#f59e0b", "#ec4899", "#8b5cf6", "#22c55e", "#ef4444"];
@@ -49,6 +49,14 @@ export function StatsIcon(m: Model) {
       <span class="i" props={{ innerHTML: "&#xf080;" }} />{adds ? "+" : ""}
     </button>
   );
+}
+
+/** "trained at 2048x2048, 1328x1328 · below 4.2 MP worse" */
+export function trainedText(t: Trained): string {
+  // (an area of whole quarter-MiPx - 4194304 - reads as MiniMax and the guides say it: 4 MP)
+  const mp = (p: number) => p % 262144 === 0 ? `${p / 1048576} MP` : `${(p / 1e6).toFixed(p < 1e6 ? 2 : 1)} MP`;
+  const what = [...(t.sizes ?? []), ...(t.pixels ?? []).map(mp)].join(", ");
+  return `trained at ${what}${t.min_pixels ? ` · below ${mp(t.min_pixels)} worse` : ""}`;
 }
 
 const val = (r: StatsRun, key: string): number | null => {

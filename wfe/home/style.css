@@ -123,3 +123,4 @@
  button.chip.clear{background:#3b2a0a;border-color:#b45309;color:#fde68a}
  @media (max-width:640px){ .tagbar{flex-wrap:nowrap;overflow-x:auto;padding-bottom:4px;scrollbar-width:thin} .khead{gap:2px 8px} }
  .tag.archived{background:#2e1065;color:#c4b5fd} .hint.archived{color:#a78bfa} .mrow.archived .name{color:#6b7280}
+ .trained{color:#9ca3af}

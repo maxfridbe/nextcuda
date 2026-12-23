@@ -76,6 +76,7 @@ impl Catalog {
                 backplane_scheduler::profile::Profile::from_card(&v).map_err(|e| format!("{}: {e}", p.display()))?;
                 summary_check(&v).map_err(|e| format!("{}: {e}", p.display()))?;
                 meta_check(&v).map_err(|e| format!("{}: {e}", p.display()))?;
+                trained_check(&v).map_err(|e| format!("{}: {e}", p.display()))?;
                 cards.push((p, v));
             }
         }
@@ -664,6 +665,42 @@ pub fn pull(cfg: &Config, installed: &[Value], ids: &[String], raw: &[String]) -
 }
 
 
+/// A card's `trained_resolution` (what an image, video or 3D model was trained at or is best at: system.models rows
+/// carry it, and the pages that pick a size show it and warn below it): `sizes` (WxH) and / or `pixels` (areas), an
+/// optional `min_pixels` (below it the model is worse: the page warns, nothing is refused) and a `note`
+pub fn trained_check(v: &Value) -> Result<(), String> {
+    let Some(t) = v.get("trained_resolution") else { return Ok(()) };
+    let bad = |m: &str| Err(format!("trained_resolution: {m}"));
+    if !matches!(s(v, "kind").as_str(), "image" | "video" | "model3d") {
+        return bad(&format!("an image, video or 3D model's (this one: kind {})", s(v, "kind")));
+    }
+    let Some(o) = t.as_object() else { return bad("a block: sizes, pixels, min_pixels, note") };
+    if let Some(k) = o.keys().find(|k| !["sizes", "pixels", "min_pixels", "note"].contains(&k.as_str())) {
+        return bad(&format!("unknown key {k} (sizes, pixels, min_pixels, note)"));
+    }
+    let size_ok = |x: &Value| x.as_str().and_then(|s| s.split_once('x')).is_some_and(|(a, b)| a.parse::<u32>().is_ok_and(|n| n > 0) && b.parse::<u32>().is_ok_and(|n| n > 0));
+    let sizes = match o.get("sizes") {
+        None => 0,
+        Some(Value::Array(a)) if a.iter().all(size_ok) => a.len(),
+        Some(_) => return bad("sizes: a list of WxH (\"2048x2048\")"),
+    };
+    let pixels = match o.get("pixels") {
+        None => 0,
+        Some(Value::Array(a)) if a.iter().all(|x| x.as_u64().is_some_and(|n| n > 0)) => a.len(),
+        Some(_) => return bad("pixels: a list of areas (width x height, above 0)"),
+    };
+    if sizes + pixels == 0 {
+        return bad("sizes or pixels: what it was trained at");
+    }
+    if o.get("min_pixels").is_some_and(|x| !x.as_u64().is_some_and(|n| n > 0)) {
+        return bad("min_pixels: an area (width x height) above 0");
+    }
+    if !o.get("note").and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty()) {
+        return bad("note: a sentence saying where it comes from and what is worse below it");
+    }
+    Ok(())
+}
+
 /// A card's `family` (the model's family - DeepSeek, Qwen, H3 ...: the front door's page sorts by it), `released` (the
 /// day the original model was published, YYYY-MM-DD: its Hugging Face repository's createdAt - absent when none is
 /// known, never guessed) and `tags` (functionality the page filters by, beyond what it derives from the card's other
@@ -726,6 +763,23 @@ mod tests {
     }
 
     /// family, released (a real day, YYYY-MM-DD) and tags (short lowercase words): optional, bad ones refused
+    /// trained_resolution: sizes or pixels, an optional min_pixels, a note; image, video and 3D cards only
+    #[test]
+    fn a_trained_resolution_reads_and_bad_ones_are_refused() {
+        let ok = json!({"kind": "image", "trained_resolution": {"sizes": ["2048x2048"], "min_pixels": 4194304, "note": "tuned for 2048 x 2048"}});
+        assert!(trained_check(&ok).is_ok());
+        assert!(trained_check(&json!({"kind": "video", "trained_resolution": {"pixels": [407040], "note": "480p"}})).is_ok());
+        assert!(trained_check(&json!({"kind": "image"})).is_ok(), "optional");
+        for bad in [json!({"kind": "llm", "trained_resolution": {"sizes": ["1x1"], "note": "n"}}),
+                    json!({"kind": "image", "trained_resolution": {"note": "n"}}),
+                    json!({"kind": "image", "trained_resolution": {"sizes": ["big"], "note": "n"}}),
+                    json!({"kind": "image", "trained_resolution": {"sizes": ["8x8"], "min_pixels": 0, "note": "n"}}),
+                    json!({"kind": "image", "trained_resolution": {"sizes": ["8x8"]}}),
+                    json!({"kind": "image", "trained_resolution": {"sizes": ["8x8"], "note": "n", "fps": 3}})] {
+            assert!(trained_check(&bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn a_cards_family_release_day_and_tags_are_checked() {
         assert!(meta_check(&json!({"family": "DeepSeek", "released": "2026-07-31", "tags": ["code", "uncensored"]})).is_ok());

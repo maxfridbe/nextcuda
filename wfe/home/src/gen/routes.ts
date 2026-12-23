@@ -58,7 +58,8 @@ export interface Available {
   license?: string | null;
   commercial?: boolean | null;
   license_note?: string | null;
-  /** its model card's family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its Hugging Face repository's createdAt); none: not stated */
+  /** its model card's family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its Hugging Face repository's createdAt); none: not stated what an image, video or 3D model was trained at or is best at (its model card's trained_resolution); none: not stated */
+  trained_resolution?: Trained | null;
   family?: string | null;
   released?: string | null;
   /** its functionality, as words for the page's filter (home/tags.rs: derived from its entry and card, then the card's own tags) */
@@ -288,7 +289,8 @@ export interface ModelView {
   unload_in_s?: number | null;
   /** its loaded copies, each with its card and clocks (empty: not loaded) */
   instances?: Instance[];
-  /** its model card's family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its Hugging Face repository's createdAt); none: not stated */
+  /** its model card's family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its Hugging Face repository's createdAt); none: not stated what an image, video or 3D model was trained at or is best at (its model card's trained_resolution); none: not stated */
+  trained_resolution?: Trained | null;
   family?: string | null;
   released?: string | null;
   /** its functionality, as words for the page's filter (home/tags.rs: derived from its entry and card, then the card's own tags) */
@@ -453,6 +455,14 @@ export interface State {
   pulls: PullView[];
   /** a request for a model not downloaded fetches it (NS_AUTO_PULL) */
   auto_pull: boolean;
+}
+
+/** A model card's trained_resolution: sizes (WxH) and / or areas, the area below which it is worse, where it comes from */
+export interface Trained {
+  sizes?: string[] | null;
+  pixels?: number[] | null;
+  min_pixels?: number | null;
+  note: string;
 }
 
 /** An enabled model's memory vouched for on a card (chat and video models: one of the group, `of` them) */

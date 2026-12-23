@@ -153,6 +153,24 @@ a card names is defined; links are https and pinned, with a size and a SHA-256; 
 `license_note`, when present, that is a sentence). An entry registered without a card (`models add`) gets the
 guide of a card of its architecture, else of its kind.
 
+## Trained resolution
+
+What an image, video or 3D model was trained at or is best at, when its own docs, config or port notes say so - so a
+page that picks a size can show it and warn before someone picks something smaller. The front door copies the block
+into the model's row of `system.models` and `system.state` (its registry entry's, else its card's; null when neither
+states one) and answers it to a model's page at `/open/<id>/internal_api/trained`; the home page shows it under the
+model's name, and the image page's size row warns (never refuses) when the chosen
+width x height is below it. Checked at load (`glue/models` catalog `trained_check`). Never invented: a card whose
+model states nothing leaves it out.
+
+```yaml
+trained_resolution:
+  sizes: ['2048x2048']           # WxH it was trained at or tuned for (aspect buckets: each one)
+  pixels: [1048576, 2097152]     # and / or areas (width x height) it was trained around
+  min_pixels: 4194304            # optional: below this area it is worse - the warning's floor (else its smallest size or area)
+  note: 'Distilled for 2048 x 2048; below 4 MP it leaves a grid (docs/ports/...).'   # where it comes from, what is worse
+```
+
 ## Family, release day and tags
 
 The front door's page lists each kind's models in an order a person picks (as listed, by family, by release day, by

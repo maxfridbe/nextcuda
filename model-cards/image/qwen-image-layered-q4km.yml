@@ -19,6 +19,10 @@ defaults:
   cfg: 4.0
   size: 640x640
 env: {}
+trained_resolution:
+  sizes: ['640x640']
+  pixels: [409600, 1048576]
+  note: 'Trained on buckets of about 640 x 640 and 1024 x 1024 pixels (the picture is scaled to the bucket, its aspect kept): the 640 bucket is the default and the better trained; docs/ports/qwen-image-layered.md.'
 files:
   transformer:
     key: qil-q4km

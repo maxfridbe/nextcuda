@@ -23,6 +23,9 @@ defaults:
   schedule: shift
   size: 1024x1024
 env: {}
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  pixels: [1048576, 1572864, 2097152]
+  note: 'OpenMOSS recommends 1, 1.5 or 2 megapixels at its aspect buckets (1:8 to 8:1); smaller budgets are offered but are not what it is tuned for (the guide).'
 files:
   transformer: moss-image-sft-q80
   text-encoder: qwen35-9b-q80
