@@ -190,3 +190,32 @@ pub fn maintenance(cfg: &Config, args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// `nextcuda serve restart-when-idle | drain-and-shutdown [--cancel] [--port P]`: the front door's
+/// system.restart_when_idle / system.drain_and_shutdown, through its page's action route (as `maintenance`)
+pub fn serve_restart(cfg: &Config, args: &[String]) -> Result<(), String> {
+    let (act, what) = match args.first().map(String::as_str) {
+        Some("restart-when-idle") => ("restart_when_idle", "restart when idle"),
+        _ => ("drain_and_shutdown", "drain and shutdown"),
+    };
+    let port = opt(args, "--port").map(str::to_string).or_else(|| cfg.get("NS_SERVE_PORT")).unwrap_or("8000".into());
+    let body = serde_json::json!({"do": act, "cancel": args.iter().any(|a| a == "--cancel")});
+    let t = Target::Tcp(format!("127.0.0.1:{port}"));
+    let v = nextcuda_serve::http::call_for(&t, "POST", "/internal_api/action", Some(&body), 30).map_err(|e| format!("the front door (:{port}): {e}"))?;
+    if let Some(e) = v["error"].as_str() {
+        return Err(e.to_string());
+    }
+    if v["pending"] == true {
+        println!("{what}: pending{}", if v["draining"] == true { " (draining: new work refused)" } else { "" });
+        if v["busy"] == true {
+            for r in v["reasons"].as_array().into_iter().flatten() {
+                println!("still running: {}", r.as_str().unwrap_or(""));
+            }
+        } else {
+            println!("idle now: serve ends within a few seconds");
+        }
+    } else {
+        println!("{what}: cancelled");
+    }
+    Ok(())
+}

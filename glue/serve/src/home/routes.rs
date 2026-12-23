@@ -571,6 +571,8 @@ pub enum ActionDo {
     Config,
     Restart,
     Maintenance,
+    RestartWhenIdle,
+    DrainAndShutdown,
     Measure,
     Move,
     MoveCancel,
@@ -596,6 +598,9 @@ pub struct Action {
     /// restart: serve, switch, studio, video, or a kind
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
+    /// restart_when_idle, drain_and_shutdown: true withdraws the request (and lifts a drain)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel: Option<bool>,
     /// measure, move: the drive
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive: Option<String>,

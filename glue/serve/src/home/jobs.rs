@@ -430,6 +430,8 @@ impl Home {
             self.record_work(&method, &body, &model, queued_s + waited, (total - waited).max(0.0), outcome, r.as_ref().ok());
         }
         self.stages.lock().unwrap().remove(id);
+        // a job ended: a restart waiting for idle looks now (restart.rs)
+        self.restart.poke();
         self.jobs.update(id, |j| {
             j["ended"] = json!(now());
             j["body"] = Value::Null; // the pictures and recordings it carried: not kept

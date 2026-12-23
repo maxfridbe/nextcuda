@@ -37,6 +37,7 @@ mod precheck;
 mod pulls;
 mod spec;
 pub(crate) mod stats;
+mod restart;
 mod splash;
 mod tags;
 mod unload;
@@ -284,6 +285,8 @@ pub struct Home {
     pub(crate) ages: ages::Ages,
     /// statistics.db beside serve.json: every model's last 100 runs, with the box's activity at each (stats.rs)
     pub(crate) stats: Arc<stats::Stats>,
+    /// restart when idle / drain and shutdown (restart.rs)
+    restart: restart::Gate,
 }
 
 pub(crate) fn now() -> f64 {
@@ -350,6 +353,9 @@ impl Home {
         let h = Self::build(o)?;
         let me = h.clone();
         std::thread::spawn(move || me.sample_cards());
+        // a restart asked for when idle, or a drain (restart.rs): looked for every 2 s and when a job ends
+        let me = h.clone();
+        std::thread::spawn(move || me.restart_loop());
         h.resume_jobs();
         // the video daemon as the enabled video models say (it is this page's to start and stop)
         let me = h.clone();
@@ -401,6 +407,7 @@ impl Home {
             cards_cache: Mutex::new((None, Vec::new())),
             ages: ages::Ages::open(Some(state_file_ages)),
             stats,
+            restart: restart::Gate::default(),
         });
         let _ = h.me.set(Arc::downgrade(&h));
         Ok(h)
@@ -781,7 +788,7 @@ impl Home {
         });
         json!({"ts": now(), "host": meminfo(), "cards": cards, "models": models, "services": self.services(), "runs": runs,
                "idle_minutes": self.o.idle_minutes, "ports": {"video": self.o.ports.video, "chat_ui": self.o.ports.chat_ui},
-               "maintenance": maintenance, "drives": self.drives_view(&all, &models),
+               "maintenance": maintenance, "restart_pending": self.restart_flags().0, "draining": self.restart_flags().1, "drives": self.drives_view(&all, &models),
                // the models a card offers that are not here yet, their downloads, and whether a request fetches one itself
                "available": self.not_downloaded_all(), "pulls": self.pulls_view(), "auto_pull": self.auto_pull()})
     }
@@ -882,6 +889,8 @@ impl Home {
             "config" => self.config_set(b),
             "restart" => self.restart(b["service"].as_str().unwrap_or("")),
             "maintenance" => self.maintenance_set(b),
+            "restart_when_idle" => self.restart_ask(restart::Mode::WhenIdle, b),
+            "drain_and_shutdown" => self.restart_ask(restart::Mode::Drain, b),
             "measure" => self.drive_measure(b["drive"].as_str().unwrap_or("")),
             "move" => self.model_move(&model, b["drive"].as_str().unwrap_or("")),
             "move_cancel" => self.move_cancel(),
@@ -890,7 +899,7 @@ impl Home {
             // the page's checkbox: NS_AUTO_PULL in the settings file (read live: no restart)
             "auto_pull" => self.config_set(&json!({"set": {"NS_AUTO_PULL": if b["on"] == true { json!("1") } else { Value::Null }}}))
                 .map(|_| json!({"auto_pull": self.auto_pull()})),
-            other => Err((400, format!("no action {other:?} (enable, disable, gpus, load, unload, pin, unpin, config, restart, maintenance, measure, move, move_cancel, pull, pull_cancel, auto_pull)"))),
+            other => Err((400, format!("no action {other:?} (enable, disable, gpus, load, unload, pin, unpin, config, restart, maintenance, restart_when_idle, drain_and_shutdown, measure, move, move_cancel, pull, pull_cancel, auto_pull)"))),
         }
     }
 }

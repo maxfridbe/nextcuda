@@ -216,6 +216,14 @@ there untouched. The method table (rpcgen), the HTTP wiring, process spawning, t
   image and audio jobs wait, the video queue pauses, running work finishes; the switcher answers Open WebUI's chats
   with the notice (`maintenance.json` beside the registry). Requests with `X-Maintenance-Bypass: <key>` (the key turning
   it on answers) go through.
+- **Restart when idle / drain and shutdown** (deploys; `nextcuda serve restart-when-idle [--cancel]` and
+  `nextcuda serve drain-and-shutdown [--cancel]`, `system.restart_when_idle` / `system.drain_and_shutdown {cancel}`):
+  serve ends itself (exit 0; the unit's `Restart=always` starts it on the new binary) once `system.busy` has said idle
+  on two looks in a row (every 2 s, and when a job ends), so a deployer installs, asks, and does not wait. The first
+  leaves the box open (new work is taken; it ends at the first gap); the second refuses new work from the call - what
+  maintenance refuses, with code `draining` (503, retryable, `retry_after_s` 60; `/v1` HTTP 503 + `Retry-After`) -
+  while what runs, and jobs already queued, finish. `system.busy` and `system.state` show `restart_pending` and
+  `draining`; `cancel` lifts either. The servers serve started stay up, as with `system.restart serve`.
 - **A model server a model, on demand:** the first request for a registered model starts `nextcuda image serve` for
   it on the first card with room, swaps it when a request names another, and lets it go after the idle time.
 - **Servers as processes:** `nextcuda image start` is a process with a pid and a log in the socket directory;

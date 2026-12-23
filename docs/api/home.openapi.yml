@@ -147,6 +147,11 @@ components:
           - type: string
           - type: 'null'
           description: 'restart: serve, switch, studio, video, or a kind'
+        cancel:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'restart_when_idle, drain_and_shutdown: true withdraws the request (and lifts a drain)'
         drive:
           anyOf:
           - type: string
@@ -174,6 +179,8 @@ components:
       - config
       - restart
       - maintenance
+      - restart_when_idle
+      - drain_and_shutdown
       - measure
       - move
       - move_cancel

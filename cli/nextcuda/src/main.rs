@@ -80,6 +80,11 @@ every kind:
   nextcuda maintenance [on|off|status] [--message TEXT] [--eta MINUTES] [--unload]
                                 the front door's maintenance mode: callers told, new work refused, queues waiting;
                                 on prints the bypass key (header X-Maintenance-Bypass) for testing meanwhile
+  nextcuda serve restart-when-idle [--cancel]
+                                the front door ends itself at the first idle moment (two idle looks, 2 s apart) so systemd
+                                starts it on the new binary; new work is still taken
+  nextcuda serve drain-and-shutdown [--cancel]
+                                the same, but new work is refused (503 draining, Retry-After 60) from now; --cancel lifts it
   nextcuda version
 
 language models (nextcuda llm ...; the names without `llm` still work):
@@ -1264,6 +1269,7 @@ fn main() -> ExitCode {
         Some("silo") => silo_cmd(rest),
         Some("switch") => host::switch(rest),
         Some("maintenance") => host::maintenance(&cfg, rest),
+        Some("serve") if matches!(rest.first().map(String::as_str), Some("restart-when-idle" | "drain-and-shutdown")) => host::serve_restart(&cfg, rest),
         Some("gpustat") => host::gpustat(rest),
         Some("tokenize") if args.len() == 3 => tokenize(Path::new(&args[1]), &args[2]),
         Some("generate") => generate(&args),

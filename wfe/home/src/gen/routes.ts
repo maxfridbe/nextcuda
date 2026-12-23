@@ -13,6 +13,8 @@ export interface Action {
   force?: boolean | null;
   /** restart: serve, switch, studio, video, or a kind */
   service?: string | null;
+  /** restart_when_idle, drain_and_shutdown: true withdraws the request (and lifts a drain) */
+  cancel?: boolean | null;
   /** measure, move: the drive */
   drive?: string | null;
   /** auto_pull, maintenance: on or off */
@@ -22,7 +24,7 @@ export interface Action {
 }
 
 /** What a page button does */
-export type ActionDo = "enable" | "disable" | "gpus" | "load" | "unload" | "pin" | "unpin" | "config" | "restart" | "maintenance" | "measure" | "move" | "move_cancel" | "pull" | "pull_cancel" | "auto_pull";
+export type ActionDo = "enable" | "disable" | "gpus" | "load" | "unload" | "pin" | "unpin" | "config" | "restart" | "maintenance" | "restart_when_idle" | "drain_and_shutdown" | "measure" | "move" | "move_cancel" | "pull" | "pull_cancel" | "auto_pull";
 
 /** A model a card offers that is not here yet */
 export interface Available {

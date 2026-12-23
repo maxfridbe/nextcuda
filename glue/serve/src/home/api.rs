@@ -42,7 +42,7 @@ const FEATURES: &[&str] = &[
     "video.failure", "video.gpu", "video.engines.ignored", "audio.speak.precheck.voice", "jobs.cancel.reentrant_id", "rpc.errors.body", "audio.transcribe", "image.upscale", "video.upscale", "image.vectorize", "image.svg_fit", "image.svg_generate", "image.remove_background", "image.layers", "jobs.result_gone",
     "rpc.http200", "result.run", "models.capabilities", "system.cards", "jobs.list", "jobs.status.one", "jobs.queue", "jobs.priority", "jobs.held",
     "jobs.stage", "uploads", "voices.owner", "voices.ready", "room.free_idle", "room.wait", "llm.no_room", "llm.keep_up_s",
-    "system.maintenance", "errors.maintenance", "jobs.model3d", "model3d.generate", "model3d.rig", "model3d.upload.mesh",
+    "system.maintenance", "system.restart_when_idle", "system.drain_and_shutdown", "errors.draining", "errors.maintenance", "jobs.model3d", "model3d.generate", "model3d.rig", "model3d.upload.mesh",
     "system.drives", "system.move",
     // 2026-11-02: H3's `speed` (pika-flex); a job's `title`; YuE2: a plan-only run, `truncated` on the answer's run, seconds to 900
     "video.speed", "video.multi_guide", "jobs.title", "audio.yue2.plan_only", "audio.truncated",
@@ -97,7 +97,7 @@ pub(crate) fn code_of(status: u16) -> &'static str {
 /// Whether the same call may succeed later unchanged: the box was busy or a server did not answer (not a bad value,
 /// a missing or disabled model, a cancel)
 pub(crate) fn retryable(status: u16, code: &str) -> bool {
-    matches!(status, 502..=504) || code == "busy" || code == "maintenance" || code == "cards_taken"
+    matches!(status, 502..=504) || code == "busy" || code == "maintenance" || code == "draining" || code == "cards_taken"
 }
 
 /// An error's body: code, message, whether to retry, and the status as a number (the same as the HTTP one, so a
@@ -214,6 +214,10 @@ impl Home {
         }
         // maintenance: what would start work refused with the notice (maint.rs)
         if self.maintenance_refused(&mut s, &req) {
+            return;
+        }
+        // a drain for a restart: the same, 503 draining (restart.rs)
+        if self.drain_refused(&mut s, &req) {
             return;
         }
         if rpc {
@@ -619,7 +623,7 @@ impl Home {
         }).collect();
         let maintenance = self.maintenance().map(|n| super::maint::public(&n));
         json!({"busy": !reasons.is_empty(), "reasons": reasons, "loading": loading, "working": working, "llm": {"active": active},
-               "maintenance": maintenance, "cards_taken": self.box_taken(), "cards_taken_gpus": self.taken_gpus(),
+               "maintenance": maintenance, "restart_pending": self.restart_flags().0, "draining": self.restart_flags().1, "cards_taken": self.box_taken(), "cards_taken_gpus": self.taken_gpus(),
                "jobs": jobs, "video": video, "cards": per_card, "slots": slots, "parallel": self.parallel(all), "engines": engines})
     }
 
@@ -771,6 +775,8 @@ impl Home {
             ("system", "configSet") => self.config_set(b),
             ("system", "restart") => self.restart(&s(b, "service")),
             ("system", "maintenance") => self.maintenance_set(b),
+            ("system", "restart_when_idle") => self.restart_ask(super::restart::Mode::WhenIdle, b),
+            ("system", "drain_and_shutdown") => self.restart_ask(super::restart::Mode::Drain, b),
             ("system", "drives") => {
                 let cards = self.named_cards(&all);
                 Ok(self.drives_view(&all, &self.model_states(&all, &cards)))
@@ -1789,6 +1795,7 @@ impl Home {
             }
             if super::maint::starts_work(&op) {
                 add(spec::MAINTENANCE.0, spec::MAINTENANCE.1, spec::MAINTENANCE.2.to_string());
+                add(spec::DRAINING.0, spec::DRAINING.1, spec::DRAINING.2.to_string());
             }
             let words: Vec<String> = errors.iter().map(|e| format!("{} {}: {}", e["code"].as_str().unwrap_or(""), e["status"], e["when"].as_str().unwrap_or(""))).collect();
             let responses = json!({"200": {"description": format!("{{\"ok\": true, \"result\": ...}}, or {{\"ok\": false, \"error\": ...}} - errors are HTTP 200 too. Its errors: {}", words.join("; ")),
