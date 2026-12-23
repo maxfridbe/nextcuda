@@ -36,6 +36,7 @@ pub(crate) mod methods;
 mod precheck;
 mod pulls;
 mod spec;
+pub(crate) mod stats;
 mod unload;
 pub mod registry;
 pub mod rsvp;
@@ -277,6 +278,8 @@ pub struct Home {
     cards_cache: Mutex<(Option<std::time::Instant>, Vec<Value>)>,
     /// each loaded copy's clocks: since it loaded, since its last request (ages.rs; ages.json beside serve.json)
     pub(crate) ages: ages::Ages,
+    /// statistics.db beside serve.json: every model's last 100 runs, with the box's activity at each (stats.rs)
+    pub(crate) stats: Arc<stats::Stats>,
 }
 
 pub(crate) fn now() -> f64 {
@@ -378,6 +381,7 @@ impl Home {
         }).collect()).unwrap_or_default();
         let jobs = jobs::Jobs::load(state_file.with_file_name("jobs.json"));
         let state_file_ages = state_file.with_file_name("ages.json");
+        let stats = stats::Stats::open(state_file.with_file_name("statistics.db"));
         let maint_file = crate::maintenance::file_beside(&registry::registry(&o.cfg));
         let maint_bypass = Mutex::new(st["maintenance_bypass"].as_str().unwrap_or("").to_string());
         let h = Arc::new(Home {
@@ -392,9 +396,42 @@ impl Home {
             me: std::sync::OnceLock::new(),
             cards_cache: Mutex::new((None, Vec::new())),
             ages: ages::Ages::open(Some(state_file_ages)),
+            stats,
         });
         let _ = h.me.set(Arc::downgrade(&h));
         Ok(h)
+    }
+
+    /// system.stats: a model's last runs (a registered model, or one that has runs kept)
+    pub(crate) fn stats_answer(&self, model: &str, limit: i64) -> Result<stats::StatsAnswer, (u16, String)> {
+        let all = self.models();
+        let kind = all.iter().find(|m| m["id"] == model).map(|m| registry::kind_of(m).to_string());
+        if kind.is_none() && self.stats.count(model) == 0 {
+            return Err((404, format!("no model {model} (system.models)")));
+        }
+        self.stats.answer(model, kind.as_deref().unwrap_or(""), limit.clamp(1, stats::KEEP as i64) as usize).map_err(|e| (500, format!("statistics: {e}")))
+    }
+
+    /// The box's activity now (a run's system snapshot, stats.rs): the jobs running and queued here, the models loaded
+    /// on the cards, each card's busy % and VRAM used, host MemAvailable, the load average
+    fn activity(&self, named: &Value) -> Value {
+        let jobs = self.jobs_open();
+        let running: Vec<Value> = jobs.iter().filter(|j| j["state"] == "running").map(|j| json!({"kind": j["kind"], "model": j["model"]})).collect();
+        let queued = jobs.iter().filter(|j| j["state"] == "queued").count();
+        let mut loaded: Vec<String> = Vec::new();
+        let gpus: Vec<Value> = named.as_array().into_iter().flatten().map(|c| {
+            let mut models: Vec<String> = c["procs"].as_array().into_iter().flatten().filter_map(|p| p["model_id"].as_str().map(str::to_string)).collect();
+            models.sort();
+            models.dedup();
+            loaded.extend(models.iter().cloned());
+            json!({"gpu": c["index"], "busy_pct": c["busy_pct"], "vram_used_mb": c["vram_used_mb"], "vram_total_mb": c["vram_total_mb"], "models": models})
+        }).collect();
+        loaded.sort();
+        loaded.dedup();
+        let mem = meminfo();
+        let load: Vec<f64> = std::fs::read_to_string("/proc/loadavg").unwrap_or_default().split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect();
+        json!({"at": now(), "jobs": {"running": running, "queued": queued}, "loaded": loaded, "gpus": gpus,
+               "mem_avail_mb": mem["mem_avail_mb"], "load": load, "cpus": mem["cpus"]})
     }
 
     /// The video queue while a GPU run holds a card: paused when the run starts, put back as it was when it ends - unless
@@ -436,7 +473,11 @@ impl Home {
             // a GPU run holding a card pauses the video queue until it ends (crate::gpulock)
             self.video_hold(self.cards_taken().is_some());
             // the most each model took on each card, kept for the vouching estimates
-            let named = self.named_cards(&self.models());
+            let models = self.models();
+            let named = self.named_cards(&models);
+            // the box's activity now, for the runs that end around it (stats.rs)
+            self.stats.set_kinds(&models);
+            self.stats.sample(self.activity(&named));
             let mut changed = false;
             {
                 let mut seen = self.seen.lock().unwrap();

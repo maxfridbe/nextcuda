@@ -7,7 +7,7 @@ import { propsModule } from "../../vendor/snabbdom/modules/props.js";
 import { styleModule } from "../../vendor/snabbdom/modules/style.js";
 import type { VNode } from "../../vendor/snabbdom/vnode.js";
 import { App } from "./components/App.js";
-import type { Config, ConfigSaved, Spec, State } from "./types.js";
+import type { Config, ConfigSaved, Spec, StatsAnswer, State } from "./types.js";
 import { routes } from "./gen/routes.js";
 import type { Action, ActionDo } from "./gen/routes.js";
 
@@ -64,6 +64,8 @@ export const ui = {
   /** the run whose output is open */
   openRun: null as number | null,
   copied: null as string | null,
+  /** the run chart (Stats.tsx): the models on it (one kind), and each one's system.stats answer, or "loading", or an error */
+  stats: { models: [] as string[], kind: "" as string, data: {} as Record<string, StatsAnswer | string> },
 };
 
 const patch = init([attributesModule, propsModule, classModule, styleModule, eventListenersModule]);
@@ -119,6 +121,22 @@ export async function loadSpec(): Promise<void> {
     ui.error = String(e);
   }
   render();
+}
+
+/** A failed /rpc call: the envelope's error */
+export class RpcFailed extends Error {
+  constructor(readonly code: string, readonly words: string, readonly retryable: boolean) {
+    super(`${code}: ${words}`);
+  }
+}
+
+/** The front door's /rpc with the page's token (the spec carries it) */
+export async function rpc(method: string, body: unknown): Promise<unknown> {
+  if (!ui.spec) await loadSpec();
+  const r = await fetch(`/rpc/${method}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${ui.spec?.token ?? ""}` }, body: JSON.stringify(body) });
+  const j = (await r.json()) as { ok: boolean; result?: unknown; error?: { code: string; message: string; retryable?: boolean } };
+  if (!j.ok) throw new RpcFailed(j.error?.code ?? "internal", j.error?.message ?? `HTTP ${r.status}`, !!j.error?.retryable);
+  return j.result;
 }
 
 /** enable / disable / pin / unpin a model; its button spins until the state shows the result */

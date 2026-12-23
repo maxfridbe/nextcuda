@@ -28,6 +28,9 @@ rpcgen = { path = "../../vendor/rpcgen", default-features = false }
 # no C library
 resvg.workspace = true
 sha2 = "0.10"
+# every model's last runs (home/stats.rs): one statistics.db, SQLite with its C source built in (bundled) - no system
+# library, no GPU runtime (CONTRIBUTING rule 2); the most used SQLite binding for Rust
+rusqlite = { version = "0.32", features = ["bundled"] }
 # the speech text pass keeps the spans a model reads itself (its card's annotations: `keep` patterns)
 fancy-regex = "0.14"
 # image.describe: a picture's size read from its header before it is decoded

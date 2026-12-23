@@ -617,8 +617,8 @@ fn a_queued_job_that_cannot_start_in_time_is_withdrawn() {
 #[test]
 fn a_finished_request_goes_into_the_history_and_feeds_the_next_eta() {
     let w = world("history", vec![big("a")]);
-    w.home.record_work("audio.speak", &json!({"model": "a", "text": "hi"}), "a", 12.0, 3.0, "ok");
-    w.home.record_work("audio.speak", &json!({"model": "a", "text": "hi"}), "a", 40.0, 9.0, "failed");
+    w.home.record_work("audio.speak", &json!({"model": "a", "text": "hi"}), "a", 12.0, 3.0, "ok", None);
+    w.home.record_work("audio.speak", &json!({"model": "a", "text": "hi"}), "a", 40.0, 9.0, "failed", None);
     let eta = w.home.eta_for("audio.speak", &json!({"model": "a", "text": "hi"}), None);
     assert_eq!((eta["basis"].as_str(), eta["run_s"].as_f64()), (Some("shape"), Some(3.0)), "{eta}");
     w.home.history.sync();

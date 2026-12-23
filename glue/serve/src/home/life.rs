@@ -879,7 +879,7 @@ impl Home {
             // its licence: the entry's own, else its card's (an entry registered before cards carried it)
             let card = mc.iter().find(|c| [s(m, "catalog"), s(m, "id")].iter().any(|i| !i.is_empty() && c["id"] == i.as_str()));
             let licence = registry::licence(if m.get("license").is_some() { m } else { card.unwrap_or(m) });
-            let mut row = json!({"id": id, "kind": kind, "title": m["title"], "summary": m.get("summary").or_else(|| card.and_then(|c| c.get("summary"))).cloned().unwrap_or(Value::Null), "arch": m["arch"], "enabled": enabled, "pinned": enabled && registry::pinned(m), "held_s": self.held_s(&id).round(), "gpus": gpus, "state": state,
+            let mut row = json!({"stats_runs": self.stats.count(&id), "speed": self.stats.speed(&id, &kind), "id": id, "kind": kind, "title": m["title"], "summary": m.get("summary").or_else(|| card.and_then(|c| c.get("summary"))).cloned().unwrap_or(Value::Null), "arch": m["arch"], "enabled": enabled, "pinned": enabled && registry::pinned(m), "held_s": self.held_s(&id).round(), "gpus": gpus, "state": state,
                    "spans": spans_all(m, &mc),
                    // an audio model's longest request (its entry's, else its card's max_seconds), as nextsycl answers it
                    "max_seconds": if kind == "audio" { m.get("max_seconds").or_else(|| card.and_then(|c| c.get("max_seconds"))).cloned().unwrap_or(Value::Null) } else { Value::Null },
@@ -1780,6 +1780,9 @@ impl Home {
             if tick % 3 != 0 {
                 continue;
             }
+            // the runs that ended since: chats from the chat server's log, clips from the studio's records (stats.rs)
+            self.ingest_chat();
+            self.ingest_clips();
             // the chat model idle `idle_minutes`: unloaded (the image and audio servers end themselves: --idle-exit)
             if let Some(id) = self.chat_idle_unload() {
                 eprintln!("{id}: idle for {} min - unloaded (the next request loads it again)", self.o.idle_minutes);
@@ -1933,9 +1936,54 @@ impl Home {
         eta::wait_expired(&self.eta_for(method, b, None), max, waited)
     }
 
-    /// A finished work request into the history (a model is needed: none, nothing is recorded)
-    pub(crate) fn record_work(&self, method: &str, b: &Value, model: &str, wait_s: f64, run_s: f64, outcome: &str) {
+    /// A finished work request into the history (a model is needed: none, nothing is recorded), and a run that
+    /// answered (`result`) into the statistics (stats.rs: handed to the recorder, never waited for)
+    pub(crate) fn record_work(&self, method: &str, b: &Value, model: &str, wait_s: f64, run_s: f64, outcome: &str, result: Option<&Value>) {
         self.history.record_work(method, b, model, wait_s, run_s, outcome);
+        if outcome == "ok" && !model.is_empty() {
+            let end = now();
+            self.stats.door_run(model, method, b, result, (end - run_s, end, wait_s));
+        }
+    }
+
+    /// The chat server's requests that ended since the last look, into the statistics (every chat, whichever way it
+    /// came: llm.chat, /v1/chat/completions, the switcher, a describer's)
+    pub(crate) fn ingest_chat(&self) {
+        let Ok(req) = call_for(&Target::Unix(self.chat_socket()), "GET", "/internal_api/server/requests", None, 3) else { return };
+        let all = self.models();
+        let loaded = self.chat_loaded(&all);
+        let model_of = |m: &str| if all.iter().any(|x| x["id"] == m) { Some(m.to_string()) } else { loaded.clone() };
+        self.stats.chat_runs(&req, &model_of);
+    }
+
+    /// The clips the studio made (its records) into the statistics, each once (`statistics.clips.seen` beside the
+    /// file: the ones already read); a clip's model the enabled video model of its engine
+    pub(crate) fn ingest_clips(&self) {
+        if !super::listening(self.o.ports.video) {
+            return;
+        }
+        let Ok((200, v)) = crate::http::call_status(&self.target("video"), "POST", "/rpc/jobs.list", Some(&json!({"limit": 100})), 15) else { return };
+        let all = self.models();
+        let file = self.state_file.with_file_name("statistics.clips.seen");
+        let mut seen: std::collections::BTreeSet<String> = std::fs::read_to_string(&file).unwrap_or_default().lines().map(str::to_string).collect();
+        let mut rows: Vec<Value> = v["result"]["jobs"].as_array().cloned().unwrap_or_default();
+        rows.reverse();
+        let mut changed = false;
+        for row in rows {
+            let (Some(total), Some(name)) = (row["total"].as_f64(), row["file"].as_str()) else { continue };
+            if !seen.insert(name.to_string()) {
+                continue;
+            }
+            changed = true;
+            let Some(id) = clip_model(&row, &all) else { continue };
+            // ended when its file was written
+            let at = row["mtime"].as_f64().unwrap_or_else(now);
+            self.stats.record(super::stats::Run { model: id, kind: "video".into(), method: "video.generate".into(), started: Some(at - total), at,
+                                                  metrics: super::stats::clip_metrics(&row) });
+        }
+        if changed {
+            let _ = std::fs::write(&file, seen.into_iter().collect::<Vec<_>>().join("\n"));
+        }
     }
 
     /// Queued jobs that will not start in time for their `max_willing_to_wait_s` are withdrawn: failed with
@@ -2045,6 +2093,14 @@ pub(crate) fn job_of_proc(p: &Value, by_port: &std::collections::HashMap<String,
     (p["kind"] == "video" && on).then(|| (title.clone(), label.clone()))
 }
 
+
+/// A clip's model (its studio record's `engine`: INT8, Q8_0, COSMOS3, LTX ...): the enabled video model whose engine
+/// name that is (crate::video::studio::queue::quant_of), else none - a clip of a model since removed is not recorded
+fn clip_model(row: &Value, all: &[Value]) -> Option<String> {
+    let engine = row["engine"].as_str().map(|e| e.trim().to_uppercase()).filter(|e| !e.is_empty()).unwrap_or_else(|| "INT8".into());
+    all.iter().filter(|m| registry::kind_of(m) == "video" && m["enabled"] != false)
+        .find(|m| crate::video::studio::queue::quant_of(&s(m, "id")).eq_ignore_ascii_case(&engine)).map(|m| s(m, "id"))
+}
 
 #[cfg(test)]
 mod tests {

@@ -58,12 +58,26 @@ is the method (how to check, clock and tune an engine) and `docs/benchy/README.m
    time. The generator, rpcgen, is vibe-creative-platform's, vendored in `vendor/rpcgen`: change it there, then
    `tooling/sync_rpcgen.sh` (a test fails on a copy edited here, and on a stale client). What happened is in the
    answer's envelope (`error.code`, `retryable`), never only in the HTTP status.
+7. **Every model's runs are recorded.** Each run of every model, of every kind, is written where it ends to the
+   service's one **`statistics.db`** (SQLite, beside serve.json: `glue/serve/src/home/stats.rs`): a row with the time,
+   the model id, its kind, the method, its metrics as **JSON** with a schema version (what a kind tracks may change; a
+   reader takes old rows as they are and never fails on them) and a **small snapshot of the box** at the run (other
+   jobs running and queued, the models loaded, each GPU's busy % and VRAM used, MemAvailable, the load average), so an
+   outlier can be explained. The last **100 runs of each model** are kept (pruned on insert). Recording never slows
+   or fails a request: one recorder thread owns the file (WAL mode), fed over a channel that drops rather than waits.
+   The front door's page shows a graph icon beside every model that has runs, which opens its kind's chart
+   (`system.stats`). **No identifiable data**: only numbers and coarse categories (counts, lengths, sizes, timings,
+   the model id, kind and method, the snapshot) - never a prompt or any text, a file name, URL, upload or voice name,
+   a seed, a request id, label, project or batch, an address, a token or a client's name; a new metric is read from a
+   named numeric field, and the privacy test plants such values and finds none stored. A new kind or completion path
+   records its runs too.
 
 Rules 1, 3 and 5 are checked by `cargo test` (`cli/nextcuda/tests/architecture.rs`: no per-card silo, valid variant
 manifests that hold only their silo's ops, settings their engine takes, no two variants of a silo matching one card, a
 gate baseline for each variant, no card name or VRAM size in the engines' plans, every variable documented) and by the
 merge gate; rule 6 by the compiler, `tsc` and
-`cargo test` (`home::api_files_tests`).
+`cargo test` (`home::api_files_tests`); rule 7 by `cargo test` (`every_models_runs_are_recorded`,
+`home::stats::tests::nothing_identifiable_is_stored`).
 
 ## Building
 

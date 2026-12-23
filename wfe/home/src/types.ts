@@ -22,5 +22,26 @@ export type Spec = Omit<SpecAnswer, "spec"> & {
   spec: { info: { description: string; version: string }; servers: { url: string }[]; paths: Record<string, Record<string, Operation>> };
 };
 
+/** system.stats (home/stats.rs): a model's last runs, each with its outlier flag, and its kind's chart */
+export interface StatsRun {
+  id: number;
+  at: number;
+  started: number | null;
+  method: string;
+  schema: number;
+  metrics: Record<string, unknown>;
+  system: Record<string, unknown> | null;
+  outlier: boolean;
+  why: string[];
+}
+export interface StatsAxis { key: string; label: string; unit: string }
+export interface StatsAnswer {
+  model: string;
+  kind: string;
+  keep: number;
+  runs: StatsRun[];
+  chart: { title: string; mark: string; x: StatsAxis; y: StatsAxis[]; better: string };
+}
+
 /** What saving the settings answers (an action's answer: its own fields) */
 export interface ConfigSaved { changed: string[]; restart: string[]; note?: string | null }

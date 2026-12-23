@@ -92,6 +92,8 @@ impl Studio {
                                    ("speech_pct", j["speech_pct"].clone()), ("camera", j["camera"].clone())] {
                         row[k] = v;
                     }
+                    // the frames made (the run statistics' seconds a frame: home/stats.rs clip_metrics)
+                    row["frames"] = side["frames"].clone();
                     row["size2"] = json!(size);
                     row["size"] = json!(format!("{}x{}", j["width"].as_i64().unwrap_or(640), j["height"].as_i64().unwrap_or(480)));
                     row["project"] = json!(project_of(j));

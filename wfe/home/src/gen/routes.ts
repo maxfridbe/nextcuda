@@ -271,6 +271,10 @@ export interface ModelView {
   unload_in_s?: number | null;
   /** its loaded copies, each with its card and clocks (empty: not loaded) */
   instances?: Instance[];
+  /** runs kept in statistics.db (system.stats reads them); 0: none yet - the page shows its graph icon only above 0 */
+  stats_runs?: number;
+  /** its measured speed: the median over its kept runs of its kind's figures, the first the one the page sorts by (home/stats.rs speed_figures); none: no runs that say */
+  speed?: SpeedFigure[] | null;
 }
 
 /** Whether a model's files may move to a drive: what they need there, or why not */
@@ -391,6 +395,23 @@ export interface Spec {
   token: string;
   /** the OpenAPI document of what the enabled kinds offer */
   spec: unknown;
+}
+
+/** One of a model's speed figures (home/stats.rs speed_of) */
+export interface SpeedFigure {
+  /** the metrics key (tg_tok_s, s_per_mp, realtime ...) */
+  key: string;
+  /** for people (tg, time a megapixel ...) */
+  label: string;
+  unit: string;
+  /** higher or lower: which way is better */
+  better: string;
+  /** the median over its kept runs */
+  value: number;
+  /** how many of its runs have it */
+  runs: number;
+  /** its place in the kind's order: 0 the kind's own figure */
+  tier: number;
 }
 
 /** The box at a glance (the page polls it) */

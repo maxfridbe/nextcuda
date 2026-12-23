@@ -688,7 +688,7 @@ impl Home {
                 Err((499, _)) => "cancelled",
                 Err(_) => "failed",
             };
-            self.record_work(name, b, &model, waited, (t0.elapsed().as_secs_f64() - waited).max(0.0), outcome);
+            self.record_work(name, b, &model, waited, (t0.elapsed().as_secs_f64() - waited).max(0.0), outcome, out.as_ref().ok());
         }
         let mut r = out?;
         // what the keep-alive was granted (clamped to NS_MAX_RSVP_S), in an object result

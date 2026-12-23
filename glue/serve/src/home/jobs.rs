@@ -427,7 +427,7 @@ impl Home {
                 Err((st, _)) if cancel || *st == 499 => "cancelled",
                 Err(_) => "failed",
             };
-            self.record_work(&method, &body, &model, queued_s + waited, (total - waited).max(0.0), outcome);
+            self.record_work(&method, &body, &model, queued_s + waited, (total - waited).max(0.0), outcome, r.as_ref().ok());
         }
         self.stages.lock().unwrap().remove(id);
         self.jobs.update(id, |j| {

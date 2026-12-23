@@ -8,6 +8,7 @@ import { Api } from "./Api.js";
 import { ConfigView } from "./Config.js";
 import { NonCommercial } from "./Licence.js";
 import { Spinner } from "./Spinner.js";
+import { StatsIcon, StatsPanel } from "./Stats.js";
 
 /** A model's summary under its name: a small "about" toggle, folded by default, that shows its card's two sentences
  *  (none when its card has no summary) */
@@ -291,6 +292,7 @@ function ModelRow(m: Model) {
           : m.held_s > 0 ? <span class="hint" attrs={{ title: "a request's rsvp_s keeps it loaded until then" }}> · held for {Math.round(m.held_s)} more s</span> : null}
         {ModelAges(m)}</div>
       <div class="acts">
+        {StatsIcon(m)}
         <span class="onoff" attrs={{ title: m.enabled ? "enabled: it loads on its first request and unloads after the idle time (pin keeps it loaded)" : "disabled: off the API (and Open WebUI's list)" }}>
           <label class={{ on: !m.enabled }}>
             <input attrs={{ type: "radio", name: `en-${m.id}`, disabled: !!p || m.state === "loading" }} props={{ checked: !m.enabled }}
@@ -485,6 +487,7 @@ function Status() {
         <div class="pbody"><div class="cards">{(st?.cards ?? []).map(CardView)}</div></div>
       </section>
       <Models />
+      <StatsPanel />
       <NotDownloaded />
       <section class="panel">
         <div class="phead"><span class="i" props={{ innerHTML: "&#xf233;" }} /><span class="ptitle">Front ends</span></div>

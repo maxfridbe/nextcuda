@@ -800,6 +800,16 @@ components:
           items:
             $ref: '#/components/schemas/Instance'
           description: 'its loaded copies, each with its card and clocks (empty: not loaded)'
+        stats_runs:
+          type: integer
+          description: 'runs kept in statistics.db (system.stats reads them); 0: none yet - the page shows its graph icon only above 0'
+        speed:
+          anyOf:
+          - type: array
+            items:
+              $ref: '#/components/schemas/SpeedFigure'
+          - type: 'null'
+          description: 'its measured speed: the median over its kept runs of its kind''s figures, the first the one the page sorts by (home/stats.rs speed_figures); none: no runs that say'
       required:
       - id
       - kind
@@ -1111,6 +1121,38 @@ components:
       - token
       - spec
       description: 'The API tab: the token and the document with it filled in'
+    SpeedFigure:
+      type: object
+      properties:
+        key:
+          type: string
+          description: the metrics key (tg_tok_s, s_per_mp, realtime ...)
+        label:
+          type: string
+          description: for people (tg, time a megapixel ...)
+        unit:
+          type: string
+        better:
+          type: string
+          description: 'higher or lower: which way is better'
+        value:
+          type: number
+          description: the median over its kept runs
+        runs:
+          type: integer
+          description: how many of its runs have it
+        tier:
+          type: integer
+          description: 'its place in the kind''s order: 0 the kind''s own figure'
+      required:
+      - key
+      - label
+      - unit
+      - better
+      - value
+      - runs
+      - tier
+      description: One of a model's speed figures (home/stats.rs speed_of)
     State:
       type: object
       properties:

@@ -388,6 +388,59 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   encoder's strided causal convolutions go through `ns_audio_mm3_conv1d_lr` too. The text embedding stays
   on disk (a row read a token). Settings: `NS_Q3T_INT8=1` (`--opt-int8`).
 
+## Run statistics
+
+The front door keeps the last 100 runs of every model in one SQLite file, `statistics.db` beside serve.json (the
+registry's state; `glue/serve/src/home/stats.rs`, CONTRIBUTING rule 7), so the page can chart what a model's work
+takes and an outlier can be explained by what else the box was doing.
+
+| column | what |
+|---|---|
+| `id` | the row |
+| `at` | the run's end, UTC Unix seconds |
+| `started` | when it was sent to its server (a chat: when the chat server took it; a clip: its end less its whole time) |
+| `model_id`, `kind`, `method` | the model, its kind, the method or route (`image.generate`, `/v1/chat/completions`, `llm.chat`, `video.generate` ...); indexed `(model_id, at)` |
+| `schema` | the metrics' version (1); raised when what a kind tracks changes - old rows stay as they were and read |
+| `metrics` | JSON, by kind (below) |
+| `system` | JSON: the box at the run - `jobs` {`running`: [{kind, model}] (the run's own taken out), `queued`}, `loaded` (the other models on the cards), `gpus` [{gpu, busy_pct, vram_used_mb, vram_total_mb, models}], `mem_avail_mb`, `load` [1, 5, 15 min], `cpus`, `at`, `samples`; null when no sample was of its time (a run read in long after it ended) |
+
+Metrics by kind (schema 1):
+
+- **llm** (every chat, whichever way it came - llm.chat, `/v1/chat/completions`, the switcher and Open WebUI, a chat
+  describer - read from the chat server's own request log every 30 s): `prompt_tokens`, `reused` (the prompt cache's),
+  `prompt_read`, `pp_tok_s`, `tg_tok_s`, `generated`, `ttft_s` (start to first token), `context_tokens`, `read_s`,
+  `generate_s`, `drafts_accepted`, `energy_j`.
+- **image** (and OCR, describe on an image server, upscale, vectorize, background removal - the door's
+  `record_work`): `seconds`, `width`, `height`, `n`, `megapixels`, `megapixels_total`, `steps`, `s_per_mp`
+  (`s_per_frame` for an upscaled clip), the server's `tokens` / `tok_s` where it gives them.
+- **video** (each clip the studio made, read from its records): `seconds` (its whole time, the engine's load in it),
+  `video_s`, `frames`, `width`, `height`, `resolution`, `megapixels` (a frame), `s_per_frame`, `s_per_video_s`,
+  `steps`, `engine` (the denoiser's quantization).
+- **audio**: `took_s`, `audio_s`, `realtime` (audio_s / took_s), `steps`.
+- **model3d**: `took_s`, the request's `resolution` / `octree_resolution` / `steps` / `faces` when it gives them.
+- every door run also `run_s` and `wait_s`.
+
+The system snapshot is sampled every 2 s with the cards (`Home::activity`, a ring of 40 minutes) and a run takes the
+sample nearest its middle. Writes never slow or fail a request: a run goes over a bounded channel to one recorder
+thread that owns the file in WAL mode (a full channel drops the run, said in the log; a failed write is logged).
+Each insert prunes that model to its last 100. **No identifiable data** is stored: the extractors read named numeric
+fields only - never a prompt or text, a file name or URL, an upload or voice name, a seed, a request id, label,
+project or batch, an address, a token or a client's name (`nothing_identifiable_is_stored` plants each in every
+source and finds none in the file).
+
+`system.stats {model, limit}` answers a model's runs newest first, each with `outlier` and `why` (contention in its
+snapshot - other jobs running, MemAvailable under 4 GiB, the load over the CPUs - or its chart's figure more than 2x
+off the model's median), and the chart its kind is read with (`chart`: x, the y series, which way is better). System
+rows carry `stats_runs`; the page shows a graph icon beside a model only when it is above 0. They also carry `speed`:
+the medians of the kind's figure over the model's kept runs (llm tg then pp, image seconds a megapixel, video seconds a
+frame, audio the real-time factor, 3D seconds a run; a model whose runs lack the figure falls back to the time a run),
+every model's read from the file in one read-only pass at most every 30 s - the page shows it above the model's name
+beside its release day and sorts a kind by it (wfe/home/src/components/Sort.tsx). The chart is hand-drawn
+SVG: llm pp and tg (one chart each) against the prompt's length, image seconds against megapixels, video seconds a
+frame by resolution, audio the real-time factor and 3D the time run by run; outliers are rings with the snapshot in
+their tooltip. Comparing: the graph icon of another model of the same kind adds it to the open chart as a series of
+its own (a colour a model, each with its x); a model of another kind starts a new chart.
+
 ## The model registry
 
 `nextsycl models` (`glue/models`) keeps what a machine serves: an entry's id, kind, files, GPUs, contexts and engine
