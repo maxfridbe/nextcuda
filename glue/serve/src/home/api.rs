@@ -1270,6 +1270,10 @@ impl Home {
                 if let Some(owner) = o("owner") {
                     v = self.voices().tag(&s(b, "name"), "owner", json!(owner)).map_err(|e| (500, e))?;
                 }
+                // what it says, and when each word is said, heard now when it needs it (transcribe.rs)
+                if crate::voices::needs_transcript(&v) {
+                    self.hear_voices_soon();
+                }
                 Ok(json!({"voice": v, "sample": format!("http://nextcuda/v1/audio/voices/{}.wav", s(b, "name"))}))
             }
             ("audio", "voices.design") => self.design_voice(b, &all),

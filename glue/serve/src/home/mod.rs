@@ -40,6 +40,7 @@ pub(crate) mod stats;
 mod restart;
 mod splash;
 mod tags;
+mod transcribe;
 mod unload;
 pub mod registry;
 pub mod rsvp;
@@ -356,6 +357,10 @@ impl Home {
         // a restart asked for when idle, or a drain (restart.rs): looked for every 2 s and when a job ends
         let me = h.clone();
         std::thread::spawn(move || me.restart_loop());
+        // saved voices without a transcript heard once by the recogniser (transcribe.rs): a minute after the start, then
+        // every ten minutes
+        let me = h.clone();
+        std::thread::spawn(move || me.voice_ears_loop());
         h.resume_jobs();
         // the video daemon as the enabled video models say (it is this page's to start and stop)
         let me = h.clone();

@@ -4,8 +4,13 @@
 //! ```text
 //!   <audio output>/voices/<name>/sample.wav    the recording (mono, its own rate)
 //!                                /voice.json    {name, text (what it says), description, language, kind: clone |
-//!                                               design, seconds, rate, created, from}
+//!                                               design, seconds, rate, created, from; words [{start, end, text}]
+//!                                               and transcribed {model, at, text} once Whisper has heard it}
 //! ```
+//!
+//! A voice without its words' times (saved with no text, or with a text but never heard) is heard once by the front
+//! door's recogniser (home/transcribe.rs: Whisper, word times on): the transcript fills `text` when it was empty (a
+//! text given stays), and `words` keeps when each word is said.
 //!
 //! The audio server reads them (the output directory is mounted into its container); the front door and the
 //! command line write them.
@@ -23,6 +28,13 @@ pub struct Library {
 /// The shortest and longest recording kept (seconds): long enough to carry a voice, short enough for a prompt
 const MIN_S: f64 = 1.0;
 const MAX_S: f64 = 60.0;
+
+/// Whether a voice's record wants Whisper's ear: no text, or no words' times (it was never heard)
+pub fn needs_transcript(v: &Value) -> bool {
+    let said = v["text"].as_str().is_some_and(|t| !t.trim().is_empty());
+    let timed = v["words"].as_array().is_some_and(|w| !w.is_empty()) || v["transcribed"].is_object();
+    !said || !timed
+}
 
 /// A voice's name: lowercase letters, digits, '-' and '_', 1-40 long, a letter first
 pub fn check_name(name: &str) -> Result<(), String> {
@@ -71,6 +83,28 @@ impl Library {
         let b = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let (samples, rate) = nextcuda_audio::decode_wav(&b).map_err(|e| format!("{}: {e}", p.display()))?;
         Ok(Reference { samples, rate, text: v["text"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string) })
+    }
+
+    /// What a recogniser heard in a voice's recording, kept with it: `text` when the record has none (a text given
+    /// stays), the words' times, and who heard it (`transcribed`). `created`: the record's when the recording was
+    /// read - a voice replaced (or removed) since is left alone. The record
+    pub fn transcribed(&self, name: &str, created: &Value, text: &str, words: &[Value], model: &str) -> Result<Value, String> {
+        let mut v = self.get(name).ok_or_else(|| format!("no saved voice {name:?}"))?;
+        if &v["created"] != created {
+            return Err(format!("voice {name}: replaced while it was heard"));
+        }
+        let text = text.trim();
+        if v["text"].as_str().is_none_or(|t| t.trim().is_empty()) && !text.is_empty() {
+            v["text"] = json!(text);
+        }
+        let r = |x: &Value| x.as_f64().map(|f| (f * 100.0).round() / 100.0);
+        let words: Vec<Value> = words.iter().filter_map(|w| Some(json!({"start": r(&w["start"])?, "end": r(&w["end"])?, "text": w["text"].as_str()?})))
+            .collect();
+        v["words"] = json!(words);
+        v["transcribed"] = json!({"model": model, "at": now(), "text": text});
+        let f = self.dir.join(name).join("voice.json");
+        std::fs::write(&f, serde_json::to_string_pretty(&v).unwrap_or_default()).map_err(|e| format!("{}: {e}", f.display()))?;
+        Ok(v)
     }
 
     /// Keep a recording (any format decode_audio reads) under `name`: its record returned. `replace`: over a voice of
