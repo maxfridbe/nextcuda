@@ -30,6 +30,7 @@ mod control;
 mod describe;
 mod describe_page;
 mod disks;
+mod holdfile;
 mod jobs;
 pub(crate) mod life;
 mod maint;
@@ -398,6 +399,8 @@ impl Home {
         let jobs = jobs::Jobs::load(state_file.with_file_name("jobs.json"));
         let state_file_ages = state_file.with_file_name("ages.json");
         let stats = stats::Stats::open(state_file.with_file_name("statistics.db"));
+        // the holds a restart keeps (holdfile.rs)
+        let (holds, chat_keep) = holdfile::read(&holdfile::file_beside(&registry::registry(&o.cfg)), now());
         let maint_file = crate::maintenance::file_beside(&registry::registry(&o.cfg));
         let maint_bypass = Mutex::new(st["maintenance_bypass"].as_str().unwrap_or("").to_string());
         let h = Arc::new(Home {
@@ -405,9 +408,9 @@ impl Home {
             cards: Mutex::new(json!([])), runs: Mutex::new(Vec::new()), next: Mutex::new(1), loading: Mutex::new(BTreeMap::new()), load_failed: Mutex::new(BTreeMap::new()),
             kind_lock: ["llm", "image", "audio", "model3d", "video"].into_iter().map(|k| (k, Mutex::new(()))).collect(),
             resident_lock: Mutex::new(()),
-            seen: Mutex::new(seen), asked: Mutex::new(BTreeMap::new()), inflight: Mutex::new(BTreeMap::new()), answers: Mutex::new(BTreeMap::new()), started_on: Mutex::new(BTreeMap::new()), describe_first: Mutex::new(BTreeMap::new()), stages: Mutex::new(BTreeMap::new()), chat_keep: Mutex::new(BTreeMap::new()),
+            seen: Mutex::new(seen), asked: Mutex::new(BTreeMap::new()), inflight: Mutex::new(BTreeMap::new()), answers: Mutex::new(BTreeMap::new()), started_on: Mutex::new(BTreeMap::new()), describe_first: Mutex::new(BTreeMap::new()), stages: Mutex::new(BTreeMap::new()), chat_keep: Mutex::new(chat_keep),
             maint_file, maint_bypass, lock_paused: Mutex::new(None), disks: disks::Disks::new(&st), pulls: pulls::Pulls::default(),
-            holds: Mutex::new(BTreeMap::new()),
+            holds: Mutex::new(holds),
             history: backplane_scheduler::history::History::open(Box::new(backplane_scheduler::history::FileStorage::new(o_dir.with_file_name("history")))),
             me: std::sync::OnceLock::new(),
             cards_cache: Mutex::new((None, Vec::new())),
@@ -417,6 +420,16 @@ impl Home {
         });
         let _ = h.me.set(Arc::downgrade(&h));
         Ok(h)
+    }
+
+    /// The holds and chat keeps written beside the registry (holdfile.rs), so a restart keeps them; a failed write is
+    /// said in the log
+    pub(crate) fn save_holds(&self) {
+        let holds = self.holds.lock().unwrap().clone();
+        let keeps = self.chat_keep.lock().unwrap().clone();
+        if let Err(e) = holdfile::write(&holdfile::file_beside(&registry::registry(&self.o.cfg)), &holds, &keeps, now()) {
+            eprintln!("holds: {e}");
+        }
     }
 
     /// system.stats: a model's last runs (a registered model, or one that has runs kept)

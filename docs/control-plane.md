@@ -51,7 +51,10 @@ as it is idle. No `rsvp_s`: the normal idle time. The page shows "held for N mor
 out of room planning, and the front door asks the daemon (`/internal_api/engine/keep`, every 10 s) not to unload its workers for
 idleness while a pin or hold lasts; a video request's hold starts when its clip leaves the studio's queue (finished,
 failed or cancelled; the front door watches the clip). Unpin or the end of a hold just stops the asking: the normal
-idle unload is back, no restart. Chat holds are written to the registry (`hold_until`) for the switcher.
+idle unload is back, no restart. Chat holds are written to the registry (`hold_until`) for the switcher. Every hold, and
+each chat request's keep (`X-Keep-Up-S` / `keep_up_s`), is also written to `holds.json` beside the registry (nextsycl's
+format: `{id: {rsvp_until, keep_until, release}}`) and read back when the front door starts, so a restart (restart when
+idle, a deploy) keeps them; the ones already over are left out.
 
 ### ETAs and `max_willing_to_wait_s`
 

@@ -1179,6 +1179,7 @@ impl Home {
     pub(crate) fn end_hold(&self, id: &str) -> bool {
         let had = self.held_s(id) > 0.0;
         self.holds.lock().unwrap().remove(id);
+        self.save_holds();
         had
     }
 
@@ -1432,6 +1433,7 @@ impl Home {
     /// A chat request's keep (X-Keep-Up-S / keep_up_s): `id` kept that long from now
     pub(crate) fn keep_chat(&self, id: &str, secs: u64) {
         self.chat_keep.lock().unwrap().insert(id.to_string(), now() + secs as f64);
+        self.save_holds();
     }
 
     /// The chat server's control socket (its /server routes are not on its port)
@@ -1606,6 +1608,8 @@ impl Home {
         let mut h = self.holds.lock().unwrap();
         let next = sr::extend(h.get(id).copied(), now(), granted);
         h.insert(id.to_string(), next);
+        drop(h);
+        self.save_holds();
     }
 
     /// Seconds model `id` is held for from now (0: not held)
@@ -1866,6 +1870,7 @@ impl Home {
             } else if releasing.contains(&id) && !x.busy && !x.loading && self.inflight.lock().unwrap().get(&x.port).copied().unwrap_or(0) == 0 {
                 // (rsvp_s 0: gone as soon as idle)
                 self.holds.lock().unwrap().remove(&id);
+                self.save_holds();
                 let _ = self.unload(&id);
             }
         }
@@ -1877,6 +1882,7 @@ impl Home {
         for id in releasing {
             if self.chat_idle().as_deref() == Some(id.as_str()) {
                 self.holds.lock().unwrap().remove(&id);
+                self.save_holds();
                 let _ = self.unload(&id);
             }
         }
