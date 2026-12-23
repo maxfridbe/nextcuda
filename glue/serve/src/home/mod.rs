@@ -28,6 +28,7 @@ mod api;
 mod config;
 mod control;
 mod describe;
+mod describe_page;
 mod disks;
 mod jobs;
 pub(crate) mod life;
@@ -645,13 +646,13 @@ impl Home {
             return http::respond(s, 409, &err(format!("{id} is disabled: enable it to open its page")));
         }
         let query = req.target.find('?').map_or("", |i| &req.target[i..]);
-        let port = match registry::kind_of(&m) {
+        let kind = registry::kind_of(&m);
+        let port = match kind {
             "image" | "audio" | "model3d" => {
                 let Some(sub) = sub else {
                     let to = format!("/open/{id}/{query}");
                     return http::respond_bytes(s, 302, "text/plain; charset=utf-8", b"", &format!("Location: {to}\r\nCache-Control: no-cache\r\n"));
                 };
-                let kind = registry::kind_of(&m);
                 // the page itself while the model is not up: the splash at once (and the load started), not a blank
                 // tab for the whole load; it asks internal_api/ready below and reloads when the model answers
                 let page = req.method == "GET" && (sub.is_empty() || sub == "index.html") && !http::is_upgrade(&req.head);
@@ -673,6 +674,12 @@ impl Home {
                 // the splash's question: up, loading, or why not (GET); start the load (POST)
                 if sub == "internal_api/ready" {
                     return http::respond(s, 200, &self.ready(id, kind, req.method == "POST"));
+                }
+                // the image page's Describe panel: this door's methods (describe_page.rs), not the page's server
+                if kind == "image" && sub.starts_with("internal_api/describe") {
+                    if let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) {
+                        return me.open_describe(s, req, sub);
+                    }
                 }
                 let lease = match self.ensure(id) {
                     Ok(l) => l,

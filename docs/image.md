@@ -493,3 +493,23 @@ The other encoders, not built:
 - **moss-image** (Qwen3.5-9B on the qwen35 engine): the engine already writes and has a vision tower
   (crates/qwen35 `vision`); it needs the 9B's mmproj (a download) and a Describer over Qwen35's session, picture and
   step - no new decode loop.
+
+### The image page's Describe panel
+
+The image page (`wfe/image`) has a **Describe** panel (closed until opened; "describe" on a picture in its history opens it
+with that picture): drop, pick or paste (Ctrl+V) a picture, choose what the prompt is for (the model the page serves,
+by default, or a family: natural, qwen-image, z-image, h3, hunyuanimage, moss-image, ming-image, tags) and who reads it
+(`best`, `native`, or a describer from `image.describers`), the length (or the words), the language, an optional
+negative prompt (offered where the target's models read one) and more instructions for the describer. **Describe** runs
+`image.describe` as a job - the first one after a while loads the describer (about 45 s cold, said on the panel) - with
+a **cancel** (by the job's label: `page-describe-<ms>`). The prompt arrives in an editable box with **copy** and **Use as
+prompt**, which fills the page's prompt (and negative, when this model takes one) and sets width and height to the
+`suggested_size` when the description is for this page's model or family and the sides fit the page's grid. Errors are
+shown as the server words them (409: no model of the family or no describer enabled; the refusal shapes in
+`image.describe`'s errors above).
+
+The page's own server has no token and no chat model, so the panel talks to the front door through
+`/open/<model>/internal_api/describe` (`GET`: `image.describers`; `POST`: `image.describe` as a job, only the panel's fields;
+`GET .../status?label=`: `image.status`; `POST .../cancel {label}`: `image.cancel`, only for a `page-describe-` label so
+the page cannot stop anyone else's work). A server run alone (`nextcuda image serve`) has no such
+route: the panel says so and points at the front door and `nextcuda image describe`.
