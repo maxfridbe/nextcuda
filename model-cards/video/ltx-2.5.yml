@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets
 id: ltx-2.5
 kind: video
+family: LTX
+released: 2026-07-23             # Hugging Face createdAt of Lightricks/LTX-2.5 (the original model)
 arch: ltx2
 title: 'LTX-2.5 (the dev DiT Q4_K_M: 30 guided steps; text and a first frame to video with its own sound)'
 about: 'Lightricks'' LTX-2.5: text and a first frame to video with its own sound in one pass. The 22B audio-video DiT (dev, Q4_K_M GGUF: 30 guided steps), Gemma-4 12B as the text encoder and the connectors (quantized once on the box: Q4_K / Q8_0), the video and audio VAEs, the BWE vocoder (48 kHz) and the latent upsampler (x2: the ltx2_upscale engine). Serves the engines ltx2 (shots; variant dev or distilled) and ltx2_upscale'

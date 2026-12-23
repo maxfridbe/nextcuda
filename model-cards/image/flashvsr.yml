@@ -4,6 +4,8 @@
 # fixed prompt embedding (examples/WanVSR/prompt_tensor/posi_prompt.pth)
 id: flashvsr
 kind: image
+family: FlashVSR
+released: 2025-10-31             # Hugging Face createdAt of JunhaoZhuang/FlashVSR-v1.1 (the original model)
 arch: flashvsr
 license: apache-2.0
 commercial: true

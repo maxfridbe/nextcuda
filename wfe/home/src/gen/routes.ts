@@ -48,6 +48,11 @@ export interface Available {
   license?: string | null;
   commercial?: boolean | null;
   license_note?: string | null;
+  /** its model card's family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its Hugging Face repository's createdAt); none: not stated */
+  family?: string | null;
+  released?: string | null;
+  /** its functionality, as words for the page's filter (home/tags.rs: derived from its entry and card, then the card's own tags) */
+  tags?: string[];
 }
 
 /** A card: its readings, its processes, the memory vouched for */
@@ -271,6 +276,11 @@ export interface ModelView {
   unload_in_s?: number | null;
   /** its loaded copies, each with its card and clocks (empty: not loaded) */
   instances?: Instance[];
+  /** its model card's family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its Hugging Face repository's createdAt); none: not stated */
+  family?: string | null;
+  released?: string | null;
+  /** its functionality, as words for the page's filter (home/tags.rs: derived from its entry and card, then the card's own tags) */
+  tags?: string[];
   /** runs kept in statistics.db (system.stats reads them); 0: none yet - the page shows its graph icon only above 0 */
   stats_runs?: number;
   /** its measured speed: the median over its kept runs of its kind's figures, the first the one the page sorts by (home/stats.rs speed_figures); none: no runs that say */

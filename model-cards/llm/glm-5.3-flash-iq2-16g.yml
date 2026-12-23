@@ -4,6 +4,7 @@
 # VRAM; the CPU multiplies what is not there. It refuses to load when RAM is short. Its numbers: docs/ports/glm5next.md
 id: glm-5.3-flash-iq2-16g
 kind: llm
+tags: [uncensored]
 family: GLM
 released: 2026-08-30            # the original model's (zai-org/GLM-5.3-Flash); this file: 2026-09-03
 arch: glm5-next

@@ -5,6 +5,8 @@
 # passes. The GGUF is the qwen35 card's (one download for both); NS_LLM_ARCH picks this engine for it.
 id: looped-qwen3.8-27b-gsq-iq3s
 kind: llm
+family: Qwen
+released: 2026-11-27             # Hugging Face createdAt of sliderforthewin/Looped-Qwen3.8-27B (the original model)
 arch: qwen35_loop
 license: mit
 commercial: true

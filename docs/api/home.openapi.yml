@@ -242,6 +242,20 @@ components:
           anyOf:
           - type: string
           - type: 'null'
+        family:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'its model card''s family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its Hugging Face repository''s createdAt); none: not stated'
+        released:
+          anyOf:
+          - type: string
+          - type: 'null'
+        tags:
+          type: array
+          items:
+            type: string
+          description: 'its functionality, as words for the page''s filter (home/tags.rs: derived from its entry and card, then the card''s own tags)'
       required:
       - id
       - kind
@@ -800,6 +814,20 @@ components:
           items:
             $ref: '#/components/schemas/Instance'
           description: 'its loaded copies, each with its card and clocks (empty: not loaded)'
+        family:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'its model card''s family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its Hugging Face repository''s createdAt); none: not stated'
+        released:
+          anyOf:
+          - type: string
+          - type: 'null'
+        tags:
+          type: array
+          items:
+            type: string
+          description: 'its functionality, as words for the page''s filter (home/tags.rs: derived from its entry and card, then the card''s own tags)'
         stats_runs:
           type: integer
           description: 'runs kept in statistics.db (system.stats reads them); 0: none yet - the page shows its graph icon only above 0'

@@ -7,6 +7,8 @@
 # the grid it was trained on; 512 x 512 (32 x 32 tokens) runs but loses the composition - make 384 and upscale.
 id: janus-pro-7b-image
 kind: image
+family: Janus
+released: 2025-01-26             # Hugging Face createdAt of deepseek-ai/Janus-Pro-7B (the original model)
 arch: janus-pro
 license: deepseek
 commercial: true

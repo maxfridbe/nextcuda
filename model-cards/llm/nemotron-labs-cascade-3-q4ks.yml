@@ -7,6 +7,8 @@
 # (Q4_K only for ssm_out and attn_output). How it was ported and checked: docs/ports/nemotron-labs-cascade-3.md.
 id: nemotron-labs-cascade-3-q4ks
 kind: llm
+family: Nemotron
+released: 2026-12-18             # Hugging Face createdAt of nvidia/Nemotron-Labs-Cascade-3-30B-A3B (the original model)
 arch: nemotron_h_moe
 license: openmdw-1.1
 commercial: true

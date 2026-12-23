@@ -262,6 +262,16 @@ pub struct ModelView {
     /// its loaded copies, each with its card and clocks (empty: not loaded)
     #[serde(default)]
     pub instances: Vec<Instance>,
+    /// its model card's family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its
+    /// Hugging Face repository's createdAt); none: not stated
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub released: Option<String>,
+    /// its functionality, as words for the page's filter (home/tags.rs: derived from its entry and card, then the card's
+    /// own tags)
+    #[serde(default)]
+    pub tags: Vec<String>,
     /// runs kept in statistics.db (system.stats reads them); 0: none yet - the page shows its graph icon only above 0
     #[serde(default)]
     pub stats_runs: i64,
@@ -469,6 +479,16 @@ pub struct Available {
     pub commercial: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license_note: Option<String>,
+    /// its model card's family (DeepSeek, Qwen, H3 ...) and the day its original model was published (YYYY-MM-DD; its
+    /// Hugging Face repository's createdAt); none: not stated
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub released: Option<String>,
+    /// its functionality, as words for the page's filter (home/tags.rs: derived from its entry and card, then the card's
+    /// own tags)
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// The box at a glance (the page polls it)

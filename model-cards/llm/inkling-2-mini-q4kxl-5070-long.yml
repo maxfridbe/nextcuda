@@ -4,6 +4,8 @@
 # context measured at load from what the card reports (a load that cannot hold a session is refused: 409).
 id: inkling-2-mini-q4kxl-5070-long
 kind: llm
+family: Inkling
+released: 2026-11-17             # Hugging Face createdAt of thinkingmachines/Inkling-2-Mini (the original model)
 arch: inkling2_loop
 license: apache-2.0
 commercial: true

@@ -6,6 +6,8 @@
 # (26881d3), which matched the package's own to 1e-7.
 id: voice-isolator-realtime
 kind: audio
+family: Inworld
+released: 2026-11-14             # Hugging Face createdAt of inworld/voice-isolator (the original model)
 arch: voiceisolator
 title: 'Voice Isolator realtime (Inworld, causal: a recording''s voice and background as its live stream gives them, look-ahead 0 / 20 / 40 ms)'
 about: 'Inworld''s voice-isolator v1 realtime (58.2M parameters) in Rust and CUDA: the offline model''s band-split dual-path network made causal - its time attention sees only the past, its time Mamba runs forward only, and a frame''s output is read 0, 2 or 4 frames (0, 20, 40 ms) later, a trained embedding a position. audio.isolate renders the whole recording as the package''s stream would (6 s lanes crossfaded over 2 s, each lane''s attention from empty and its time Mamba from the previous lane''s states), so the answer is what a live session would have given; the latency such a session would have is the 2048-sample window plus the look-ahead (42.7 + 20 ms by default). The voice and the background, sample-aligned, at the recording''s rate and level, as float WAVs. Live streaming is not offered yet'

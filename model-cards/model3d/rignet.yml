@@ -2,6 +2,7 @@
 # model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets
 id: rignet
 kind: model3d
+family: RigNet
 arch: rignet
 license: gpl-3.0
 commercial: true

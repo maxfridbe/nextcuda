@@ -8,6 +8,7 @@ import { Api } from "./Api.js";
 import { ConfigView } from "./Config.js";
 import { NonCommercial } from "./Licence.js";
 import { Spinner } from "./Spinner.js";
+import { Above, passes, SortPick, sorted, TagBar } from "./Sort.js";
 import { StatsIcon, StatsPanel } from "./Stats.js";
 
 /** A model's summary under its name: a small "about" toggle, folded by default, that shows its card's two sentences
@@ -282,6 +283,7 @@ function ModelRow(m: Model) {
     <div class={{ mrow: true, off: !m.enabled }}>
       <span class={{ dot: true, off: !loaded, busy: m.state === "busy" || m.state === "loading" }} />
       <div class="mname">
+        {Above(m)}
         <div class="name">{m.title ?? m.id}{NonCommercial(m)}</div>
         {Summary(m.id, m.summary)}
         <div class="sub">{m.id} · <span attrs={{ title: m.concurrency.status === "measured" ? `measured: up to ${m.max_copies_per_card} copies a card, ${m.recommended_copies} worth running; ${m.coexistence.mode === "exclusive" ? "exclusive: " + m.coexistence.exclusive_reason : "shares a card"}` : "unmeasured: one copy, shared with anything that fits (nextcuda models bench measures it)" }}>
@@ -344,19 +346,26 @@ function Models() {
       <div class="phead"><span class="i" props={{ innerHTML: "&#xf1b3;" }} /><span class="ptitle">Models</span>
         <span class="hint">enabled models load on their first request and unload after {st.idle_minutes} min idle · disabled ones are off Open WebUI and the API</span></div>
       <div class="pbody">
+        {/* the functionality tags of every model (registered and not downloaded): chosen ones filter both lists */}
+        {TagBar([...st.models, ...(st.available ?? [])])}
         {KINDS.map((k) => {
-          const list = sortModels(st.models.filter((m) => m.kind === k.kind));
-          if (!list.length) return null;
-          const on = list.filter((m) => m.enabled).length;
+          const all = st.models.filter((m) => m.kind === k.kind);
+          if (!all.length) return null;
+          const list = sorted(k.kind, sortModels(all.filter(passes)));
+          if (ui.tags.length && !list.length) return null;
+          const on = all.filter((m) => m.enabled).length;
           const shut = !!ui.collapsed[k.kind];
           return (
             <div class={{ kind: true, shut }} key={k.kind}>
-              <h4 style={{ color: color(k.kind) }} class={{ fold: true }}
-                attrs={{ role: "button", tabindex: 0, "aria-expanded": String(!shut), title: shut ? `show the ${k.title.toLowerCase()} models` : `fold the ${k.title.toLowerCase()} models away` }}
-                on={{ click: () => toggleKind(k.kind), keydown: (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleKind(k.kind); } } }}>
-                <span class="chev" props={{ innerHTML: shut ? "&#9656;" : "&#9662;" }} />
-                <span class="i" props={{ innerHTML: k.icon }} /> {k.title}
-                <span class="hint"> {on} of {list.length} enabled</span></h4>
+              <div class="khead">
+                <h4 style={{ color: color(k.kind) }} class={{ fold: true }}
+                  attrs={{ role: "button", tabindex: 0, "aria-expanded": String(!shut), title: shut ? `show the ${k.title.toLowerCase()} models` : `fold the ${k.title.toLowerCase()} models away` }}
+                  on={{ click: () => toggleKind(k.kind), keydown: (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleKind(k.kind); } } }}>
+                  <span class="chev" props={{ innerHTML: shut ? "&#9656;" : "&#9662;" }} />
+                  <span class="i" props={{ innerHTML: k.icon }} /> {k.title}
+                  <span class="hint"> {on} of {all.length} enabled{ui.tags.length ? ` · ${list.length} shown` : ""}</span></h4>
+                {shut ? null : SortPick(k.kind)}
+              </div>
               {shut ? null : list.map(ModelRow)}
             </div>
           );
@@ -383,6 +392,7 @@ function AvailableRow(a: Available) {
     <div class="mrow off">
       <span class={{ dot: true, off: !going, busy: going }} />
       <div class="mname">
+        {Above(a)}
         <div class="name">{a.title ?? a.id}{NonCommercial(a)}</div>
         {Summary(a.id, a.summary)}
         <div class="sub">{a.id} · {size(a.bytes)} · to {a.drive}{a.fits ? "" : <span class="bad"> - not enough room ({size(a.free)} free)</span>}</div>
@@ -415,7 +425,8 @@ function AvailableRow(a: Available) {
 
 function NotDownloaded() {
   const st = ui.state;
-  const list = st?.available ?? [];
+  // (filtered by the Models panel's chosen tags, each kind in its own order)
+  const list = (st?.available ?? []).filter(passes);
   if (!st || !list.length) return null;
   const kinds = [...new Set(list.map((a) => a.kind))];
   return (
@@ -431,7 +442,7 @@ function NotDownloaded() {
         {kinds.map((k) => (
           <div class="kind">
             <h4 style={{ color: color(k) }}>{KIND_TITLE[k] ?? k}<span class="hint"> {list.filter((a) => a.kind === k).length} to download</span></h4>
-            {list.filter((a) => a.kind === k).map(AvailableRow)}
+            {sorted(k, list.filter((a) => a.kind === k)).map(AvailableRow)}
           </div>
         ))}
       </div>

@@ -5,6 +5,8 @@
 # (gen4 x16 here). The same weights and kernels: greedy text the same as llama.cpp's on the port's three prompts.
 id: inkling-2-mini-q4kxl-5070
 kind: llm
+family: Inkling
+released: 2026-11-17             # Hugging Face createdAt of thinkingmachines/Inkling-2-Mini (the original model)
 arch: inkling2_loop
 license: apache-2.0
 commercial: true

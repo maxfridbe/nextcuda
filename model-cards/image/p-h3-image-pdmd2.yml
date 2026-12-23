@@ -14,6 +14,8 @@
 # reference unless reference is false.
 id: p-h3-image-pdmd2
 kind: image
+family: H3
+released: 2026-11-10             # Hugging Face createdAt of akhaliq/minimax-h3-image-pdmd-2step (the original model)
 arch: p-h3-image
 license: minimax-h3-community
 commercial: true

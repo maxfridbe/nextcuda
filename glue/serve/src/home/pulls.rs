@@ -317,7 +317,8 @@ impl Home {
         let (runs_here, why_not) = self.runs_here(&card, held);
         let mut row = json!({"id": id, "kind": card["kind"], "title": card["title"], "summary": card["summary"], "about": card["about"], "gpus": card["gpus"], "bytes": bytes,
                              "downloaded": false, "drive": drive, "folder": folder, "fits": fits, "free": free, "pull": pull,
-                             "runs_here": runs_here, "why_not": why_not});
+                             "runs_here": runs_here, "why_not": why_not,
+                             "family": card["family"], "released": card["released"], "tags": super::tags::tags(&card, None)});
         row.as_object_mut()?.extend(registry::licence(&card));
         Some(row)
     }

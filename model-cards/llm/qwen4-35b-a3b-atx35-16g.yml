@@ -4,6 +4,8 @@
 # host memory, the settings of qwen4-35b-a3b-iq4xs-16g.
 id: qwen4-35b-a3b-atx35-16g
 kind: llm
+family: Qwen
+released: 2026-12-03             # Hugging Face createdAt of Qwen/Qwen4-35B-A3B (the original model)
 arch: qwen4exp
 license: apache-2.0
 commercial: true

@@ -4,6 +4,8 @@
 # matrices are made int8, as moss-image-sft-turbo4-q8; NS_MOSS_STEPS makes 8 its default.
 id: moss-image-sft-turbo8-q8
 kind: image
+family: MOSS
+released: 2026-10-11             # Hugging Face createdAt of OpenMOSS-Team/MOSS-Image-SFT (the original model)
 arch: moss-image
 license: apache-2.0
 commercial: true

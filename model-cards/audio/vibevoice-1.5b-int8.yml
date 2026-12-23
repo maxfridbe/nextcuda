@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets
 id: vibevoice-1.5b-int8
 kind: audio
+family: VibeVoice
+released: 2025-08-25             # Hugging Face createdAt of microsoft/VibeVoice-1.5B (the original model)
 arch: vibevoice
 license: mit
 commercial: true

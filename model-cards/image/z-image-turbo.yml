@@ -7,6 +7,8 @@
 # 35 layers are run), the VAE and the tokenizer Tongyi-MAI's files at the release's revision.
 id: z-image-turbo
 kind: image
+family: Z-Image
+released: 2025-11-25             # Hugging Face createdAt of Tongyi-MAI/Z-Image-Turbo (the original model)
 arch: z-image
 license: apache-2.0
 commercial: true

@@ -4,6 +4,8 @@
 # never unloaded for idleness. For short, constrained text as you type (the platform's song titles, QC 15).
 id: smollm2-135m
 kind: llm
+family: SmolLM
+released: 2024-10-31             # Hugging Face createdAt of HuggingFaceTB/SmolLM2-135M-Instruct (the original model)
 arch: llama
 license: apache-2.0
 commercial: true

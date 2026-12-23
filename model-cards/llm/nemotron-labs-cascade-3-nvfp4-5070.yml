@@ -8,6 +8,8 @@
 # docs/ports/nemotron-labs-cascade-3.md.
 id: nemotron-labs-cascade-3-nvfp4-5070
 kind: llm
+family: Nemotron
+released: 2026-12-18             # Hugging Face createdAt of nvidia/Nemotron-Labs-Cascade-3-30B-A3B (the original model)
 arch: nemotron_h_moe
 license: openmdw-1.1
 commercial: true

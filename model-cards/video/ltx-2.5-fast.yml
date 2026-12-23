@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets
 id: ltx-2.5-fast
 kind: video
+family: LTX
+released: 2026-07-23             # Hugging Face createdAt of Lightricks/LTX-2.5 (the original model)
 arch: ltx2
 title: 'LTX-2.5 fast (the distilled DiT Q4_K_M: 8 steps, a preview)'
 about: 'the distilled LTX-2.5 DiT on its own eight sigmas (no guidance: a preview, thinner sound); the text encoder, VAEs, vocoder and upscaler as ltx-2.5. Serves the engine ltx2 with the distilled variant only (the dev variant needs the ltx-2.5 model)'

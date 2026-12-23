@@ -9,6 +9,8 @@
 # caps it: the sealed records' 5.9 KiB a token), decode 71 tok/s there.
 id: qwen4-35b-a3b-cyber-q4km
 kind: llm
+family: Qwen
+released: 2026-12-07             # Hugging Face createdAt of sergiogmn/Qwen4-35B-A3B-Cyber (the original model)
 arch: qwen4exp
 license: apache-2.0
 commercial: true

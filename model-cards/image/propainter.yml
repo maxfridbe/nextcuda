@@ -4,6 +4,7 @@
 # the recurrent flow completion network and the generator. S-Lab License 1.0: non-commercial use only.
 id: propainter
 kind: image
+family: ProPainter                  # released: none - files from GitHub releases (sczhou/ProPainter): no Hugging Face repository of its own
 arch: propainter
 license: s-lab-1.0
 commercial: false

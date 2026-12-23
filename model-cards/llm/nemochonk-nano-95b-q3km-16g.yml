@@ -5,6 +5,8 @@
 # on deepthought, docs/benchy/nemochonk-nano-95b-q3km-a5000l.md.
 id: nemochonk-nano-95b-q3km-16g
 kind: llm
+released: 2026-12-16             # Hugging Face createdAt of mistralai/NemoChonk-Nano-95B-A7B-Preview (the original model)
+tags: [uncensored]
 family: Mistral
 arch: nemochonk
 license: other

@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets
 id: minimax-h3-moe-prism
 kind: video
+family: H3
+released: 2026-10-24             # Hugging Face createdAt of OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM (the original model)
 arch: minimax-h3
 license: minimax-h3-community
 commercial: true

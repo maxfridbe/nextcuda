@@ -4,6 +4,8 @@
 # VRAM, a cache of experts in pinned host memory, the rest read from the file. Numbers: docs/benchy/nemotron-3.5-super-iq1m.md
 id: nemotron-3.5-super-iq1m
 kind: llm
+family: Nemotron
+released: 2026-10-12             # Hugging Face createdAt of nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 (the original model)
 arch: nemotron_h_moe
 license: openmdw-1.1
 commercial: true

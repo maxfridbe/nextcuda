@@ -75,6 +75,7 @@ impl Catalog {
                 // the concurrency profile (crates/core profile.rs): bad values are refused here, with the card's name
                 backplane_scheduler::profile::Profile::from_card(&v).map_err(|e| format!("{}: {e}", p.display()))?;
                 summary_check(&v).map_err(|e| format!("{}: {e}", p.display()))?;
+                meta_check(&v).map_err(|e| format!("{}: {e}", p.display()))?;
                 cards.push((p, v));
             }
         }
@@ -644,6 +645,49 @@ pub fn pull(cfg: &Config, installed: &[Value], ids: &[String], raw: &[String]) -
 }
 
 
+/// A card's `family` (the model's family - DeepSeek, Qwen, H3 ...: the front door's page sorts by it), `released` (the
+/// day the original model was published, YYYY-MM-DD: its Hugging Face repository's createdAt - absent when none is
+/// known, never guessed) and `tags` (functionality the page filters by, beyond what it derives from the card's other
+/// fields: short lowercase words - `code`, `uncensored`)
+pub fn meta_check(v: &Value) -> Result<(), String> {
+    match v.get("family") {
+        None => {}
+        Some(Value::String(f)) if !f.trim().is_empty() && f.len() <= 40 => {}
+        Some(_) => return Err("family: the model's family, a short name (DeepSeek, Qwen, H3)".into()),
+    }
+    if let Some(r) = v.get("released") {
+        if !r.as_str().is_some_and(is_date) {
+            return Err(format!("released: the day the original model was published, YYYY-MM-DD (this one: {r})"));
+        }
+    }
+    if let Some(t) = v.get("tags") {
+        let word = |x: &Value| x.as_str().is_some_and(|w| !w.is_empty() && w.len() <= 24
+            && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+        if !t.as_array().is_some_and(|a| a.iter().all(word)) {
+            return Err("tags: a list of short lowercase words (code, uncensored)".into());
+        }
+    }
+    Ok(())
+}
+
+/// A calendar day as YYYY-MM-DD (a real one: month 1-12, its day within the month, leap years counted)
+pub fn is_date(d: &str) -> bool {
+    let b = d.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' || !d.chars().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) {
+        return false;
+    }
+    let (y, m, day): (u32, u32, u32) = (d[..4].parse().unwrap_or(0), d[5..7].parse().unwrap_or(0), d[8..].parse().unwrap_or(0));
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    y >= 1900 && (1..=days).contains(&day)
+}
+
 /// A card's `summary` (the two sentences people choosing a model read: the front door's model rows carry it): text when
 /// given (cli/nextcuda/tests/architecture.rs holds every card of the repository to two sentences)
 fn summary_check(v: &Value) -> Result<(), String> {
@@ -660,6 +704,19 @@ mod tests {
 
     fn repo_cards() -> Catalog {
         Catalog::from_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model-cards")).unwrap()
+    }
+
+    /// family, released (a real day, YYYY-MM-DD) and tags (short lowercase words): optional, bad ones refused
+    #[test]
+    fn a_cards_family_release_day_and_tags_are_checked() {
+        assert!(meta_check(&json!({"family": "DeepSeek", "released": "2026-07-31", "tags": ["code", "uncensored"]})).is_ok());
+        assert!(meta_check(&json!({"kind": "llm"})).is_ok(), "optional");
+        assert!(meta_check(&json!({"released": "2024-02-29"})).is_ok(), "a leap day");
+        for bad in [json!({"released": "2025-02-29"}), json!({"released": "2026-13-01"}), json!({"released": "2026-7-31"}),
+                    json!({"released": "2026-07-31T12:00:00Z"}), json!({"released": 20260731}), json!({"released": "2026-04-31"}),
+                    json!({"family": ""}), json!({"family": 3}), json!({"tags": "code"}), json!({"tags": ["Code"]}), json!({"tags": ["two words"]})] {
+            assert!(meta_check(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

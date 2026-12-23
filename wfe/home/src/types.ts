@@ -2,7 +2,10 @@
  *  the page's own views of them. */
 
 export type { Available, Config, Maintenance, ModelState, Proc, Service, SettingRow, State } from "./gen/routes.js";
-import type { CardState, ModelView, Spec as SpecAnswer } from "./gen/routes.js";
+import type { CardState, ModelView, SpeedFigure, Spec as SpecAnswer } from "./gen/routes.js";
+
+/** One of a model's speed figures (system.models rows' speed) */
+export type Speed = SpeedFigure;
 
 export type Card = CardState;
 export type Model = ModelView;

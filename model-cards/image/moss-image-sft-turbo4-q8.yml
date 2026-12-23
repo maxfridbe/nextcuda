@@ -4,6 +4,8 @@
 # before its matrices are made int8 - the same VRAM as the full model, a picture in 4 unguided steps.
 id: moss-image-sft-turbo4-q8
 kind: image
+family: MOSS
+released: 2026-10-11             # Hugging Face createdAt of OpenMOSS-Team/MOSS-Image-SFT (the original model)
 arch: moss-image
 license: apache-2.0
 commercial: true

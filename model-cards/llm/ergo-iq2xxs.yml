@@ -4,6 +4,8 @@
 # them there), the rest read from the drive. How it works and its numbers: docs/ports/ergo.md
 id: ergo-iq2xxs
 kind: llm
+family: Ergo
+released: 2026-11-27             # Hugging Face createdAt of Amazon-FMR/Ergo-bf16 (the original model)
 arch: ergo
 license: amazon-ergo-open-weights-license
 commercial: true

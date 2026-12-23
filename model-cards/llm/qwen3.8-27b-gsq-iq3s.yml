@@ -5,6 +5,8 @@
 # (its card's "task-lossless" point); the same file brainiac-llm's llama.cpp serves.
 id: qwen3.8-27b-gsq-iq3s
 kind: llm
+family: Qwen
+released: 2026-08-05             # Hugging Face createdAt of Qwen/Qwen3.8-27B (the original model)
 arch: qwen35
 license: apache-2.0
 commercial: true

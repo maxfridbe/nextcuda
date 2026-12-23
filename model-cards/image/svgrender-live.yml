@@ -3,6 +3,7 @@
 # drawn by a picture model, then fitted). The code it ports: PyTorch-SVGRender (MPL-2.0), DiffVG (Apache-2.0)
 id: svgrender-live
 kind: image
+family: svgrender                  # released: none - no weights: an optimizer of SVG paths
 arch: svgrender
 license: mpl-2.0
 commercial: true

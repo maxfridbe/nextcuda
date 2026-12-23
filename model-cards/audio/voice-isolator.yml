@@ -5,6 +5,8 @@
 # reference package inworld-voice-isolation this port follows).
 id: voice-isolator
 kind: audio
+family: Inworld
+released: 2026-11-14             # Hugging Face createdAt of inworld/voice-isolator (the original model)
 arch: voiceisolator
 title: 'Voice Isolator v1 (a recording''s voice kept, noise, music and other sounds taken away; 48 kHz, Inworld)'
 about: 'Inworld''s Voice Isolator in Rust and CUDA: a band-split dual-path network over the 48 kHz STFT (n_fft 2048, hop 480; 46 bands, a token of 512 a band and frame) - seven blocks alternating time attention with rotary positions and exclusive self attention then attention across the bands, and bidirectional Mamba along time then across the bands - and per-band heads giving a bounded complex mask and a bounded residual a bin. audio.isolate: a recording at any rate in, its voice and the rest (the recording less the voice: what was taken away) out at the same rate and length; long recordings in 8 s windows crossfaded over 2 s. Offline (the whole window seen); float32 on the card'

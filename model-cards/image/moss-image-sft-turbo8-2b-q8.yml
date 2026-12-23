@@ -4,6 +4,8 @@
 # closed-form ridge key (image/mossimage/src/te.rs): the DiT, the VAE and the encoder fit one 16 GB card together.
 id: moss-image-sft-turbo8-2b-q8
 kind: image
+family: MOSS
+released: 2026-10-11             # Hugging Face createdAt of OpenMOSS-Team/MOSS-Image-SFT (the original model)
 arch: moss-image
 license: apache-2.0
 commercial: true

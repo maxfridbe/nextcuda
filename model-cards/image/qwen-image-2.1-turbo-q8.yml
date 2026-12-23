@@ -5,6 +5,8 @@
 # size's shift - nextsycl's turbo card's schedule.
 id: qwen-image-2.1-turbo-q8
 kind: image
+family: Qwen
+released: 2026-09-22             # Hugging Face createdAt of Viggle/Qwen-Image-2.1-viggle-turbo (the original model)
 arch: qwen-image-2.1
 license: qwen-research
 commercial: false

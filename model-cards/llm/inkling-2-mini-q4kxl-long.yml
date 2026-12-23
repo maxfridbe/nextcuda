@@ -5,6 +5,8 @@
 # (NS_INK2_KV=q8: 136 bytes a head's row against 256). docs/ports/inkling2.md has the measurements.
 id: inkling-2-mini-q4kxl-long
 kind: llm
+family: Inkling
+released: 2026-11-17             # Hugging Face createdAt of thinkingmachines/Inkling-2-Mini (the original model)
 arch: inkling2_loop
 license: apache-2.0
 commercial: true

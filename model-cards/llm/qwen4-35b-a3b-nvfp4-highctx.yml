@@ -3,6 +3,8 @@
 # card. brainiac-nvidia (31 GB host, 2026-12-12): 1,032,601 tokens fit at most, decode 54 tok/s at 1M (51 filled to 1,020,000).
 id: qwen4-35b-a3b-nvfp4-highctx
 kind: llm
+family: Qwen
+released: 2026-12-03             # Hugging Face createdAt of Qwen/Qwen4-35B-A3B (the original model)
 arch: qwen4exp
 license: apache-2.0
 commercial: true

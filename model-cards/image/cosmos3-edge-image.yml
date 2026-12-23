@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets
 id: cosmos3-edge-image
 kind: image
+family: Cosmos
+released: 2026-07-01             # Hugging Face createdAt of nvidia/Cosmos3-Edge (the original model)
 arch: cosmos3-image
 title: 'Cosmos3-Edge text to image (NVIDIA 4B world model, one frame; Rust + CUDA)'
 about: 'NVIDIA''s Cosmos3-Edge in its text-to-image mode: the same two-pathway transformer and Wan 2.2 VAE as the cosmos3-edge video card, for one latent frame, with NVIDIA''s served defaults (640x640, guidance 7, flow shift 3, 35 UniPC steps). Trained at 256p and 480p (640x640, 832x480, 480x832 ...); bfloat16 on one card'

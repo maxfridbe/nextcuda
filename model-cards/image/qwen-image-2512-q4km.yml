@@ -4,6 +4,8 @@
 # 20 steps), a full guided run above it. The Rust engine keeps the blocks that fit on the card, the rest stream.
 id: qwen-image-2512-q4km
 kind: image
+family: Qwen
+released: 2025-12-30             # Hugging Face createdAt of Qwen/Qwen-Image-2512 (the original model)
 arch: qwen-image-2512
 license: apache-2.0
 commercial: true

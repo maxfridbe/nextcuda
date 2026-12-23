@@ -3,6 +3,9 @@
 # card. brainiac-nvidia (31 GB host, 2026-12-12): 1,080,725 tokens fit at most, decode 39 tok/s at 1M on the 3060.
 id: qwen4-35b-a3b-iq4xs-medctx
 kind: llm
+family: Qwen
+released: 2026-12-03             # Hugging Face createdAt of Qwen/Qwen4-35B-A3B (the original model)
+tags: [draft]                   # the MTP drafter is on through env (NS_Q4_MTP), not a draft role the page can see
 arch: qwen4exp
 license: apache-2.0
 commercial: true

@@ -4,6 +4,8 @@
 # decoder, as the pipeline ships it).
 id: moss-image-sft-q8
 kind: image
+family: MOSS
+released: 2026-10-11             # Hugging Face createdAt of OpenMOSS-Team/MOSS-Image-SFT (the original model)
 arch: moss-image
 license: apache-2.0
 commercial: true

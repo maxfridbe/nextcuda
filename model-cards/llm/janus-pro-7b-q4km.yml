@@ -5,6 +5,8 @@
 # and its aligner) is not in it; its picture making is the card janus-pro-7b-image (the same GGUF + the release's shard).
 id: janus-pro-7b-q4km
 kind: llm
+family: Janus
+released: 2025-01-26             # Hugging Face createdAt of deepseek-ai/Janus-Pro-7B (the original model)
 arch: llama
 license: deepseek
 commercial: true
