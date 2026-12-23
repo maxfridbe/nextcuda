@@ -37,6 +37,7 @@ mod precheck;
 mod pulls;
 mod spec;
 pub(crate) mod stats;
+mod splash;
 mod tags;
 mod unload;
 pub mod registry;
@@ -235,6 +236,8 @@ pub struct Home {
     next: Mutex<u64>,
     /// models loading now (from here), and since when
     loading: Mutex<BTreeMap<String, f64>>,
+    /// the last failed load per model (when, why), for the page's splash; cleared when a load starts
+    load_failed: Mutex<BTreeMap<String, (f64, String)>>,
     /// one load or swap at a time per kind
     kind_lock: BTreeMap<&'static str, Mutex<()>>,
     /// held while a resident chat model's server is started (life.rs resident_target)
@@ -387,7 +390,7 @@ impl Home {
         let maint_bypass = Mutex::new(st["maintenance_bypass"].as_str().unwrap_or("").to_string());
         let h = Arc::new(Home {
             o, token, state_file, jobs,
-            cards: Mutex::new(json!([])), runs: Mutex::new(Vec::new()), next: Mutex::new(1), loading: Mutex::new(BTreeMap::new()),
+            cards: Mutex::new(json!([])), runs: Mutex::new(Vec::new()), next: Mutex::new(1), loading: Mutex::new(BTreeMap::new()), load_failed: Mutex::new(BTreeMap::new()),
             kind_lock: ["llm", "image", "audio", "model3d", "video"].into_iter().map(|k| (k, Mutex::new(()))).collect(),
             resident_lock: Mutex::new(()),
             seen: Mutex::new(seen), asked: Mutex::new(BTreeMap::new()), inflight: Mutex::new(BTreeMap::new()), answers: Mutex::new(BTreeMap::new()), started_on: Mutex::new(BTreeMap::new()), describe_first: Mutex::new(BTreeMap::new()), stages: Mutex::new(BTreeMap::new()), chat_keep: Mutex::new(BTreeMap::new()),
@@ -615,7 +618,16 @@ impl Home {
         let (id, sub) = rest.split_once('/').map_or((rest, None), |(i, r)| (i, Some(r)));
         let m = match registry::find(&self.o.cfg, id) {
             Ok(Some(m)) => m,
-            _ => return http::respond(s, 404, &err(format!("no model {id}"))),
+            _ => {
+                // a browser gets a page that says so; an API client the JSON error
+                if req.method == "GET" && http::header(&req.head, "accept").is_some_and(|a| a.contains("text/html")) {
+                    let cards = self.o.cfg.cards();
+                    let card = cards.iter().find(|c| c["id"] == id).map(|c| c["title"].as_str().unwrap_or(id).to_string());
+                    let body = splash::missing(id, card.as_deref());
+                    return http::respond_bytes(s, 404, "text/html; charset=utf-8", body.as_bytes(), "Cache-Control: no-store\r\n");
+                }
+                return http::respond(s, 404, &err(format!("no model {id}")));
+            }
         };
         if m["enabled"] == false {
             return http::respond(s, 409, &err(format!("{id} is disabled: enable it to open its page")));
@@ -627,6 +639,21 @@ impl Home {
                     let to = format!("/open/{id}/{query}");
                     return http::respond_bytes(s, 302, "text/plain; charset=utf-8", b"", &format!("Location: {to}\r\nCache-Control: no-cache\r\n"));
                 };
+                let kind = registry::kind_of(&m);
+                // the page itself while the model is not up: the splash at once (and the load started), not a blank
+                // tab for the whole load; it asks internal_api/ready below and reloads when the model answers
+                let page = req.method == "GET" && (sub.is_empty() || sub == "index.html") && !http::is_upgrade(&req.head);
+                if page && !self.served(kind, id).1 {
+                    if let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) {
+                        let _ = me.load_async(id);
+                    }
+                    let body = splash::page(id, m["description"].as_str().or_else(|| m["summary"].as_str()).unwrap_or(""));
+                    return http::respond_bytes(s, 200, "text/html; charset=utf-8", body.as_bytes(), "Cache-Control: no-store\r\n");
+                }
+                // the splash's question: up, loading, or why not (GET); start the load (POST)
+                if sub == "internal_api/ready" {
+                    return http::respond(s, 200, &self.ready(id, kind, req.method == "POST"));
+                }
                 let lease = match self.ensure(id) {
                     Ok(l) => l,
                     Err((c, e)) => return http::respond(s, c, &err(e)),
@@ -660,6 +687,23 @@ impl Home {
         let host = req.host.as_deref().unwrap_or("localhost").rsplit_once(':').map_or_else(|| req.host.clone().unwrap_or_default(), |(h, _)| h.to_string());
         let host = if host.is_empty() { "localhost".to_string() } else { host };
         http::respond_bytes(s, 302, "text/plain; charset=utf-8", b"", &format!("Location: http://{host}:{port}/\r\nCache-Control: no-cache\r\n"));
+    }
+
+    /// `/open/<id>/internal_api/ready`, the splash's question: `up` (its server answers with it), `loading`, else the last
+    /// failed load's `error` or why it waits (`waiting`). `start`: a load started first (the splash's POST).
+    fn ready(&self, id: &str, kind: &str, start: bool) -> Value {
+        let mut waiting = None;
+        if start {
+            if let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) {
+                if let Err((_, e)) = me.load_async(id) {
+                    waiting = Some(e);
+                }
+            }
+        }
+        let (has, up) = self.served(kind, id);
+        let loading = !up && (has || self.loading.lock().unwrap().contains_key(id));
+        let error = if up || loading { None } else { self.load_failed.lock().unwrap().get(id).map(|(_, e)| e.clone()) };
+        json!({"model": id, "up": up, "loading": loading, "error": error, "waiting": waiting})
     }
 
     fn page(&self, s: &mut Conn) {

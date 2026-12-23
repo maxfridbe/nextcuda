@@ -667,6 +667,13 @@ impl Home {
 
     /// Each of the kind's servers: what it holds (the ones that answer), and whether it has work - its own or requests
     /// sent on from here
+    /// Model `id`'s server of `kind`: whether one has it (loading or not), and whether one answers with it loaded
+    pub(crate) fn served(&self, kind: &str, id: &str) -> (bool, bool) {
+        let sv = self.servers(kind);
+        let mine = sv.iter().filter(|x| x.model.as_deref() == Some(id));
+        mine.clone().next().map_or((false, false), |_| (true, mine.clone().any(|x| !x.loading)))
+    }
+
     fn servers(&self, kind: &str) -> Vec<Slot> {
         self.slots(kind).into_iter().enumerate().map(|(slot, port)| {
             let sent = self.inflight.lock().unwrap().get(&port).copied().unwrap_or(0);
@@ -1118,12 +1125,14 @@ impl Home {
         if self.loading.lock().unwrap().insert(id.to_string(), now()).is_some() {
             return Ok(());
         }
+        self.load_failed.lock().unwrap().remove(id);
         let (me, id) = (self.clone(), id.to_string());
         std::thread::spawn(move || {
             if let Err((_, e)) = me.load(&id) {
                 let (rid, log) = me.new_run(format!("load {id}"));
                 let _ = std::fs::write(log, &e);
                 me.finish(rid, 1);
+                me.load_failed.lock().unwrap().insert(id.clone(), (now(), e));
             }
             me.loading.lock().unwrap().remove(&id);
         });
