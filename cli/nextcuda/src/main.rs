@@ -54,6 +54,9 @@ every kind:
                                 (the same file already here; --from DIR: copies elsewhere on the machine), registered
   nextcuda models pull <id> <url | hf:org/repo/path/file.gguf> [--dir DIR] [add's options]
                                 a file outside the catalog (every shard of a split file); then added
+  nextcuda models refresh <id>... | --all [--dry-run] [--keep FIELD,..] [--reset FIELD,..] [--adopt]
+                                an installed entry's card fields (gpus, vram_gib, env, speech, does ...) made again from
+                                its card, files untouched; what was set on the entry stays; the registry backed up first
   nextcuda models remove <id> [--files]     --files: its files deleted too
   nextcuda models enable <id> | disable <id>
   nextcuda models move <id> --to <drive | mount> [--yes]   its files to another drive: copied, read back (SHA-256),
