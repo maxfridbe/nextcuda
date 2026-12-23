@@ -212,6 +212,22 @@ impl Home {
         if !self.authorized(&req) {
             return fail(&mut s, 401, "Authorization: Bearer <token> (the token is on the page's API tab)".into());
         }
+        // the two non-JSON methods: raw bytes in (blob.upload) or out (blob.download), POST like every method, errors the envelope (blob.rs)
+        if rpc && req.method == "POST" && !req.target.contains('?') {
+            let asked = &req.path["/rpc/".len()..];
+            let done = if asked.eq_ignore_ascii_case("blob.upload") {
+                Some(self.blob_upload(&mut s, &req))
+            } else if asked.eq_ignore_ascii_case("blob.download") {
+                Some(self.blob_download(&mut s, &req))
+            } else {
+                None
+            };
+            match done {
+                Some(Ok(())) => return,
+                Some(Err((st, code, m))) => return fail_as(&mut s, st, Some(code), m),
+                None => {}
+            }
+        }
         // maintenance: what would start work refused with the notice (maint.rs)
         if self.maintenance_refused(&mut s, &req) {
             return;
@@ -233,6 +249,12 @@ impl Home {
             // a method's name in any case: the one the table declares (image.generate for IMAGE.Generate)
             let asked = &req.path["/rpc/".len()..];
             let name = table::find(asked).map(|m| m.full()).unwrap_or(asked);
+            // a video method's pictures, clips and sounds sent as blobs: put in the clips directory under a name (blob.rs)
+            let resolved = match self.video_inputs(name, &body) {
+                Ok(r) => r,
+                Err((st, m)) => return fail(&mut s, st, m),
+            };
+            let body = resolved.unwrap_or(body);
             if let Some((_, v)) = self.studio_rpc(name, &body, req.host.as_deref().unwrap_or("localhost:8000")) {
                 return http::respond(&mut s, 200, &v);
             }
@@ -256,7 +278,7 @@ impl Home {
 
     /// The kinds with an enabled model (system always)
     pub(super) fn kinds_on(&self, all: &[Value]) -> Vec<&'static str> {
-        let mut v = vec!["system"];
+        let mut v = vec!["system", "blob"];
         for k in ["llm", "image", "audio", "video", "model3d"] {
             if all.iter().any(|m| registry::kind_of(m) == k && m["enabled"] != false) {
                 v.push(k);
@@ -450,7 +472,7 @@ impl Home {
         }
         // a model named that a card offers and is not downloaded: refused now (409 model_not_downloaded), or with
         // NS_AUTO_PULL its download started and the request let through (its kind is on once it lands; pick waits)
-        if m.kind != "system" {
+        if !matches!(m.kind, "system" | "blob") {
             if let Some(id) = b["model"].as_str().filter(|id| !all.iter().any(|x| x["id"] == *id) && self.not_downloaded(id).is_some()) {
                 self.need_downloaded(id, None, false)?;
                 return Ok(m);
@@ -522,6 +544,8 @@ impl Home {
                 r[k] = json!(url("files", &f));
             }
         }
+        // a finished clip's file as a blob (its file_id: POST /rpc/blob.download)
+        self.video_ids(r);
         for c in r.get_mut("clips").and_then(Value::as_array_mut).into_iter().flatten() {
             if c["state"] == "done" {
                 if let Some(n) = c["name"].as_str().map(str::to_string) {
@@ -673,8 +697,19 @@ impl Home {
         self.work(name, b)
     }
 
-    /// A method's work (a job's too)
+    /// A method's work (a job's too): the files its answer links registered as blobs (each `data[]` item gets its `id`).
+    /// response_format "blob" is asked of the kind's server as "url" (the files are kept there; the answer's `id` is
+    /// what it is for)
     pub(super) fn work(self: &Arc<Self>, name: &str, b: &Value) -> Result<Value, Fail> {
+        if b["response_format"] == "blob" {
+            let mut c = b.clone();
+            c["response_format"] = json!("url");
+            return self.work_plain(name, &c).map(|v| self.with_blob_ids(v));
+        }
+        self.work_plain(name, b).map(|v| self.with_blob_ids(v))
+    }
+
+    fn work_plain(self: &Arc<Self>, name: &str, b: &Value) -> Result<Value, Fail> {
         let _rsvp = super::rsvp::scope(b);
         // a request that is not a job: its wait against the ETA first (jobs were checked on arrival), its end in the history
         let runs_model = super::rsvp::takes(name) && !super::jobs::runs_as_job(name, b);
@@ -726,6 +761,8 @@ impl Home {
                           "maintenance": self.maintenance().map(|n| super::maint::public(&n))}))
             }
             ("system", "files.stat" | "files.delete") => self.file_op(m.name, b),
+            ("blob", "stat") => self.blob_stat(&s(b, "id")),
+            ("blob", "delete") => self.blob_delete(&s(b, "id")),
             ("system", "files.get") => self.file_get(b).map(|f| f.as_value()),
             ("system", "models") => {
                 let cards = self.named_cards(&all);
@@ -1430,39 +1467,21 @@ impl Home {
         }
     }
 
-    /// The request with every "upload:<name>" read in as base64 (none named: None); an upload not here is 404
+    /// The request with every "upload:<name>" and "blob:<id>" (or a bare blob id) read in as base64 (none named: None);
+    /// an upload or blob not here is 404, a blob of another family than its field takes 400 (blob.rs)
     fn uploads_in(&self, method: &str, b: &Value) -> Result<Option<Value>, Fail> {
+        use super::blob::{self, Ref};
         let (kind, fields) = Self::upload_fields(method);
-        // a picture of a list may be {image, side} (model3d.generate's views): its image named
-        let named = |v: &Value| v.as_str().or_else(|| v["image"].as_str()).and_then(|x| x.strip_prefix("upload:")).map(str::to_string);
-        if !fields.iter().any(|(f, list)| if *list { b[*f].as_array().is_some_and(|a| a.iter().any(|v| named(v).is_some())) } else { named(&b[*f]).is_some() }) {
-            return Ok(None);
-        }
         let dir = self.out_dir(kind).join("uploads");
-        let read = |what: String, n: &str| -> Result<Value, Fail> {
-            let plain = crate::files::plain(n).filter(|x| x.starts_with("up_")).ok_or_else(|| (400, format!("{what}: upload:{n} is not an upload's name ({kind}.upload answers it)")))?;
-            let bytes = std::fs::read(dir.join(plain)).map_err(|_| (404, format!("{what}: no upload {plain} here ({kind}.upload it, or it was deleted)")))?;
-            Ok(json!(http::base64(&bytes)))
-        };
-        let mut out = b.clone();
-        for (f, list) in fields {
-            if *list {
-                if let Some(a) = out[*f].as_array_mut() {
-                    for (i, v) in a.iter_mut().enumerate() {
-                        if let Some(n) = named(v) {
-                            if v.is_object() {
-                                v["image"] = read(format!("{f}[{i}].image"), &n)?;
-                            } else {
-                                *v = read(format!("{f}[{i}]"), &n)?;
-                            }
-                        }
-                    }
-                }
-            } else if let Some(n) = named(&out[*f]) {
-                out[*f] = read(f.to_string(), &n)?;
+        let store = self.blobs();
+        blob::resolve(b, fields, &|what: String, field: &str, r: Ref| match r {
+            Ref::Blob(id) => blob::read_for(&store, &what, field, &id),
+            Ref::Upload(n) => {
+                let plain = crate::files::plain(&n).filter(|x| x.starts_with("up_")).ok_or_else(|| (400, format!("{what}: upload:{n} is not an upload's name ({kind}.upload answers it)")))?;
+                let bytes = std::fs::read(dir.join(plain)).map_err(|_| (404, format!("{what}: no upload {plain} here ({kind}.upload it, or it was deleted)")))?;
+                Ok(json!(http::base64(&bytes)))
             }
-        }
-        Ok(Some(out))
+        })
     }
 
     /// A saved voice that has an owner may be replaced or removed only by a request naming that owner
@@ -1503,6 +1522,23 @@ impl Home {
     /// a clip or upload
     fn file_op(&self, op: &str, b: &Value) -> Result<Value, Fail> {
         let kind = s(b, "kind");
+        // a blob: its id (system.files.delete removes it - a made file's blob removes the file)
+        if kind == "blob" {
+            let id = s(b, "name");
+            if op == "files.stat" {
+                let m = self.blob_meta(&id)?;
+                let mut r = crate::files::stat(&m.path).map_err(|e| (404, e))?;
+                r["name"] = json!(m.id);
+                r["id"] = json!(m.id);
+                r["type"] = json!(m.ctype);
+                r["ref"] = json!(format!("blob:{}", m.id));
+                return Ok(r);
+            }
+            return match self.blobs().delete(&id)? {
+                true => Ok(json!({"deleted": [id]})),
+                false => Err((404, format!("no blob {id}"))),
+            };
+        }
         let name = crate::files::plain(&s(b, "name")).map(str::to_string).ok_or_else(|| (400, "name: a plain file name (the last part of its URL)".to_string()))?;
         if kind == "video" {
             let (st, v) = http::call_status(&self.target("video"), "POST", &format!("/rpc/{op}"), Some(&json!({"name": name})), 120)
@@ -1553,6 +1589,10 @@ impl Home {
     /// studio's route for a clip's files (its mp4, stills and thumbnail) - and its type (nextsycl's, on nextcuda's paths)
     fn file_source(&self, kind: &str, name: &str) -> Result<(FileSource, &'static str), Fail> {
         let missing = || (404, format!("no {kind} file {name}"));
+        if kind == "blob" {
+            let m = self.blob_meta(name)?;
+            return Ok((FileSource::Path(m.path), m.ctype));
+        }
         let plain = crate::files::plain(name).ok_or_else(|| (400, "name: a plain file name (the last part of its URL)".to_string()))?;
         let ext = plain.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
         let local = |dir: std::path::PathBuf, t: &'static str| {
@@ -1756,7 +1796,7 @@ impl Home {
                 if !fd.doc.is_empty() {
                     p["description"] = json!(fd.doc);
                 }
-                if *f == "model" && m.kind != "system" {
+                if *f == "model" && !matches!(m.kind, "system" | "blob") {
                     p["enum"] = Value::Array(ids(m.kind));
                 }
                 // the names the studio takes now: the daemon's denoisers, ComfyUI's samplers and schedules
@@ -1783,6 +1823,7 @@ impl Home {
             let mut ok = envelope.clone();
             if let Some(r) = spec::result(&op) {
                 ok["properties"]["result"] = serde_json::from_str(&r).unwrap_or_else(|e| panic!("{op} result: {e}"));
+                add_blob_ids(&mut ok["properties"]["result"]);
             }
             // every answer is HTTP 200 with the envelope; the errors it can carry are listed (x-errors, and in words)
             let mut errors = vec![json!({"status": 400, "code": "invalid_request", "when": "not POST, a query string, the body not a JSON object"}),
@@ -1796,7 +1837,7 @@ impl Home {
             for (st, code, when) in spec::errors(&op) {
                 add(*st, code, when.to_string());
             }
-            if m.kind != "system" {
+            if !matches!(m.kind, "system" | "blob") {
                 add(409, "conflict", format!("no {} model is enabled", m.kind));
             }
             if super::maint::starts_work(&op) {
@@ -1815,6 +1856,10 @@ impl Home {
                 "x-errors": errors,
                 "x-curl": curl,
             }}));
+        }
+        // the two non-JSON methods: raw bytes in and out (blob.rs)
+        for (route, item) in spec::blob_paths(tok, &host, false) {
+            paths.insert(route, item);
         }
         // the OpenAI-compatible routes and the files (openai.rs's table), of the kinds enabled; an example names the
         // kind's first enabled model, as a caller would
@@ -1870,6 +1915,24 @@ pub(super) fn needs_text(all: &[Value], id: &Value) -> bool {
 /// enabled - video.control.depth needs a depth model (a client offers depth control videos only where they are made)
 pub(super) fn features_now(depth: bool) -> Vec<&'static str> {
     FEATURES.iter().copied().filter(|f| depth || *f != "video.control.depth").collect()
+}
+
+/// Every answer item that links a file (`url`) also carries its blob `id`: the document says so
+fn add_blob_ids(schema: &mut Value) {
+    match schema {
+        Value::Object(o) => {
+            if let Some(p) = o.get_mut("properties").and_then(|p| p.as_object_mut()) {
+                if p.contains_key("url") && !p.contains_key("id") {
+                    p.insert("id".into(), json!({"type": "string", "description": "the file's blob id (32 hex digits): POST /rpc/blob.download {id} is its raw bytes; blob:<id> in a request field names it"}));
+                }
+            }
+            for v in o.values_mut() {
+                add_blob_ids(v);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(add_blob_ids),
+        _ => {}
+    }
 }
 
 #[cfg(test)]

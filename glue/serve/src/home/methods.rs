@@ -108,7 +108,8 @@ pub fn infos() -> Vec<rpcgen::MethodInfo> {
 
 // ---- the options: a field of a fixed set of values is an enum (its word on the wire, as before) ----
 
-/// A file's kind (where it lives): image | audio | video | model3d
+/// A file's kind (where it lives): image | audio | video | model3d | voice (a saved voice's sample: system.files.get) |
+/// blob (name is the blob's id: system.files.stat, get and delete; a made file's blob removes the file)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Rpc)]
 pub enum FileKind {
     #[serde(rename = "image")]
@@ -122,15 +123,21 @@ pub enum FileKind {
     /// a saved voice's sample (system.files.get)
     #[serde(rename = "voice")]
     Voice,
+    /// a blob, by its id (blob.upload, or a made file's data[].id)
+    #[serde(rename = "blob")]
+    Blob,
 }
 
-/// How a picture comes back: a URL, or the bytes as base64 (OpenAI's names): url | b64_json
+/// How a picture comes back: a URL, the bytes as base64 (OpenAI's names), or its blob id only: url | b64_json | blob
+/// (every answer's data[] items carry `id` whatever the format: POST /rpc/blob.download {id} is the file's bytes)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Rpc)]
 pub enum ResponseFormat {
     #[serde(rename = "url")]
     Url,
     #[serde(rename = "b64_json")]
     B64Json,
+    #[serde(rename = "blob")]
+    Blob,
 }
 
 /// A repaint's balance: balanced | conservative | aggressive
@@ -457,6 +464,28 @@ pub struct SystemPinReq {
 pub struct SystemUnpinReq {
     /// the model's registry id (system.models)
     pub model: String,
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What blob.stat takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct BlobStatReq {
+    /// the blob's id: the XXH3-128 hash of its bytes, 32 lowercase hex digits (a client may hash its file and ask before uploading)
+    pub id: String,
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What blob.delete takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct BlobDeleteReq {
+    /// the blob's id: 32 lowercase hex digits
+    pub id: String,
     /// what else the caller sent: passed on as it came
     #[serde(flatten)]
     pub rest: serde_json::Map<String, serde_json::Value>,
@@ -2991,6 +3020,18 @@ fn system_files_delete(h: &Arc<Home>, req: SystemFilesDeleteReq) -> Answer {
     h.legacy("system.files.delete", req)
 }
 
+/// Whether the store has a blob, and what it is: exists, type, size, name, created. A client hashes its file (XXH3-128, 32 hex digits), asks here and skips blob.upload when exists is true. The bytes go in with blob.upload and out with blob.download (both POST, not JSON: docs/api/blob.md)
+#[rpc(name = "blob.stat", tags = "blob", example = r#"{"id": "0123456789abcdef0123456789abcdef"}"#)]
+fn blob_stat(h: &Arc<Home>, req: BlobStatReq) -> Answer {
+    h.legacy("blob.stat", req)
+}
+
+/// Delete a blob (a made file's blob deletes the file; one id is every caller's copy)
+#[rpc(name = "blob.delete", tags = "blob", example = r#"{"id": "0123456789abcdef0123456789abcdef"}"#)]
+fn blob_delete(h: &Arc<Home>, req: BlobDeleteReq) -> Answer {
+    h.legacy("blob.delete", req)
+}
+
 /// Every registered model: kind, enabled, its GPUs, its state (disabled, unloaded, loading, loaded, busy, ready), what it can do (capabilities, methods), and loaded: since when and since its last request (loaded_at, last_request_at in UTC Unix seconds - the latter now while a request runs, else when the last one ended, null with none since it loaded; loaded_s_ago, idle_s, unload_in_s in seconds; instances: each copy's card, port and clocks); downloaded: true. Then every model a card offers that is not downloaded: downloaded: false, state not_downloaded, enabled false, bytes, the drive and folder it would go to, fits, its download under way (pull) - system.models.pull fetches one
 #[rpc(name = "system.models", tags = "system", example = r#"{}"#)]
 fn system_models(h: &Arc<Home>, req: SystemModelsReq) -> Answer {
@@ -3705,7 +3746,7 @@ fn video_describe_prompt_guide_md(h: &Arc<Home>, req: VideoDescribePromptGuideMd
 }
 
 rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
-    system_state, system_busy, system_ping, system_version, system_files_stat, system_files_get, system_files_delete,
+    system_state, system_busy, system_ping, system_version, system_files_stat, system_files_get, system_files_delete, blob_stat, blob_delete,
     system_models, system_models_pull, system_models_pulls, system_models_pull_cancel, system_cards, system_enable,
     system_gpus, system_disable, system_load, system_unload, system_unload_idle, system_pin, system_unpin, system_eta, system_stats, system_config, system_config_set,
     system_restart, system_maintenance, system_restart_when_idle, system_drain_and_shutdown, system_drives, system_drive_measure, system_move, system_move_cancel,

@@ -25,6 +25,7 @@
 
 mod ages;
 mod api;
+mod blob;
 mod config;
 mod control;
 mod describe;

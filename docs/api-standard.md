@@ -4,6 +4,10 @@ The rule (nextsycl's, docs/api-standard.md there, settled 2026-12-01; ported her
 
 - **Public**: `POST /rpc/<kind>.<method>` - dotted names, POST only, every variable in the JSON body, answers
   `{"ok": true, "result": ...}` / `{"ok": false, "error": {...}}`, `Authorization: Bearer <token>`.
+- **No exception under /rpc**: the binary methods are named and POSTed like the rest. `/rpc/blob.upload` takes a file's raw
+  bytes as the body and `/rpc/blob.download` answers raw bytes (headers `X-Blob-Id`, `X-Blob-Size`, `X-Blob-Offset`), each
+  with its variables in headers or the JSON body (no path variable, no Range), and errors in the usual envelope; `blob.stat`
+  and `blob.delete` are plain JSON methods (docs/api/blob.md). No verb other than POST is served under /rpc.
 - **Established standards** are the only other public routes: the OpenAI paths served (`/v1/models`,
   `/v1/chat/completions`, `/v1/images/generations`, `/v1/images/edits`, `/v1/audio/speech`, `/v1/audio/transcriptions`,
   `/v1/realtime`) and `GET /openapi.yml`.

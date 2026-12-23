@@ -161,8 +161,8 @@ impl Home {
         let m = all.iter().find(|x| x["id"] == id.as_str()).cloned().unwrap_or(Value::Null);
         whole(b, "n", 1, 8)?;
         if let Some(f) = b["response_format"].as_str() {
-            if !["url", "b64_json"].contains(&f) {
-                return Err(bad(format!("response_format {f}: url or b64_json")));
+            if !["url", "b64_json", "blob"].contains(&f) {
+                return Err(bad(format!("response_format {f}: url, b64_json or blob")));
             }
         }
         match b["size"].as_str() {

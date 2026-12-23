@@ -31,6 +31,8 @@ sha2 = "0.10"
 # every model's last runs (home/stats.rs): one statistics.db, SQLite with its C source built in (bundled) - no system
 # library, no GPU runtime (CONTRIBUTING rule 2); the most used SQLite binding for Rust
 rusqlite = { version = "0.32", features = ["bundled"] }
+# a blob's id (home/blob.rs): the XXH3-128 hash of its bytes; pure Rust
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # the speech text pass keeps the spans a model reads itself (its card's annotations: `keep` patterns)
 fancy-regex = "0.14"
 # image.describe: a picture's size read from its header before it is decoded

@@ -668,6 +668,22 @@ export interface AudioVoicesRemoveReq {
   [key: string]: unknown;
 }
 
+/** What blob.delete takes. */
+export interface BlobDeleteReq {
+  /** the blob's id: 32 lowercase hex digits */
+  id: string;
+  /** other keys */
+  [key: string]: unknown;
+}
+
+/** What blob.stat takes. */
+export interface BlobStatReq {
+  /** the blob's id: the XXH3-128 hash of its bytes, 32 lowercase hex digits (a client may hash its file and ask before uploading) */
+  id: string;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** How a clip carries on from the last: video | png | latent | none */
 export type ChainMode = "video" | "png" | "latent" | "none";
 
@@ -677,8 +693,8 @@ export type ControlKind = "canny" | "gray" | "depth" | "pose";
 /** How long image.describe's prompt is: short | medium | long (~35 / ~90 / ~170 words; the tags family 12 / 25 / 45 tags) */
 export type DescribeDetail = "short" | "medium" | "long";
 
-/** A file's kind (where it lives): image | audio | video | model3d */
-export type FileKind = "image" | "audio" | "video" | "model3d" | "voice";
+/** A file's kind (where it lives): image | audio | video | model3d | voice (a saved voice's sample: system.files.get) | blob (name is the blob's id: system.files.stat, get and delete; a made file's blob removes the file) */
+export type FileKind = "image" | "audio" | "video" | "model3d" | "voice" | "blob";
 
 /** H3's pace: standard (the options as named) | pika-flex (the model's six-step mode in one word) */
 export type H3Speed = "standard" | "pika-flex";
@@ -2356,8 +2372,8 @@ export type RefImageSize = "match" | "max";
 /** A repaint's balance: balanced | conservative | aggressive */
 export type RepaintMode = "balanced" | "conservative" | "aggressive";
 
-/** How a picture comes back: a URL, or the bytes as base64 (OpenAI's names): url | b64_json */
-export type ResponseFormat = "url" | "b64_json";
+/** How a picture comes back: a URL, the bytes as base64 (OpenAI's names), or its blob id only: url | b64_json | blob (every answer's data[] items carry `id` whatever the format: POST /rpc/blob.download {id} is the file's bytes) */
+export type ResponseFormat = "url" | "b64_json" | "blob";
 
 /** YuE2's plan before the music: full (a melody and chords score) | melody (a melody alone) | off (none) */
 export type SongCot = "full" | "melody" | "off";
@@ -3484,6 +3500,18 @@ export interface Methods {
    */
   "system.files.delete": { req: SystemFilesDeleteReq; resp: any };
   /**
+   * Whether the store has a blob, and what it is: exists, type, size, name, created. A client hashes its file (XXH3-128, 32 hex digits), asks here and skips blob.upload when exists is true. The bytes go in with blob.upload and out with blob.download (both POST, not JSON: docs/api/blob.md)
+   * @tags blob
+   * @example {"id":"0123456789abcdef0123456789abcdef"}
+   */
+  "blob.stat": { req: BlobStatReq; resp: any };
+  /**
+   * Delete a blob (a made file's blob deletes the file; one id is every caller's copy)
+   * @tags blob
+   * @example {"id":"0123456789abcdef0123456789abcdef"}
+   */
+  "blob.delete": { req: BlobDeleteReq; resp: any };
+  /**
    * Every registered model: kind, enabled, its GPUs, its state (disabled, unloaded, loading, loaded, busy, ready), what it can do (capabilities, methods), and loaded: since when and since its last request (loaded_at, last_request_at in UTC Unix seconds - the latter now while a request runs, else when the last one ended, null with none since it loaded; loaded_s_ago, idle_s, unload_in_s in seconds; instances: each copy's card, port and clocks); downloaded: true. Then every model a card offers that is not downloaded: downloaded: false, state not_downloaded, enabled false, bytes, the drive and folder it would go to, fits, its download under way (pull) - system.models.pull fetches one
    * @tags system
    */
@@ -4209,6 +4237,18 @@ export function client(post: Post, raw?: PostRaw) {
      * @example {"kind":"video","name":"h3_20261011_220723"}
      */
     "system.files.delete": (req: SystemFilesDeleteReq): Promise<any> => post("system.files.delete", req),
+    /**
+     * Whether the store has a blob, and what it is: exists, type, size, name, created. A client hashes its file (XXH3-128, 32 hex digits), asks here and skips blob.upload when exists is true. The bytes go in with blob.upload and out with blob.download (both POST, not JSON: docs/api/blob.md)
+     * @tags blob
+     * @example {"id":"0123456789abcdef0123456789abcdef"}
+     */
+    "blob.stat": (req: BlobStatReq): Promise<any> => post("blob.stat", req),
+    /**
+     * Delete a blob (a made file's blob deletes the file; one id is every caller's copy)
+     * @tags blob
+     * @example {"id":"0123456789abcdef0123456789abcdef"}
+     */
+    "blob.delete": (req: BlobDeleteReq): Promise<any> => post("blob.delete", req),
     /**
      * Every registered model: kind, enabled, its GPUs, its state (disabled, unloaded, loading, loaded, busy, ready), what it can do (capabilities, methods), and loaded: since when and since its last request (loaded_at, last_request_at in UTC Unix seconds - the latter now while a request runs, else when the last one ended, null with none since it loaded; loaded_s_ago, idle_s, unload_in_s in seconds; instances: each copy's card, port and clocks); downloaded: true. Then every model a card offers that is not downloaded: downloaded: false, state not_downloaded, enabled false, bytes, the drive and folder it would go to, fits, its download under way (pull) - system.models.pull fetches one
      * @tags system
