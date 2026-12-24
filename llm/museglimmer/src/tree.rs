@@ -12,6 +12,26 @@
 //! same random numbers). A deterministic tree can do no better: the chance a level is kept is the target's
 //! probability of the children offered there.
 
+//!
+//! The echo index's voting, the planner's pricing of a node's children (`weigh`) and the row floors are adapted from
+//! Sneo (https://github.com/oscarsantanaarias/Sneo, src/drafttree.h), under the MIT License:
+//!
+//! Copyright (c) 2026 Oscar Santana
+//!
+//! Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+//! documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+//! rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+//! permit persons to whom the Software is furnished to do so, subject to the following conditions:
+//!
+//! The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+//! the Software.
+//!
+//! THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+//! THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//! AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+//! TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//! SOFTWARE.
+
 use std::collections::HashMap;
 
 /// The drafter's lattice for one block: `nd` rows of `k` candidates (token ids, -1 none), their logits, each row's gate
@@ -77,8 +97,8 @@ pub(crate) struct Echo {
     places: HashMap<u64, Vec<u32>>,
 }
 
-/// Longest match counted (tokens)
-const REACH: usize = 32;
+/// Longest match counted (tokens; Sneo's 24, what its planner was fitted on)
+const REACH: usize = 24;
 
 fn pair(a: u32, b: u32) -> u64 {
     ((a as u64) << 32) | b as u64
@@ -114,8 +134,8 @@ impl Echo {
 
     /// After the context and then `tail` (the path past it): the token that followed the same last tokens before,
     /// voted by every earlier place of the last pair (a place weighs its match's length squared); (token, the
-    /// winner's share of the votes, its longest match)
-    pub fn ask(&self, tail: &[u32]) -> Option<(u32, f32, usize)> {
+    /// winner's share of the votes, its longest match, the places counted)
+    pub fn ask(&self, tail: &[u32]) -> Option<(u32, f32, usize, usize)> {
         let n = self.toks.len() + tail.len();
         if n < 2 {
             return None;
@@ -123,7 +143,7 @@ impl Echo {
         let at = |i: usize| if i < self.toks.len() { self.toks[i] } else { tail[i - self.toks.len()] };
         let places = self.places.get(&pair(at(n - 2), at(n - 1)))?;
         let mut votes: Vec<(u32, f32)> = Vec::new();
-        let (mut all, mut longest) = (0f32, 0usize);
+        let (mut all, mut longest, mut count) = (0f32, 0usize, 0usize);
         for &q in places.iter().rev().take(64) {
             let q = q as usize; // the pair's second token
             if q + 1 >= self.toks.len() || q + 1 >= n - 1 {
@@ -141,12 +161,13 @@ impl Echo {
             }
             all += w;
             longest = longest.max(len);
+            count += 1;
         }
         let best = votes.iter().fold(None::<(u32, f32)>, |b, &v| match b {
             Some(b) if b.1 >= v.1 => Some(b),
             _ => Some(v),
         })?;
-        Some((best.0, best.1 / all, longest))
+        Some((best.0, best.1 / all, longest, count))
     }
 }
 
@@ -212,16 +233,125 @@ impl Tree {
     }
 }
 
+/// How the tree grows: `net` Sneo's fitted planner prices a node's children (else the softmax of the lattice's
+/// scores and an echo's estimate); `heat` the sampling temperature (1 for greedy); `doubt` the target's recent
+/// entropy (nats, a running mean); `floors`: past 8, 16 and 24 rows (a pass's cost rises in steps of 8) only when the
+/// next node's path probability is above these
+pub(crate) struct Plan {
+    pub net: bool,
+    pub heat: f32,
+    pub doubt: f32,
+    pub floors: [f32; 3],
+}
+
+impl Plan {
+    pub fn soft() -> Plan {
+        Plan { net: false, heat: 1.0, doubt: 0.3, floors: [0.0; 3] }
+    }
+}
+
+/// Sneo's DraftPlanner::weigh (adapted, MIT: see odds.rs): node at depth d (< the drafter's rows) after `parent`
+/// (`before`: whether it was a candidate of the row before, or the root), `path` the tokens past the root to it;
+/// its children's estimated target probabilities (hope), the echo's word among them
+fn weigh(l: &Lattice, d: usize, parent: u32, before: bool, tail: &[u32], echo: Option<&Echo>, plan: &Plan) -> Option<Vec<(u32, f32)>> {
+    use crate::odds::{judge, INPUTS};
+    const WIDE: usize = 16;
+    if l.k != WIDE {
+        return None;
+    }
+    // the scores after the parent; one not a candidate before: the mean over the row before's candidates
+    let logs0: Vec<f32> = if before || d == 0 {
+        let s = l.scores(d, parent);
+        if s.len() != WIDE {
+            return None;
+        }
+        s.iter().map(|x| x.1).collect()
+    } else {
+        let mut acc = vec![0f32; WIDE];
+        for j in 0..WIDE {
+            let pj = l.cands[(d - 1) * l.k + j];
+            let s = l.scores(d, pj.max(0) as u32);
+            if s.len() != WIDE {
+                return None;
+            }
+            for (a, x) in acc.iter_mut().zip(&s) {
+                *a += x.1 / WIDE as f32;
+            }
+        }
+        acc
+    };
+    let ids: Vec<u32> = l.cands[d * l.k..(d + 1) * l.k].iter().map(|&c| c.max(0) as u32).collect();
+    let heat = plan.heat as f64;
+    let top0 = logs0.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let sum: f64 = logs0.iter().map(|&x| ((x as f64 - top0) / heat).exp()).sum();
+    let mut logs = [0f64; WIDE];
+    let mut spread = 0f64;
+    for k in 0..WIDE {
+        logs[k] = (logs0[k] as f64 - top0) / heat - sum.ln();
+        spread -= logs[k] * logs[k].exp();
+    }
+    let top = -sum.ln();
+    let (vword, vshare, vlen, vcount) = echo.and_then(|e| e.ask(tail)).map_or((None, 0.0, 0.0, 0.0), |(w, s, l, c)| (Some(w), s, l as f32, c as f32));
+    let said: i32 = match vword {
+        None => -1,
+        Some(w) => ids.iter().position(|&x| x == w).map_or(WIDE as i32, |k| k as i32),
+    };
+    let mut x = [0f32; INPUTS];
+    x[0] = d as f32 / 15.0;
+    x[1] = if d == 0 { 1.0 } else { 0.0 };
+    x[2] = if before || d == 0 { 1.0 } else { 0.0 };
+    x[3] = vlen / REACH as f32;
+    x[4] = vshare;
+    x[5] = vcount.ln_1p() / 4.0;
+    x[6] = spread as f32 / 2.0;
+    x[7] = plan.doubt / 2.0;
+    let count = if said == WIDE as i32 { WIDE + 1 } else { WIDE };
+    let mut out: Vec<(u32, f64)> = Vec::with_capacity(count + 1);
+    let mut hopes = 0f64;
+    for k in 0..=count {
+        let rest = k == count;
+        let extra = !rest && k == WIDE;
+        let log = if rest { -2.0 } else if extra { -6.0 } else { logs[k].max(-12.0) };
+        x[8] = if rest { 0.0 } else { (log / 4.0) as f32 };
+        x[9] = if rest { 0.0 } else { ((log - top) / 4.0) as f32 };
+        x[10] = if rest || extra { 0.0 } else { log.exp() as f32 };
+        x[11] = if !rest && k as i32 == said { 1.0 } else { 0.0 };
+        x[12] = if rest || extra { 0.0 } else { k as f32 / 16.0 };
+        x[13] = if extra { 1.0 } else { 0.0 };
+        x[14] = if rest { 1.0 } else { 0.0 };
+        let y = judge(&x);
+        let hope = (log + y[0] as f64).exp();
+        hopes += hope;
+        if !rest {
+            out.push((if extra { vword.unwrap() } else { ids[k] }, hope));
+        }
+    }
+    Some(out.into_iter().map(|(t, h)| (t, (h / hopes) as f32)).collect())
+}
+
 /// Grow the tree after `root` (committed; `ctx` the tokens before it) best first: a node's children are its lattice
 /// row's candidates (softmax of their scores; none past the drafter's rows) and the context's echo (its estimate),
 /// a token offered by both at the larger. `budget` nodes besides the root (<= 31). `echo_on`: offer echoes
-pub(crate) fn build(root: u32, lat: Option<&Lattice>, echo: &Echo, budget: usize, echo_on: bool, max_depth: usize) -> Tree {
+pub(crate) fn build(root: u32, lat: Option<&Lattice>, echo: &Echo, budget: usize, echo_on: bool, max_depth: usize, plan: &Plan) -> Tree {
     let mut t = Tree { tok: vec![root], parent: vec![0], depth: vec![0] };
+    // whether node i's token is a candidate of its own row (the planner's "before")
+    let cand = |t: &Tree, i: usize| -> bool {
+        let d = t.depth[i];
+        d == 0 || lat.is_some_and(|l| d - 1 < l.nd && l.cands[(d - 1) * l.k..d * l.k].contains(&(t.tok[i] as i32)))
+    };
     // a node's offers, best first: (token, conditional probability)
     let offers = |t: &Tree, i: usize| -> Vec<(u32, f32)> {
         let d = t.depth[i];
         if d >= max_depth {
             return Vec::new();
+        }
+        if let Some(l) = lat.filter(|l| plan.net && d < l.nd.min(15)) {
+            let mut tail = vec![root];
+            tail.extend(t.path(i));
+            if let Some(mut v) = weigh(l, d, t.tok[i], cand(t, i), &tail, echo_on.then_some(echo), plan) {
+                v.sort_by(|a, b| b.1.total_cmp(&a.1));
+                return v;
+            }
         }
         let mut v: Vec<(u32, f32)> = Vec::new();
         if let Some(l) = lat.filter(|l| d < l.nd) {
@@ -233,7 +363,7 @@ pub(crate) fn build(root: u32, lat: Option<&Lattice>, echo: &Echo, budget: usize
         if echo_on {
             let mut tail = vec![root];
             tail.extend(t.path(i));
-            if let Some((tok, share, len)) = echo.ask(&tail) {
+            if let Some((tok, share, len, _)) = echo.ask(&tail) {
                 let p = echo_prob(share, len);
                 match v.iter_mut().find(|x| x.0 == tok) {
                     Some(x) => x.1 = x.1.max(p),
@@ -253,6 +383,10 @@ pub(crate) fn build(root: u32, lat: Option<&Lattice>, echo: &Echo, budget: usize
     }
     while t.tok.len() <= budget && !front.is_empty() {
         let bi = (0..front.len()).max_by(|&a, &b| front[a].0.total_cmp(&front[b].0).then(b.cmp(&a))).unwrap();
+        let rows = t.tok.len();
+        if rows % 8 == 0 && rows / 8 <= 3 && front[bi].0 <= plan.floors[rows / 8 - 1] {
+            break;
+        }
         let (p, par, r) = front.swap_remove(bi);
         let (tok, _) = cache[par][r];
         let i = t.tok.len();
@@ -380,7 +514,7 @@ mod tests {
         let mut e = Echo::default();
         e.push(&[10, 11, 12, 13, 14, 15, 16, 10, 11, 12]);
         // root 13 after "... 10 11 12": the earlier run continues 14 15 16
-        let t = build(13, None, &e, 5, true, 16);
+        let t = build(13, None, &e, 5, true, 16, &Plan::soft());
         assert_eq!(&t.tok[..4], &[13, 14, 15, 16]);
         assert_eq!(&t.parent[..4], &[0, 0, 1, 2]);
     }

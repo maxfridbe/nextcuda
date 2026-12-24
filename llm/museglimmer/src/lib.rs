@@ -15,6 +15,7 @@
 
 mod draft;
 mod ffi;
+mod odds;
 mod tree;
 
 use std::any::Any;
@@ -39,9 +40,12 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "reserve-mib", env: "NS_MG_RESERVE_MIB", value: "MIB", help: "VRAM left free when planning the largest context (default 300)", at: At::Load },
     EngineOption { name: "tiles-from", env: "NS_MG_TILES_FROM", value: "ROWS", help: "rows from which a product takes the tile kernels (default 1 with the drafter: verify rows cheap, \
                    a decode row 25% slower, drafted text the same as undrafted; 17 without)", at: At::Load },
-    EngineOption { name: "tree", env: "NS_MG_TREE", value: "NODES", help: "drafts verified as a tree of this many nodes past the committed token (default 23, at most 31; \
+    EngineOption { name: "tree", env: "NS_MG_TREE", value: "NODES", help: "drafts verified as a tree of at most this many nodes past the committed token (default 31, the most; \
                    0: the drafter's chain of `drafts`)", at: At::Load },
     EngineOption { name: "echo", env: "NS_MG_ECHO", value: "0|1", help: "the context's own continuations offered in the tree (default 1)", at: At::Load },
+    EngineOption { name: "plan", env: "NS_MG_PLAN", value: "net|soft", help: "who prices the tree's children: Sneo's fitted planner (net, default) or the lattice's softmax", at: At::Load },
+    EngineOption { name: "tree-grow", env: "NS_MG_TREE_GROW", value: "A,B,C", help: "the tree grows past 8, 16, 24 rows only for a next node more likely than these (default 0.01,0.03,0.05)",
+                   at: At::Load },
     EngineOption { name: "embed-host", env: "NS_MG_EMBED_HOST", value: "0|1", help: "the token table in mapped host memory (default 1: 0.76 GB more VRAM for context)", at: At::Load },
 ];
 
@@ -202,6 +206,10 @@ pub struct Muse {
     tree: usize,
     /// the context's echoes offered in the tree (NS_MG_ECHO)
     echo: bool,
+    /// Sneo's fitted planner prices the tree's children (NS_MG_PLAN=net; soft: the lattice's softmax)
+    plan_net: bool,
+    /// the tree's floors past 8, 16, 24 rows (NS_MG_TREE_GROW)
+    floors: [f32; 3],
 }
 
 /// A conversation: per layer its keys and values [kv heads][cap][128] half (cap the window and a pass for the windowed
@@ -214,6 +222,8 @@ pub struct MSession {
     df: Option<draft::DfSess>,
     /// the tokens of the cache (where the context repeats: tree drafts' echoes)
     echo: tree::Echo,
+    /// the target's recent entropy (nats; a running mean over the rows drawn from, sampled requests): the planner's
+    doubt: f32,
 }
 
 impl SessionState for MSession {
@@ -322,6 +332,19 @@ fn sess_mut(s: &mut Session) -> Result<&mut MSession> {
 pub(crate) struct TreeRows<'a> {
     pub pos: &'a [i32],
     pub mask: &'a [u32],
+}
+
+/// The entropy (nats) of softmax(logits / heat)
+fn entropy(l: &[f32], heat: f32) -> f32 {
+    let top = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let (mut z, mut zx) = (0f64, 0f64);
+    for &x in l {
+        let y = ((x - top) / heat) as f64;
+        let e = y.exp();
+        z += e;
+        zx += e * y;
+    }
+    (z.ln() - zx / z) as f32
 }
 
 /// What a pass gives back for its last rows
@@ -474,8 +497,13 @@ impl Muse {
         // a tree of drafts (its nodes besides the root) and the context's echoes in it
         let tree = if drafts > 0 { env_usize("NS_MG_TREE").unwrap_or(TREE).min(MAX_VERIFY - 1) } else { 0 };
         let echo = std::env::var("NS_MG_ECHO").map_or(true, |v| v != "0");
+        let plan_net = std::env::var("NS_MG_PLAN").map_or(PLAN_NET, |v| v == "net");
+        let floors = std::env::var("NS_MG_TREE_GROW").ok().and_then(|v| {
+            let f: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (f.len() == 3).then(|| [f[0], f[1], f[2]])
+        }).unwrap_or(FLOORS);
         Ok(Muse { g, gpu, k, _slab: slab, _embd_host: embd_host, embd, layers, out_norm, out, arena, chunk, tiles_from, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), load_bytes, fit,
-                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo })
+                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors })
     }
 
     pub(crate) fn raw(&self) -> *mut std::ffi::c_void {
@@ -752,7 +780,7 @@ impl Muse {
             Some(d) => Some(d.session(&self.gpu, max_ctx, self.chunk, g.n_embd)?),
             None => None,
         };
-        Ok(MSession { pos: 0, max_ctx, kv, last_rows: 0, df, echo: tree::Echo::default() })
+        Ok(MSession { pos: 0, max_ctx, kv, last_rows: 0, df, echo: tree::Echo::default(), doubt: 0.3 })
     }
 
     fn roll_back(&self, s: &mut MSession, keep: usize) -> Result<()> {
@@ -776,7 +804,9 @@ impl Muse {
         let budget = self.tree.min(s.max_ctx.saturating_sub(s.pos + 1));
         let rows = self.df_lattice(s, x)?;
         let lat = rows.as_ref().map(|r| self.lattice(r));
-        let tr = tree::build(x, lat.as_ref(), &s.echo, budget, self.echo, MAX_VERIFY - 1);
+        let heat = if greedy { 1.0 } else { smp.device().map_or(1.0, |d| d.temperature.max(0.05)) };
+        let plan = tree::Plan { net: self.plan_net, heat, doubt: s.doubt, floors: self.floors };
+        let tr = tree::build(x, lat.as_ref(), &s.echo, budget, self.echo, MAX_VERIFY - 1, &plan);
         let n = tr.tok.len();
         let p0 = s.pos;
         let (pos, mask) = tr.rows(p0);
@@ -784,6 +814,7 @@ impl Muse {
         let _w = self.work.lock().unwrap();
         let v = self.g.vocab;
         let mut row = vec![0u8; v * 4];
+        let mut doubt = s.doubt;
         let (keep, toks) = tr.accept(&mut |node| {
             Ok(match &out {
                 Out::Ids(ids) => {
@@ -793,11 +824,15 @@ impl Muse {
                 Out::Dev(b) => {
                     b.read(node * v * 4, &mut row)?;
                     let l: Vec<f32> = row.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    if self.plan_net {
+                        doubt += (entropy(&l, heat) - doubt) / 8.0;
+                    }
                     smp.sample(&l)
                 }
                 Out::Logits(r) => smp.sample(&r[node]),
             })
         })?;
+        s.doubt = doubt;
         let kept = keep.len();
         if keep.iter().enumerate().any(|(i, &j)| i != j) {
             let src = self.arena.bytes(kept * 4)?;
@@ -844,7 +879,11 @@ fn slots(g: &Geometry, l: usize, max_ctx: usize, chunk: usize) -> usize {
 /// Rows a verify pass takes at most (a block of 16)
 const MAX_VERIFY: usize = 32;
 /// a tree's nodes besides its root, by default
-const TREE: usize = 23;
+const TREE: usize = 31;
+/// the tree's planner and floors, by default
+const PLAN_NET: bool = true;
+/// (Sneo's for a card off its slabs: a pass's cost here rises ~10% each 8 rows)
+const FLOORS: [f32; 3] = [0.01, 0.03, 0.05];
 
 /// A session's bytes that do not grow with its context (the windowed layers' rings, the drafter's)
 fn session_fixed(g: &Geometry, chunk: usize, df: Option<&draft::Draft>) -> usize {
@@ -1038,6 +1077,10 @@ impl Engine for Muse {
                 bufs.push(b);
             }
         }
+        // then the cache's tokens (the echoes' index after a restore), when the session knows them all
+        if s.echo.toks.len() == s.pos {
+            bufs.push(s.echo.toks.iter().flat_map(|t| t.to_le_bytes()).collect());
+        }
         let bytes = bufs.iter().map(|b| b.len()).sum();
         Ok(Checkpoint::new(MCheckpoint { pos: s.pos, bufs, bytes }))
     }
@@ -1047,7 +1090,7 @@ impl Engine for Muse {
         if ck.pos > s.max_ctx {
             return Err(e(format!("a checkpoint of {} tokens into a session of {}", ck.pos, s.max_ctx)));
         }
-        if ck.bufs.len() != 2 * s.kv.len() {
+        if ck.bufs.len() != 2 * s.kv.len() && ck.bufs.len() != 2 * s.kv.len() + 1 {
             return Err(e("a checkpoint of another shape"));
         }
         let row = self.g.head * 2;
@@ -1069,8 +1112,10 @@ impl Engine for Muse {
         }
         s.pos = ck.pos;
         s.last_rows = 0;
-        // (the checkpoint keeps no tokens: no echoes of what came before it)
         s.echo.clear();
+        if let Some(t) = ck.bufs.get(2 * s.kv.len()).filter(|t| t.len() == 4 * ck.pos) {
+            s.echo.push(&t.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<u32>>());
+        }
         if let Some(d) = s.df.as_mut() {
             d.skip_to(ck.pos);
         }

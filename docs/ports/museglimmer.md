@@ -6,8 +6,9 @@ One card holds both: unsloth's UD-IQ3_XXS (13.1 GB) and `dflash-Muse-Glimmer-1.5
 tokens of context beside them. Card: model-cards/llm/muse-glimmer-1.5-30b-iq3xxs-16g.yml (not installed).
 
 Phase A of the port (2026-12-24, branch muse-port): plain decode and prompt passes matched against llama.cpp, the
-drafter's chain exact, the speed table below. The later phases (a tree of up to 32 drafts verified in one pass with
-sampling-exact acceptance, prompt-lookup candidates, a cheaper multi-row verify) build on the hooks listed at the end.
+drafter's chain exact, the speed table below. Phases B-D (same day): a tree of up to 32 drafts verified in one pass,
+with acceptance that keeps the text exactly the undrafted text, the context's echoes in the tree, and Sneo's fitted
+tree planner; see "The tree" at the end.
 
 ## The model
 
@@ -123,16 +124,75 @@ The figures are tokens a second.
   - A tile one-row pass as fast as the decode products, or a cheaper exact multi-row product (phase 4), closes the
     first gap.
 
-## Hooks for the tree (later phases)
+## The tree (phases B-D)
 
-- `ns_mg_attn` takes per-row positions (`rpos`) and a mask over the pass's own rows (bit j: row j, up to 32 rows). The
-  pass's keys go in slots p0..p0+T-1, so a tree's nodes are stored in order and each sees only its ancestors.
-- `ns_mg_qk_norm_rope` takes a position array (depth-based positions).
-- `ns_mg_kv_keep` moves the accepted path's slots p0+src[i] to p0+i: the compaction after a tree verify. It is bound in
-  ffi.rs and not used yet.
-- `Muse::pass` takes `TreeRows { pos, mask }` and keeps the pass's [rows][vocab] logits in the arena before any copy,
-  for an acceptance kernel on the GPU (min(1, p/q) over the full logits).
-- The drafter's walk keeps every row's 16 candidates and their logits, which is the lattice the tree planner reads.
+Credit: the tree planner's network and weights (`llm/museglimmer/src/odds.rs`), its pricing of a node's children
+(`tree::weigh`), the row floors and the echo index's voting are adapted from Sneo
+(https://github.com/oscarsantanaarias/Sneo, src/drafttree.h and src/draftodds.h), MIT License, Copyright (c) 2026
+Oscar Santana. odds.rs carries the notice.
+
+- Each step grows a tree after the committed token (`tree.rs`), up to NS_MG_TREE nodes (default 31: 32 rows):
+  - the drafter's block gives each depth its 16 candidates; a candidate's score after its parent is the selector's
+    lattice, logit + successor[c] . (predecessor[parent] * gate);
+  - the echo index holds the context's token pairs and where they occurred. The longest earlier matches of the path's
+    last tokens vote (length squared) for the token that followed;
+  - Sneo's planner (NS_MG_PLAN=net, default) prices each node's children from the 16 log-probabilities, the echo's
+    vote and the target's recent entropy. The tree grows best first by path probability. Past 8, 16 and 24 rows it
+    grows only when the next node is more likely than 0.01, 0.03 and 0.05 (NS_MG_TREE_GROW), since a pass's cost rises
+    in steps of 8 rows.
+- One pass verifies every node:
+  - each row has its depth's position and a mask of its ancestors;
+  - the attention reads a masked row's pass keys at their path positions (the j-th ancestor at p0 + j, one row a
+    block), so the row sums the same terms in the same lanes, tiles and splits as a pass of its path alone. Without
+    this the tree's text left the plain text after a few dozen tokens;
+  - the products are bit-identical per row whatever the row count (tiles; Q5_K one column at a time up to 32 rows).
+- Acceptance is plain decoding walked down the tree. The root's row draws the next token (argmax or `sample`, the
+  same call a plain step makes). When a child holds that token, its row draws the next, and so on.
+  - Each committed token is one draw from logits identical to a one-row pass's. Greedy and sampled text are
+    therefore the undrafted text byte for byte, with the same seed.
+  - For a fixed set of children, a level is kept with probability p(children). No exact scheme does better with the
+    same children. Sneo draws one child from the draft's distribution and keeps it with min(1, p/q); that offers random
+    children but uses other random numbers, so the text matches plain only in distribution.
+- After the pass, the kept path's keys and values move to p0.. (`ns_mg_kv_keep`), and so do the drafter's waiting
+  rows (`df_keep`; up to 48 rows wait).
+- Checkpoints keep the cache's tokens, so the echo index survives a prompt-cache restore.
+
+Pass cost by rows (tile products; `--rows-bench`, NS_ROWS_BENCH; includes copying every row's logits to the host):
+
+| rows | 1 | 2 | 4 | 8 | 9 | 12 | 16 | 17 | 24 | 25 | 32 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| ms | 62.8 | 64.6 | 65.4 | 68.1 | 75.0 | 75.9 | 79.2 | 84.9 | 88.0 | 96.7 | 103.1 |
+
+8 rows cost 1.08 one-row passes and 32 rows 1.64. The one-row pass is still 62.8 ms against 46 ms for decode's
+one-column products, which are not bit-identical across row counts at the same cost.
+
+Speed (tokens a second; RTX A5000 laptop card; effort low; `--ignore-eos`; 256 tokens, edit 1,100; seed 7):
+
+| | code t0 | code t1 | prose t0 | prose t1 | JSON t0 | JSON t1 | edit t0 | edit t1 |
+|---|---|---|---|---|---|---|---|---|
+| plain (tile products) | 15.5 | 15.3 | 15.3 | 15.2 | 15.3 | 15.2 | 14.9 | 14.7 |
+| chain, 7 drafts | 42.9 | 33.9 | 28.1 | 24.8 | 70.6 | 68.4 | 75.8 | 71.1 |
+| tree (NS_MG_ECHO=0) | 46.1 | 37.9 | 34.2 | 30.6 | 74.9 | 66.2 | 75.6 | 69.7 |
+| tree + echo (default) | **47.6** | **39.0** | **34.2** | **30.7** | **74.7** | **69.2** | **152.0** | **128.3** |
+
+- All 32 drafted runs are byte-identical to the plain run of the same prompt, temperature and seed (`--ids-out`,
+  cmp).
+- The edit prompt is a 143-line Python file with "rename `get` to `lookup`, add a docstring, output the whole file".
+  Echo chains run up to 31 tokens deep there.
+- The planner against the lattice's plain softmax, with the floors, 4-run mean: 37.9 against 36.8. Without floors, 31
+  nodes is slower than 23.
+- Peak VRAM, the edit run with an 8K session: 14,534 MiB.
+- Tried and not kept:
+  - Sneo's f16 tile product for Q4_K and Q5_K (halftile.h tileRows, one dequantization to half for up to 8 tokens).
+    Q4_K, 4096 x 6656: 55.9 µs for 1 token and 63.9 µs for 8, against qwen35's tiles at 55.2 and 56.8. Q5_K: 63.8 and
+    70.0 µs against one-column products at 48.4 and 107. About 2% of a 24-row pass; not wired.
+  - My own f16 tensor-core product (all types). Slower than the int8 tiles everywhere. For the IQ types it ran at
+    100-160 GB/s.
+- Where the time goes:
+  - At 24 rows the int8 tiles run IQ2_S at 104 GB/s, IQ3_S at 165-171 and IQ3_XXS at 154. One-column products run a
+    single row at 290-385 GB/s.
+  - A product reading IQ weights once for up to 32 rows near bandwidth would roughly halve the pass. That is the open
+    lever.
 
 ## Open
 
