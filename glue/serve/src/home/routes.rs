@@ -276,6 +276,14 @@ pub struct ModelView {
     /// own tags)
     #[serde(default)]
     pub tags: Vec<String>,
+    /// an image model's request rules (its card's `controls`, schema 1: docs/models.md "Image controls"); none: not stated
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<Value>,
+    /// what its text may carry inline (its card's annotations, model-cards/annotations.yml) and the note beside them
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations_note: Option<Value>,
     /// runs kept in statistics.db (system.stats reads them); 0: none yet - the page shows its graph icon only above 0
     #[serde(default)]
     pub stats_runs: i64,

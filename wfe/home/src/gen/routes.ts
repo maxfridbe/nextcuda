@@ -295,6 +295,11 @@ export interface ModelView {
   released?: string | null;
   /** its functionality, as words for the page's filter (home/tags.rs: derived from its entry and card, then the card's own tags) */
   tags?: string[];
+  /** an image model's request rules (its card's `controls`, schema 1: docs/models.md "Image controls"); none: not stated */
+  controls?: unknown | null;
+  /** what its text may carry inline (its card's annotations, model-cards/annotations.yml) and the note beside them */
+  annotations?: unknown | null;
+  annotations_note?: unknown | null;
   /** runs kept in statistics.db (system.stats reads them); 0: none yet - the page shows its graph icon only above 0 */
   stats_runs?: number;
   /** its measured speed: the median over its kept runs of its kind's figures, the first the one the page sorts by (home/stats.rs speed_figures); none: no runs that say */
