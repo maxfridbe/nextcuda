@@ -673,6 +673,8 @@ Meta's Muse Glimmer (`llm/museglimmer`, its kernels `kernels/llm/museglimmer`; t
 | `NS_MG_PROF` | off | Debug: 1 lists a verify step's host phases (drafter, planner, pass, acceptance, keep) after the run; with `NS_PROFILE=gpu` also each pass's card time by call (drafter and target passes by rows), from stamps on the stream | llm museglimmer |
 | `NS_MG_FUSE` | 1 | 0: the post norms and the next RMS norm as separate launches (the fused kernel gives the same bits) | llm museglimmer |
 | `NS_MG_TOP_DEV` | 1 | 0: a sampled tree step reads each row it walks whole (808 KB) and samples on the host; 1: each row's likeliest 256 and its entropy picked on the card (`ns_mg_top`) and the draws made from them (`sampling::dist_top` with the sampler's uniforms: the same tokens) | llm museglimmer |
+| `NS_MG_ATTN_TC` | 1 | 0: prompt passes (more than 32 rows) attend with the f32 kernel as decode does; 1: the tensor-core kernel (f16 queries and weights, after Sneo's museLook): prefill at 6K 527 -> 713 tok/s, the logits within the old path's own rounding (KL 0.006 vs 0.009 between its 16- and 512-row passes); decode and verify unchanged | llm museglimmer |
+| `NS_MG_Q5_TILES` | 1 | 0: prompt passes run the Q5_K matrices (four layers' attention) on the row products, 8 rows a launch; 1: qwen35's tile products for Q5_K (`ns_q35_tiles_mmq_q5k`): prefill at 6K 713 -> 779 tok/s; decode and verify keep the row products | llm museglimmer |
 
 ### inkling2
 

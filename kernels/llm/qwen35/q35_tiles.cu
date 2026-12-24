@@ -410,6 +410,12 @@ template<> __device__ __forceinline__ void iscale<nsq::Q4_K>(const uint8_t* b, i
     s0 = s1 = sc; m0 = m1 = m;
     d = nsq::half_at(b); dm = nsq::half_at(b + 2);
 }
+template<> __device__ __forceinline__ void iscale<nsq::Q5_K>(const uint8_t* b, int s, int& s0, int& s1, int& m0, int& m1, float& d, float& dm) {
+    int sc, m;
+    nsq::scale_min_k4(b + 4, s, sc, m);
+    s0 = s1 = sc; m0 = m1 = m;
+    d = nsq::half_at(b); dm = nsq::half_at(b + 2);
+}
 template<> __device__ __forceinline__ void iscale<nsq::Q6_K>(const uint8_t* b, int s, int& s0, int& s1, int& m0, int& m1, float& d, float& dm) {
     s0 = (int8_t) b[192 + 2 * s]; s1 = (int8_t) b[193 + 2 * s]; m0 = m1 = 0;
     d = nsq::half_at(b + 208); dm = 0.f;
@@ -1492,6 +1498,19 @@ int ns_q35_tiles_quantize(ns_gpu* g, int type, const float* x, int64_t T, int64_
     }
     const int64_t n = T * (K / 32) * 32;
     if (n > 0) xtile_k<<<(unsigned) ((n + 255) / 256), 256, 0, g->q>>>(x, (uint8_t*) xq, T, K);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+// Q5_K's chunk products (x in layout 2: ns_q35_tiles_quantize's for any 256-value block type but Q8_0), kept out of
+// ns_q35_mmq_supported so that the engines that send Q5_K to the row products keep them (museglimmer's prompt passes)
+int ns_q35_tiles_mmq_q5k(ns_gpu* g, const void* w, int64_t n_out, int64_t K, const void* xq, int64_t T, float* y) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (K % 256 != 0 || K > 65536) return ns_fail("ns_q35_tiles_mmq_q5k: K not a multiple of 256, or past 65536");
+    if (T <= 0 || n_out <= 0) return 0;
+    k2::kmm_launch<nsq::Q5_K>(w, n_out, K, (const uint8_t*) xq, T, y, g->q);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

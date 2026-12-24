@@ -29,6 +29,7 @@ pub struct Api {
     pub pick: unsafe extern "C" fn(G, F, *const i32, FM, i64, i64, i64) -> c_int,
     pub dfa_scratch: unsafe extern "C" fn(i64, i64, i64) -> i64,
     pub top_scratch: unsafe extern "C" fn(i64) -> i64,
+    pub mmq_q5k: unsafe extern "C" fn(G, P, i64, i64, P, i64, FM) -> c_int,
     pub top: unsafe extern "C" fn(G, F, i64, i64, i64, f32, *mut i32, FM, FM, M) -> c_int,
     pub dfa: unsafe extern "C" fn(G, F, P, P, i64, i64, i64, F, F, FM, i64, i64, i64, f32, FM) -> c_int,
     // nh.h
@@ -93,6 +94,7 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             pick: sym!("ns_mg_pick"),
             dfa_scratch: sym!("ns_mg_df_attn_scratch"),
             top_scratch: sym!("ns_mg_top_scratch"),
+            mmq_q5k: sym!("ns_q35_tiles_mmq_q5k"),
             top: sym!("ns_mg_top"),
             dfa: sym!("ns_mg_df_attn"),
             embed: sym!("ns_nh_embed"),

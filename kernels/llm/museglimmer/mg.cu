@@ -2,6 +2,27 @@
 // norm into the residual, the token rows' plain norm, the soft cap, and the attention over a ring or the whole context
 // (rows that may see the pass's keys through a mask, keys split at fixed positions so a row's result does not depend
 // on the rows beside it). Plain kernels first (llama.cpp's src/models/muse-glimmer.cpp is the reference).
+//
+// The prompt passes' tensor-core attention (attn_tc_k) is adapted from Sneo (https://github.com/oscarsantanaarias/Sneo,
+// src/muse.h's museLook), under the MIT License:
+//
+// MIT License
+//
+// Copyright (c) 2026 Oscar Santana
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+// documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+// permit persons to whom the Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+// the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+// THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+// TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 #include "ns.h"
 #include "ns_internal.hpp"
 #include "mg.h"
@@ -10,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace {
@@ -680,6 +702,156 @@ __global__ void __launch_bounds__(1024) ent_k(const float* x, int64_t n, float i
     }
 }
 
+
+// ---- prompt passes (more than 32 rows, no mask, 16 query heads a key head): the tensor cores (mma m16n8k16, f16
+// operands, f32 sums), after Sneo's museLook (src/muse.h; MIT, Copyright (c) 2026 Oscar Santana): a warp a row, the 16
+// query heads of the block's key head the products' 16 rows; a block 8 rows, a tile of 64 keys and values in shared
+// memory (the next tile's loaded into registers during this one's products); scores in base 2, softmax online. Not
+// the bits of attn_k (queries and weights in f16): the prompt only, so decode and verify stay row-invariant.
+constexpr int TCW = 8, TCT = 64, TCP = D + 8;
+__device__ __forceinline__ uint32_t tc_h2(float a, float b) {
+    const __half2 h = __floats2half2_rn(fminf(fmaxf(a, -65504.f), 65504.f), fminf(fmaxf(b, -65504.f), 65504.f));
+    return *(const uint32_t*) &h;
+}
+__device__ __forceinline__ void tc_mma(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void tc_ldsm(uint32_t* b, const __half* p) {
+    const uint32_t at = (uint32_t) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(at));
+}
+__device__ __forceinline__ void tc_ldsm_t(uint32_t* b, const __half* p) {
+    const uint32_t at = (uint32_t) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(at));
+}
+
+__global__ void __launch_bounds__(TCW * 32) attn_tc_k(const float* q, int64_t qs, const __half* kc, const __half* vc, int T, int Hq, int64_t cap,
+                                                     int64_t p0, int64_t window, float* out) {
+    __shared__ __align__(16) __half ks[TCT][TCP];
+    __shared__ __align__(16) __half vs[TCT][TCP];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int g = lane >> 2, tig = lane & 3;
+    const int kvh = blockIdx.y;
+    const int r0 = blockIdx.x * TCW;
+    const int t = min(r0 + warp, T - 1);   // a warp past the pass's rows: the last row again, not written
+    const int64_t rp = p0 + t;
+    const int64_t rlo = window > 0 && rp - window + 1 > 0 ? rp - window + 1 : 0;
+    const int64_t blo = window > 0 && p0 + r0 - window + 1 > 0 ? p0 + r0 - window + 1 : 0;
+    const int64_t bhi = p0 + min(r0 + TCW, T);
+    uint32_t qa[8][4];
+    {
+        const float* qr = q + (int64_t) t * qs + (int64_t) (kvh * 16 + g) * D + tig * 2;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const float2 a = *(const float2*) (qr + c * 16), b = *(const float2*) (qr + 8 * D + c * 16);
+            const float2 e = *(const float2*) (qr + c * 16 + 8), f = *(const float2*) (qr + 8 * D + c * 16 + 8);
+            qa[c][0] = tc_h2(a.x, a.y);
+            qa[c][1] = tc_h2(b.x, b.y);
+            qa[c][2] = tc_h2(e.x, e.y);
+            qa[c][3] = tc_h2(f.x, f.y);
+        }
+    }
+    float o[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float mx[2] = {-1e30f, -1e30f}, sum[2] = {0.f, 0.f};
+    const float sl2 = rsqrtf((float) D) * 1.4426950408889634f;
+    const int64_t first = (blo / TCT) * TCT;
+    // a thread's four 16-byte pieces of a tile's keys and of its values
+    uint4 kn[4], vn[4];
+    auto fetch = [&](int64_t k0) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int i = threadIdx.x + u * TCW * 32;
+            const int kk = i >> 4, c = (i & 15) * 8;
+            const int64_t kp = k0 + kk;
+            kn[u] = make_uint4(0, 0, 0, 0);
+            vn[u] = make_uint4(0, 0, 0, 0);
+            if (kp >= blo && kp < bhi) {
+                const int64_t at = ((int64_t) kvh * cap + kp % cap) * D + c;
+                kn[u] = *(const uint4*) (kc + at);
+                vn[u] = *(const uint4*) (vc + at);
+            }
+        }
+    };
+    if (first < bhi) fetch(first);
+    for (int64_t k0 = first; k0 < bhi; k0 += TCT) {
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int i = threadIdx.x + u * TCW * 32;
+            *(uint4*) &ks[i >> 4][(i & 15) * 8] = kn[u];
+            *(uint4*) &vs[i >> 4][(i & 15) * 8] = vn[u];
+        }
+        __syncthreads();
+        if (k0 + TCT < bhi) fetch(k0 + TCT);
+        if (k0 > rp || k0 + TCT <= rlo) continue;   // none of this tile's keys are the row's
+        float sc[8][4];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sc[i][0] = sc[i][1] = sc[i][2] = sc[i][3] = 0.f;
+#pragma unroll
+        for (int up = 0; up < 4; ++up) {
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                uint32_t b[4];
+                tc_ldsm(b, &ks[16 * up + (lane >> 4) * 8 + (lane & 7)][c * 16 + (lane & 8)]);
+                tc_mma(sc[2 * up], qa[c], b[0], b[1]);
+                tc_mma(sc[2 * up + 1], qa[c], b[2], b[3]);
+            }
+        }
+        uint32_t pa[4][4];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float best = mx[h];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int64_t kp = k0 + (i >> 1) * 8 + tig * 2 + (i & 1);
+                float& v = sc[i >> 1][2 * h + (i & 1)];
+                v = kp >= rlo && kp <= rp ? v * sl2 : -1e30f;
+                best = fmaxf(best, v);
+            }
+            best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, 1));
+            best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, 2));
+            const float fade = exp2f(mx[h] - best);
+            mx[h] = best;
+            sum[h] *= fade;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                o[i][2 * h] *= fade;
+                o[i][2 * h + 1] *= fade;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float a = exp2f(sc[i][2 * h] - best), b = exp2f(sc[i][2 * h + 1] - best);
+                sum[h] += a + b;
+                pa[i >> 1][(i & 1) * 2 + h] = tc_h2(a, b);
+            }
+        }
+#pragma unroll
+        for (int part = 0; part < 8; ++part) {
+#pragma unroll
+            for (int up = 0; up < 4; ++up) {
+                uint32_t b[4];
+                tc_ldsm_t(b, &vs[16 * up + (lane & 15)][part * 16 + (lane >> 4) * 8]);
+                tc_mma(o[2 * part], pa[up], b[0], b[1]);
+                tc_mma(o[2 * part + 1], pa[up], b[2], b[3]);
+            }
+        }
+    }
+    if (r0 + warp >= T) return;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float all = sum[h] + __shfl_xor_sync(0xffffffffu, sum[h], 1);
+        all += __shfl_xor_sync(0xffffffffu, all, 2);
+        const float inv = 1.f / all;
+        float* orow = out + ((int64_t) t * Hq + kvh * 16 + g + 8 * h) * D + tig * 2;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) *(float2*) (orow + i * 8) = make_float2(o[i][2 * h] * inv, o[i][2 * h + 1] * inv);
+    }
+}
+
 int64_t splits_for(int64_t lo, int64_t hi) { return hi <= lo ? 1 : (hi - 1) / SPLIT - lo / SPLIT + 1; }
 
 }  // namespace
@@ -755,6 +927,15 @@ int64_t ns_mg_attn_scratch(int64_t T, int64_t Hq, int64_t hi) {
     return S * T * Hq * (2 + D);
 }
 
+// NS_MG_ATTN_TC=0: prompt passes on attn_k too (the bits before the tensor-core kernel)
+static bool tc_prompt() {
+    static const bool on = [] {
+        const char* v = getenv("NS_MG_ATTN_TC");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+
 int ns_mg_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0,
                int64_t window, const int32_t* rpos, const uint32_t* mask, float* out, float* scratch) {
     NS_TRY
@@ -774,6 +955,12 @@ int ns_mg_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void
     if (p0 + T - lo_all > cap) return ns_fail("ns_mg_attn: the cache has " + std::to_string(cap) + " slots for " + std::to_string(p0 + T - lo_all) + " keys");
     const int rg = mask ? 1 : RG;
     const dim3 grid0((unsigned) ((T + rg - 1) / rg), (unsigned) Hkv, 1);
+    if (T > 32 && Hq == 16 * Hkv && tc_prompt()) {
+        attn_tc_k<<<dim3((unsigned) ((T + TCW - 1) / TCW), (unsigned) Hkv), TCW * 32, 0, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, (int) T, (int) Hq,
+                                                                                            cap, p0, window, out);
+        NS_LAUNCH_CHECK();
+        return 0;
+    }
     if (T > 32) {
         attn_k<<<grid0, WARPS * 32, smem, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, (int) T, (int) Hq, (int) Hkv, cap, p0, window, rpos, mask,
                                                  out, nullptr, nullptr, nullptr, 0, 0);

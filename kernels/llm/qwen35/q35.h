@@ -134,6 +134,8 @@ int ns_q35_tiles_reserve(ns_gpu* g);
 size_t ns_q35_tiles_q8_bytes(int64_t K, int64_t T);
 int ns_q35_tiles_quantize(ns_gpu* g, int type, const float* x, int64_t T, int64_t K, void* xq);
 int ns_q35_tiles_mmq(ns_gpu* g, int type, const void* w, int64_t n_out, int64_t K, const void* xq, int64_t T, float* y);
+/* Q5_K's chunk products (x from ns_q35_tiles_quantize as for Q4_K); not in ns_q35_mmq_supported */
+int ns_q35_tiles_mmq_q5k(ns_gpu* g, const void* w, int64_t n_out, int64_t K, const void* xq, int64_t T, float* y);
 int ns_q35_tiles_vq8(ns_gpu* g, int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols);
 
 /* ---- the DSpine draft (dspine.cu; crates/qwen35/src/dspine.rs): row-wise steps over at most 8 rows.

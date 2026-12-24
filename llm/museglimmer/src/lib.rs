@@ -217,6 +217,8 @@ pub struct Muse {
     fuse: bool,
     /// NS_MG_TOP_DEV: a sampled tree's rows' likeliest logits picked on the card (0: each visited row read whole)
     top_dev: bool,
+    /// NS_MG_Q5_TILES: Q5_K's tile products in prompt passes (0: the row products, 8 rows a launch)
+    q5_tiles: bool,
 }
 
 /// A conversation: per layer its keys and values [kv heads][cap][128] half (cap the window and a pass for the windowed
@@ -507,12 +509,13 @@ impl Muse {
         let plan_net = std::env::var("NS_MG_PLAN").map_or(PLAN_NET, |v| v == "net");
         let fuse = std::env::var("NS_MG_FUSE").map_or(true, |v| v != "0");
         let top_dev = std::env::var("NS_MG_TOP_DEV").map_or(true, |v| v != "0");
+        let q5_tiles = std::env::var("NS_MG_Q5_TILES").map_or(true, |v| v != "0");
         let floors = std::env::var("NS_MG_TREE_GROW").ok().and_then(|v| {
             let f: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             (f.len() == 3).then(|| [f[0], f[1], f[2]])
         }).unwrap_or(FLOORS);
         Ok(Muse { g, gpu, k, _slab: slab, _embd_host: embd_host, embd, layers, out_norm, out, arena, chunk, tiles_from, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), load_bytes, fit,
-                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, top_dev })
+                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, top_dev, q5_tiles })
     }
 
     pub(crate) fn raw(&self) -> *mut std::ffi::c_void {
@@ -532,8 +535,11 @@ impl Muse {
         let k = self.k;
         let ty = w.ty.code() as c_int;
         let (n, kk) = (w.rows as i64, w.cols as i64);
+        // Q5_K (four layers' attention) has its tile products in prompt passes only: decode and verify keep the row
+        // products' bits
+        let q5 = self.q5_tiles && w.ty == GType::Q5K && t > MAX_VERIFY && kk % 256 == 0;
         // SAFETY: arithmetic only.
-        let tiles = t >= self.tiles_from && unsafe { (k.mmq_supported)(ty) } != 0 && kk % 256 == 0;
+        let tiles = q5 || (t >= self.tiles_from && unsafe { (k.mmq_supported)(ty) } != 0 && kk % 256 == 0);
         if !tiles {
             let found = xq.iter().find(|(l, _)| *l == -1).map(|(_, b)| b.view(0, b.len)).transpose()?;
             let qb = match found {
@@ -565,8 +571,10 @@ impl Muse {
             }
             return Ok(());
         }
+        // (x in Q4_K's layout for Q5_K: the same for every 256-value block type)
+        let qty = if q5 { GType::Q4K.code() as c_int } else { ty };
         // SAFETY: arithmetic only.
-        let layout = unsafe { (k.mmq_layout)(ty) };
+        let layout = unsafe { (k.mmq_layout)(qty) };
         let found = xq.iter().find(|(l, _)| *l == layout).map(|(_, b)| b.view(0, b.len)).transpose()?;
         let qb = match found {
             Some(b) => b,
@@ -574,13 +582,16 @@ impl Muse {
                 // SAFETY: arithmetic only; then x [t][cols] -> the tile products' layout for this type.
                 let qb = self.arena.bytes(unsafe { (k.mmq_q8_bytes)(kk, t as i64) })?;
                 self.pm("quant");
-                ffi::check(unsafe { (k.mmq_quantize)(self.raw(), ty, x.fp(), t as i64, kk, qb.ptr()) }, "mmq quantize")?;
+                ffi::check(unsafe { (k.mmq_quantize)(self.raw(), qty, x.fp(), t as i64, kk, qb.ptr()) }, "mmq quantize")?;
                 self.prof.resume(self.raw());
                 xq.push((layout, qb.view(0, qb.len)?));
                 qb
             }
         };
         // SAFETY: the matrix's blocks, x quantized for it, y [t][rows].
+        if q5 {
+            return ffi::check(unsafe { (k.mmq_q5k)(self.raw(), w.buf.ptr(), n, kk, qb.ptr(), t as i64, y.fp()) }, "mmq q5k");
+        }
         ffi::check(unsafe { (k.mmq)(self.raw(), ty, w.buf.ptr(), n, kk, qb.ptr(), t as i64, y.fp()) }, "mmq")
     }
 
