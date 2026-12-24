@@ -354,6 +354,276 @@ __global__ void attn_merge_k(const float* pm, const float* pl, const float* pa, 
     out[((int64_t) t * Hq + h) * D + d] = l > 0.f ? a / l : 0.f;
 }
 
+// ---- a verify pass's attention with many queries a block (attn_mq_k)
+// The same arithmetic as attn_k for every query - its dot over d in order from the same halves, the tiles at absolute
+// multiples of TILE and the splits at absolute multiples of SPLIT, each tile's online softmax, its weights over a
+// tile's keys in order, the lane that holds each key and feature - so a row's bits are those of its one-row pass. What
+// differs is the work's shape: a block holds MQ_W warps x QWM queries (up to four rows of a key head's 16), a tile's keys and
+// values are staged once for all of them, and each key and value element is converted once a warp. Under a mask the
+// rows' own (pass) keys differ by row: they are not staged; a query reads its path's keys and values from the cache.
+constexpr int MKP = D + 8;   // a staged key row: 68 words, a lane a key reads 16 bytes at a time without bank conflicts
+
+template <int MQ_W, int QWM>
+struct MqSmem {
+    float q[MQ_W * QWM][D];
+    __half k[TILE][MKP];
+    __half v[TILE][D];
+    float p[MQ_W][QWM][TILE];
+};
+
+template <int MQ_W, int QWM>
+__global__ void __launch_bounds__(MQ_W * 32) attn_mq_k(const float* q, int64_t qs, const __half* kc, const __half* vc, int T, int Hq, int Hkv,
+                                                      int64_t cap, int64_t p0, int64_t window, const int32_t* rpos, const uint32_t* mask,
+                                                      float* pm, float* pl, float* pa, int64_t s0) {
+    extern __shared__ __align__(16) unsigned char raw[];
+    MqSmem<MQ_W, QWM>& sm = *(MqSmem<MQ_W, QWM>*) raw;
+    const int R = Hq / Hkv;
+    const int RGM = MQ_W * QWM / R;
+    const int kvh = blockIdx.y;
+    const int r0 = blockIdx.x * RGM;
+    const int nr = min(RGM, T - r0);
+    const int nq = nr * R;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const float scale = rsqrtf((float) D);
+    int64_t lo = p0, hi = p0;
+    for (int i = 0; i < nr; ++i) {
+        const int t = r0 + i;
+        const int64_t rp = row_pos(rpos, p0, t);
+        const int64_t l = window > 0 ? (rp - window + 1 > 0 ? rp - window + 1 : 0) : 0;
+        lo = l < lo ? l : lo;
+        const int64_t h = mask ? p0 + T : p0 + t + 1;
+        hi = h > hi ? h : hi;
+    }
+    {
+        const int64_t a = (s0 + blockIdx.z) * SPLIT, b = a + SPLIT;
+        lo = lo > a ? lo : a;
+        hi = hi < b ? hi : b;
+    }
+    for (int i = threadIdx.x; i < nq * D; i += blockDim.x) {
+        const int qi = i / D, d = i % D;
+        const int t = r0 + qi / R, h = kvh * R + qi % R;
+        sm.q[qi][d] = q[(int64_t) t * qs + (int64_t) h * D + d];
+    }
+    // this warp's queries: qi = warp + MQ_W j for j < jn
+    int jn = 0;
+#pragma unroll
+    for (int j = 0; j < QWM; ++j)
+        if (warp + MQ_W * j < nq) jn = j + 1;
+    int trow[QWM];
+    int64_t rpj[QWM];
+    uint32_t mj[QWM];
+#pragma unroll
+    for (int j = 0; j < QWM; ++j) {
+        const int qi = warp + MQ_W * j;
+        trow[j] = r0 + (qi < nq ? qi : 0) / R;
+        rpj[j] = row_pos(rpos, p0, trow[j]);
+        mj[j] = mask ? mask[trow[j]] : 0u;
+    }
+    float m[QWM], l[QWM], acc[QWM][4];
+#pragma unroll
+    for (int j = 0; j < QWM; ++j) {
+        m[j] = -INFINITY;
+        l[j] = 0.f;
+        acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+    }
+    const int64_t first = lo < hi ? (lo / TILE) * TILE : hi;
+    for (int64_t k0 = first; k0 < hi; k0 += TILE) {
+        __syncthreads();
+        // the tile's keys and values (under a mask only those before p0: the rest are each row's own): every load issued
+        // before the first store
+        {
+            constexpr int IT = TILE * (D / 8) / (MQ_W * 32);
+            const int64_t base = k0 % cap;
+            uint4 kv[IT], vv[IT];
+#pragma unroll
+            for (int it = 0; it < IT; ++it) {
+                const int i = threadIdx.x + it * MQ_W * 32;
+                const int kk = i / (D / 8), c = (i % (D / 8)) * 8;
+                const int64_t kp = k0 + kk;
+                kv[it] = make_uint4(0, 0, 0, 0);
+                vv[it] = make_uint4(0, 0, 0, 0);
+                if (kp >= lo && kp < hi && !(mask && kp >= p0)) {
+                    int64_t slot = base + kk;
+                    if (slot >= cap) slot -= cap;
+                    const int64_t row = ((int64_t) kvh * cap + slot) * D + c;
+                    kv[it] = *(const uint4*) (kc + row);
+                    vv[it] = *(const uint4*) (vc + row);
+                }
+            }
+#pragma unroll
+            for (int it = 0; it < IT; ++it) {
+                const int i = threadIdx.x + it * MQ_W * 32;
+                const int kk = i / (D / 8), c = (i % (D / 8)) * 8;
+                *(uint4*) &sm.k[kk][c] = kv[it];
+                *(uint4*) &sm.v[kk][c] = vv[it];
+            }
+        }
+        __syncthreads();
+        if (jn == 0) continue;
+        float dot[QWM][2];
+#pragma unroll
+        for (int j = 0; j < QWM; ++j) dot[j][0] = dot[j][1] = 0.f;
+        // eight features at a time: a key's 16 bytes and each query's 32 in one load each
+        const uint4* kr0 = (const uint4*) sm.k[lane];
+        const uint4* kr1 = (const uint4*) sm.k[lane + 32];
+#pragma unroll 2
+        for (int d8 = 0; d8 < D / 8; ++d8) {
+            float k0f[8], k1f[8];
+            {
+                const uint4 a = kr0[d8], b = kr1[d8];
+                const __half2* ah = (const __half2*) &a;
+                const __half2* bh = (const __half2*) &b;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float2 fa = __half22float2(ah[e]), fb = __half22float2(bh[e]);
+                    k0f[2 * e] = fa.x;
+                    k0f[2 * e + 1] = fa.y;
+                    k1f[2 * e] = fb.x;
+                    k1f[2 * e + 1] = fb.y;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < QWM; ++j) {
+                const float4 qa = ((const float4*) sm.q[warp + MQ_W * j])[2 * d8];
+                const float4 qb = ((const float4*) sm.q[warp + MQ_W * j])[2 * d8 + 1];
+                const float qv[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    dot[j][0] = fmaf(qv[e], k0f[e], dot[j][0]);
+                    dot[j][1] = fmaf(qv[e], k1f[e], dot[j][1]);
+                }
+            }
+        }
+        // under a mask, the keys at or past p0: each query's path keys, read from the cache, the dot in the same order
+        const bool pass = mask && k0 + TILE > p0;
+        if (pass) {
+#pragma unroll
+            for (int j = 0; j < QWM; ++j) {
+                if (j >= jn) continue;
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    const int64_t kp = k0 + lane + 32 * u;
+                    if (kp < p0 || kp >= hi) continue;
+                    const int64_t ks = path_slot(mj[j], kp, p0);
+                    if (ks < 0) continue;
+                    const __half2* kr = (const __half2*) (kc + ((int64_t) kvh * cap + ks % cap) * D);
+                    const float2* qr = (const float2*) sm.q[warp + MQ_W * j];
+                    float dt = 0.f;
+                    for (int d2 = 0; d2 < D / 2; ++d2) {
+                        const float2 kf = __half22float2(kr[d2]);
+                        const float2 qf = qr[d2];
+                        dt = fmaf(qf.x, kf.x, dt);
+                        dt = fmaf(qf.y, kf.y, dt);
+                    }
+                    dot[j][u] = dt;
+                }
+            }
+        }
+        bool live[QWM];
+#pragma unroll
+        for (int j = 0; j < QWM; ++j) {
+            live[j] = false;
+            if (j >= jn) continue;
+            const int t = trow[j];
+            float sc[2];
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int64_t kp = k0 + lane + 32 * u;
+                sc[u] = (kp >= lo && kp < hi && sees(t, kp, p0, rpj[j], window, mask)) ? dot[j][u] * scale : -INFINITY;
+            }
+            const float mt = warp_max(fmaxf(sc[0], sc[1]));
+            if (mt == -INFINITY) continue;
+            live[j] = true;
+            const float mn = fmaxf(m[j], mt);
+            const float alpha = __expf(m[j] - mn);
+            const float e0 = __expf(sc[0] - mn), e1 = __expf(sc[1] - mn);
+            sm.p[warp][j][lane] = e0;
+            sm.p[warp][j][lane + 32] = e1;
+            l[j] = l[j] * alpha + warp_sum(e0 + e1);
+            m[j] = mn;
+            acc[j][0] *= alpha;
+            acc[j][1] *= alpha;
+            acc[j][2] *= alpha;
+            acc[j][3] *= alpha;
+        }
+        __syncwarp();
+        const int kpass = pass ? (int) (p0 - k0 > 0 ? p0 - k0 : 0) : TILE;
+        // four keys at a time: each query's four weights in one load
+        const int k4 = kpass & ~3;
+        for (int kb = 0; kb < k4; kb += 4) {
+            float vf[4][4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const __half2* vr = (const __half2*) &sm.v[kb + u][lane * 4];
+                const float2 v0 = __half22float2(vr[0]), v1 = __half22float2(vr[1]);
+                vf[u][0] = v0.x;
+                vf[u][1] = v0.y;
+                vf[u][2] = v1.x;
+                vf[u][3] = v1.y;
+            }
+#pragma unroll
+            for (int j = 0; j < QWM; ++j) {
+                if (!live[j]) continue;
+                const float4 p4 = *(const float4*) &sm.p[warp][j][kb];
+                const float pw[4] = {p4.x, p4.y, p4.z, p4.w};
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    acc[j][0] = fmaf(pw[u], vf[u][0], acc[j][0]);
+                    acc[j][1] = fmaf(pw[u], vf[u][1], acc[j][1]);
+                    acc[j][2] = fmaf(pw[u], vf[u][2], acc[j][2]);
+                    acc[j][3] = fmaf(pw[u], vf[u][3], acc[j][3]);
+                }
+            }
+        }
+        for (int kk = k4; kk < kpass; ++kk) {
+            const __half2* vr = (const __half2*) &sm.v[kk][lane * 4];
+            const float2 v0 = __half22float2(vr[0]), v1 = __half22float2(vr[1]);
+#pragma unroll
+            for (int j = 0; j < QWM; ++j) {
+                if (!live[j]) continue;
+                const float pw = sm.p[warp][j][kk];
+                acc[j][0] = fmaf(pw, v0.x, acc[j][0]);
+                acc[j][1] = fmaf(pw, v0.y, acc[j][1]);
+                acc[j][2] = fmaf(pw, v1.x, acc[j][2]);
+                acc[j][3] = fmaf(pw, v1.y, acc[j][3]);
+            }
+        }
+        // the path's values past p0 (zero where the row has none, as attn_k stages them)
+        for (int kk = kpass; kk < TILE; ++kk) {
+            const int64_t kp = k0 + kk;
+#pragma unroll
+            for (int j = 0; j < QWM; ++j) {
+                if (!live[j]) continue;
+                const int64_t ks = kp >= lo && kp < hi ? path_slot(mj[j], kp, p0) : -1;
+                float2 v0 = make_float2(0.f, 0.f), v1 = make_float2(0.f, 0.f);
+                if (ks >= 0) {
+                    const __half2* vr = (const __half2*) (vc + ((int64_t) kvh * cap + ks % cap) * D + lane * 4);
+                    v0 = __half22float2(vr[0]);
+                    v1 = __half22float2(vr[1]);
+                }
+                const float pw = sm.p[warp][j][kk];
+                acc[j][0] = fmaf(pw, v0.x, acc[j][0]);
+                acc[j][1] = fmaf(pw, v0.y, acc[j][1]);
+                acc[j][2] = fmaf(pw, v1.x, acc[j][2]);
+                acc[j][3] = fmaf(pw, v1.y, acc[j][3]);
+            }
+        }
+        __syncwarp();
+    }
+#pragma unroll
+    for (int j = 0; j < QWM; ++j) {
+        if (j >= jn) break;
+        const int qi = warp + MQ_W * j;
+        const int t = r0 + qi / R, h = kvh * R + qi % R;
+        const int64_t at = ((int64_t) blockIdx.z * T + t) * Hq + h;
+        if (lane == 0) {
+            pm[at] = m[j];
+            pl[at] = l[j];
+        }
+        *(float4*) (pa + at * D + lane * 4) = make_float4(acc[j][0], acc[j][1], acc[j][2], acc[j][3]);
+    }
+}
+
 // one block a key head: the rows read first, then written
 __global__ void kv_keep_k(__half* kc, __half* vc, int64_t cap, int64_t p0, const int32_t* src, int n) {
     __shared__ __align__(16) __half ks[32][D];
@@ -856,6 +1126,33 @@ __global__ void __launch_bounds__(TCW * 32) attn_tc_k(const float* q, int64_t qs
 
 int64_t splits_for(int64_t lo, int64_t hi) { return hi <= lo ? 1 : (hi - 1) / SPLIT - lo / SPLIT + 1; }
 
+// NS_MG_ATTN_MQ: verify passes (2..32 rows) on attn_mq_k (the same bits as attn_k): 0 off, 1 by the pass's blocks (the
+// default), 2 / 4 / 8 that many queries a warp
+static int mq_mode() {
+    static const int n = [] {
+        const char* v = getenv("NS_MG_ATTN_MQ");
+        const int q = v ? atoi(v) : 1;
+        return q == 0 || q == 82 || q == 84 || q == 88 || q == 162 || q == 164 ? q : 1;
+    }();
+    return n;
+}
+
+template <int MQ_W, int QWM>
+static int launch_mq(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0,
+                     int64_t window, const int32_t* rpos, const uint32_t* mask, float* pm, float* pl, float* pa, int64_t s0, int64_t S) {
+    const size_t smem = sizeof(MqSmem<MQ_W, QWM>);
+    static bool sized = false;
+    if (!sized) {
+        NS_CU(cudaFuncSetAttribute(attn_mq_k<MQ_W, QWM>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+        sized = true;
+    }
+    const int rgm = MQ_W * QWM / (int) (Hq / Hkv);
+    attn_mq_k<MQ_W, QWM><<<dim3((unsigned) ((T + rgm - 1) / rgm), (unsigned) Hkv, (unsigned) S), MQ_W * 32, smem, g->q>>>(
+        q, qs, (const __half*) kc, (const __half*) vc, (int) T, (int) Hq, (int) Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
 }  // namespace
 
 extern "C" {
@@ -985,6 +1282,25 @@ int ns_mg_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void
     float* pm = scratch;
     float* pl = pm + S * T * Hq;
     float* pa = pl + S * T * Hq;
+    // a verify pass of 2..32 rows: up to four rows a block (fewer while the blocks would not fill two waves)
+    if (T >= 2 && Hq == 16 * Hkv && mq_mode() != 0) {
+        int wq = mq_mode();
+        // four rows a block (16 warps) once they fill about a wave of the card's SMs, else a row a block (8 warps, two
+        // blocks an SM): measured best or within a few percent of it at 1.5K-16K keys and 8-32 rows (A5000 laptop)
+        if (wq == 1) wq = (T + 3) / 4 * Hkv * S >= 40 ? 164 : 82;
+        int rc;
+        switch (wq) {
+            case 88: rc = launch_mq<8, 8>(g, q, qs, kc, vc, T, Hq, Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0, S); break;
+            case 84: rc = launch_mq<8, 4>(g, q, qs, kc, vc, T, Hq, Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0, S); break;
+            case 164: rc = launch_mq<16, 4>(g, q, qs, kc, vc, T, Hq, Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0, S); break;
+            case 162: rc = launch_mq<16, 2>(g, q, qs, kc, vc, T, Hq, Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0, S); break;
+            default: rc = launch_mq<8, 2>(g, q, qs, kc, vc, T, Hq, Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0, S); break;
+        }
+        if (rc) return rc;
+        attn_merge_k<<<dim3((unsigned) T, (unsigned) Hq), D, 0, g->q>>>(pm, pl, pa, out, (int) T, (int) Hq, (int) S);
+        NS_LAUNCH_CHECK();
+        return 0;
+    }
     // a decode or verify pass's few blocks: each key head's queries over QG blocks (one a warp at 16): 4 while they
     // fill one wave of the card's SMs, 2 while two, without a mask (measured, a pass's attention: a row 2.46 -> 1.49 ms
     // at a short context, 5.11 -> 3.54 at 4K; a tree's rows are a block each already: 1)
