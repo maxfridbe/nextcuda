@@ -626,12 +626,9 @@ fn generate(args: &[String]) -> Result<(), String> {
     // --rows-bench: after the prompt, passes of 1..8 rows (the prompt's tokens again; the session moves on), each timed -
     // what a verify pass of that many rows costs
     if args.iter().any(|a| a == "--rows-bench") {
-        // (NS_ROWS_BENCH: only these row counts, e.g. "1,2")
-        let only: Option<Vec<usize>> = std::env::var("NS_ROWS_BENCH").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
-        for t in 1..=8usize {
-            if only.as_ref().is_some_and(|o| !o.contains(&t)) {
-                continue;
-            }
+        // (NS_ROWS_BENCH: these row counts instead, e.g. "1,2" or "1,16,32")
+        let counts: Vec<usize> = std::env::var("NS_ROWS_BENCH").ok().map_or((1..=8).collect(), |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+        for t in counts {
             let rows: Vec<u32> = ids.iter().cycle().take(t).copied().collect();
             let mut ms = Vec::new();
             for i in 0..8 {

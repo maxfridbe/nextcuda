@@ -118,14 +118,27 @@ struct AttnSmem {
 
 __device__ __forceinline__ int64_t row_pos(const int32_t* rpos, int64_t p0, int t) { return rpos ? (int64_t) rpos[t] : p0 + t; }
 
-// does row t see the key at position kp
+// With a mask a row's pass keys are taken at the positions they hold on its own path: the j-th key past p0 is its j-th
+// ancestor (the j-th set bit of its mask; ancestors come before their children and lie one a depth), so every key is
+// at the lane, tile and split it holds in a pass of the path alone, and the row sums the same terms in the same order.
+// Its pass keys are then loaded for it alone: a block holds one row.
+
+// does row t see the key at (path) position kp
 __device__ __forceinline__ bool sees(int t, int64_t kp, int64_t p0, int64_t rp, int64_t window, const uint32_t* mask) {
     if (kp < 0) return false;
     if (kp >= p0) {
         const int j = (int) (kp - p0);
-        return mask ? ((mask[t] >> j) & 1u) != 0 : j <= t;
+        return mask ? j < __popc(mask[t]) : j <= t;
     }
     return window <= 0 || rp - kp < window;
+}
+
+// the slot of row t's key at (path) position kp >= p0 under a mask: its ancestor's (-1: none)
+__device__ __forceinline__ int64_t path_slot(uint32_t m, int64_t kp, int64_t p0) {
+    int j = (int) (kp - p0);
+    if (j >= __popc(m)) return -1;
+    for (; j > 0; --j) m &= m - 1;
+    return p0 + __ffs(m) - 1;
 }
 
 __global__ void __launch_bounds__(WARPS * 32) attn_k(const float* q, int64_t qs, const __half* kc, const __half* vc, int T, int Hq, int Hkv,
@@ -135,8 +148,9 @@ __global__ void __launch_bounds__(WARPS * 32) attn_k(const float* q, int64_t qs,
     AttnSmem& sm = *(AttnSmem*) raw;
     const int R = Hq / Hkv;
     const int kvh = blockIdx.y;
-    const int r0 = blockIdx.x * RG;
-    const int nr = min(RG, T - r0);
+    const int rg = mask ? 1 : RG;
+    const int r0 = blockIdx.x * rg;
+    const int nr = min(rg, T - r0);
     const int nq = nr * R;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float scale = rsqrtf((float) D);
@@ -175,8 +189,9 @@ __global__ void __launch_bounds__(WARPS * 32) attn_k(const float* q, int64_t qs,
             const int kk = i / (D / 8), c = (i % (D / 8)) * 8;
             const int64_t kp = k0 + kk;
             uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
-            if (kp >= lo && kp < hi) {
-                const int64_t row = ((int64_t) kvh * cap + kp % cap) * D + c;
+            const int64_t ks = mask && kp >= p0 ? path_slot(mask[r0], kp, p0) : kp;
+            if (kp >= lo && kp < hi && ks >= 0) {
+                const int64_t row = ((int64_t) kvh * cap + ks % cap) * D + c;
                 kv = *(const uint4*) (kc + row);
                 vv = *(const uint4*) (vc + row);
             }
@@ -379,7 +394,8 @@ int ns_mg_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void
     // the oldest key a row may see must still be in the ring (the pass's own keys stored over the oldest slots)
     const int64_t lo_all = window > 0 && p0 - window + 1 > 0 ? p0 - window + 1 : 0;
     if (p0 + T - lo_all > cap) return ns_fail("ns_mg_attn: the cache has " + std::to_string(cap) + " slots for " + std::to_string(p0 + T - lo_all) + " keys");
-    const dim3 grid0((unsigned) ((T + RG - 1) / RG), (unsigned) Hkv, 1);
+    const int rg = mask ? 1 : RG;
+    const dim3 grid0((unsigned) ((T + rg - 1) / rg), (unsigned) Hkv, 1);
     if (T > 32) {
         attn_k<<<grid0, WARPS * 32, smem, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, (int) T, (int) Hq, (int) Hkv, cap, p0, window, rpos, mask,
                                                  out, nullptr, nullptr, nullptr, 0, 0);

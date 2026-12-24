@@ -36,7 +36,9 @@ int64_t ns_mg_attn_scratch(int64_t T, int64_t Hq, int64_t hi);
 /* Attention, scale 1/sqrt(128), heads of 128, Hq / Hkv <= 16: rows q [T][Hq x 128] (qs floats apart) against the half
  * cache kc / vc [Hkv][cap][128] (a position p in slot p % cap), the pass's own keys stored first at positions p0 ..
  * p0 + T - 1. Row t sees: a key at p < p0 when rp_t - p < window (window 0: all; rp_t = rpos ? rpos[t] : p0 + t), and
- * the pass's key p0 + j when mask ? (mask[t] >> j) & 1 : j <= t (mask only with T <= 32). out [T][Hq x 128].
+ * the pass's key p0 + j when j <= t; with a mask (only with T <= 32) its keys past p0 are its path's: at p0 + j the
+ * pass key of the j-th set bit of mask[t] (a row's ancestors and itself, one a depth), so a row sums as a pass of its
+ * path alone would. out [T][Hq x 128].
  * T <= 32: the keys split at fixed positions (multiples of 512) and merged in order - a row's result the same bits
  * whatever rows share the pass. T > 32: no split (a prompt's rows). Scratch: ns_mg_attn_scratch floats */
 int ns_mg_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0,

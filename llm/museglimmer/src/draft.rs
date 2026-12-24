@@ -11,6 +11,8 @@ use super::*;
 
 const MASK_KEY: &str = "tokenizer.ggml.mask_token_id";
 const CHUNK: usize = 256;
+/// rows a session's drafter keeps waiting: a decode step's kept rows and a verify pass's (a tree's every node)
+const LAG: usize = 48;
 
 pub(crate) struct DLayer {
     attn_norm: DevBuf,
@@ -215,7 +217,7 @@ impl Draft {
 
     pub(crate) fn session_bytes(&self, chunk: usize, n_embd: usize) -> usize {
         let cap = self.window.max(1) + chunk.max(self.block);
-        2 * self.layers.len() * cap * self.kvh * 128 * 2 + 16 * n_embd * 4
+        2 * self.layers.len() * cap * self.kvh * 128 * 2 + LAG * n_embd * 4
     }
 
     pub(crate) fn session(&self, gpu: &Arc<Gpu>, max_ctx: usize, chunk: usize, n_embd: usize) -> Result<DfSess> {
@@ -226,7 +228,7 @@ impl Draft {
             kc.push(DevBuf::new(gpu, cap * self.kvh * 128 * 2)?);
             vc.push(DevBuf::new(gpu, cap * self.kvh * 128 * 2)?);
         }
-        Ok(DfSess { kc, vc, cap, lag: 0, lag_acc: DevBuf::new(gpu, 16 * n_embd * 4)?, done: 0 })
+        Ok(DfSess { kc, vc, cap, lag: 0, lag_acc: DevBuf::new(gpu, LAG * n_embd * 4)?, done: 0 })
     }
 
     /// The arena a draft or an injection needs beside a pass's
@@ -290,9 +292,9 @@ impl Muse {
                 return Ok(());
             }
             let ne = self.g.n_embd;
-            if t <= 16 {
+            if t <= LAG - 16 {
                 // (the rows waiting are kept ones: a rollback came between)
-                if ds.lag + t > 16 {
+                if ds.lag + t > LAG {
                     self.df_flush(&mut ds)?;
                 }
                 ds.lag_acc.copy_within(ds.lag * ne * 4, acc, 0, t * ne * 4)?;
@@ -308,14 +310,44 @@ impl Muse {
         r
     }
 
+    /// After a tree's verify pass of n rows (all waiting): its kept rows `keep` (node indices, ascending) made the
+    /// waiting rows' tail in order
+    pub(crate) fn df_keep(&self, s: &mut MSession, keep: &[usize], n: usize) -> Result<()> {
+        let Some(ds) = s.df.as_mut() else { return Ok(()) };
+        if ds.lag < n {
+            return Ok(());
+        }
+        let lag0 = ds.lag - n;
+        let row = self.g.n_embd * 4;
+        for (i, &j) in keep.iter().enumerate() {
+            if i != j {
+                ds.lag_acc.copy_within((lag0 + i) * row, &ds.lag_acc, (lag0 + j) * row, row)?;
+            }
+        }
+        ds.lag = lag0 + keep.len();
+        Ok(())
+    }
+
     /// The drafter's chain after the committed token x (position s.pos): its picks at positions 1.. of the block
     pub(crate) fn df_draft(&self, s: &mut MSession, x: u32) -> Result<Vec<u32>> {
-        let Some(df) = &self.df else { return Ok(Vec::new()) };
+        Ok(self.df_lattice(s, x)?.map(|l| self.lattice(&l).walk(x)).unwrap_or_default())
+    }
+
+    /// The selector's lattice over a block's rows
+    pub(crate) fn lattice<'a>(&'a self, r: &DraftRows) -> tree::Lattice<'a> {
+        let df = self.df.as_ref().unwrap();
+        tree::Lattice { nd: r.nd, k: df.top_k, rank: df.rank, cands: r.cands.clone(), unary: r.unary.clone(), gate: r.gate.clone(), prev: &df.sel_prev, next: &df.sel_next }
+    }
+
+    /// The drafter's block after the committed token x (position s.pos): its rows' candidates (None: no drafter, no
+    /// room, or its rows behind)
+    pub(crate) fn df_lattice(&self, s: &mut MSession, x: u32) -> Result<Option<DraftRows>> {
+        let Some(df) = &self.df else { return Ok(None) };
         let p = s.pos;
         if p + df.block > s.max_ctx {
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        let Some(mut ds) = s.df.take() else { return Ok(Vec::new()) };
+        let Some(mut ds) = s.df.take() else { return Ok(None) };
         let _w = self.work.lock().unwrap();
         self.arena.reset();
         let r = self.df_draft_on(&mut ds, x, p);
@@ -323,16 +355,16 @@ impl Muse {
         r
     }
 
-    fn df_draft_on(&self, ds: &mut DfSess, x: u32, p: usize) -> Result<Vec<u32>> {
+    fn df_draft_on(&self, ds: &mut DfSess, x: u32, p: usize) -> Result<Option<DraftRows>> {
         let df = self.df.as_ref().unwrap();
         let k = self.k;
         let (ne, a) = (self.g.n_embd, &self.arena);
         self.df_flush(ds)?;
         if ds.done != p {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let b = df.block;
-        let nd = self.drafts.min(b - 1);
+        let nd = self.drafts.min(b - 1).max(1);
         let toks: Vec<u32> = std::iter::once(x).chain(std::iter::repeat_n(df.mask, b - 1)).collect();
         let xs = self.embed(&toks)?;
         let (qd, kd) = (df.heads * 128, df.kvh * 128);
@@ -418,41 +450,16 @@ impl Muse {
         let mut ib = vec![0u8; nd * tk * 4];
         idx.read(0, &mut ib)?;
         let cands: Vec<i32> = ib.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        Ok(walk(x, &cands, &val.to_f32()?, &gate.to_f32()?, &df.sel_prev, &df.sel_next, df.rank, tk))
+        Ok(Some(DraftRows { nd, cands, unary: val.to_f32()?, gate: gate.to_f32()? }))
     }
 }
 
-/// DFlash2's greedy walk over the selector's lattice (llama.cpp common/speculative.cpp, its greedy path): row i's
-/// candidates `cands[i][..k]` with their logits `unary`, scored `sum_r next[c][r] pred[p][r] gate[i][r] + unary[c]` with
-/// p the token taken at the row before (`anchor` for the first), the best taken (the first of equals). The codebooks
-/// bfloat16 [vocab][rank]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn walk(anchor: u32, cands: &[i32], unary: &[f32], gate: &[f32], prev: &[u16], next: &[u16], rank: usize, k: usize) -> Vec<u32> {
-    let bf = |x: u16| f32::from_bits((x as u32) << 16);
-    let vocab = prev.len() / rank;
-    let n = cands.len() / k;
-    let mut out = Vec::with_capacity(n);
-    let mut pred = anchor as usize;
-    for i in 0..n {
-        let g = &gate[i * rank..(i + 1) * rank];
-        let cond: Vec<f32> = if pred < vocab { prev[pred * rank..(pred + 1) * rank].iter().zip(g).map(|(a, b)| bf(*a) * b).collect() } else { vec![0.0; rank] };
-        let (mut best, mut best_s) = (0usize, f32::NEG_INFINITY);
-        for c in 0..k {
-            let t = cands[i * k + c];
-            if t < 0 || t as usize >= vocab {
-                continue;
-            }
-            let t = t as usize;
-            let s = next[t * rank..(t + 1) * rank].iter().zip(&cond).map(|(a, b)| bf(*a) * b).sum::<f32>() + unary[i * k + c];
-            if s > best_s {
-                best = c;
-                best_s = s;
-            }
-        }
-        pred = cands[i * k + best].max(0) as usize;
-        out.push(pred as u32);
-    }
-    out
+/// A drafter block's rows: nd rows of top_k candidates (token ids), their logits, each row's selector gate
+pub(crate) struct DraftRows {
+    pub nd: usize,
+    pub cands: Vec<i32>,
+    pub unary: Vec<f32>,
+    pub gate: Vec<f32>,
 }
 
 #[cfg(test)]
@@ -462,7 +469,8 @@ mod tests {
         // vocab 4, rank 2; the anchor's predecessor code [1, 0], gate [1, 1]: candidate 2's successor [5, 0] adds 5
         let prev = [0x3f80u16, 0, 0x3f80, 0, 0x3f80, 0, 0x3f80, 0]; // 1.0 in bf16
         let next = [0, 0, 0, 0, 0x40a0, 0, 0, 0]; // token 2: 5.0
-        let out = super::walk(0, &[1, 2], &[3.0, 0.0], &[1.0, 1.0], &prev, &next, 2, 2);
+        let l = crate::tree::Lattice { nd: 1, k: 2, rank: 2, cands: vec![1, 2], unary: vec![3.0, 0.0], gate: vec![1.0, 1.0], prev: &prev, next: &next };
+        let out = l.walk(0);
         assert_eq!(out, vec![2]);
     }
 }

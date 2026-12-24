@@ -15,6 +15,7 @@
 
 mod draft;
 mod ffi;
+mod tree;
 
 use std::any::Any;
 use std::ffi::c_int;
@@ -38,6 +39,9 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "reserve-mib", env: "NS_MG_RESERVE_MIB", value: "MIB", help: "VRAM left free when planning the largest context (default 300)", at: At::Load },
     EngineOption { name: "tiles-from", env: "NS_MG_TILES_FROM", value: "ROWS", help: "rows from which a product takes the tile kernels (default 1 with the drafter: verify rows cheap, \
                    a decode row 25% slower, drafted text the same as undrafted; 17 without)", at: At::Load },
+    EngineOption { name: "tree", env: "NS_MG_TREE", value: "NODES", help: "drafts verified as a tree of this many nodes past the committed token (default 23, at most 31; \
+                   0: the drafter's chain of `drafts`)", at: At::Load },
+    EngineOption { name: "echo", env: "NS_MG_ECHO", value: "0|1", help: "the context's own continuations offered in the tree (default 1)", at: At::Load },
     EngineOption { name: "embed-host", env: "NS_MG_EMBED_HOST", value: "0|1", help: "the token table in mapped host memory (default 1: 0.76 GB more VRAM for context)", at: At::Load },
 ];
 
@@ -194,6 +198,10 @@ pub struct Muse {
     taps: Vec<usize>,
     /// verify steps, drafts made, kept (NS_MG_STATS: printed every 64 steps)
     stats: Mutex<(u64, u64, u64)>,
+    /// a tree of drafts: its nodes besides the root (NS_MG_TREE; 0: the drafter's chain)
+    tree: usize,
+    /// the context's echoes offered in the tree (NS_MG_ECHO)
+    echo: bool,
 }
 
 /// A conversation: per layer its keys and values [kv heads][cap][128] half (cap the window and a pass for the windowed
@@ -204,6 +212,8 @@ pub struct MSession {
     kv: Vec<(DevBuf, DevBuf, usize)>,
     last_rows: usize,
     df: Option<draft::DfSess>,
+    /// the tokens of the cache (where the context repeats: tree drafts' echoes)
+    echo: tree::Echo,
 }
 
 impl SessionState for MSession {
@@ -318,6 +328,8 @@ pub(crate) struct TreeRows<'a> {
 enum Out {
     Logits(Vec<Vec<f32>>),
     Ids(Vec<u32>),
+    /// [rows][vocab] on the GPU (the arena's: read before the next pass)
+    Dev(DevBuf),
 }
 
 impl Muse {
@@ -459,8 +471,11 @@ impl Muse {
         // with the drafter every product takes the tile kernels (a verify row is its one-row pass bit for bit, and 16
         // rows cost ~1.25 one row's); without it, decode's products (a row 25% faster)
         let tiles_from = env_usize("NS_MG_TILES_FROM").unwrap_or(if drafts > 0 { 1 } else { 17 }).max(1);
+        // a tree of drafts (its nodes besides the root) and the context's echoes in it
+        let tree = if drafts > 0 { env_usize("NS_MG_TREE").unwrap_or(TREE).min(MAX_VERIFY - 1) } else { 0 };
+        let echo = std::env::var("NS_MG_ECHO").map_or(true, |v| v != "0");
         Ok(Muse { g, gpu, k, _slab: slab, _embd_host: embd_host, embd, layers, out_norm, out, arena, chunk, tiles_from, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), load_bytes, fit,
-                  df, drafts, taps, stats: Mutex::new((0, 0, 0)) })
+                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo })
     }
 
     pub(crate) fn raw(&self) -> *mut std::ffi::c_void {
@@ -497,7 +512,7 @@ impl Muse {
                 // SAFETY: rows r..r+m of x's Q8_1 rows (row bytes apart) and of y [t][rows].
                 let src = unsafe { qb.ptr().cast::<u8>().add(r * row).cast() };
                 let dst = unsafe { y.fp().add(r * n as usize) };
-                if t <= 16 {
+                if t <= MAX_VERIFY {
                     ffi::check(unsafe { (k.mmvq_one)(self.raw(), ty, w.buf.ptr(), src, dst, kk, n, m as i64) }, "mmvq")?;
                 } else {
                     ffi::check(unsafe { (k.mmvq)(self.raw(), ty, w.buf.ptr(), src, dst, kk, n, m as i64) }, "mmvq")?;
@@ -554,6 +569,17 @@ impl Muse {
     /// One forward pass of `tokens` at the session's position: the last `n_out` rows' logits (scaled and capped), or
     /// with `greedy` their argmaxes picked on the GPU. `tree`: the rows' positions and masks (a tree of drafts)
     fn pass(&self, s: &mut MSession, tokens: &[u32], n_out: usize, greedy: bool, tree: Option<&TreeRows>, tap: Tap) -> Result<Out> {
+        let out = self.pass_on(s, tokens, n_out, greedy, tree, false, tap)?;
+        if tree.is_none() {
+            s.echo.push(tokens);
+        }
+        Ok(out)
+    }
+
+    /// `pass`; `keep_dev`: sampled rows' logits left on the GPU (Out::Dev, valid until the next pass); the context's
+    /// tokens not noted
+    #[allow(clippy::too_many_arguments)]
+    fn pass_on(&self, s: &mut MSession, tokens: &[u32], n_out: usize, greedy: bool, tree: Option<&TreeRows>, keep_dev: bool, tap: Tap) -> Result<Out> {
         let _w = self.work.lock().unwrap();
         let t = tokens.len();
         if t == 0 {
@@ -582,6 +608,9 @@ impl Muse {
         // SAFETY: n_out x vocab floats.
         ffi::check(unsafe { (self.k.softcap)(self.raw(), logits.fp(), (n_out * v) as i64, self.g.logit_scale, self.g.softcap) }, "soft cap")?;
         tap("result_output", &logits)?;
+        if keep_dev {
+            return Ok(Out::Dev(logits));
+        }
         let all = logits.to_f32()?;
         Ok(Out::Logits(all.chunks(v).map(|r| r.to_vec()).collect()))
     }
@@ -697,7 +726,7 @@ impl Muse {
             }
             last = match self.pass(s, c, 1, false, None, &mut *tap)? {
                 Out::Logits(mut v) => v.pop().unwrap_or_default(),
-                Out::Ids(_) => unreachable!(),
+                Out::Ids(_) | Out::Dev(_) => unreachable!(),
             };
             read += c.len();
         }
@@ -707,7 +736,7 @@ impl Muse {
     fn logits_rows(&self, s: &mut MSession, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         match self.pass(s, tokens, n_out, false, None, tap)? {
             Out::Logits(v) => Ok(v),
-            Out::Ids(_) => unreachable!(),
+            Out::Ids(_) | Out::Dev(_) => unreachable!(),
         }
     }
 
@@ -723,7 +752,7 @@ impl Muse {
             Some(d) => Some(d.session(&self.gpu, max_ctx, self.chunk, g.n_embd)?),
             None => None,
         };
-        Ok(MSession { pos: 0, max_ctx, kv, last_rows: 0, df })
+        Ok(MSession { pos: 0, max_ctx, kv, last_rows: 0, df, echo: tree::Echo::default() })
     }
 
     fn roll_back(&self, s: &mut MSession, keep: usize) -> Result<()> {
@@ -733,10 +762,64 @@ impl Muse {
         let gone = s.last_rows - keep;
         s.pos -= gone;
         s.last_rows = keep;
+        s.echo.truncate(s.pos);
         if let Some(d) = s.df.as_mut() {
             d.lag = d.lag.saturating_sub(gone);
         }
         Ok(())
+    }
+
+    /// A step through a tree of drafts after the committed token x: the drafter's lattice and the context's echoes
+    /// grown into a tree, one pass of its nodes, plain decoding walked down it (tree.rs), the kept path's keys,
+    /// values and drafter rows made a line
+    fn tree_step(&self, s: &mut MSession, d: &mut MDecoder, x: u32, smp: &mut dyn Sampler, greedy: bool, tap: Tap) -> Result<Vec<u32>> {
+        let budget = self.tree.min(s.max_ctx.saturating_sub(s.pos + 1));
+        let rows = self.df_lattice(s, x)?;
+        let lat = rows.as_ref().map(|r| self.lattice(r));
+        let tr = tree::build(x, lat.as_ref(), &s.echo, budget, self.echo, MAX_VERIFY - 1);
+        let n = tr.tok.len();
+        let p0 = s.pos;
+        let (pos, mask) = tr.rows(p0);
+        let out = self.pass_on(s, &tr.tok, n, greedy, Some(&TreeRows { pos: &pos, mask: &mask }), !greedy, tap)?;
+        let _w = self.work.lock().unwrap();
+        let v = self.g.vocab;
+        let mut row = vec![0u8; v * 4];
+        let (keep, toks) = tr.accept(&mut |node| {
+            Ok(match &out {
+                Out::Ids(ids) => {
+                    smp.record(&[], ids[node]);
+                    ids[node]
+                }
+                Out::Dev(b) => {
+                    b.read(node * v * 4, &mut row)?;
+                    let l: Vec<f32> = row.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    smp.sample(&l)
+                }
+                Out::Logits(r) => smp.sample(&r[node]),
+            })
+        })?;
+        let kept = keep.len();
+        if keep.iter().enumerate().any(|(i, &j)| i != j) {
+            let src = self.arena.bytes(kept * 4)?;
+            src.write(0, &keep.iter().flat_map(|&j| (j as i32).to_le_bytes()).collect::<Vec<u8>>())?;
+            for (kc, vc, cap) in &s.kv {
+                // SAFETY: the layer's caches [kv heads][cap][128] half; kept slots p0 + keep[i] (ascending) to p0 + i.
+                ffi::check(unsafe { (self.k.kv_keep)(self.raw(), kc.ptr(), vc.ptr(), self.g.heads_kv as i64, *cap as i64, p0 as i64, src.ptr().cast(), kept as i64) },
+                           "kv keep")?;
+            }
+        }
+        self.df_keep(s, &keep, n)?;
+        s.pos = p0 + kept;
+        s.last_rows = kept;
+        s.echo.push(&keep.iter().map(|&j| tr.tok[j]).collect::<Vec<u32>>());
+        if std::env::var("NS_MG_DEBUG").is_ok() {
+            eprintln!("[tree x={x} nodes={n} kept={kept} out={toks:?}]");
+        }
+        d.made += (n - 1) as u64;
+        d.took += (kept - 1) as u64;
+        self.draft_stat(n - 1, kept - 1);
+        d.next = toks.last().copied();
+        Ok(toks)
     }
 
     fn draft_stat(&self, made: usize, kept: usize) {
@@ -759,7 +842,9 @@ fn slots(g: &Geometry, l: usize, max_ctx: usize, chunk: usize) -> usize {
 }
 
 /// Rows a verify pass takes at most (a block of 16)
-const MAX_VERIFY: usize = 16;
+const MAX_VERIFY: usize = 32;
+/// a tree's nodes besides its root, by default
+const TREE: usize = 23;
 
 /// A session's bytes that do not grow with its context (the windowed layers' rings, the drafter's)
 fn session_fixed(g: &Geometry, chunk: usize, df: Option<&draft::Draft>) -> usize {
@@ -784,7 +869,7 @@ impl Engine for Muse {
         self.chunk
     }
     fn max_verify(&self) -> usize {
-        (self.drafts + 1).max(1)
+        (self.drafts.max(self.tree) + 1).max(1)
     }
     fn max_ctx(&self) -> Option<usize> {
         Some(self.fit.min(self.g.ctx))
@@ -799,6 +884,7 @@ impl Engine for Muse {
         let s = sess_mut(s)?;
         s.pos = 0;
         s.last_rows = 0;
+        s.echo.clear();
         if let Some(d) = s.df.as_mut() {
             d.reset();
         }
@@ -828,6 +914,8 @@ impl Engine for Muse {
         }
         dst.pos = src.pos;
         dst.last_rows = 0;
+        dst.echo.clear();
+        dst.echo.push(&src.echo.toks);
         if let Some(d) = dst.df.as_mut() {
             // (the drafter's rows are not copied: its drafts only worse until the window fills again)
             d.skip_to(src.pos);
@@ -870,6 +958,10 @@ impl Engine for Muse {
         let greedy = smp.greedy();
         let y = match (d.logits.take(), d.next.take()) {
             (Some(l), _) => smp.sample(&l),
+            (None, Some(x)) if d.draft && self.tree > 0 => {
+                let s = sess_mut(s)?;
+                return self.tree_step(s, d, x, smp, greedy, tap);
+            }
             (None, Some(x)) if d.draft => {
                 // the drafter's block after x, one verify pass of x and its drafts, the picks while they match (each
                 // pick from its own row: the tokens a pass at a time gives); the pass rolled back to the rows kept
@@ -889,6 +981,7 @@ impl Engine for Muse {
                         }
                         out
                     }
+                    Out::Dev(_) => unreachable!(),
                     Out::Logits(rows) => {
                         let mut out = Vec::with_capacity(rows.len());
                         for (i, l) in rows.iter().enumerate() {
@@ -919,6 +1012,7 @@ impl Engine for Muse {
                         ids[0]
                     }
                     Out::Logits(mut v) => smp.sample(&v.pop().unwrap_or_default()),
+                    Out::Dev(_) => unreachable!(),
                 }
             }
             (None, None) => return Err(e("a decoder with nothing to draw from")),
@@ -975,6 +1069,8 @@ impl Engine for Muse {
         }
         s.pos = ck.pos;
         s.last_rows = 0;
+        // (the checkpoint keeps no tokens: no echoes of what came before it)
+        s.echo.clear();
         if let Some(d) = s.df.as_mut() {
             d.skip_to(ck.pos);
         }

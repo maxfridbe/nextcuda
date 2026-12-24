@@ -447,7 +447,7 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_TWICE` | unset | Timing check: these pure parts of a pass run twice, comma-separated - hcr, hcnorm, hcgate, hcmix, proj, moex, moegu, moedn, shared, sparse, head. Output and routing unchanged (unlike NS_QW4_SKIP), so the pass's extra time is the part's real cost inside the graphs. A5000, 1-row pass 11.45 ms: experts 2.04 (gate+up 1.17, down 0.61), HC read 1.90 (norm 0.30, gate 0.52, mix 0.73), DeltaNet projections 1.82, head 1.17, sparse attention 0.31, shared 0.25 | llm qwen4 |
 | `NS_GRAPH_COUNT` | unset | 1: each captured graph's node count by kind (the first 12); 1n: and its kernels by name | kernels:ns |
 | `NS_ARENA_TRACE` | unset | 1: a backtrace at each arena spill (an allocation past the arena, made in plain device memory) | core |
-| `NS_ROWS_BENCH` | 1..8 | `--rows-bench`: the row counts timed, comma-separated (e.g. 1,2,5) | cli |
+| `NS_ROWS_BENCH` | 1..8 | `--rows-bench`: the row counts timed, comma-separated (e.g. 1,2,5 or 1,16,32; any count) | cli |
 | `NS_QW4_SWAPS` | 128 (4 on a link under 4 GB/s) | Experts copied into VRAM at most each time the routing counts are read | llm qwen4 |
 | `NS_GGUF_SIDECAR` | - | further GGUF files (paths split by `:`) whose tensors join a language model's own, the metadata staying the model's: llamAmpere's Qwen4 files keep the per-layer embedding table in a file of their own (a card lists it under `files` and passes `{key}`) | llm |
 | `NS_QW4_GRAPH` | 1 | 0: decode and verify passes launched kernel by kernel, not captured and replayed as CUDA graphs | llm qwen4 |
@@ -663,6 +663,8 @@ Meta's Muse Glimmer (`llm/museglimmer`, its kernels `kernels/llm/museglimmer`; t
 | `NS_MG_DRAFTS` | 7 | tokens drafted a step, at most the drafter's block less one (--opt-drafts; 0: no drafter); 5 to 7 measured best on the A5000 laptop card, 15 about 5% slower | llm museglimmer |
 | `NS_MG_RESERVE_MIB` | 300 | VRAM left free when the load plans the largest context (--opt-reserve-mib) | llm museglimmer |
 | `NS_MG_TILES_FROM` | 1 with the drafter, else 17 | rows from which a product takes the tile kernels (--opt-tiles-from); 1: a 16-row verify pass costs ~1.25 one-row passes and drafted text is the same as undrafted, a plain row ~25% slower than decode's products | llm museglimmer |
+| `NS_MG_TREE` | 23 | drafts verified as a tree of this many nodes past the committed token, at most 31 (--opt-tree): the drafter's candidates under the selector's scores and the context's echoes, grown best first; one pass, plain decoding walked down it (greedy and sampled text the same as undrafted); 0: the drafter's chain of NS_MG_DRAFTS | llm museglimmer |
+| `NS_MG_ECHO` | 1 | 0: no echoes in the tree (--opt-echo); 1: where the last tokens appeared before in the context, the token after them offered too (an edit of a file the conversation holds) | llm museglimmer |
 | `NS_MG_EMBED_HOST` | 1 | 0: the token table (0.76 GB) on the card instead of in mapped host memory (--opt-embed-host) | llm museglimmer |
 | `NS_MG_STATS` | off | 1: every 64 verify steps, the drafts made and kept on stderr | llm museglimmer |
 | `NS_MG_DEBUG` | off | Debug: each verify step's token, drafts and kept tokens on stderr | llm museglimmer |
