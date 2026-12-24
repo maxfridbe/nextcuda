@@ -194,6 +194,40 @@ Speed (tokens a second; RTX A5000 laptop card; effort low; `--ignore-eos`; 256 t
   - A product reading IQ weights once for up to 32 rows near bandwidth would roughly halve the pass. That is the open
     lever.
 
+## Row-invariant products (phase E, not kept)
+
+The open lever above was tried as a family of 1-32-row products, row-count invariant, meant for plain decode and the
+verify pass alike. The kernels, the bench and the full measurements are in `kernels/llm/museglimmer/bench/` (not
+built). There are two numerics:
+- int8 tensor cores, with Q8_1's per-32 activation scales;
+- half tensor cores, with f32 sums and no per-piece float work. Its error against the exact product is 3.5e-4 to
+  7.3e-4, against 5.4e-3 for the int8 paths.
+
+Both are bit-identical across pass sizes on every shape. They do not beat the tile products, timed interleaved under
+the card's sustained power cap (113 W, SM clock ~1275 MHz).
+
+ffn_up (IQ3_S), µs:
+
+| Product | 1 row | 8 rows | 16 rows | 32 rows |
+|---|---|---|---|---|
+| Tiles | 250 | 320 | 335 | 366 |
+| int8 | 283 | 289 | 347 | 449 |
+| Half | 288 | 295 | 387 | 609 |
+
+They are even with the tiles at 1-8 rows elsewhere. IQ2_S is the exception: 255 µs against 279 at 1 row, 261 against
+362 at 8. Q4_K favours the tiles throughout.
+
+What bounds them:
+- **The decode.** The i-quants' decode is shared-memory and instruction traffic. The one-column products hide it at
+  1 row because they do little else.
+- **The activation at many rows.** With 64 rows a block, a 32-row pass reads the activation 133 MB from L2 against
+  57 MB of weights.
+- **Timing.** Compute-heavy kernels drop with the clock under the cap, so single-shot kernel timings on this card
+  vary by a third.
+
+By the per-matrix numbers, about 26 ms of a 32-row pass's 103 ms is outside the products, against about 11 ms at 1
+row. The tree's attention is the next place to look.
+
 ## Open
 
 - Tool calls in Muse 1.5's `<atem:function_calls>` form are not parsed from the answer yet. The card says
