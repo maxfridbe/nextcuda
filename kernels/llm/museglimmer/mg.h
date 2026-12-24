@@ -57,6 +57,8 @@ int ns_mg_df_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, int
  * among equals), in index order: idx [T][K] int32 and their values val [T][K]; with ent (and heat > 0) each row's
  * entropy of softmax(x / heat) [T]. Scratch: ns_mg_top_scratch(T) bytes */
 int64_t ns_mg_top_scratch(int64_t T);
+/* each row's entropy of softmax(x / heat) [T], x [T][n] */
+int ns_mg_entropy(ns_gpu* g, const float* x, int64_t T, int64_t n, float heat, float* ent);
 int ns_mg_top(ns_gpu* g, const float* x, int64_t T, int64_t n, int64_t K, float heat, int32_t* idx, float* val, float* ent, void* scratch);
 /* out [rows][K] = x [rows][n] at idx [rows][K] (int32) */
 int ns_mg_pick(ns_gpu* g, const float* x, const int32_t* idx, float* out, int64_t rows, int64_t n, int64_t K);

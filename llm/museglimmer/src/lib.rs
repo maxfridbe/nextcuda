@@ -37,7 +37,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "chunk", env: "NS_MG_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 512)", at: At::Load },
     EngineOption { name: "draft", env: "NS_MG_DRAFT", value: "FILE", help: "the DFlash2 drafter's GGUF (default: a dflash-*.gguf beside the model; none: no drafter)",
                    at: At::Load },
-    EngineOption { name: "drafts", env: "NS_MG_DRAFTS", value: "N", help: "tokens drafted a step (default 7, at most the drafter's block less one; 0: none)", at: At::Load },
+    EngineOption { name: "drafts", env: "NS_MG_DRAFTS", value: "N", help: "tokens drafted a step (default 15, at most the drafter's block less one; 0: none)", at: At::Load },
     EngineOption { name: "reserve-mib", env: "NS_MG_RESERVE_MIB", value: "MIB", help: "VRAM left free when planning the largest context (default 300)", at: At::Load },
     EngineOption { name: "tiles-from", env: "NS_MG_TILES_FROM", value: "ROWS", help: "rows from which a product takes the tile kernels (default 1 with the drafter: verify rows cheap, \
                    a decode row 25% slower, drafted text the same as undrafted; 17 without)", at: At::Load },
@@ -219,6 +219,8 @@ pub struct Muse {
     top_dev: bool,
     /// NS_MG_Q5_TILES: Q5_K's tile products in prompt passes (0: the row products, 8 rows a launch)
     q5_tiles: bool,
+    /// NS_MG_GREEDY_DOUBT: greedy steps track the target's entropy for the planner too (else its doubt stays 0.3)
+    greedy_doubt: bool,
 }
 
 /// A conversation: per layer its keys and values [kv heads][cap][128] half (cap the window and a pass for the windowed
@@ -359,7 +361,8 @@ fn entropy(l: &[f32], heat: f32) -> f32 {
 /// What a pass gives back for its last rows
 enum Out {
     Logits(Vec<Vec<f32>>),
-    Ids(Vec<u32>),
+    /// the argmaxes, and each row's entropy when asked for
+    Ids(Vec<u32>, Vec<f32>),
     /// [rows][vocab] on the GPU (the arena's: read before the next pass)
     Dev(DevBuf),
 }
@@ -463,7 +466,7 @@ impl Muse {
         // the drafter
         let mut df = None;
         let mut taps = Vec::new();
-        let drafts_want = env_usize("NS_MG_DRAFTS").unwrap_or(7);
+        let drafts_want = env_usize("NS_MG_DRAFTS").unwrap_or(15);
         if o.draft && drafts_want > 0 {
             match draft::find(f) {
                 Some(p) => {
@@ -510,12 +513,13 @@ impl Muse {
         let fuse = std::env::var("NS_MG_FUSE").map_or(true, |v| v != "0");
         let top_dev = std::env::var("NS_MG_TOP_DEV").map_or(true, |v| v != "0");
         let q5_tiles = std::env::var("NS_MG_Q5_TILES").map_or(true, |v| v != "0");
+        let greedy_doubt = std::env::var("NS_MG_GREEDY_DOUBT").is_ok_and(|v| v == "1");
         let floors = std::env::var("NS_MG_TREE_GROW").ok().and_then(|v| {
             let f: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             (f.len() == 3).then(|| [f[0], f[1], f[2]])
         }).unwrap_or(FLOORS);
         Ok(Muse { g, gpu, k, _slab: slab, _embd_host: embd_host, embd, layers, out_norm, out, arena, chunk, tiles_from, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), load_bytes, fit,
-                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, top_dev, q5_tiles })
+                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, top_dev, q5_tiles, greedy_doubt })
     }
 
     pub(crate) fn raw(&self) -> *mut std::ffi::c_void {
@@ -626,7 +630,7 @@ impl Muse {
     /// One forward pass of `tokens` at the session's position: the last `n_out` rows' logits (scaled and capped), or
     /// with `greedy` their argmaxes picked on the GPU. `tree`: the rows' positions and masks (a tree of drafts)
     fn pass(&self, s: &mut MSession, tokens: &[u32], n_out: usize, greedy: bool, tree: Option<&TreeRows>, tap: Tap) -> Result<Out> {
-        let out = self.pass_on(s, tokens, n_out, greedy, tree, false, tap)?;
+        let out = self.pass_on(s, tokens, n_out, greedy, tree, false, false, tap)?;
         if tree.is_none() {
             s.echo.push(tokens);
         }
@@ -636,7 +640,8 @@ impl Muse {
     /// `pass`; `keep_dev`: sampled rows' logits left on the GPU (Out::Dev, valid until the next pass); the context's
     /// tokens not noted
     #[allow(clippy::too_many_arguments)]
-    fn pass_on(&self, s: &mut MSession, tokens: &[u32], n_out: usize, greedy: bool, tree: Option<&TreeRows>, keep_dev: bool, tap: Tap) -> Result<Out> {
+    fn pass_on(&self, s: &mut MSession, tokens: &[u32], n_out: usize, greedy: bool, tree: Option<&TreeRows>, keep_dev: bool, ent: bool, tap: Tap)
+               -> Result<Out> {
         let _w = self.work.lock().unwrap();
         let t = tokens.len();
         if t == 0 {
@@ -659,14 +664,26 @@ impl Muse {
         self.matmul(&self.out, &h, &mut Vec::new(), n_out, &logits)?;
         if greedy {
             // the multiplier and the cap change no argmax
-            let best = a.bytes(n_out * 4)?;
+            let best = a.bytes(n_out * 8)?;
             self.pm("argmax");
             // SAFETY: logits [n_out][vocab] -> n_out int32.
             ffi::check(unsafe { (self.k.argmax)(self.raw(), logits.fp(), best.ptr().cast(), n_out as i64, v as i64) }, "argmax")?;
+            if ent {
+                // the rows' entropies (the planner's doubt), of the capped logits: n_out floats after the ids
+                self.pm("entropy");
+                // SAFETY: n_out x vocab floats capped in place (the argmaxes taken); then n_out floats into best's second half.
+                unsafe {
+                    ffi::check((self.k.softcap)(self.raw(), logits.fp(), (n_out * v) as i64, self.g.logit_scale, self.g.softcap), "soft cap")?;
+                    ffi::check((self.k.entropy)(self.raw(), logits.fp(), n_out as i64, v as i64, 1.0, best.ptr().cast::<f32>().add(n_out)), "entropy")?;
+                }
+            }
             self.prof.end(self.raw());
-            let mut b = vec![0u8; n_out * 4];
+            let mut b = vec![0u8; n_out * if ent { 8 } else { 4 }];
             best.read(0, &mut b)?;
-            return Ok(Out::Ids(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()));
+            let w = |i: usize| [b[i], b[i + 1], b[i + 2], b[i + 3]];
+            let ids = (0..n_out).map(|i| u32::from_le_bytes(w(4 * i))).collect();
+            let ents = if ent { (0..n_out).map(|i| f32::from_le_bytes(w(4 * (n_out + i)))).collect() } else { Vec::new() };
+            return Ok(Out::Ids(ids, ents));
         }
         self.pm("softcap");
         // SAFETY: n_out x vocab floats.
@@ -824,7 +841,7 @@ impl Muse {
             }
             last = match self.pass(s, c, 1, false, None, &mut *tap)? {
                 Out::Logits(mut v) => v.pop().unwrap_or_default(),
-                Out::Ids(_) | Out::Dev(_) => unreachable!(),
+                Out::Ids(..) | Out::Dev(_) => unreachable!(),
             };
             read += c.len();
         }
@@ -834,7 +851,7 @@ impl Muse {
     fn logits_rows(&self, s: &mut MSession, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         match self.pass(s, tokens, n_out, false, None, tap)? {
             Out::Logits(v) => Ok(v),
-            Out::Ids(_) | Out::Dev(_) => unreachable!(),
+            Out::Ids(..) | Out::Dev(_) => unreachable!(),
         }
     }
 
@@ -883,7 +900,7 @@ impl Muse {
         let p0 = s.pos;
         let (pos, mask) = tr.rows(p0);
         let t_plan = ts.elapsed().as_secs_f64() - t_draft;
-        let out = self.pass_on(s, &tr.tok, n, greedy, Some(&TreeRows { pos: &pos, mask: &mask }), !greedy, tap)?;
+        let out = self.pass_on(s, &tr.tok, n, greedy, Some(&TreeRows { pos: &pos, mask: &mask }), !greedy, greedy && self.plan_net && self.greedy_doubt, tap)?;
         if self.prof.on {
             self.gpu.sync()?;
         }
@@ -901,7 +918,10 @@ impl Muse {
         };
         let (keep, toks) = tr.accept(&mut |node| {
             Ok(match &out {
-                Out::Ids(ids) => {
+                Out::Ids(ids, ents) => {
+                    if let Some(h) = ents.get(node) {
+                        doubt += (h - doubt) / 8.0;
+                    }
                     smp.record(&[], ids[node]);
                     ids[node]
                 }
@@ -1141,7 +1161,7 @@ impl Engine for Muse {
                 drafts.truncate(self.drafts);
                 let toks = [&[x][..], &drafts[..]].concat();
                 let out = match self.pass(s, &toks, toks.len(), greedy, None, tap)? {
-                    Out::Ids(ids) => {
+                    Out::Ids(ids, _) => {
                         let mut out = Vec::with_capacity(ids.len());
                         for (i, &z) in ids.iter().enumerate() {
                             smp.record(&[], z);
@@ -1178,7 +1198,7 @@ impl Engine for Muse {
             (None, Some(x)) => {
                 let s = sess_mut(s)?;
                 match self.pass(s, &[x], 1, greedy, None, tap)? {
-                    Out::Ids(ids) => {
+                    Out::Ids(ids, _) => {
                         smp.record(&[], ids[0]);
                         ids[0]
                     }

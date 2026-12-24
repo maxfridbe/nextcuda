@@ -1014,6 +1014,17 @@ int ns_mg_df_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, int
     NS_CATCH
 }
 
+int ns_mg_entropy(ns_gpu* g, const float* x, int64_t T, int64_t n, float heat, float* ent) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    if (heat <= 0.f) return ns_fail("ns_mg_entropy: a temperature of 0");
+    ent_k<<<(unsigned) T, 1024, 0, g->q>>>(x, n, 1.f / heat, ent);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
 int64_t ns_mg_top_scratch(int64_t T) { return T * (2048 * 4 + (int64_t) sizeof(TopState) + 256 * 8); }
 
 int ns_mg_top(ns_gpu* g, const float* x, int64_t T, int64_t n, int64_t K, float heat, int32_t* idx, float* val, float* ent, void* scratch) {
