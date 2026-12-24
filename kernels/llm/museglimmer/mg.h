@@ -53,6 +53,11 @@ int64_t ns_mg_df_attn_scratch(int64_t T, int64_t Hq, int64_t nctx);
  * [T][Hq x 128]. Scratch: ns_mg_df_attn_scratch floats */
 int ns_mg_df_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, int64_t cap, int64_t lo, int64_t hi, const float* kb, const float* vb,
                   float* out, int64_t T, int64_t Hq, int64_t Hkv, float scale, float* scratch);
+/* Each row's K largest of x [T][n] in the float total order (f32::total_cmp: -0 below +0; the lower index first
+ * among equals), in index order: idx [T][K] int32 and their values val [T][K]; with ent (and heat > 0) each row's
+ * entropy of softmax(x / heat) [T]. Scratch: ns_mg_top_scratch(T) bytes */
+int64_t ns_mg_top_scratch(int64_t T);
+int ns_mg_top(ns_gpu* g, const float* x, int64_t T, int64_t n, int64_t K, float heat, int32_t* idx, float* val, float* ent, void* scratch);
 /* out [rows][K] = x [rows][n] at idx [rows][K] (int32) */
 int ns_mg_pick(ns_gpu* g, const float* x, const int32_t* idx, float* out, int64_t rows, int64_t n, int64_t K);
 /* The cache's slots p0 + src[i] moved to p0 + i, i < n (src ascending, src[i] >= i; n <= 32): a tree's accepted path

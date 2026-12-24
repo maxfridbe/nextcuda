@@ -28,6 +28,8 @@ pub struct Api {
     pub kv_keep: unsafe extern "C" fn(G, M, M, i64, i64, i64, *const i32, i64) -> c_int,
     pub pick: unsafe extern "C" fn(G, F, *const i32, FM, i64, i64, i64) -> c_int,
     pub dfa_scratch: unsafe extern "C" fn(i64, i64, i64) -> i64,
+    pub top_scratch: unsafe extern "C" fn(i64) -> i64,
+    pub top: unsafe extern "C" fn(G, F, i64, i64, i64, f32, *mut i32, FM, FM, M) -> c_int,
     pub dfa: unsafe extern "C" fn(G, F, P, P, i64, i64, i64, F, F, FM, i64, i64, i64, f32, FM) -> c_int,
     // nh.h
     pub embed: unsafe extern "C" fn(G, c_int, P, i64, *const i32, i64, i64, FM) -> c_int,
@@ -90,6 +92,8 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             kv_keep: sym!("ns_mg_kv_keep"),
             pick: sym!("ns_mg_pick"),
             dfa_scratch: sym!("ns_mg_df_attn_scratch"),
+            top_scratch: sym!("ns_mg_top_scratch"),
+            top: sym!("ns_mg_top"),
             dfa: sym!("ns_mg_df_attn"),
             embed: sym!("ns_nh_embed"),
             rms_norm: sym!("ns_nh_rms_norm"),

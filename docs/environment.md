@@ -672,6 +672,7 @@ Meta's Muse Glimmer (`llm/museglimmer`, its kernels `kernels/llm/museglimmer`; t
 | `NS_MG_DEBUG` | off | Debug: each verify step's token, drafts and kept tokens on stderr | llm museglimmer |
 | `NS_MG_PROF` | off | Debug: 1 lists a verify step's host phases (drafter, planner, pass, acceptance, keep) after the run; with `NS_PROFILE=gpu` also each pass's card time by call (drafter and target passes by rows), from stamps on the stream | llm museglimmer |
 | `NS_MG_FUSE` | 1 | 0: the post norms and the next RMS norm as separate launches (the fused kernel gives the same bits) | llm museglimmer |
+| `NS_MG_TOP_DEV` | 1 | 0: a sampled tree step reads each row it walks whole (808 KB) and samples on the host; 1: each row's likeliest 256 and its entropy picked on the card (`ns_mg_top`) and the draws made from them (`sampling::dist_top` with the sampler's uniforms: the same tokens) | llm museglimmer |
 
 ### inkling2
 

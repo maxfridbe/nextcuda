@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use nextcuda_core::{Arena, DevBuf, Error, Gpu};
 use nextcuda_gguf::{GType, Gguf, Tensor};
-use nextcuda_llm::{At, EngineOption};
+use nextcuda_llm::{sampling, At, EngineOption};
 use nextcuda_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, EngineKind, GpuInfo, LoadOptions, Result, Sampler, Session, SessionState,
                    Tap};
 
@@ -215,6 +215,8 @@ pub struct Muse {
     prof: prof::Prof,
     /// NS_MG_FUSE: the small kernels joined (the same bits; 0: one launch each)
     fuse: bool,
+    /// NS_MG_TOP_DEV: a sampled tree's rows' likeliest logits picked on the card (0: each visited row read whole)
+    top_dev: bool,
 }
 
 /// A conversation: per layer its keys and values [kv heads][cap][128] half (cap the window and a pass for the windowed
@@ -504,12 +506,13 @@ impl Muse {
         let echo = std::env::var("NS_MG_ECHO").map_or(true, |v| v != "0");
         let plan_net = std::env::var("NS_MG_PLAN").map_or(PLAN_NET, |v| v == "net");
         let fuse = std::env::var("NS_MG_FUSE").map_or(true, |v| v != "0");
+        let top_dev = std::env::var("NS_MG_TOP_DEV").map_or(true, |v| v != "0");
         let floors = std::env::var("NS_MG_TREE_GROW").ok().and_then(|v| {
             let f: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             (f.len() == 3).then(|| [f[0], f[1], f[2]])
         }).unwrap_or(FLOORS);
         Ok(Muse { g, gpu, k, _slab: slab, _embd_host: embd_host, embd, layers, out_norm, out, arena, chunk, tiles_from, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), load_bytes, fit,
-                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse })
+                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, top_dev })
     }
 
     pub(crate) fn raw(&self) -> *mut std::ffi::c_void {
@@ -878,11 +881,30 @@ impl Muse {
         let v = self.g.vocab;
         let mut row = vec![0u8; v * 4];
         let mut doubt = s.doubt;
+        // sampled by the contract's sampler (`Sampler::device`): each row's likeliest 256 and its entropy picked on the
+        // card, the draws made on the host from them (`sampling::dist_top`, the sampler's uniforms: its own tokens)
+        let ds = if greedy || !self.top_dev { None } else { smp.device() };
+        let picked = match (&out, ds) {
+            (Out::Dev(b), Some(_)) => Some(self.top_rows(b, n, heat)?),
+            _ => None,
+        };
         let (keep, toks) = tr.accept(&mut |node| {
             Ok(match &out {
                 Out::Ids(ids) => {
                     smp.record(&[], ids[node]);
                     ids[node]
+                }
+                Out::Dev(_) if picked.is_some() => {
+                    let (Some((top, ent)), Some(dv)) = (&picked, ds) else { unreachable!() };
+                    let kk = top.len() / n;
+                    let mut t = top[node * kk..(node + 1) * kk].to_vec();
+                    t.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                    if self.plan_net {
+                        doubt += (ent[node] - doubt) / 8.0;
+                    }
+                    let y = sampling::draw(&sampling::dist_top(&t, dv.temperature, dv.top_p), smp.uniform());
+                    smp.record(&[], y);
+                    y
                 }
                 Out::Dev(b) => {
                     b.read(node * v * 4, &mut row)?;
@@ -930,6 +952,27 @@ impl Muse {
         self.draft_stat(n - 1, kept - 1);
         d.next = toks.last().copied();
         Ok(toks)
+    }
+
+    /// Each of a pass's n rows of logits b: its likeliest `sampling::TOP` (token, logit) in token order, and its
+    /// entropy at heat
+    fn top_rows(&self, b: &DevBuf, n: usize, heat: f32) -> Result<(Vec<(u32, f32)>, Vec<f32>)> {
+        let v = self.g.vocab;
+        let kk = sampling::TOP.min(v);
+        let k = self.k;
+        // SAFETY: arithmetic only.
+        let sn = unsafe { (k.top_scratch)(n as i64) } as usize;
+        let (out, sc) = (self.arena.bytes(n * kk * 8 + n * 4)?, self.arena.bytes(sn)?);
+        let base: *mut u8 = out.ptr().cast();
+        // SAFETY: b [n][v] floats; out holds idx [n][kk] int32, val [n][kk] float, ent [n] float; sc as asked.
+        ffi::check(unsafe { (k.top)(self.raw(), b.fp(), n as i64, v as i64, kk as i64, heat, base.cast(), base.add(n * kk * 4).cast(), base.add(n * kk * 8).cast(),
+                                    sc.ptr()) }, "top")?;
+        let mut raw = vec![0u8; n * kk * 8 + n * 4];
+        out.read(0, &mut raw)?;
+        let w = |i: usize| [raw[i], raw[i + 1], raw[i + 2], raw[i + 3]];
+        let top = (0..n * kk).map(|i| (u32::from_le_bytes(w(4 * i)), f32::from_le_bytes(w(n * kk * 4 + 4 * i)))).collect();
+        let ent = (0..n).map(|i| f32::from_le_bytes(w(n * kk * 8 + 4 * i))).collect();
+        Ok((top, ent))
     }
 
     fn draft_stat(&self, made: usize, kept: usize) {

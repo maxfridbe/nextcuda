@@ -7,6 +7,7 @@
 #include "mg.h"
 
 #include <cuda_fp16.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -482,6 +483,203 @@ __global__ void __launch_bounds__(WARPS * 32) df_attn_k(const float* q, const __
     }
 }
 
+
+// ---- each row's K likeliest for the tree's sampled walk (the host sampler's 256: higher first in the float total
+// order, then the lower index) and the row's entropy at a temperature: nemochonk's topk_big (a radix select of the
+// K-th largest key, 11 + 11 + 10 bits, over many blocks a row; then the places in order, the equals the K still has
+// room for lowest first) on f32::total_cmp's keys (-0 below +0), the values written beside the places
+constexpr int TB = 256;
+struct TopState { uint32_t prefix, mask, left, pad; };
+__device__ __forceinline__ uint32_t tot_key(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return u & 0x80000000u ? ~u : u | 0x80000000u;
+}
+
+__global__ void top_init_k(uint32_t* hist, TopState* st, uint32_t K) {
+    for (int b = threadIdx.x; b < 2048; b += blockDim.x) hist[blockIdx.x * 2048 + b] = 0;
+    if (threadIdx.x == 0) st[blockIdx.x] = TopState{0, 0, K, 0};
+}
+
+__global__ void __launch_bounds__(TB) top_hist_k(const float* x, int64_t n, int64_t seg, uint32_t* hist, const TopState* st, int shift, int bits) {
+    __shared__ uint32_t h[2048];
+    const int64_t t = blockIdx.y;
+    const float* row = x + t * n;
+    const int nb = 1 << bits;
+    for (int b = threadIdx.x; b < nb; b += TB) h[b] = 0;
+    __syncthreads();
+    const uint32_t prefix = st[t].prefix, mask = st[t].mask;
+    const int64_t j0 = blockIdx.x * seg, j1 = min(j0 + seg, n);
+    for (int64_t j = j0 + threadIdx.x; j < j1; j += TB) {
+        const uint32_t k = tot_key(row[j]);
+        if ((k & mask) == prefix) atomicAdd(&h[(k >> shift) & (nb - 1)], 1u);
+    }
+    __syncthreads();
+    for (int b = threadIdx.x; b < nb; b += TB)
+        if (h[b]) atomicAdd(&hist[t * 2048 + b], h[b]);
+}
+
+// a block a row: the digit the K-th largest has; the row's histogram zeroed for the next pass
+__global__ void __launch_bounds__(TB) top_select_k(uint32_t* hist, TopState* st, int shift, int bits) {
+    __shared__ uint32_t h[2048];
+    const int64_t t = blockIdx.x;
+    const int nb = 1 << bits;
+    for (int b = threadIdx.x; b < nb; b += TB) {
+        h[b] = hist[t * 2048 + b];
+        hist[t * 2048 + b] = 0;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t above = 0;
+        int d = nb - 1;
+        for (; d > 0; --d) {
+            if (above + h[d] >= st[t].left) break;
+            above += h[d];
+        }
+        st[t].prefix |= (uint32_t) d << shift;
+        st[t].mask |= (uint32_t) (nb - 1) << shift;
+        st[t].left -= above;
+    }
+}
+
+// each block's count of keys above the K-th and equal to it
+__global__ void __launch_bounds__(TB) top_count_k(const float* x, int64_t n, int64_t seg, const TopState* st, uint32_t* cnt) {
+    __shared__ uint32_t sg[TB / 32], se[TB / 32];
+    const int64_t t = blockIdx.y;
+    const float* row = x + t * n;
+    const uint32_t kth = st[t].prefix;
+    const int64_t j0 = blockIdx.x * seg, j1 = min(j0 + seg, n);
+    uint32_t gt = 0, eq = 0;
+    for (int64_t j = j0 + threadIdx.x; j < j1; j += TB) {
+        const uint32_t k = tot_key(row[j]);
+        gt += k > kth;
+        eq += k == kth;
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, o);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    }
+    if ((threadIdx.x & 31) == 0) {
+        sg[threadIdx.x >> 5] = gt;
+        se[threadIdx.x >> 5] = eq;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t a = 0, b = 0;
+        for (int w = 0; w < TB / 32; ++w) {
+            a += sg[w];
+            b += se[w];
+        }
+        cnt[(t * gridDim.x + blockIdx.x) * 2] = a;
+        cnt[(t * gridDim.x + blockIdx.x) * 2 + 1] = b;
+    }
+}
+
+// each block's places in order after the blocks before it, with their values
+__global__ void __launch_bounds__(TB) top_write_k(const float* x, int64_t n, int64_t seg, const TopState* st, const uint32_t* cnt, int32_t* idx, float* val,
+                                                  int64_t K) {
+    __shared__ uint32_t wq[TB / 32], we[TB / 32];
+    __shared__ uint32_t base_out, base_eq;
+    const int64_t t = blockIdx.y;
+    const float* row = x + t * n;
+    const uint32_t kth = st[t].prefix, ties = st[t].left;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    if (threadIdx.x == 0) {
+        uint32_t gb = 0, eb = 0;
+        for (unsigned b = 0; b < blockIdx.x; ++b) {
+            gb += cnt[(t * gridDim.x + b) * 2];
+            eb += cnt[(t * gridDim.x + b) * 2 + 1];
+        }
+        base_out = gb + min(eb, ties);
+        base_eq = eb;
+    }
+    __syncthreads();
+    uint32_t out = base_out, eqs = base_eq;
+    int32_t* o = idx + t * K;
+    float* ov = val + t * K;
+    const int64_t j0 = blockIdx.x * seg, j1 = min(j0 + seg, n);
+    for (int64_t c = j0; c < j1; c += TB) {
+        const int64_t j = c + threadIdx.x;
+        uint32_t k = 0;
+        float v = 0.f;
+        bool isg = false, ise = false;
+        if (j < j1) {
+            v = row[j];
+            k = tot_key(v);
+            isg = k > kth;
+            ise = k == kth;
+        }
+        const unsigned be = __ballot_sync(0xffffffffu, ise);
+        if (lane == 0) we[wp] = __popc(be);
+        __syncthreads();
+        uint32_t ebefore = eqs;
+        for (int w = 0; w < wp; ++w) ebefore += we[w];
+        ebefore += __popc(be & ((1u << lane) - 1));
+        const bool take = isg || (ise && ebefore < ties);
+        const unsigned bq = __ballot_sync(0xffffffffu, take);
+        if (lane == 0) wq[wp] = __popc(bq);
+        __syncthreads();
+        uint32_t at = out;
+        for (int w = 0; w < wp; ++w) at += wq[w];
+        at += __popc(bq & ((1u << lane) - 1));
+        if (take && at < (uint32_t) K) {
+            o[at] = (int32_t) j;
+            ov[at] = v;
+        }
+        uint32_t tq = 0, te = 0;
+        for (int w = 0; w < TB / 32; ++w) {
+            tq += wq[w];
+            te += we[w];
+        }
+        out += tq;
+        eqs += te;
+        __syncthreads();
+    }
+}
+
+// a row's entropy of softmax(x / heat), a block a row in one read: each thread's running (max, sum, sum of the
+// shifted logit), joined
+struct Ent {
+    float m, s, sy;
+};
+__device__ __forceinline__ void ent_add(Ent& e, float y) {
+    if (!(y > -INFINITY)) return;
+    if (e.m == -INFINITY) {
+        e = Ent{y, 1.f, 0.f};
+    } else if (y <= e.m) {
+        const float w = __expf(y - e.m);
+        e.s += w;
+        e.sy += w * (y - e.m);
+    } else {
+        const float d = e.m - y, w = __expf(d);
+        e.sy = w * (e.sy + d * e.s);
+        e.s = w * e.s + 1.f;
+        e.m = y;
+    }
+}
+__device__ __forceinline__ Ent ent_join(Ent a, Ent b) {
+    if (a.m == -INFINITY) return b;
+    if (b.m == -INFINITY) return a;
+    const float m = fmaxf(a.m, b.m), da = a.m - m, db = b.m - m, wa = __expf(da), wb = __expf(db);
+    return Ent{m, wa * a.s + wb * b.s, wa * (a.sy + da * a.s) + wb * (b.sy + db * b.s)};
+}
+__global__ void __launch_bounds__(1024) ent_k(const float* x, int64_t n, float inv_heat, float* ent) {
+    __shared__ Ent red[32];
+    const float* row = x + (int64_t) blockIdx.x * n;
+    Ent e{-INFINITY, 0.f, 0.f};
+    for (int64_t j = threadIdx.x; j < n; j += blockDim.x) ent_add(e, row[j] * inv_heat);
+    for (int o = 16; o > 0; o >>= 1) {
+        const Ent b{__shfl_xor_sync(0xffffffffu, e.m, o), __shfl_xor_sync(0xffffffffu, e.s, o), __shfl_xor_sync(0xffffffffu, e.sy, o)};
+        e = ent_join(e, b);
+    }
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = e;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        Ent a = red[0];
+        for (int w = 1; w < (int) (blockDim.x >> 5); ++w) a = ent_join(a, red[w]);
+        ent[blockIdx.x] = a.s > 0.f ? logf(a.s) - a.sy / a.s : 0.f;
+    }
+}
+
 int64_t splits_for(int64_t lo, int64_t hi) { return hi <= lo ? 1 : (hi - 1) / SPLIT - lo / SPLIT + 1; }
 
 }  // namespace
@@ -624,6 +822,33 @@ int ns_mg_df_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, int
                                                                                             (int) T, (int) Hq, (int) Hkv, scale, pm, pl, pa, sctx);
     NS_LAUNCH_CHECK();
     attn_merge_k<<<dim3((unsigned) T, (unsigned) Hq), D, 0, g->q>>>(pm, pl, pa, out, (int) T, (int) Hq, S);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int64_t ns_mg_top_scratch(int64_t T) { return T * (2048 * 4 + (int64_t) sizeof(TopState) + 256 * 8); }
+
+int ns_mg_top(ns_gpu* g, const float* x, int64_t T, int64_t n, int64_t K, float heat, int32_t* idx, float* val, float* ent, void* scratch) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    if (n < K || K <= 0) return ns_fail("ns_mg_top: fewer values than asked for");
+    const int64_t nb = std::min<int64_t>(256, std::max<int64_t>(1, n / 4096));
+    const int64_t seg = ((n + nb - 1) / nb + TB - 1) / TB * TB;
+    const unsigned blk = (unsigned) ((n + seg - 1) / seg);
+    uint32_t* hist = (uint32_t*) scratch;
+    TopState* st = (TopState*) (hist + T * 2048);
+    uint32_t* cnt = (uint32_t*) (st + T);
+    top_init_k<<<(unsigned) T, TB, 0, g->q>>>(hist, st, (uint32_t) K);
+    const int sh[3] = {21, 10, 0}, bits[3] = {11, 11, 10};
+    for (int p = 0; p < 3; ++p) {
+        top_hist_k<<<dim3(blk, (unsigned) T), TB, 0, g->q>>>(x, n, seg, hist, st, sh[p], bits[p]);
+        top_select_k<<<(unsigned) T, TB, 0, g->q>>>(hist, st, sh[p], bits[p]);
+    }
+    top_count_k<<<dim3(blk, (unsigned) T), TB, 0, g->q>>>(x, n, seg, st, cnt);
+    top_write_k<<<dim3(blk, (unsigned) T), TB, 0, g->q>>>(x, n, seg, st, cnt, idx, val, K);
+    if (ent && heat > 0.f) ent_k<<<(unsigned) T, 1024, 0, g->q>>>(x, n, 1.f / heat, ent);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
