@@ -6,6 +6,8 @@
 # conversion; Qwen3: Apache-2.0).
 id: moss-soundeffect-2.0
 kind: audio
+family: MOSS
+released: 2026-05-25             # Hugging Face createdAt of OpenMOSS-Team/MOSS-SoundEffect-v2.0 (the original model)
 arch: mosssfx
 title: 'MOSS-SoundEffect v2.0 (sound effects from a description: ambience, cities, creatures, human actions; 48 kHz mono, up to 30 s; Apache-2.0)'
 about: 'OpenMOSS''s MOSS-SoundEffect v2.0 in Rust and CUDA: a 1.3B Wan DiT (30 blocks of 1536) trained by flow matching over a DAC VAE''s 128-channel latents (50 a second, 48 kHz mono), conditioned on Qwen3-1.7B''s last hidden state of the description with its length (" duration: 10.0s"); 100 steps with guidance 4 against the empty prompt, shift 5. It always denoises 30 s and crops to the length asked, so any length costs the same (about 35 s on a laptop A5000). audio.generate: instructions the description (English or Chinese), seconds 0.1 to 30, steps, cfg, seed; options negative (a negative prompt), shift'
