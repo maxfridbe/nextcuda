@@ -295,6 +295,10 @@ export interface ModelView {
   released?: string | null;
   /** its functionality, as words for the page's filter (home/tags.rs: derived from its entry and card, then the card's own tags) */
   tags?: string[];
+  /** a live conversation in lockstep over /v1/realtime (every frame of audio in answered by a frame out); its card's speech lists lockstep */
+  lockstep?: boolean;
+  /** an audio model: the longest audio a request may ask (seconds), from its entry or card; none: not an audio model or not stated */
+  max_seconds?: number | null;
   /** an image model's request rules (its card's `controls`, schema 1: docs/models.md "Image controls"); none: not stated */
   controls?: unknown | null;
   /** what its text may carry inline (its card's annotations, model-cards/annotations.yml) and the note beside them */

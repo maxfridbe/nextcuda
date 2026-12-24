@@ -866,6 +866,14 @@ components:
           items:
             type: string
           description: 'its functionality, as words for the page''s filter (home/tags.rs: derived from its entry and card, then the card''s own tags)'
+        lockstep:
+          type: boolean
+          description: a live conversation in lockstep over /v1/realtime (every frame of audio in answered by a frame out); its card's speech lists lockstep
+        max_seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'an audio model: the longest audio a request may ask (seconds), from its entry or card; none: not an audio model or not stated'
         controls:
           anyOf:
           - {}

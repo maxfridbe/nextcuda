@@ -276,6 +276,14 @@ pub struct ModelView {
     /// own tags)
     #[serde(default)]
     pub tags: Vec<String>,
+    /// a live conversation in lockstep over /v1/realtime (every frame of audio in answered by a frame out); its card's
+    /// speech lists lockstep
+    #[serde(default)]
+    pub lockstep: bool,
+    /// an audio model: the longest audio a request may ask (seconds), from its entry or card; none: not an audio model
+    /// or not stated
+    #[serde(default)]
+    pub max_seconds: Option<f64>,
     /// an image model's request rules (its card's `controls`, schema 1: docs/models.md "Image controls"); none: not stated
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controls: Option<Value>,
