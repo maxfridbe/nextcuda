@@ -541,15 +541,44 @@ impl Muse {
     /// whatever rows share the pass); fewer, or a type they lack (Q5_K): up to 16 rows the one-column products eight
     /// rows a call (also the same bits however many rows share the call), more the decode products. Either way a
     /// verify row is its one-row pass. x's quantized forms kept in `xq` for the next product that reads it
+    /// Q5_K (four layers' attention) has its tile products in prompt passes only: decode and verify keep the row
+    /// products' bits. (q5, tiles): whether `matmul` takes Q5_K's tile products, any tile products
+    fn tiles_for(&self, w: &Mat, t: usize) -> (bool, bool) {
+        let kk = w.cols;
+        let q5 = self.q5_tiles && w.ty == GType::Q5K && t > MAX_VERIFY && kk % 256 == 0;
+        // SAFETY: arithmetic only.
+        let tiles = q5 || (t >= self.tiles_from && !(self.fast1 && t == 1) && unsafe { (self.k.mmq_supported)(w.ty.code() as c_int) } != 0 && kk % 256 == 0);
+        (q5, tiles)
+    }
+
+    /// The input of `w`'s product made by the SwiGLU (op 0: a gate, b up) or the attention gate (op 1: a times the
+    /// sigmoid of b, a overwritten with it) in the launch that quantizes it, when `matmul` would quantize it for the
+    /// tile products in layout 2 (the 256-value block types; NS_MG_FUSE): the same bytes as the two launches. None:
+    /// not done (the caller runs the op alone)
+    fn fused_input(&self, w: &Mat, op: c_int, a: &DevBuf, b: &DevBuf, t: usize) -> Result<Option<XQ>> {
+        let (q5, tiles) = self.tiles_for(w, t);
+        if !self.fuse || !tiles {
+            return Ok(None);
+        }
+        let k = self.k;
+        let qty = if q5 { GType::Q4K.code() as c_int } else { w.ty.code() as c_int };
+        // SAFETY: arithmetic only.
+        if unsafe { (k.mmq_layout)(qty) } != 2 {
+            return Ok(None);
+        }
+        let kk = w.cols as i64;
+        // SAFETY: arithmetic only; then a and b [t][cols] -> the op's rows quantized (and for the gate, a overwritten).
+        let qb = self.arena.bytes(unsafe { (k.mmq_q8_bytes)(kk, t as i64) })?;
+        let out = if op == 1 { a.fp() } else { std::ptr::null_mut() };
+        ffi::check(unsafe { (k.quant_fused)(self.raw(), op, a.fp(), b.fp(), out, t as i64, kk, f32::INFINITY, qb.ptr()) }, "fused quantize")?;
+        Ok(Some(vec![(2, qb.view(0, qb.len)?)]))
+    }
+
     pub(crate) fn matmul(&self, w: &Mat, x: &DevBuf, xq: &mut XQ, t: usize, y: &DevBuf) -> Result<()> {
         let k = self.k;
         let ty = w.ty.code() as c_int;
         let (n, kk) = (w.rows as i64, w.cols as i64);
-        // Q5_K (four layers' attention) has its tile products in prompt passes only: decode and verify keep the row
-        // products' bits
-        let q5 = self.q5_tiles && w.ty == GType::Q5K && t > MAX_VERIFY && kk % 256 == 0;
-        // SAFETY: arithmetic only.
-        let tiles = q5 || (t >= self.tiles_from && !(self.fast1 && t == 1) && unsafe { (k.mmq_supported)(ty) } != 0 && kk % 256 == 0);
+        let (q5, tiles) = self.tiles_for(w, t);
         if !tiles {
             let found = xq.iter().find(|(l, _)| *l == -1).map(|(_, b)| b.view(0, b.len)).transpose()?;
             let qb = match found {
@@ -755,19 +784,31 @@ impl Muse {
             self.matmul(&ly.gate, &h, &mut xq, t, &gt)?;
             let swa = g.swa[l];
             let (kc, vc, cap) = &s.kv[l];
-            // SAFETY: q [t][heads x 128], k [t][kv heads x 128], normed (and turned) in place; then the keys and values
-            // into the cache at p0.., the attention, the gate.
             self.pm("qknorm");
-            unsafe {
-                ffi::check((k.qk_norm_rope)(self.raw(), q.fp(), nq as i64, t as i64, g.heads as i64, ly.q_norm.fp(), g.eps, swa as c_int, g.theta, p0 as i64, rp),
-                           "q norm")?;
-                ffi::check((k.qk_norm_rope)(self.raw(), kk.fp(), nkv as i64, t as i64, g.heads_kv as i64, ly.k_norm.fp(), g.eps, swa as c_int, g.theta, p0 as i64, rp),
-                           "k norm")?;
+            if self.fuse {
+                // SAFETY: q [t][heads x 128], k [t][kv heads x 128], normed (and turned) in place; then the keys and
+                // values into the cache at p0.. (one launch).
+                unsafe {
+                    ffi::check((k.qkv_prep)(self.raw(), q.fp(), nq as i64, g.heads as i64, ly.q_norm.fp(), kk.fp(), nkv as i64, vv.fp(), nkv as i64,
+                                            g.heads_kv as i64, ly.k_norm.fp(), t as i64, g.eps, swa as c_int, g.theta, p0 as i64, rp, *cap as i64, kc.ptr(),
+                                            vc.ptr()), "q k norms and store")?;
+                }
+                tap(&format!("{}-{l}", if swa { "Qcur_rope" } else { "Qcur_normed" }), &q)?;
+                tap(&format!("{}-{l}", if swa { "Kcur_rope" } else { "Kcur_normed" }), &kk)?;
+            } else {
+                // SAFETY: as above, a launch each.
+                unsafe {
+                    ffi::check((k.qk_norm_rope)(self.raw(), q.fp(), nq as i64, t as i64, g.heads as i64, ly.q_norm.fp(), g.eps, swa as c_int, g.theta, p0 as i64,
+                                                rp), "q norm")?;
+                    ffi::check((k.qk_norm_rope)(self.raw(), kk.fp(), nkv as i64, t as i64, g.heads_kv as i64, ly.k_norm.fp(), g.eps, swa as c_int, g.theta,
+                                                p0 as i64, rp), "k norm")?;
+                }
                 tap(&format!("{}-{l}", if swa { "Qcur_rope" } else { "Qcur_normed" }), &q)?;
                 tap(&format!("{}-{l}", if swa { "Kcur_rope" } else { "Kcur_normed" }), &kk)?;
                 self.pm("kvstore");
-                ffi::check((k.kv_store)(self.raw(), kk.fp(), nkv as i64, vv.fp(), nkv as i64, t as i64, g.heads_kv as i64, hd as i64, *cap as i64, p0 as i64,
-                                        kc.ptr(), vc.ptr()), "kv store")?;
+                // SAFETY: as above.
+                ffi::check(unsafe { (k.kv_store)(self.raw(), kk.fp(), nkv as i64, vv.fp(), nkv as i64, t as i64, g.heads_kv as i64, hd as i64, *cap as i64,
+                                                 p0 as i64, kc.ptr(), vc.ptr()) }, "kv store")?;
             }
             let att = a.f32(t * nq)?;
             let window = if swa { g.window as i64 } else { 0 };
@@ -779,12 +820,18 @@ impl Muse {
                                          window, rp, mp, att.fp(), sc.fp()) }, "attention")?;
             tap(&format!("attn_out-{l}"), &att)?;
             self.pm("gate");
-            // SAFETY: t x heads x 128 floats each.
-            ffi::check(unsafe { (k.gate)(self.raw(), att.fp(), gt.fp(), (t * nq) as i64) }, "gate")?;
+            let mut xqo = match self.fused_input(&ly.o, 1, &att, &gt, t)? {
+                Some(v) => v,
+                None => {
+                    // SAFETY: t x heads x 128 floats each.
+                    ffi::check(unsafe { (k.gate)(self.raw(), att.fp(), gt.fp(), (t * nq) as i64) }, "gate")?;
+                    Vec::new()
+                }
+            };
             tap(&format!("attn_gated-{l}"), &att)?;
             let o = a.f32(t * ne)?;
             self.pm("p.o");
-            self.matmul(&ly.o, &att, &mut Vec::new(), t, &o)?;
+            self.matmul(&ly.o, &att, &mut xqo, t, &o)?;
             tap(&format!("attn_o_proj-{l}"), &o)?;
             let mut xq3: XQ = Vec::new();
             self.pm("post");
@@ -805,10 +852,16 @@ impl Muse {
             self.matmul(&ly.ffn_gate, &h, &mut xq3, t, &fg)?;
             self.matmul(&ly.up, &h, &mut xq3, t, &up)?;
             self.pm("swiglu");
-            // SAFETY: t x n_ff floats each; the result over the gate.
-            ffi::check(unsafe { (k.swiglu)(self.raw(), fg.fp(), up.fp(), fg.fp(), (t * nf) as i64, f32::INFINITY) }, "swiglu")?;
+            let mut xqd = match self.fused_input(&ly.down, 0, &fg, &up, t)? {
+                Some(v) => v,
+                None => {
+                    // SAFETY: t x n_ff floats each; the result over the gate.
+                    ffi::check(unsafe { (k.swiglu)(self.raw(), fg.fp(), up.fp(), fg.fp(), (t * nf) as i64, f32::INFINITY) }, "swiglu")?;
+                    Vec::new()
+                }
+            };
             self.pm("p.down");
-            self.matmul(&ly.down, &fg, &mut Vec::new(), t, &o)?;
+            self.matmul(&ly.down, &fg, &mut xqd, t, &o)?;
             tap(&format!("ffn_out-{l}"), &o)?;
             self.pm("post");
             match self.layers.get(l + 1).filter(|_| self.fuse) {

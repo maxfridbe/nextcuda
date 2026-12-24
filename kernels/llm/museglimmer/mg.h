@@ -22,8 +22,15 @@ typedef struct ns_gpu ns_gpu;
  * (pos on the device) */
 int ns_mg_qk_norm_rope(ns_gpu* g, float* x, int64_t xs, int64_t T, int64_t H, const float* w, float eps, int rope, float theta, int64_t p0,
                        const int32_t* pos);
+/* the query and key heads' norms and turns (as ns_mg_qk_norm_rope on each) and the keys and values into the half cache
+   (as ns_llm_ergo_kv_store) in one launch */
+int ns_mg_qkv_prep(ns_gpu* g, float* q, int64_t qs, int64_t Hq, const float* wq, float* k, int64_t ks, const float* v, int64_t vs, int64_t Hkv,
+                   const float* wk, int64_t T, float eps, int rope, float theta, int64_t p0, const int32_t* pos, int64_t cap, void* kc, void* vc);
 /* a [n] *= sigmoid(gate [n]) */
 int ns_mg_gate(ns_gpu* g, float* a, const float* gate, int64_t n);
+/* the SwiGLU (op 0: a gate, b up, limit as ns_q35_swiglu's) or the attention gate (op 1: a times the sigmoid of b, also
+   into out when not null) of x [T][K], quantized as ns_q35_mmq_quantize does for a 256-value block type (layout 2) */
+int ns_mg_quant_fused(ns_gpu* g, int op, const float* a, const float* b, float* out, int64_t T, int64_t K, float limit, void* xq);
 /* x [T][C] += rms_norm(y [T][C], eps) * w (a post norm into the residual) */
 int ns_mg_post_add(ns_gpu* g, float* x, const float* y, const float* w, int64_t T, int64_t C, float eps);
 /* ns_mg_post_add then ns_nh_rms_norm in one launch, the same bits: x [T][C] += rms_norm(y, ep) * wp; h [T][C] =

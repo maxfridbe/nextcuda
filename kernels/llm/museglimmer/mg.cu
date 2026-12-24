@@ -64,12 +64,8 @@ __device__ float block_sum(float v, float* red) {
 }
 
 // a warp a (row, head): 4 values a lane (two adjacent pairs)
-__global__ void qk_norm_rope_k(float* x, int64_t xs, int T, int H, const float* w, float eps, int rope, float ts, int64_t p0, const int32_t* pos) {
-    const int64_t unit = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    if (unit >= (int64_t) T * H) return;
-    const int lane = threadIdx.x & 31;
-    const int64_t t = unit / H, h = unit % H;
-    float* r = x + t * xs + h * D + lane * 4;
+// a head's 128 values (a lane 4 of them at r): RMS norm by w, then turned by position p (rope)
+__device__ __forceinline__ float4 qk_head(float* r, int lane, const float* w, float eps, int rope, float ts, float p) {
     float4 v = *(float4*) r;
     const float ss = warp_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
     const float m = rsqrtf(ss / (float) D + eps);
@@ -79,7 +75,6 @@ __global__ void qk_norm_rope_k(float* x, int64_t xs, int T, int H, const float* 
     v.z = v.z * m * wv.z;
     v.w = v.w * m * wv.w;
     if (rope) {
-        const float p = (float) (pos ? (int64_t) pos[t] : p0 + t);
         const int i0 = lane * 2;
         float s0, c0, s1, c1;
         sincosf(p * powf(ts, (float) i0), &s0, &c0);
@@ -91,6 +86,42 @@ __global__ void qk_norm_rope_k(float* x, int64_t xs, int T, int H, const float* 
         v.w = c * s1 + d * c1;
     }
     *(float4*) r = v;
+    return v;
+}
+
+__global__ void qk_norm_rope_k(float* x, int64_t xs, int T, int H, const float* w, float eps, int rope, float ts, int64_t p0, const int32_t* pos) {
+    const int64_t unit = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (unit >= (int64_t) T * H) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t t = unit / H, h = unit % H;
+    qk_head(x + t * xs + h * D + lane * 4, lane, w, eps, rope, ts, (float) (pos ? (int64_t) pos[t] : p0 + t));
+}
+
+// the query heads' and the key heads' norms (and turns) in one launch, the keys then into the half cache with the
+// values (as ns_llm_ergo_kv_store: slot (p0 + t) % cap, round to nearest): the same bits as the three launches
+__global__ void qkv_prep_k(float* q, int64_t qs, int Hq, const float* wq, float* k, int64_t ks, const float* v, int64_t vs, int Hkv, const float* wk, int T,
+                           float eps, int rope, float ts, int64_t p0, const int32_t* pos, int64_t cap, __half* kc, __half* vc) {
+    int64_t unit = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (unit < (int64_t) T * Hq) {
+        const int64_t t = unit / Hq, h = unit % Hq;
+        qk_head(q + t * qs + h * D + lane * 4, lane, wq, eps, rope, ts, (float) (pos ? (int64_t) pos[t] : p0 + t));
+        return;
+    }
+    unit -= (int64_t) T * Hq;
+    if (unit >= (int64_t) T * Hkv) return;
+    const int64_t t = unit / Hkv, h = unit % Hkv;
+    const float4 kv = qk_head(k + t * ks + h * D + lane * 4, lane, wk, eps, rope, ts, (float) (pos ? (int64_t) pos[t] : p0 + t));
+    const float4 vv = *(const float4*) (v + t * vs + h * D + lane * 4);
+    const int64_t at = (h * cap + (p0 + t) % cap) * D + lane * 4;
+    kc[at] = __float2half_rn(kv.x);
+    kc[at + 1] = __float2half_rn(kv.y);
+    kc[at + 2] = __float2half_rn(kv.z);
+    kc[at + 3] = __float2half_rn(kv.w);
+    vc[at] = __float2half_rn(vv.x);
+    vc[at + 1] = __float2half_rn(vv.y);
+    vc[at + 2] = __float2half_rn(vv.z);
+    vc[at + 3] = __float2half_rn(vv.w);
 }
 
 __global__ void gate_k(float* a, const float* g, int64_t n) {
@@ -1307,6 +1338,60 @@ __global__ void attn_merge2_k(const float* pm, const float* pl, const float* pa,
 }
 
 
+// ---- the SwiGLU (ns_q35_swiglu's arithmetic) or the attention gate (gate_k's) joined with the next product's input
+// quantization: the tile products' layout 2 for the 256-value block types, as ns_q35_tiles_quantize makes it
+// (q35_tiles.cu's xq_k<128>: a warp a (chunk, row), a lane 8 values, a scale a 128). The same values and bytes as the
+// two launches. OP 0: SwiGLU of a (gate) and b (up), limit as ns_q35_swiglu's; OP 1: a times the sigmoid of b, the
+// gated rows also written to `out` (when not null) for the taps
+constexpr int XQ_CH = 256, XQ_G = 128;
+inline int64_t xq_tpad(int64_t t) { return t <= 32 ? 32 : t <= 64 ? 64 : (t + 127) / 128 * 128; }
+template <int OP>
+__global__ void xq_fused_k(const float* a, const float* b, float* out, uint8_t* __restrict__ xq, int64_t T, int64_t tp, int64_t K,
+                           float limit) {
+    const int64_t wid = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t nch = K / XQ_CH;
+    if (wid >= nch * tp) return;
+    const int64_t c = wid / tp, t = wid % tp;
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = 0.f;
+        if (t < T) {
+            const int64_t at = t * K + c * XQ_CH + lane * 8 + i;
+            if (OP == 0) {
+                const float g = fminf(a[at], limit);
+                const float u = fminf(fmaxf(b[at], -limit), limit);
+                v[i] = g / (1.0f + expf(-g)) * u;
+            } else {
+                v[i] = a[at] * (1.f / (1.f + __expf(-b[at])));
+                if (out) out[at] = v[i];
+            }
+        }
+    }
+    float am = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(v[i]));
+#pragma unroll
+    for (int o = 1; o < XQ_G / 8; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float d = am / 127.f;
+    uint32_t w0 = 0, w1 = 0;
+    int sum = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int qv = am == 0.f ? 0 : (int) roundf(v[i] / d);
+        sum += qv;
+        if (i < 4) w0 |= (uint32_t) (qv & 255) << (8 * i);
+        else w1 |= (uint32_t) (qv & 255) << (8 * (i - 4));
+    }
+    *(uint2*) (xq + (c * tp + t) * XQ_CH + lane * 8) = make_uint2(w0, w1);
+    float* D = (float*) (xq + nch * tp * XQ_CH);
+    int16_t* S = (int16_t*) (D + nch * (XQ_CH / XQ_G) * tp);
+    if (lane % (XQ_G / 8) == 0) D[(c * (XQ_CH / XQ_G) + lane / (XQ_G / 8)) * tp + t] = d;
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    if ((lane & 1) == 0) S[(c * tp + t) * 16 + lane / 2] = (int16_t) sum;
+}
+
 int64_t splits_for(int64_t lo, int64_t hi) { return hi <= lo ? 1 : (hi - 1) / SPLIT - lo / SPLIT + 1; }
 
 // NS_MG_ATTN_MQ: verify passes (2..32 rows) on attn_mq_k (the same bits as attn_k): 0 off, 1 by the pass's blocks (the
@@ -1372,6 +1457,36 @@ int ns_mg_qk_norm_rope(ns_gpu* g, float* x, int64_t xs, int64_t T, int64_t H, co
     if (T * H <= 0) return 0;
     const float ts = powf(theta, -2.0f / (float) D);
     qk_norm_rope_k<<<nblk(T * H, 8), 256, 0, g->q>>>(x, xs, (int) T, (int) H, w, eps, rope, ts, p0, pos);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_mg_qkv_prep(ns_gpu* g, float* q, int64_t qs, int64_t Hq, const float* wq, float* k, int64_t ks, const float* v, int64_t vs, int64_t Hkv,
+                   const float* wk, int64_t T, float eps, int rope, float theta, int64_t p0, const int32_t* pos, int64_t cap, void* kc, void* vc) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    if (T > cap) return ns_fail("ns_mg_qkv_prep: more rows than the cache has slots");
+    const float ts = powf(theta, -2.0f / (float) D);
+    qkv_prep_k<<<nblk(T * (Hq + Hkv), 8), 256, 0, g->q>>>(q, qs, (int) Hq, wq, k, ks, v, vs, (int) Hkv, wk, (int) T, eps, rope, ts, p0, pos, cap, (__half*) kc,
+                                                          (__half*) vc);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+// the SwiGLU (op 0: a gate, b up, limit) or the attention gate (op 1: a times the sigmoid of b, also into out when not
+// null) of x [T][K], quantized into the tile products' layout 2 (ns_q35_mmq_quantize's for a 256-value block type)
+int ns_mg_quant_fused(ns_gpu* g, int op, const float* a, const float* b, float* out, int64_t T, int64_t K, float limit, void* xq) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (K % XQ_CH != 0) return ns_fail("ns_mg_quant_fused: K not a multiple of 256");
+    if (T <= 0) return 0;
+    const int64_t tp = xq_tpad(T), n = (K / XQ_CH) * tp * 32;
+    const unsigned blocks = (unsigned) ((n + 255) / 256);
+    if (op == 0) xq_fused_k<0><<<blocks, 256, 0, g->q>>>(a, b, nullptr, (uint8_t*) xq, T, tp, K, limit);
+    else xq_fused_k<1><<<blocks, 256, 0, g->q>>>(a, b, out, (uint8_t*) xq, T, tp, K, limit);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

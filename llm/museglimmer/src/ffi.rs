@@ -18,6 +18,8 @@ pub struct Api {
     // mg.h
     pub qk_norm_rope: unsafe extern "C" fn(G, FM, i64, i64, i64, F, f32, c_int, f32, i64, *const i32) -> c_int,
     pub gate: unsafe extern "C" fn(G, FM, F, i64) -> c_int,
+    pub quant_fused: unsafe extern "C" fn(G, c_int, F, F, FM, i64, i64, f32, M) -> c_int,
+    pub qkv_prep: unsafe extern "C" fn(G, FM, i64, i64, F, FM, i64, F, i64, i64, F, i64, f32, c_int, f32, i64, *const i32, i64, M, M) -> c_int,
     pub post_add: unsafe extern "C" fn(G, FM, F, F, i64, i64, f32) -> c_int,
     pub rms_plain: unsafe extern "C" fn(G, F, FM, i64, i64, f32) -> c_int,
     pub post_rms: unsafe extern "C" fn(G, FM, F, F, F, FM, i64, i64, f32, f32) -> c_int,
@@ -85,6 +87,8 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
         Ok(Api {
             qk_norm_rope: sym!("ns_mg_qk_norm_rope"),
             gate: sym!("ns_mg_gate"),
+            quant_fused: sym!("ns_mg_quant_fused"),
+            qkv_prep: sym!("ns_mg_qkv_prep"),
             post_add: sym!("ns_mg_post_add"),
             rms_plain: sym!("ns_mg_rms_plain"),
             post_rms: sym!("ns_mg_post_rms"),
