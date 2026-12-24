@@ -1124,6 +1124,189 @@ __global__ void __launch_bounds__(TCW * 32) attn_tc_k(const float* q, int64_t qs
     }
 }
 
+// ---- opt-in (NS_MG_ATTN_TCV=1): decode and verify passes on the tensor cores (attn_tcv_k), f16 queries and weights
+// as the prompt's attn_tc_k, so not attn_k's bits; but a row's own bits whatever rows share its pass, so drafted text
+// stays the same as undrafted: a warp a row (its key head's 16 query heads the products' rows), keys split at absolute
+// multiples of SPLIT and tiled at absolute multiples of TCT, each product element a function of its query and key
+// alone, the online softmax and the merge per row and head. Under a mask the pass's own keys sit in a slab beside the
+// tile, and each lane points the matrix loads at its row's path keys (ldmatrix takes a row address a lane).
+constexpr int TVS = 32;   // the slab's rows: a pass's keys
+template <int W>
+struct TcvSmem {
+    __half k[TCT][TCP];
+    __half v[TCT][TCP];
+    __half sk[TVS][TCP];
+    __half sv[TVS][TCP];
+    __half zero[TCP];
+};
+
+template <int W>
+__global__ void __launch_bounds__(W * 32) attn_tcv_k(const float* q, int64_t qs, const __half* kc, const __half* vc, int T, int Hq, int64_t cap,
+                                                    int64_t p0, int64_t window, const int32_t* rpos, const uint32_t* mask, float* pm, float* pl,
+                                                    float* pa, int64_t s0) {
+    extern __shared__ __align__(16) unsigned char raw[];
+    TcvSmem<W>& sm = *(TcvSmem<W>*) raw;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int g = lane >> 2, tig = lane & 3;
+    const int kvh = blockIdx.y;
+    const int r0 = blockIdx.x * W;
+    const int nr = min(W, T - r0);
+    const int t = r0 + min(warp, nr - 1);
+    const bool mine = warp < nr;
+    const int64_t rp = row_pos(rpos, p0, t);
+    const uint32_t mt = mask ? mask[t] : 0u;
+    const int npath = __popc(mt);
+    const int64_t rlo = window > 0 && rp - window + 1 > 0 ? rp - window + 1 : 0;
+    // the block's keys: the lowest its rows see to the highest, within the split
+    int64_t blo = INT64_MAX, bhi = 0;
+    for (int i = 0; i < nr; ++i) {
+        const int64_t p = row_pos(rpos, p0, r0 + i);
+        const int64_t l = window > 0 && p - window + 1 > 0 ? p - window + 1 : 0;
+        blo = l < blo ? l : blo;
+        bhi = p + 1 > bhi ? p + 1 : bhi;
+    }
+    const int64_t a = (s0 + blockIdx.z) * SPLIT, b = a + SPLIT;
+    blo = blo > a ? blo : a;
+    bhi = bhi < b ? bhi : b;
+    // the pass's keys into the slab (under a mask, when the split reaches them)
+    for (int i = threadIdx.x; i < TCP / 8; i += blockDim.x) *(uint4*) &sm.zero[i * 8] = make_uint4(0, 0, 0, 0);
+    if (mask && bhi > p0) {
+        for (int i = threadIdx.x; i < T * (D / 8); i += blockDim.x) {
+            const int n = i / (D / 8), c = (i % (D / 8)) * 8;
+            const int64_t at = ((int64_t) kvh * cap + (p0 + n) % cap) * D + c;
+            *(uint4*) &sm.sk[n][c] = *(const uint4*) (kc + at);
+            *(uint4*) &sm.sv[n][c] = *(const uint4*) (vc + at);
+        }
+    }
+    uint32_t qa[8][4];
+    {
+        const float* qr = q + (int64_t) t * qs + (int64_t) (kvh * 16 + g) * D + tig * 2;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const float2 x0 = *(const float2*) (qr + c * 16), x1 = *(const float2*) (qr + 8 * D + c * 16);
+            const float2 x2 = *(const float2*) (qr + c * 16 + 8), x3 = *(const float2*) (qr + 8 * D + c * 16 + 8);
+            qa[c][0] = tc_h2(x0.x, x0.y);
+            qa[c][1] = tc_h2(x1.x, x1.y);
+            qa[c][2] = tc_h2(x2.x, x2.y);
+            qa[c][3] = tc_h2(x3.x, x3.y);
+        }
+    }
+    float o[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float mx[2] = {-1e30f, -1e30f}, sum[2] = {0.f, 0.f};
+    const float sl2 = rsqrtf((float) D) * 1.4426950408889634f;
+    const int64_t first = blo < bhi ? (blo / TCT) * TCT : bhi;
+    for (int64_t k0 = first; k0 < bhi; k0 += TCT) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < TCT * (D / 8); i += blockDim.x) {
+            const int kk = i >> 4, c = (i & 15) * 8;
+            const int64_t kp = k0 + kk;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (kp >= blo && kp < bhi && !(mask && kp >= p0)) {
+                const int64_t at = ((int64_t) kvh * cap + kp % cap) * D + c;
+                kv = *(const uint4*) (kc + at);
+                vv = *(const uint4*) (vc + at);
+            }
+            *(uint4*) &sm.k[kk][c] = kv;
+            *(uint4*) &sm.v[kk][c] = vv;
+        }
+        __syncthreads();
+        if (!mine || k0 > rp || k0 + TCT <= rlo) continue;   // none of this tile's keys are the row's
+        // where a key's row is: the tile's, or under a mask past p0 its path key's in the slab (none: zeros)
+        auto krow = [&](int ki, bool val) -> const __half* {
+            const int64_t kp = k0 + ki;
+            if (!(mask && kp >= p0)) return val ? sm.v[ki] : sm.k[ki];
+            const int64_t s = kp <= rp ? path_slot(mt, kp, p0) : -1;
+            return s < 0 ? sm.zero : (val ? sm.sv[s - p0] : sm.sk[s - p0]);
+        };
+        float sc[8][4];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sc[i][0] = sc[i][1] = sc[i][2] = sc[i][3] = 0.f;
+#pragma unroll
+        for (int up = 0; up < 4; ++up) {
+            const __half* kr = krow(16 * up + (lane >> 4) * 8 + (lane & 7), false);
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                uint32_t bb[4];
+                tc_ldsm(bb, kr + c * 16 + (lane & 8));
+                tc_mma(sc[2 * up], qa[c], bb[0], bb[1]);
+                tc_mma(sc[2 * up + 1], qa[c], bb[2], bb[3]);
+            }
+        }
+        uint32_t pa_[4][4];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float best = mx[h];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int64_t kp = k0 + (i >> 1) * 8 + tig * 2 + (i & 1);
+                float& v = sc[i >> 1][2 * h + (i & 1)];
+                v = kp >= rlo && kp <= rp && (!mask || kp < p0 || kp - p0 < npath) ? v * sl2 : -1e30f;
+                best = fmaxf(best, v);
+            }
+            best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, 1));
+            best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, 2));
+            const float fade = exp2f(mx[h] - best);
+            mx[h] = best;
+            sum[h] *= fade;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                o[i][2 * h] *= fade;
+                o[i][2 * h + 1] *= fade;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float x = exp2f(sc[i][2 * h] - best), y = exp2f(sc[i][2 * h + 1] - best);
+                sum[h] += x + y;
+                pa_[i >> 1][(i & 1) * 2 + h] = tc_h2(x, y);
+            }
+        }
+#pragma unroll
+        for (int up = 0; up < 4; ++up) {
+            const __half* vr = krow(16 * up + (lane & 15), true);
+#pragma unroll
+            for (int part = 0; part < 8; ++part) {
+                uint32_t bb[4];
+                tc_ldsm_t(bb, vr + part * 16 + (lane >> 4) * 8);
+                tc_mma(o[2 * part], pa_[up], bb[0], bb[1]);
+                tc_mma(o[2 * part + 1], pa_[up], bb[2], bb[3]);
+            }
+        }
+    }
+    if (!mine) return;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float all = sum[h] + __shfl_xor_sync(0xffffffffu, sum[h], 1);
+        all += __shfl_xor_sync(0xffffffffu, all, 2);
+        const int hd = kvh * 16 + g + 8 * h;
+        const int64_t at = ((int64_t) blockIdx.z * T + t) * Hq + hd;
+        if (tig == 0) {
+            pm[at] = mx[h];
+            pl[at] = all;
+        }
+        float* orow = pa + at * D + tig * 2;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) *(float2*) (orow + i * 8) = make_float2(o[i][2 * h], o[i][2 * h + 1]);
+    }
+}
+
+// the splits of attn_tcv_k merged in order (its maxima in base 2)
+__global__ void attn_merge2_k(const float* pm, const float* pl, const float* pa, float* out, int T, int Hq, int S) {
+    const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    float m = -1e30f;
+    for (int s = 0; s < S; ++s) m = fmaxf(m, pm[((int64_t) s * T + t) * Hq + h]);
+    float l = 0.f, a = 0.f;
+    for (int s = 0; s < S; ++s) {
+        const int64_t at = ((int64_t) s * T + t) * Hq + h;
+        const float w = exp2f(pm[at] - m);
+        l += w * pl[at];
+        a += w * pa[at * D + d];
+    }
+    out[((int64_t) t * Hq + h) * D + d] = l > 0.f ? a / l : 0.f;
+}
+
+
 int64_t splits_for(int64_t lo, int64_t hi) { return hi <= lo ? 1 : (hi - 1) / SPLIT - lo / SPLIT + 1; }
 
 // NS_MG_ATTN_MQ: verify passes (2..32 rows) on attn_mq_k (the same bits as attn_k): 0 off, 1 by the pass's blocks (the
@@ -1149,6 +1332,31 @@ static int launch_mq(ns_gpu* g, const float* q, int64_t qs, const void* kc, cons
     const int rgm = MQ_W * QWM / (int) (Hq / Hkv);
     attn_mq_k<MQ_W, QWM><<<dim3((unsigned) ((T + rgm - 1) / rgm), (unsigned) Hkv, (unsigned) S), MQ_W * 32, smem, g->q>>>(
         q, qs, (const __half*) kc, (const __half*) vc, (int) T, (int) Hq, (int) Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+// NS_MG_ATTN_TCV=1: decode and verify passes on attn_tcv_k (opt-in; not attn_k's bits); 4 / 8 / 16: rows a block forced
+static int tcv_mode() {
+    static const int n = [] {
+        const char* v = getenv("NS_MG_ATTN_TCV");
+        const int w = v ? atoi(v) : 0;
+        return w == 1 || w == 4 || w == 8 || w == 16 ? w : 0;
+    }();
+    return n;
+}
+
+template <int W>
+static int launch_tcv(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0,
+                      int64_t window, const int32_t* rpos, const uint32_t* mask, float* pm, float* pl, float* pa, int64_t s0, int64_t S) {
+    const size_t smem = sizeof(TcvSmem<W>);
+    static bool sized = false;
+    if (!sized) {
+        NS_CU(cudaFuncSetAttribute(attn_tcv_k<W>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+        sized = true;
+    }
+    attn_tcv_k<W><<<dim3((unsigned) ((T + W - 1) / W), (unsigned) Hkv, (unsigned) S), W * 32, smem, g->q>>>(
+        q, qs, (const __half*) kc, (const __half*) vc, (int) T, (int) Hq, cap, p0, window, rpos, mask, pm, pl, pa, s0);
     NS_LAUNCH_CHECK();
     return 0;
 }
@@ -1282,6 +1490,17 @@ int ns_mg_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void
     float* pm = scratch;
     float* pl = pm + S * T * Hq;
     float* pa = pl + S * T * Hq;
+    if (Hq == 16 * Hkv && tcv_mode() != 0) {
+        int w = tcv_mode();
+        if (w == 1) w = 8;
+        const int rc = w == 16  ? launch_tcv<16>(g, q, qs, kc, vc, T, Hq, Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0, S)
+                       : w == 4 ? launch_tcv<4>(g, q, qs, kc, vc, T, Hq, Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0, S)
+                                : launch_tcv<8>(g, q, qs, kc, vc, T, Hq, Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0, S);
+        if (rc) return rc;
+        attn_merge2_k<<<dim3((unsigned) T, (unsigned) Hq), D, 0, g->q>>>(pm, pl, pa, out, (int) T, (int) Hq, (int) S);
+        NS_LAUNCH_CHECK();
+        return 0;
+    }
     // a verify pass of 2..32 rows: up to four rows a block (fewer while the blocks would not fill two waves)
     if (T >= 2 && Hq == 16 * Hkv && mq_mode() != 0) {
         int wq = mq_mode();
