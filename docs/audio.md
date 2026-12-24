@@ -171,6 +171,32 @@ openai's greedy decoding rules and long-form 30 s loop, words timed by the align
 - **Speed** (RTX 5070): a 148 s song heard in 1.8 s, 2.5 GB at the peak; the platform's songs listen here now (its
   local word pass took 28.5 s for the same take).
 
+## Sound effects: MOSS-SoundEffect v2.0
+
+`audio.generate` with `model: moss-soundeffect-2.0`: a sound effect from a description (English or Chinese), 0.1 to 30 s
+at 48 kHz mono - OpenMOSS's MOSS-SoundEffect v2.0 (Apache-2.0) in Rust and CUDA (`audio/mosssfx`,
+`kernels/audio/mosssfx/sfx.cu`). Qwen3-1.7B's last hidden state of `"<description> duration: <s>s"` conditions a 1.3B
+Wan DiT (30 blocks of 1536, 1-D rotary positions) that flows 30 s of DAC latents (128 channels at 50 Hz) from noise in
+100 steps with guidance 4 against the empty prompt; DAC's decoder makes 48 kHz, cut to the length asked. The weights
+are ilintar/moss-soundeffect-gguf's two bfloat16 GGUFs (the backbone with the tokenizer, the extras). Settings:
+[environment.md](environment.md) (`NS_SFX_SHIFT`); the guide: `model-cards/guides/moss-soundeffect.md`.
+
+```sh
+nextcuda models pull moss-soundeffect-2.0
+nextcuda audio gen "A dog barking loudly in a park." --model moss-soundeffect-2.0 --seconds 10 --out dog.wav
+nextcuda audio check <dump dir> --model moss-soundeffect-2.0 --stages text,te,dit,velocity,noise,sample,vae   # reference/mosssfx/ref.py makes the dumps
+```
+
+- **Checked** (2026-12-24, laptop A5000) against the official pipeline (MOSS-TTS moss_soundeffect_v2 on the original
+  safetensors, bfloat16 on the CPU, its float32 time embedding and DAC decode as its CUDA run has them), stage by stage
+  from the reference's input: the prompt's ids equal; the text encoder rel 2.8e-2 (cos 0.9996: Qwen3's outlier
+  features, its residual stream float32 here and bfloat16 there); the text embedding rel 3.0e-3; t and t_mod rel 7e-4;
+  every step's velocity, prompt and negative, rel 5e-3 to 1.2e-2 (cos >= 0.99992); the noise torch's to rel 3e-8;
+  DAC's decode rel 1.2e-3 (the GGUF's bfloat16 weights against the original float32). Four guided steps from the same
+  noise end rel 7e-2 apart (bfloat16 noise amplified by guidance 4 over steps of 0.1 to 0.375).
+- **Speed** (laptop A5000, 16 GB): 100 steps in 34.3 s (0.34 s a step, both guidance passes), the decode of 30 s in
+  0.9 s - about 35 s a clip whatever its length; 7.5 GiB at the peak (CUDA's context included).
+
 ## Songs: ACE-Step 1.5
 
 `audio.generate` with `model: acestep-1.5` (the turbo) or `acestep-1.5-base`: songs from a description and lyrics, in 50

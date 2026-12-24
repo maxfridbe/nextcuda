@@ -766,6 +766,7 @@ ACE-Step 1.5 (`NS_ACE_`), MiniMax Music 3 (`NS_MM3_`), YuE2 (`NS_YUE2_`), Qwen3-
 | `NS_ACE_NORMALIZE` | 1 | 0: the song is not brought to a -1 dB peak (--opt-normalize) | audio acestep |
 | `NS_ACE_PLANNER` | on | 0: the 5 Hz planner LM is not loaded (no `planner` requests; less VRAM) | audio acestep |
 | `NS_ACE_SHIFT` | 3.0 | the schedule's shift (t' = s t / (1 + (s - 1) t)) (--opt-shift) | audio acestep |
+| `NS_SFX_SHIFT` | 5.0 | MOSS-SoundEffect's flow-match shift (sigma' = s sigma / (1 + (s - 1) sigma)) (--opt-shift) | audio mosssfx |
 | `NS_ACE_VAE_SAMPLE` | 1 | 0: a recording's VAE posterior taken at its mean, not sampled as the reference (--opt-vae-sample) | audio acestep |
 | `NS_AUDIO_OUT` | ~/.local/share/nextsycl/audio | where songs, speech and saved voices are kept | cli (audio), serve |
 | `NS_MM3_*` | - | every NS_MM3_ setting in nextsycl.conf is passed to the audio server | cli (audio serve) |

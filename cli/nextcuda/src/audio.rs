@@ -41,14 +41,14 @@ nextcuda audio transcribe FILE [--model ID | --dir DIR] [--language L] [--transl
 nextcuda audio isolate FILE [--model ID | --dir DIR] [--out VOICE.wav] [--background REST.wav] [--rate HZ] [--gpu N]
                    (a recording's voice kept, the rest taken away: a voice isolator, voice-isolator; any rate, WAV, MP3, FLAC, Ogg, M4A)
 nextcuda audio check <dump dir> [--model ID | --dir DIR] [--stages ar,dit,voc,chunks | prompt,frames,codec | mel,encoder,logits,transcribe | text,te,enc,velocity,sample,vae,song | tokens,ar,neg,noise,vel,steps,solve,vae |
-                   wave,mel,encoder,decoder,generate,notation,transcribe (yue2's SheetSage2) | codec,prompt,frames,speed (haru) | spec,net,chunk,clips (voiceisolator)] [--gpu N]
+                   wave,mel,encoder,decoder,generate,notation,transcribe (yue2's SheetSage2) | codec,prompt,frames,speed (haru) | spec,net,chunk,clips (voiceisolator) | text,te,dit,velocity,noise,sample,vae,sound (mosssfx)] [--gpu N]
 nextcuda audio engines | selftest [--gpu N]";
 
 /// The audio engines this program has (audio/<arch>)
 pub fn engines() -> Vec<nextcuda_audio::AudioKind> {
     vec![nextcuda_audio_minimaxmusic3::kind(), nextcuda_audio_breezetts2::kind(), nextcuda_audio_qwen3tts::kind(), nextcuda_audio_voxcpm2::kind(),
          nextcuda_audio_whisper::kind(), nextcuda_audio_vibevoice::kind(), nextcuda_audio_acestep::kind(), nextcuda_audio_yue2::kind(),
-         nextcuda_audio_zonos3::kind(), nextcuda_audio_libratts::libra::kind(), nextcuda_audio_ming3::kind(), nextcuda_audio_dotstts::kind(), nextcuda_audio_auk::kind(), nextcuda_audio_fireredtts3::kind(), nextcuda_audio_gepard::kind(), nextcuda_audio_s2pro::kind(), nextcuda_audio_voxtraltts::kind(), nextcuda_audio_haru::kind(), nextcuda_audio_voiceisolator::kind()]
+         nextcuda_audio_zonos3::kind(), nextcuda_audio_libratts::libra::kind(), nextcuda_audio_ming3::kind(), nextcuda_audio_dotstts::kind(), nextcuda_audio_auk::kind(), nextcuda_audio_fireredtts3::kind(), nextcuda_audio_gepard::kind(), nextcuda_audio_s2pro::kind(), nextcuda_audio_voxtraltts::kind(), nextcuda_audio_haru::kind(), nextcuda_audio_voiceisolator::kind(), nextcuda_audio_mosssfx::kind()]
 }
 
 /// Every `--speaker FILE` (a recording a speaker, Speaker 1 first: a multi-speaker script's voices)
@@ -97,6 +97,8 @@ fn model(cfg: &Config, args: &[String]) -> Result<(Value, ModelFiles), String> {
             (nextcuda_audio_whisper::ARCH, nextcuda_audio_whisper::files_in(dir).map_err(|e| e.0)?)
         } else if dir.join("acestep-v15-turbo").is_dir() {
             (nextcuda_audio_acestep::ARCH, nextcuda_audio_acestep::files_in(dir).map_err(|e| e.0)?)
+        } else if let Ok(f) = nextcuda_audio_mosssfx::files_in(dir) {
+            (nextcuda_audio_mosssfx::ARCH, f)
         } else if let Ok(f) = nextcuda_audio_breezetts2::files_in(dir) {
             (nextcuda_audio_breezetts2::ARCH, f)
         } else if let Ok(f) = nextcuda_audio_ming3::files_in(dir) {
@@ -531,6 +533,10 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("prompt,frames,codec").split(',').collect();
         let e = nextcuda_audio_libratts::libra::Libra::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
         nextcuda_audio_libratts::libra::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextcuda_audio_mosssfx::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("text,te,dit,velocity,noise,sample,vae").split(',').collect();
+        let e = nextcuda_audio_mosssfx::MossSfx::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextcuda_audio_mosssfx::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
     } else if m["arch"] == nextcuda_audio_zonos3::ARCH {
         let stages: Vec<String> = opt(args, "--stages").unwrap_or("lm,decoder").split(',').map(str::to_string).collect();
         let e = nextcuda_audio_zonos3::Zonos3::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;

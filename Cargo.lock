@@ -1006,6 +1006,7 @@ dependencies = [
  "nextcuda-audio-libratts",
  "nextcuda-audio-ming3",
  "nextcuda-audio-minimaxmusic3",
+ "nextcuda-audio-mosssfx",
  "nextcuda-audio-qwen3tts",
  "nextcuda-audio-s2pro",
  "nextcuda-audio-vibevoice",
@@ -1203,6 +1204,18 @@ name = "nextcuda-audio-minimaxmusic3"
 version = "0.0.0"
 dependencies = [
  "fancy-regex",
+ "nextcuda-audio",
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-tok",
+ "serde_json",
+]
+
+[[package]]
+name = "nextcuda-audio-mosssfx"
+version = "0.0.0"
+dependencies = [
  "nextcuda-audio",
  "nextcuda-core",
  "nextcuda-diffusion",

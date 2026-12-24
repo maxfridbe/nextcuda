@@ -8,7 +8,7 @@ members = [
     "image/contract", "image/qwenimage21", "image/paddleocrvl", "image/unlimitedocr", "image/olmocr2", "image/mingimage", "image/mossimage", "image/upscale", "image/flashvsr", "image/propainter", "image/rembg", "image/starvector", "image/ph3image", "image/zimage", "image/svgrender", "image/depthanything", "image/jeveration", "image/janus", "image/nemotronimage", "image/cosmos3",
     "video/contract", "video/h3", "video/ltx2", "video/cosmos3",
     "model3d/contract", "model3d/trellis2", "model3d/hunyuan3d", "model3d/unirig", "model3d/skintokens", "model3d/rignet", "model3d/animateanymesh", "model3d/unimate",
-    "audio/contract", "audio/minimaxmusic3", "audio/qwen3tts", "audio/voxcpm2", "audio/breezetts2", "audio/whisper", "audio/vibevoice", "audio/acestep", "audio/yue2", "audio/zonos3", "audio/libratts", "audio/ming3", "audio/dotstts", "audio/auk", "audio/fireredtts3", "audio/gepard", "audio/s2pro", "audio/voxtraltts", "audio/haru", "audio/voiceisolator",
+    "audio/contract", "audio/minimaxmusic3", "audio/qwen3tts", "audio/voxcpm2", "audio/breezetts2", "audio/whisper", "audio/vibevoice", "audio/acestep", "audio/yue2", "audio/zonos3", "audio/libratts", "audio/ming3", "audio/dotstts", "audio/auk", "audio/fireredtts3", "audio/gepard", "audio/s2pro", "audio/voxtraltts", "audio/haru", "audio/voiceisolator", "audio/mosssfx",
     "glue/models", "glue/serve",
     "cli/nextcuda", "cli/solo",
 ]
@@ -99,6 +99,7 @@ nextcuda-audio-s2pro = { path = "audio/s2pro" }
 nextcuda-audio-voxtraltts = { path = "audio/voxtraltts" }
 nextcuda-audio-haru = { path = "audio/haru" }
 nextcuda-audio-voiceisolator = { path = "audio/voiceisolator" }
+nextcuda-audio-mosssfx = { path = "audio/mosssfx" }
 nextcuda-models = { path = "glue/models" }
 nextcuda-serve = { path = "glue/serve" }
 serde_json = { version = "1", features = ["preserve_order"] }

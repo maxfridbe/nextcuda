@@ -135,3 +135,10 @@ dotstts:
     - syntax: '(laugh) [laugh] <laugh>'
       does: 'not tags: the model reads plain text (no vocal events or instructions); the server''s speech text pass makes brackets into pauses'
       tested: 'unverified: the model has no tag vocabulary; nextsycl''s card says the same'
+
+mosssfx:
+  note: 'The description only (no lyrics, no tags). The engine adds the length after it as the model was trained (" duration: 10.0s", from the request''s seconds): do not write it yourself.'
+  list:
+    - syntax: 'duration: 10.0s'
+      does: 'not a tag to write: the engine appends " duration: <seconds>s" to the description (the training-time suffix); writing it too repeats it'
+      tested: 'verified 2026-12-24: the engine''s prompt ids equal the reference pipeline''s for "... floor. duration: 3.0s" (nextcuda audio check, stage text)'

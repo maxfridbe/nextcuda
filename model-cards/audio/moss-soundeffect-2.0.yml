@@ -1,0 +1,36 @@
+# MOSS-SoundEffect v2.0 (OpenMOSS / MOSS AI: sound effects from a description, English or Chinese, 48 kHz mono, up to 30 s)
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets.
+# The files are ilintar/moss-soundeffect-gguf's (pinned at b5556f20): the official checkpoint (OpenMOSS-Team/
+# MOSS-SoundEffect-v2.0@e35df4d8) in bfloat16 without an FP16 pass - the backbone (Qwen3-1.7B, the text encoder, with
+# its tokenizer) and the extras (the 1.3B Wan DiT, DAC's decoder, the scheduler's settings). Apache-2.0 (the model, the
+# conversion; Qwen3: Apache-2.0).
+id: moss-soundeffect-2.0
+kind: audio
+arch: mosssfx
+title: 'MOSS-SoundEffect v2.0 (sound effects from a description: ambience, cities, creatures, human actions; 48 kHz mono, up to 30 s; Apache-2.0)'
+about: 'OpenMOSS''s MOSS-SoundEffect v2.0 in Rust and CUDA: a 1.3B Wan DiT (30 blocks of 1536) trained by flow matching over a DAC VAE''s 128-channel latents (50 a second, 48 kHz mono), conditioned on Qwen3-1.7B''s last hidden state of the description with its length (" duration: 10.0s"); 100 steps with guidance 4 against the empty prompt, shift 5. It always denoises 30 s and crops to the length asked, so any length costs the same (about 35 s on a laptop A5000). audio.generate: instructions the description (English or Chinese), seconds 0.1 to 30, steps, cfg, seed; options negative (a negative prompt), shift'
+summary: 'MOSS-SoundEffect v2.0 makes sound effects from a description in English or Chinese - rain, traffic, animals, footsteps, doors, short musical clips - 48 kHz mono, up to 30 s. Apache-2.0.'
+license: apache-2.0
+commercial: true
+gpus: '0'
+vram_gib: 7.6                   # measured on the laptop A5000 (16 GB): 7.5 GiB at the peak of a 30 s clip, CUDA's context included
+headroom_gib: 1.0               #   (weights 5.5 GiB: the DiT 2.6, the text encoder 2.6, the VAE 0.3; DAC's decode of 30 s ~1.1 GiB)
+defaults:
+  seconds: 10.0
+  steps: 100
+  cfg: 4.0
+env: {}
+files:
+  backbone:
+    key: moss-soundeffect-2.0-backbone
+    url: https://huggingface.co/ilintar/moss-soundeffect-gguf/resolve/b5556f201d6287d8cf1a18452d24f285903b82b8/moss-soundeffect-2.0.gguf
+    size: 4069678880
+    sha256: 676d3ead6b12e99ecff0a3c29172f0f3571b17834724b19559c4f8572135a8de
+    path: moss-soundeffect-2.0/moss-soundeffect-2.0.gguf
+  extras:
+    key: moss-soundeffect-2.0-extras
+    url: https://huggingface.co/ilintar/moss-soundeffect-gguf/resolve/b5556f201d6287d8cf1a18452d24f285903b82b8/moss-soundeffect-2.0.extras.gguf
+    size: 2985201184
+    sha256: f905b2bb3be6e21908778e3d8ef8b0d06dc419cab1d3bb7613a29dc21d924b64
+    path: moss-soundeffect-2.0/moss-soundeffect-2.0.extras.gguf
+guide: guides/moss-soundeffect.md

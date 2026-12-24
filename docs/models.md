@@ -67,6 +67,7 @@ with its Download off (`system.models.pull` still fetches it, for bigger cards).
 | songs | `acestep-1.5` | ACE-Step 1.5 turbo: songs in 50 languages from a description and lyrics, covers, repaints, lyric edits; 48 kHz stereo | 9.4 GiB | served |
 | songs | `yue2-3b-q8` | YuE2-3B Q8_0 (non-commercial, CC BY-NC 4.0): songs with vocals from a style and lyrics, English and Mandarin, a melody / chords score first (sung again with new words over the same score), up to 6 minutes, 48 kHz stereo | 4.2 GiB | served, both cards |
 | songs | `acestep-1.5-base` | ACE-Step 1.5 base: a vocal track made in a recording's context (lego) | 9.4 GiB | served |
+| sound effects | `moss-soundeffect-2.0` | MOSS-SoundEffect v2.0 (OpenMOSS, Apache-2.0): sound effects from a description in English or Chinese - ambience, cities, creatures, human actions - 48 kHz mono, up to 30 s; ~35 s a clip on a laptop A5000 | 6.6 GiB | download |
 | video | `minimax-h3-q4km` | MiniMax H3 Q4_K_M: text, pictures and a voice to video with sound; the denoiser in 10.6 GiB | 10.6 GiB | served, both cards; one 16 GB card, blocks streamed for long clips ([ports/minimax-h3.md](ports/minimax-h3.md)) |
 | video | `minimax-h3-q6k` | MiniMax H3 Q6_K: the denoiser in 15.4 GiB | 15.4 GiB | download; runs on one 16 GB card, blocks streamed ([ports/minimax-h3.md](ports/minimax-h3.md)) |
 | video | `minimax-h3-q8` | MiniMax H3 Q8_0, a reference form | 20.0 GiB | too big |
@@ -236,6 +237,7 @@ c989bf51: a turbo's 6 steps sent to the full 2.1). The rules leave all of that o
 | 3D | TRELLIS.2, Hunyuan3D-2mini and 2.1 (its paint alone too), UniRig, SkinTokens, RigNet, AnimateAnyMesh, UniMate | one card each |
 | listening | `whisper` (large-v3-turbo) | one card |
 | voice isolation | `voiceisolator` (Inworld's Voice Isolator) | one card |
+| sound effects | `mosssfx` (MOSS-SoundEffect v2.0) | one card |
 | upscale | `realesrgan`, `waifu2x` (their ncnn graphs) | one card |
 | upscale | `flashvsr` (Rust + CUDA) | both cards, pipelined (one card up to about 1280 x 768 out) |
 | vectors | `starvector` (StarVector-1B im2svg) | one card |
