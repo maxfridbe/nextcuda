@@ -26,6 +26,9 @@ int ns_mg_qk_norm_rope(ns_gpu* g, float* x, int64_t xs, int64_t T, int64_t H, co
 int ns_mg_gate(ns_gpu* g, float* a, const float* gate, int64_t n);
 /* x [T][C] += rms_norm(y [T][C], eps) * w (a post norm into the residual) */
 int ns_mg_post_add(ns_gpu* g, float* x, const float* y, const float* w, int64_t T, int64_t C, float eps);
+/* ns_mg_post_add then ns_nh_rms_norm in one launch, the same bits: x [T][C] += rms_norm(y, ep) * wp; h [T][C] =
+ * rms_norm(x, en) * wn (C <= 8192) */
+int ns_mg_post_rms(ns_gpu* g, float* x, const float* y, const float* wp, const float* wn, float* h, int64_t T, int64_t C, float ep, float en);
 /* y [T][C] = x * rsqrt(mean(x^2) + eps) (no weight; in place allowed) */
 int ns_mg_rms_plain(ns_gpu* g, const float* x, float* y, int64_t T, int64_t C, float eps);
 /* x [n] = cap * tanh(x * scale / cap) (cap <= 0: x * scale) */
@@ -43,6 +46,13 @@ int64_t ns_mg_attn_scratch(int64_t T, int64_t Hq, int64_t hi);
  * whatever rows share the pass. T > 32: no split (a prompt's rows). Scratch: ns_mg_attn_scratch floats */
 int ns_mg_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0,
                int64_t window, const int32_t* rpos, const uint32_t* mask, float* out, float* scratch);
+/* Floats of scratch ns_mg_df_attn needs for T rows of Hq heads over nctx context keys */
+int64_t ns_mg_df_attn_scratch(int64_t T, int64_t Hq, int64_t nctx);
+/* The DFlash2 drafter's block attention, not causal: rows q [T][Hq x 128] against the ring kc / vc [cap][Hkv][128]
+ * half (position j at slot j % cap) over [lo, hi) and the block's own keys kb / vb [T][Hkv][128] float; out
+ * [T][Hq x 128]. Scratch: ns_mg_df_attn_scratch floats */
+int ns_mg_df_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, int64_t cap, int64_t lo, int64_t hi, const float* kb, const float* vb,
+                  float* out, int64_t T, int64_t Hq, int64_t Hkv, float scale, float* scratch);
 /* out [rows][K] = x [rows][n] at idx [rows][K] (int32) */
 int ns_mg_pick(ns_gpu* g, const float* x, const int32_t* idx, float* out, int64_t rows, int64_t n, int64_t K);
 /* The cache's slots p0 + src[i] moved to p0 + i, i < n (src ascending, src[i] >= i; n <= 32): a tree's accepted path

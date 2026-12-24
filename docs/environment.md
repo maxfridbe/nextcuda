@@ -670,6 +670,8 @@ Meta's Muse Glimmer (`llm/museglimmer`, its kernels `kernels/llm/museglimmer`; t
 | `NS_MG_EMBED_HOST` | 1 | 0: the token table (0.76 GB) on the card instead of in mapped host memory (--opt-embed-host) | llm museglimmer |
 | `NS_MG_STATS` | off | 1: every 64 verify steps, the drafts made and kept on stderr | llm museglimmer |
 | `NS_MG_DEBUG` | off | Debug: each verify step's token, drafts and kept tokens on stderr | llm museglimmer |
+| `NS_MG_PROF` | off | Debug: 1 lists a verify step's host phases (drafter, planner, pass, acceptance, keep) after the run; with `NS_PROFILE=gpu` also each pass's card time by call (drafter and target passes by rows), from stamps on the stream | llm museglimmer |
+| `NS_MG_FUSE` | 1 | 0: the post norms and the next RMS norm as separate launches (the fused kernel gives the same bits) | llm museglimmer |
 
 ### inkling2
 

@@ -16,6 +16,7 @@
 mod draft;
 mod ffi;
 mod odds;
+mod prof;
 mod tree;
 
 use std::any::Any;
@@ -210,6 +211,10 @@ pub struct Muse {
     plan_net: bool,
     /// the tree's floors past 8, 16, 24 rows (NS_MG_TREE_GROW)
     floors: [f32; 3],
+    /// NS_MG_PROF: where a step's time goes
+    prof: prof::Prof,
+    /// NS_MG_FUSE: the small kernels joined (the same bits; 0: one launch each)
+    fuse: bool,
 }
 
 /// A conversation: per layer its keys and values [kv heads][cap][128] half (cap the window and a pass for the windowed
@@ -498,16 +503,22 @@ impl Muse {
         let tree = if drafts > 0 { env_usize("NS_MG_TREE").unwrap_or(TREE).min(MAX_VERIFY - 1) } else { 0 };
         let echo = std::env::var("NS_MG_ECHO").map_or(true, |v| v != "0");
         let plan_net = std::env::var("NS_MG_PLAN").map_or(PLAN_NET, |v| v == "net");
+        let fuse = std::env::var("NS_MG_FUSE").map_or(true, |v| v != "0");
         let floors = std::env::var("NS_MG_TREE_GROW").ok().and_then(|v| {
             let f: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             (f.len() == 3).then(|| [f[0], f[1], f[2]])
         }).unwrap_or(FLOORS);
         Ok(Muse { g, gpu, k, _slab: slab, _embd_host: embd_host, embd, layers, out_norm, out, arena, chunk, tiles_from, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), load_bytes, fit,
-                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors })
+                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse })
     }
 
     pub(crate) fn raw(&self) -> *mut std::ffi::c_void {
         self.gpu.raw()
+    }
+
+    /// NS_MG_PROF with NS_PROFILE=gpu: the calls queued from here are `what`'s
+    pub(crate) fn pm(&self, what: &'static str) {
+        self.prof.mark(self.raw(), what);
     }
 
     /// y [t][w.rows] = x [t][w.cols] . W^T. From `tiles_from` rows: the tile products (a row's sums the same bits
@@ -527,7 +538,9 @@ impl Muse {
                 None => {
                     // SAFETY: arithmetic only; then x [t][cols] -> its Q8_1 rows.
                     let qb = self.arena.bytes(unsafe { (k.q8_1_bytes)(kk, t as i64) })?;
+                    self.pm("quant");
                     ffi::check(unsafe { (k.quantize)(self.raw(), x.fp(), t as i64, kk, qb.ptr()) }, "quantize")?;
+                    self.prof.resume(self.raw());
                     xq.push((-1, qb.view(0, qb.len)?));
                     qb
                 }
@@ -557,7 +570,9 @@ impl Muse {
             None => {
                 // SAFETY: arithmetic only; then x [t][cols] -> the tile products' layout for this type.
                 let qb = self.arena.bytes(unsafe { (k.mmq_q8_bytes)(kk, t as i64) })?;
+                self.pm("quant");
                 ffi::check(unsafe { (k.mmq_quantize)(self.raw(), ty, x.fp(), t as i64, kk, qb.ptr()) }, "mmq quantize")?;
+                self.prof.resume(self.raw());
                 xq.push((layout, qb.view(0, qb.len)?));
                 qb
             }
@@ -615,7 +630,10 @@ impl Muse {
         }
         let n_out = n_out.clamp(1, t);
         self.arena.reset();
+        self.prof.begin("target", t);
+        self.pm("embed");
         let x = self.embed(tokens)?;
+        self.pm("norm");
         // SAFETY: x [t][n_embd], normed in place.
         ffi::check(unsafe { (self.k.rms_plain)(self.raw(), x.fp(), x.fp(), t as i64, self.g.n_embd as i64, self.g.eps) }, "embedding norm")?;
         tap("embd_norm", &x)?;
@@ -623,18 +641,23 @@ impl Muse {
         tap("result_norm", &h)?;
         let (v, a) = (self.g.vocab, &self.arena);
         let logits = a.f32(n_out * v)?;
+        self.pm("p.head");
         self.matmul(&self.out, &h, &mut Vec::new(), n_out, &logits)?;
         if greedy {
             // the multiplier and the cap change no argmax
             let best = a.bytes(n_out * 4)?;
+            self.pm("argmax");
             // SAFETY: logits [n_out][vocab] -> n_out int32.
             ffi::check(unsafe { (self.k.argmax)(self.raw(), logits.fp(), best.ptr().cast(), n_out as i64, v as i64) }, "argmax")?;
+            self.prof.end(self.raw());
             let mut b = vec![0u8; n_out * 4];
             best.read(0, &mut b)?;
             return Ok(Out::Ids(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()));
         }
+        self.pm("softcap");
         // SAFETY: n_out x vocab floats.
         ffi::check(unsafe { (self.k.softcap)(self.raw(), logits.fp(), (n_out * v) as i64, self.g.logit_scale, self.g.softcap) }, "soft cap")?;
+        self.prof.end(self.raw());
         tap("result_output", &logits)?;
         if keep_dev {
             return Ok(Out::Dev(logits));
@@ -668,20 +691,27 @@ impl Muse {
             }
             None => (None, None),
         };
+        self.pm("rows");
         let rp: *const i32 = rpos.as_ref().map_or(std::ptr::null(), |b| b.ptr().cast());
         let mp: *const u32 = mask.as_ref().map_or(std::ptr::null(), |b| b.ptr().cast());
+        // the normed rows a layer's products read (kept across layers: a post norm's launch also writes the next norm)
+        let h = a.f32(t * ne)?;
         let mark = a.mark();
         for (l, ly) in self.layers.iter().enumerate() {
             a.rewind(mark);
             if let (Some(tb), Some(j)) = (&tapped, self.taps.iter().position(|&x| x == l)) {
+                self.pm("taps");
                 // rows of x into the taps' column block j
                 tb.copy_2d(j * ne * 4, self.taps.len() * ne * 4, &x, 0, ne * 4, ne * 4, t)?;
             }
-            let h = a.f32(t * ne)?;
             let mut xq: XQ = Vec::new();
-            self.rms(&x, &ly.attn_norm, &h, t, ne, g.eps)?;
+            if l == 0 || !self.fuse {
+                self.pm("norm");
+                self.rms(&x, &ly.attn_norm, &h, t, ne, g.eps)?;
+            }
             tap(&format!("attn_norm-{l}"), &h)?;
             let (q, kk, vv, gt) = (a.f32(t * nq)?, a.f32(t * nkv)?, a.f32(t * nkv)?, a.f32(t * nq)?);
+            self.pm("p.qkvg");
             self.matmul(&ly.q, &h, &mut xq, t, &q)?;
             self.matmul(&ly.k, &h, &mut xq, t, &kk)?;
             self.matmul(&ly.v, &h, &mut xq, t, &vv)?;
@@ -690,6 +720,7 @@ impl Muse {
             let (kc, vc, cap) = &s.kv[l];
             // SAFETY: q [t][heads x 128], k [t][kv heads x 128], normed (and turned) in place; then the keys and values
             // into the cache at p0.., the attention, the gate.
+            self.pm("qknorm");
             unsafe {
                 ffi::check((k.qk_norm_rope)(self.raw(), q.fp(), nq as i64, t as i64, g.heads as i64, ly.q_norm.fp(), g.eps, swa as c_int, g.theta, p0 as i64, rp),
                            "q norm")?;
@@ -697,6 +728,7 @@ impl Muse {
                            "k norm")?;
                 tap(&format!("{}-{l}", if swa { "Qcur_rope" } else { "Qcur_normed" }), &q)?;
                 tap(&format!("{}-{l}", if swa { "Kcur_rope" } else { "Kcur_normed" }), &kk)?;
+                self.pm("kvstore");
                 ffi::check((k.kv_store)(self.raw(), kk.fp(), nkv as i64, vv.fp(), nkv as i64, t as i64, g.heads_kv as i64, hd as i64, *cap as i64, p0 as i64,
                                         kc.ptr(), vc.ptr()), "kv store")?;
             }
@@ -705,40 +737,64 @@ impl Muse {
             // SAFETY: arithmetic only; then the rows' attention, the scratch sized for it.
             let sn = unsafe { (k.attn_scratch)(t as i64, g.heads as i64, (p0 + t) as i64) } as usize;
             let sc = a.f32(sn.max(1))?;
+            self.pm("attn");
             ffi::check(unsafe { (k.attn)(self.raw(), q.fp(), nq as i64, kc.ptr(), vc.ptr(), t as i64, g.heads as i64, g.heads_kv as i64, *cap as i64, p0 as i64,
                                          window, rp, mp, att.fp(), sc.fp()) }, "attention")?;
             tap(&format!("attn_out-{l}"), &att)?;
+            self.pm("gate");
             // SAFETY: t x heads x 128 floats each.
             ffi::check(unsafe { (k.gate)(self.raw(), att.fp(), gt.fp(), (t * nq) as i64) }, "gate")?;
             tap(&format!("attn_gated-{l}"), &att)?;
             let o = a.f32(t * ne)?;
+            self.pm("p.o");
             self.matmul(&ly.o, &att, &mut Vec::new(), t, &o)?;
             tap(&format!("attn_o_proj-{l}"), &o)?;
-            // SAFETY: x and o [t][n_embd].
-            ffi::check(unsafe { (k.post_add)(self.raw(), x.fp(), o.fp(), ly.post_attn.fp(), t as i64, ne as i64, POST_EPS) }, "post norm")?;
-            tap(&format!("ffn_inp-{l}"), &x)?;
             let mut xq3: XQ = Vec::new();
-            self.rms(&x, &ly.ffn_norm, &h, t, ne, g.eps)?;
+            self.pm("post");
+            if self.fuse {
+                // SAFETY: x, o and h [t][n_embd]: the post norm into the residual, then the MLP's norm.
+                ffi::check(unsafe { (k.post_rms)(self.raw(), x.fp(), o.fp(), ly.post_attn.fp(), ly.ffn_norm.fp(), h.fp(), t as i64, ne as i64, POST_EPS, g.eps) },
+                           "post norm")?;
+                tap(&format!("ffn_inp-{l}"), &x)?;
+            } else {
+                // SAFETY: x and o [t][n_embd].
+                ffi::check(unsafe { (k.post_add)(self.raw(), x.fp(), o.fp(), ly.post_attn.fp(), t as i64, ne as i64, POST_EPS) }, "post norm")?;
+                tap(&format!("ffn_inp-{l}"), &x)?;
+                self.pm("norm");
+                self.rms(&x, &ly.ffn_norm, &h, t, ne, g.eps)?;
+            }
             let (fg, up) = (a.f32(t * nf)?, a.f32(t * nf)?);
+            self.pm("p.gateup");
             self.matmul(&ly.ffn_gate, &h, &mut xq3, t, &fg)?;
             self.matmul(&ly.up, &h, &mut xq3, t, &up)?;
+            self.pm("swiglu");
             // SAFETY: t x n_ff floats each; the result over the gate.
             ffi::check(unsafe { (k.swiglu)(self.raw(), fg.fp(), up.fp(), fg.fp(), (t * nf) as i64, f32::INFINITY) }, "swiglu")?;
+            self.pm("p.down");
             self.matmul(&ly.down, &fg, &mut Vec::new(), t, &o)?;
             tap(&format!("ffn_out-{l}"), &o)?;
-            // SAFETY: x and o [t][n_embd].
-            ffi::check(unsafe { (k.post_add)(self.raw(), x.fp(), o.fp(), ly.post_ffn.fp(), t as i64, ne as i64, POST_EPS) }, "post norm")?;
+            self.pm("post");
+            match self.layers.get(l + 1).filter(|_| self.fuse) {
+                // SAFETY: x, o and h [t][n_embd]: the post norm into the residual, then the next layer's norm.
+                Some(next) => ffi::check(unsafe { (k.post_rms)(self.raw(), x.fp(), o.fp(), ly.post_ffn.fp(), next.attn_norm.fp(), h.fp(), t as i64, ne as i64, POST_EPS,
+                                                               g.eps) }, "post norm")?,
+                // SAFETY: x and o [t][n_embd].
+                None => ffi::check(unsafe { (k.post_add)(self.raw(), x.fp(), o.fp(), ly.post_ffn.fp(), t as i64, ne as i64, POST_EPS) }, "post norm")?,
+            }
             tap(&format!("l_out-{l}"), &x)?;
         }
         a.rewind(mark);
         // the drafter's rows of this pass (fc of the taps), kept with the session until they are known to stay
         if let (Some(tb), Some(df)) = (&tapped, &self.df) {
             let acc = a.f32(t * ne)?;
+            self.pm("df.fc");
             self.matmul(&df.fc, tb, &mut Vec::new(), t, &acc)?;
+            self.pm("df.inject");
             self.df_after(s, &acc, t, p0)?;
         }
         let h = a.f32(n_out * ne)?;
         let last = x.view((t - n_out) * ne * 4, n_out * ne * 4)?;
+        self.pm("norm");
         self.rms(&last, &self.out_norm, &h, n_out, ne, g.eps)?;
         s.pos += t;
         s.last_rows = t;
@@ -802,7 +858,9 @@ impl Muse {
     /// values and drafter rows made a line
     fn tree_step(&self, s: &mut MSession, d: &mut MDecoder, x: u32, smp: &mut dyn Sampler, greedy: bool, tap: Tap) -> Result<Vec<u32>> {
         let budget = self.tree.min(s.max_ctx.saturating_sub(s.pos + 1));
+        let ts = Instant::now();
         let rows = self.df_lattice(s, x)?;
+        let t_draft = ts.elapsed().as_secs_f64();
         let lat = rows.as_ref().map(|r| self.lattice(r));
         let heat = if greedy { 1.0 } else { smp.device().map_or(1.0, |d| d.temperature.max(0.05)) };
         let plan = tree::Plan { net: self.plan_net, heat, doubt: s.doubt, floors: self.floors };
@@ -810,7 +868,12 @@ impl Muse {
         let n = tr.tok.len();
         let p0 = s.pos;
         let (pos, mask) = tr.rows(p0);
+        let t_plan = ts.elapsed().as_secs_f64() - t_draft;
         let out = self.pass_on(s, &tr.tok, n, greedy, Some(&TreeRows { pos: &pos, mask: &mask }), !greedy, tap)?;
+        if self.prof.on {
+            self.gpu.sync()?;
+        }
+        let t_pass = ts.elapsed().as_secs_f64() - t_draft - t_plan;
         let _w = self.work.lock().unwrap();
         let v = self.g.vocab;
         let mut row = vec![0u8; v * 4];
@@ -833,6 +896,7 @@ impl Muse {
             })
         })?;
         s.doubt = doubt;
+        let t_accept = ts.elapsed().as_secs_f64() - t_draft - t_plan - t_pass;
         let kept = keep.len();
         if keep.iter().enumerate().any(|(i, &j)| i != j) {
             let src = self.arena.bytes(kept * 4)?;
@@ -847,6 +911,17 @@ impl Muse {
         s.pos = p0 + kept;
         s.last_rows = kept;
         s.echo.push(&keep.iter().map(|&j| tr.tok[j]).collect::<Vec<u32>>());
+        if self.prof.on {
+            self.gpu.sync()?;
+            let all = ts.elapsed().as_secs_f64();
+            self.prof.host("step", all);
+            self.prof.host("draft", t_draft);
+            self.prof.host("plan", t_plan);
+            self.prof.host("pass", t_pass);
+            self.prof.host("accept", t_accept);
+            self.prof.host("keep", all - t_draft - t_plan - t_pass - t_accept);
+            self.prof.host(match n { 1..=8 => "rows 1-8", 9..=16 => "rows 9-16", 17..=24 => "rows 17-24", _ => "rows 25-32" }, 0.0);
+        }
         if std::env::var("NS_MG_DEBUG").is_ok() {
             eprintln!("[tree x={x} nodes={n} kept={kept} out={toks:?}]");
         }
@@ -906,6 +981,9 @@ impl Engine for Muse {
     }
     fn prefill_chunk(&self) -> usize {
         self.chunk
+    }
+    fn report(&self, _tokens: usize) -> Vec<String> {
+        self.prof.report()
     }
     fn max_verify(&self) -> usize {
         (self.drafts.max(self.tree) + 1).max(1)

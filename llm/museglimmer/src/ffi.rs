@@ -2,7 +2,7 @@
 //! the per-head norms with the rotation, the gate, the post norms, the soft cap, the attention), the nemotronh engine's
 //! (`nh.h`: the token rows, RMS norm, add, the decode products and their Q8_1 rows, argmax), the qwen35 engine's (`q35.h`:
 //! the prompt products, SwiGLU, top-k), the ergo engine's (`ergo.h`: the half cache's ring store) and the nemochonk
-//! engine's DFlash2 steps (`nc.h`: the drafter's convolution, NeoX rotation, its ring rows and its block attention).
+//! engine's DFlash2 steps (`nc.h`: the drafter's convolution, NeoX rotation, its ring rows; its block attention is mg.h's).
 
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
@@ -20,12 +20,15 @@ pub struct Api {
     pub gate: unsafe extern "C" fn(G, FM, F, i64) -> c_int,
     pub post_add: unsafe extern "C" fn(G, FM, F, F, i64, i64, f32) -> c_int,
     pub rms_plain: unsafe extern "C" fn(G, F, FM, i64, i64, f32) -> c_int,
+    pub post_rms: unsafe extern "C" fn(G, FM, F, F, F, FM, i64, i64, f32, f32) -> c_int,
     pub softcap: unsafe extern "C" fn(G, FM, i64, f32, f32) -> c_int,
     pub attn_scratch: unsafe extern "C" fn(i64, i64, i64) -> i64,
     pub attn: unsafe extern "C" fn(G, F, i64, P, P, i64, i64, i64, i64, i64, i64, *const i32, *const u32, FM, FM) -> c_int,
     #[allow(dead_code)] // the tree verify's compaction (a later phase)
     pub kv_keep: unsafe extern "C" fn(G, M, M, i64, i64, i64, *const i32, i64) -> c_int,
     pub pick: unsafe extern "C" fn(G, F, *const i32, FM, i64, i64, i64) -> c_int,
+    pub dfa_scratch: unsafe extern "C" fn(i64, i64, i64) -> i64,
+    pub dfa: unsafe extern "C" fn(G, F, P, P, i64, i64, i64, F, F, FM, i64, i64, i64, f32, FM) -> c_int,
     // nh.h
     pub embed: unsafe extern "C" fn(G, c_int, P, i64, *const i32, i64, i64, FM) -> c_int,
     pub rms_norm: unsafe extern "C" fn(G, F, F, FM, i64, i64, f32) -> c_int,
@@ -52,8 +55,6 @@ pub struct Api {
     pub df_conv: unsafe extern "C" fn(G, F, F, i64, F, c_int, FM, i64, i64, i64, i64) -> c_int,
     pub df_rope: unsafe extern "C" fn(G, FM, i64, i64, i64, i64, f32) -> c_int,
     pub df_put: unsafe extern "C" fn(G, F, M, i64, i64, i64, i64) -> c_int,
-    pub df_attn_scratch: unsafe extern "C" fn(i64, i64, i64, i64, i64) -> i64,
-    pub df_attn: unsafe extern "C" fn(G, F, P, P, i64, i64, i64, F, F, FM, i64, i64, i64, f32, FM, i64) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -82,11 +83,14 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             gate: sym!("ns_mg_gate"),
             post_add: sym!("ns_mg_post_add"),
             rms_plain: sym!("ns_mg_rms_plain"),
+            post_rms: sym!("ns_mg_post_rms"),
             softcap: sym!("ns_mg_softcap"),
             attn_scratch: sym!("ns_mg_attn_scratch"),
             attn: sym!("ns_mg_attn"),
             kv_keep: sym!("ns_mg_kv_keep"),
             pick: sym!("ns_mg_pick"),
+            dfa_scratch: sym!("ns_mg_df_attn_scratch"),
+            dfa: sym!("ns_mg_df_attn"),
             embed: sym!("ns_nh_embed"),
             rms_norm: sym!("ns_nh_rms_norm"),
             add: sym!("ns_nh_add"),
@@ -109,8 +113,6 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             df_conv: sym!("ns_llm_nemochonk_df_conv"),
             df_rope: sym!("ns_llm_nemochonk_df_rope"),
             df_put: sym!("ns_llm_nemochonk_df_put"),
-            df_attn_scratch: sym!("ns_llm_nemochonk_df_attn_scratch"),
-            df_attn: sym!("ns_llm_nemochonk_df_attn"),
         })
     })
     .as_ref()

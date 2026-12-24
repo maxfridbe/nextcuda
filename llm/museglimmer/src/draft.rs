@@ -10,7 +10,6 @@
 use super::*;
 
 const MASK_KEY: &str = "tokenizer.ggml.mask_token_id";
-const CHUNK: usize = 256;
 /// rows a session's drafter keeps waiting: a decode step's kept rows and a verify pass's (a tree's every node)
 const LAG: usize = 48;
 
@@ -237,8 +236,7 @@ impl Draft {
         let ne = g.n_embd;
         let wide = self.layers.first().map_or(0, |l| l.gate.rows);
         // SAFETY: arithmetic only.
-        let ff = ffi::api().map_or(0, |k| unsafe { (k.df_attn_scratch)(b as i64, self.heads as i64, self.kvh as i64, self.window.max(1) as i64 + b as i64, CHUNK as i64) }
-            as usize);
+        let ff = ffi::api().map_or(0, |k| unsafe { (k.dfa_scratch)(b as i64, self.heads as i64, self.window.max(1) as i64 + b as i64) } as usize * 4);
         4 * b * (8 * ne + 2 * wide + 4 * self.heads * 128) + ff + 4 * b * g.vocab + (16 << 20)
     }
 }
@@ -366,12 +364,14 @@ impl Muse {
         let b = df.block;
         let nd = self.drafts.min(b - 1).max(1);
         let toks: Vec<u32> = std::iter::once(x).chain(std::iter::repeat_n(df.mask, b - 1)).collect();
+        self.prof.begin("draft", b);
+        self.pm("d.embed");
         let xs = self.embed(&toks)?;
         let (qd, kd) = (df.heads * 128, df.kvh * 128);
         // the rows the block sees: row 0's window (the later rows see a few keys more than llama.cpp's would)
         let lo = if df.window > 0 { p.saturating_sub(df.window - 1) } else { 0 };
         // SAFETY: arithmetic only.
-        let scratch_n = unsafe { (k.df_attn_scratch)(b as i64, df.heads as i64, df.kvh as i64, (p - lo) as i64, CHUNK as i64) } as usize;
+        let scratch_n = unsafe { (k.dfa_scratch)(b as i64, df.heads as i64, (p - lo) as i64) } as usize;
         let scratch = a.f32(scratch_n.max(64))?;
         let mk = a.mark();
         let scale = 1.0 / 128f32.sqrt();
@@ -379,30 +379,39 @@ impl Muse {
         for (l, ly) in df.layers.iter().enumerate() {
             a.rewind(mk);
             let nn = a.f32(b * ne)?;
+            self.pm("d.small");
             self.rms(&xs, &ly.attn_norm, &nn, b, ne, df.eps)?;
             let dyn_ = a.f32(b * ly.attn_proj.rows)?;
+            self.pm("d.prod");
             self.matmul(&ly.attn_proj, &nn, &mut Vec::new(), b, &dyn_)?;
+            self.pm("d.small");
             let c0 = a.f32(b * ne)?;
             // SAFETY: the block's rows [b][C], its dynamic kernels [b][proj rows], the bases [2][K][C].
             ffi::check(unsafe { (k.df_conv)(self.raw(), nn.fp(), dyn_.fp(), ly.attn_proj.rows as i64, ly.attn_base.fp(), 0, c0.fp(), b as i64, ne as i64, cg, ck) },
                        "draft conv")?;
             let (q, kx, vx) = (a.f32(b * qd)?, a.f32(b * kd)?, a.f32(b * kd)?);
             let mut xq: XQ = Vec::new();
+            self.pm("d.prod");
             self.matmul(&ly.q, &c0, &mut xq, b, &q)?;
             self.matmul(&ly.k, &c0, &mut xq, b, &kx)?;
             self.matmul(&ly.v, &c0, &mut xq, b, &vx)?;
+            self.pm("d.small");
             self.rms(&q, &ly.q_norm, &q, b * df.heads, 128, df.eps)?;
             self.rms(&kx, &ly.k_norm, &kx, b * df.kvh, 128, df.eps)?;
             let att = a.f32(b * qd)?;
+            self.pm("d.attn");
             // SAFETY: the block's heads turned at p..; the attention over the ring's rows lo..p and the block's own.
             unsafe {
                 ffi::check((k.df_rope)(self.raw(), q.fp(), b as i64, df.heads as i64, 128, p as i64, df.theta), "draft rope")?;
                 ffi::check((k.df_rope)(self.raw(), kx.fp(), b as i64, df.kvh as i64, 128, p as i64, df.theta), "draft rope")?;
-                ffi::check((k.df_attn)(self.raw(), q.fp(), ds.kc[l].ptr(), ds.vc[l].ptr(), ds.cap as i64, lo as i64, p as i64, kx.fp(), vx.fp(), att.fp(), b as i64,
-                                       df.heads as i64, df.kvh as i64, scale, scratch.fp(), CHUNK as i64), "draft attention")?;
+                self.pm("d.attn2");
+                ffi::check((k.dfa)(self.raw(), q.fp(), ds.kc[l].ptr(), ds.vc[l].ptr(), ds.cap as i64, lo as i64, p as i64, kx.fp(), vx.fp(), att.fp(), b as i64,
+                                   df.heads as i64, df.kvh as i64, scale, scratch.fp()), "draft attention")?;
             }
             let o = a.f32(b * ne)?;
+            self.pm("d.prod");
             self.matmul(&ly.o, &att, &mut Vec::new(), b, &o)?;
+            self.pm("d.small");
             let c1 = a.f32(b * ne)?;
             // SAFETY: as above, side 1; then the residual.
             ffi::check(unsafe { (k.df_conv)(self.raw(), o.fp(), dyn_.fp(), ly.attn_proj.rows as i64, ly.attn_base.fp(), 1, c1.fp(), b as i64, ne as i64, cg, ck) },
@@ -411,19 +420,25 @@ impl Muse {
             let fx = a.f32(b * ne)?;
             self.rms(&xs, &ly.ffn_norm, &fx, b, ne, df.eps)?;
             let dyn2 = a.f32(b * ly.ffn_proj.rows)?;
+            self.pm("d.prod");
             self.matmul(&ly.ffn_proj, &fx, &mut Vec::new(), b, &dyn2)?;
+            self.pm("d.small");
             let f0 = a.f32(b * ne)?;
             // SAFETY: as above, the MLP's side 0.
             ffi::check(unsafe { (k.df_conv)(self.raw(), fx.fp(), dyn2.fp(), ly.ffn_proj.rows as i64, ly.ffn_base.fp(), 0, f0.fp(), b as i64, ne as i64, cg, ck) },
                        "draft conv")?;
             let (gt, u) = (a.f32(b * ly.gate.rows)?, a.f32(b * ly.up.rows)?);
             let mut xq4: XQ = Vec::new();
+            self.pm("d.prod");
             self.matmul(&ly.gate, &f0, &mut xq4, b, &gt)?;
             self.matmul(&ly.up, &f0, &mut xq4, b, &u)?;
+            self.pm("d.small");
             // SAFETY: b x n_ff floats each; the result over the gate.
             ffi::check(unsafe { (k.swiglu)(self.raw(), gt.fp(), u.fp(), gt.fp(), (b * ly.gate.rows) as i64, f32::INFINITY) }, "draft swiglu")?;
             let d = a.f32(b * ne)?;
+            self.pm("d.prod");
             self.matmul(&ly.down, &gt, &mut Vec::new(), b, &d)?;
+            self.pm("d.small");
             let c2 = a.f32(b * ne)?;
             // SAFETY: as above, side 1; the residual.
             ffi::check(unsafe { (k.df_conv)(self.raw(), d.fp(), dyn2.fp(), ly.ffn_proj.rows as i64, ly.ffn_base.fp(), 1, c2.fp(), b as i64, ne as i64, cg, ck) },
@@ -437,9 +452,12 @@ impl Muse {
         self.rms(&xs.view(ne * 4, nd * ne * 4)?, &df.norm, &hn, nd, ne, df.eps)?;
         let v = self.g.vocab;
         let logits = a.f32(nd * v)?;
+        self.pm("d.head");
         self.matmul(&self.out, &hn, &mut Vec::new(), nd, &logits)?;
         let gate = a.f32(nd * df.rank)?;
+        self.pm("d.sel");
         self.matmul(&df.sel_h, &hn, &mut Vec::new(), nd, &gate)?;
+        self.pm("d.topk");
         let tk = df.top_k;
         let idx = a.bytes(nd * tk * 4)?;
         // SAFETY: arithmetic only; then logits [nd][vocab] -> each row's tk best (int32), their logits.
@@ -447,6 +465,7 @@ impl Muse {
         ffi::check(unsafe { (k.topk)(self.raw(), logits.fp(), nd as i64, v as i64, tk as i64, idx.ptr().cast(), ts.fp()) }, "draft top")?;
         let val = a.f32(nd * tk)?;
         ffi::check(unsafe { (k.pick)(self.raw(), logits.fp(), idx.ptr().cast(), val.fp(), nd as i64, v as i64, tk as i64) }, "draft pick")?;
+        self.prof.end(self.raw());
         let mut ib = vec![0u8; nd * tk * 4];
         idx.read(0, &mut ib)?;
         let cands: Vec<i32> = ib.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
