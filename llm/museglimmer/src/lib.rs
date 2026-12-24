@@ -37,7 +37,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "chunk", env: "NS_MG_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 512)", at: At::Load },
     EngineOption { name: "draft", env: "NS_MG_DRAFT", value: "FILE", help: "the DFlash2 drafter's GGUF (default: a dflash-*.gguf beside the model; none: no drafter)",
                    at: At::Load },
-    EngineOption { name: "drafts", env: "NS_MG_DRAFTS", value: "N", help: "tokens drafted a step (default 15, at most the drafter's block less one; 0: none)", at: At::Load },
+    EngineOption { name: "drafts", env: "NS_MG_DRAFTS", value: "N", help: "tokens drafted a step (default 15, 7 for a chain (NS_MG_TREE=0); at most the drafter's block less one; 0: none)", at: At::Load },
     EngineOption { name: "reserve-mib", env: "NS_MG_RESERVE_MIB", value: "MIB", help: "VRAM left free when planning the largest context (default 300)", at: At::Load },
     EngineOption { name: "tiles-from", env: "NS_MG_TILES_FROM", value: "ROWS", help: "rows from which a product takes the tile kernels (default 1 with the drafter: verify rows cheap, \
                    a decode row 25% slower, drafted text the same as undrafted; 17 without)", at: At::Load },
@@ -469,7 +469,9 @@ impl Muse {
         // the drafter
         let mut df = None;
         let mut taps = Vec::new();
-        let drafts_want = env_usize("NS_MG_DRAFTS").unwrap_or(15);
+        // a tree follows the drafter's chain to 15 deep where the text is predictable; a chain of drafts (NS_MG_TREE=0)
+        // verifies all of its own, 7 measured best for it
+        let drafts_want = env_usize("NS_MG_DRAFTS").unwrap_or(if env_usize("NS_MG_TREE") == Some(0) { 7 } else { 15 });
         if o.draft && drafts_want > 0 {
             match draft::find(f) {
                 Some(p) => {

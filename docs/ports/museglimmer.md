@@ -228,8 +228,79 @@ What bounds them:
 By the per-matrix numbers, about 26 ms of a 32-row pass's 103 ms is outside the products, against about 11 ms at 1
 row. The tree's attention is the next place to look.
 
+## The time outside the products, and prefill (phase F)
+
+`NS_MG_PROF=1` lists a verify step's host phases; with `NS_PROFILE=gpu` it also lists each pass's card time by call
+(stamps on the stream, no syncs). Before phase F, a tree+echo step on the code prompt (t=0) took 93.6 ms:
+- the drafter's pass: 19.8 ms, 10.6 of them in the block attention borrowed from nemochonk (a grid of 8 key heads x
+  key ranges, each warp's queries in turn);
+- the target's pass: 73.6 ms. At 16 rows the products were 62 ms. The rest was attention 3.9, norms 2.0, post norms
+  1.4, quantizing 1.6, the q/k norms 0.5, SwiGLU 0.6, the cache store 0.3 and the gate 0.3;
+- planning, acceptance and keeping the accepted rows: 0.3 ms;
+- at t=1, the walk read each visited row whole (808 KB), took its entropy in f64 and ran the host sampler's
+  selection: 6.4 ms a step.
+
+With every product skipped (a timing aid, not kept), a pass costs 4.9 ms at 1 row, 10.0 at 16 and 14.5 at 32, the
+32 rows' logits copy included. The phase E estimate of ~26 ms at 32 rows was too high.
+
+What was cut:
+- **The drafter's attention** (`ns_mg_df_attn`): attn_k's tiles, a block per key head x 256 keys x 32 queries, then
+  merged. The drafter's pass went from 19.3 to 9.2 ms. Drafts only.
+- **Post norm and the next RMS norm in one launch** (`ns_mg_post_rms`): the same sums in the same order, so the
+  logits stay bit-identical at 1, 16 and 64 rows a pass. Worth ~0.5 ms.
+- **The sampled walk** (`ns_mg_top`): each row's 256 likeliest in `f32::total_cmp` order and its entropy, found on
+  the card. The host sorts them as `sampling::dist` does and draws with `sampling::dist_top` and the sampler's own
+  uniform, so the tokens are the same as `Sampler::sample`'s. Acceptance went from 6.4 to 0.7 ms a step.
+- **A decode pass's attention over more blocks**: each key head's queries are spread over 2-4 blocks, with the same
+  bits. A row's attention went from 2.46 to 1.49 ms at a short context, and from 5.11 to 3.54 at 4K. Tree passes
+  measured no better and keep one block a row.
+- **Prefill.** Prompt passes (more than 32 rows) attend on the tensor cores with `attn_tc_k`. It is adapted from
+  Sneo's museLook (src/muse.h; MIT License, Copyright (c) 2026 Oscar Santana; notice in mg.cu). A warp takes one row,
+  with its key head's 16 query heads as the 16 rows of an m16n8k16 product, using f16 operands and f32 sums. A
+  512-row pass at 6K spent 298 ms in attention before and 29 ms after. The Q5_K matrices also gained tile products
+  (`ns_q35_tiles_mmq_q5k`, kept out of `ns_q35_mmq_supported` so other engines keep their paths); they had been
+  running eight rows a launch.
+  - Prefill speed: 556 -> 783 tok/s at 4,041 tokens, and 527 -> 779 at 5,968 (llama.cpp: ~740).
+  - Rounding: after a 4K prompt, 1,024 scored tokens against the old path give cos 0.99955 (min 0.9919), top-1
+    99.9% and KL 0.0064. The old path against itself, scored in 16- and 512-row passes, gives KL 0.0092 and top-1
+    99.7%.
+  - Decode and verify passes are unchanged, so drafted text still equals plain. The plain text itself moves at near
+    ties: the code prompt's diverges from token 35.
+- **Retuned: 15 drafts.** In the tree, deeper drafts help where the text is predictable. JSON went from 78.5 to 99.7
+  tok/s (t=0) and from 81.6 to 103.1 (t=1), and edit gained 2%; code and prose stayed within noise. A chain verifies
+  all its drafts, so it keeps 7.
+
+Tried, not kept:
+- Greedy doubt tracking (`NS_MG_GREEDY_DOUBT=1`): code 48.5 -> 46.8, JSON 79.6 -> 78.3, edit 170.5 -> 168.0.
+- Other growth floors, a 23-node cap, and key rows padded by one word.
+- Opt-in only: `NS_MG_FAST1=1` runs one-row passes on decode's one-column products. Undrafted requests on a
+  drafter-loaded engine go from 15.8 to 21.4 tok/s. Against the tile path, over 3,000 tokens scored one row a pass:
+  KL 0.050, top-1 95.0%, perplexity 12.378 against 12.526. Undrafted text then differs from drafted.
+
+Tokens a second (256 tokens, edit 1,100; seed 7; effort low), each cell t=0 / t=1. Every drafted run below equals
+plain token for token:
+
+| mode | code | prose | JSON | edit |
+|---|---|---|---|---|
+| plain, tile products (the reference) | 15.9 / 15.6 | 15.7 / 15.6 | 15.7 / 15.6 | 15.3 / 15.1 |
+| chain, 7 drafts (its default) | 39.1 / 44.5 | 30.8 / 29.7 | 76.7 / 78.0 | 87.8 / 85.6 |
+| chain, 15 drafts | 35.7 / 42.1 | 27.4 / 26.5 | 87.2 / 89.5 | 126.1 / 127.8 |
+| **tree + echo (default)** | **47.2 / 51.2** | **35.3 / 34.4** | **99.1 / 102.8** | **170.2 / 186.6** |
+| before phase F: chain | 42.9 / 33.9 | 28.1 / 24.8 | 70.6 / 68.4 | 75.8 / 71.1 |
+| before phase F: tree + echo | 47.6 / 39.0 | 34.2 / 30.7 | 74.7 / 69.2 | 152.0 / 128.3 |
+
+Peak VRAM, with a 6K prompt and drafting in an 8K session: 14,536 MiB. The load reports room for 70,500 tokens.
+
+The code prompt's text changed at token 35 with the new prompt path, so its acceptance moved: t=0 now accepts fewer
+drafts and t=1 more. On the old text, the drafter attention alone took code from 47.6 / 39.0 to 51.1 / 43.0.
+
 ## Open
 
 - Tool calls in Muse 1.5's `<atem:function_calls>` form are not parsed from the answer yet. The card says
   `tools: false`; the template renders tool definitions and past calls.
-- The prompt products for Q5_K, and a split attention for long prompts.
+- The verify pass's attention at long contexts. At ~1.5K it takes 11-16 ms of an 82-94 ms tree pass; at 4K it takes
+  18-30 ms of 86-114. It is still the f32 kernel because it must keep the plain pass's bits. A tensor-core tree
+  attention (attn_tc_k with per-row path keys) would cut most of it, but it changes the rounding, so it would be
+  opt-in with a KL report.
+- CUDA graphs and further fusions (gate into the merge, SwiGLU into the quantize, q/k norms with the cache store):
+  about 2-3 ms a pass in all. The drafter's products (5.7 of its 9.2 ms) are bound by weight reads.
