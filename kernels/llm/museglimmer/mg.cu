@@ -210,11 +210,12 @@ __device__ __forceinline__ int64_t path_slot(uint32_t m, int64_t kp, int64_t p0)
 
 __global__ void __launch_bounds__(WARPS * 32) attn_k(const float* q, int64_t qs, const __half* kc, const __half* vc, int T, int Hq, int Hkv,
                                                       int64_t cap, int64_t p0, int64_t window, const int32_t* rpos, const uint32_t* mask,
-                                                      float* out, float* pm, float* pl, float* pa, int64_t s0, int split) {
+                                                      float* out, float* pm, float* pl, float* pa, int64_t s0, int split, int QG) {
     extern __shared__ __align__(16) unsigned char raw[];
     AttnSmem& sm = *(AttnSmem*) raw;
     const int R = Hq / Hkv;
-    const int kvh = blockIdx.y;
+    // QG blocks share a key head's queries (every QG-th): more blocks for a few rows, each query's sums unchanged
+    const int kvh = blockIdx.y / QG, qg = blockIdx.y % QG;
     const int rg = mask ? 1 : RG;
     const int r0 = blockIdx.x * rg;
     const int nr = min(rg, T - r0);
@@ -236,11 +237,12 @@ __global__ void __launch_bounds__(WARPS * 32) attn_k(const float* q, int64_t qs,
         lo = lo > a ? lo : a;
         hi = hi < b ? hi : b;
     }
-    // the block's queries into shared memory
-    for (int i = threadIdx.x; i < nq * D; i += blockDim.x) {
-        const int qi = i / D, d = i % D;
+    // the block's queries into shared memory (its local query lq is the key head's qg + QG lq)
+    const int nl = (nq - qg + QG - 1) / QG;
+    for (int i = threadIdx.x; i < nl * D; i += blockDim.x) {
+        const int lq = i / D, d = i % D, qi = qg + QG * lq;
         const int t = r0 + qi / R, h = kvh * R + qi % R;
-        sm.q[qi][d] = q[(int64_t) t * qs + (int64_t) h * D + d];
+        sm.q[lq][d] = q[(int64_t) t * qs + (int64_t) h * D + d];
     }
     float m[QW], l[QW], acc[QW][4];
 #pragma unroll
@@ -268,7 +270,7 @@ __global__ void __launch_bounds__(WARPS * 32) attn_k(const float* q, int64_t qs,
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < QW; ++j) {
-            const int qi = warp + j * WARPS;
+            const int lq = warp + j * WARPS, qi = qg + QG * lq;
             if (qi >= nq) break;
             const int t = r0 + qi / R;
             const int64_t rp = row_pos(rpos, p0, t);
@@ -279,7 +281,7 @@ __global__ void __launch_bounds__(WARPS * 32) attn_k(const float* q, int64_t qs,
                 const int64_t kp = k0 + kk;
                 float dot = 0.f;
                 const __half2* kr = (const __half2*) sm.k[kk];
-                const float2* qr = (const float2*) sm.q[qi];
+                const float2* qr = (const float2*) sm.q[lq];
 #pragma unroll 16
                 for (int d2 = 0; d2 < D / 2; ++d2) {
                     const float2 kf = __half22float2(kr[d2]);
@@ -318,7 +320,7 @@ __global__ void __launch_bounds__(WARPS * 32) attn_k(const float* q, int64_t qs,
     }
 #pragma unroll
     for (int j = 0; j < QW; ++j) {
-        const int qi = warp + j * WARPS;
+        const int qi = qg + QG * (warp + j * WARPS);
         if (qi >= nq) break;
         const int t = r0 + qi / R, h = kvh * R + qi % R;
         if (split) {
@@ -927,6 +929,17 @@ int64_t ns_mg_attn_scratch(int64_t T, int64_t Hq, int64_t hi) {
     return S * T * Hq * (2 + D);
 }
 
+// NS_MG_ATTN_QG: blocks a key head's queries share in decode and verify passes (0: by the pass's blocks; the same
+// bits at any)
+static int qgroups() {
+    static const int n = [] {
+        const char* v = getenv("NS_MG_ATTN_QG");
+        const int q = v ? atoi(v) : 0;
+        return q < 0 ? 0 : q > 8 ? 8 : q;
+    }();
+    return n;
+}
+
 // NS_MG_ATTN_TC=0: prompt passes on attn_k too (the bits before the tensor-core kernel)
 static bool tc_prompt() {
     static const bool on = [] {
@@ -963,7 +976,7 @@ int ns_mg_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void
     }
     if (T > 32) {
         attn_k<<<grid0, WARPS * 32, smem, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, (int) T, (int) Hq, (int) Hkv, cap, p0, window, rpos, mask,
-                                                 out, nullptr, nullptr, nullptr, 0, 0);
+                                                 out, nullptr, nullptr, nullptr, 0, 0, 1);
         NS_LAUNCH_CHECK();
         return 0;
     }
@@ -972,9 +985,14 @@ int ns_mg_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void
     float* pm = scratch;
     float* pl = pm + S * T * Hq;
     float* pa = pl + S * T * Hq;
-    const dim3 grid(grid0.x, grid0.y, (unsigned) S);
+    // a decode or verify pass's few blocks: each key head's queries over QG blocks (one a warp at 16): 4 while they
+    // fill one wave of the card's SMs, 2 while two, without a mask (measured, a pass's attention: a row 2.46 -> 1.49 ms
+    // at a short context, 5.11 -> 3.54 at 4K; a tree's rows are a block each already: 1)
+    const int64_t nb = (int64_t) grid0.x * grid0.y * S;
+    const int QG = qgroups() > 0 ? qgroups() : mask ? 1 : nb * 4 <= 48 ? 4 : nb * 2 <= 96 ? 2 : 1;
+    const dim3 grid(grid0.x, grid0.y * (unsigned) QG, (unsigned) S);
     attn_k<<<grid, WARPS * 32, smem, g->q>>>(q, qs, (const __half*) kc, (const __half*) vc, (int) T, (int) Hq, (int) Hkv, cap, p0, window, rpos, mask,
-                                            out, pm, pl, pa, s0, 1);
+                                            out, pm, pl, pa, s0, 1, QG);
     NS_LAUNCH_CHECK();
     attn_merge_k<<<dim3((unsigned) T, (unsigned) Hq), D, 0, g->q>>>(pm, pl, pa, out, (int) T, (int) Hq, (int) S);
     NS_LAUNCH_CHECK();
