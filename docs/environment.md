@@ -209,6 +209,12 @@ load takes them.
 | `NC_RE` | none | nc-ref: a pattern of graph tensor names to write for the text's rows | reference/nemochonk |
 | `NC_REF` | ~/models/nextcuda/nemochonk-q3km/work/ref | Where nc-ref is built (beside the llama.cpp image's libraries) | reference/nemochonk |
 | `NC_STRINGS` | none | nc-ref: a JSON list of strings to tokenize | reference/nemochonk |
+| `MG_GEN_RE` | none | mg-ref: a pattern of graph tensor names to write for the generated rows | reference/museglimmer |
+| `MG_LIST` | none | mg-ref: the texts, name<TAB>file<TAB>tokens to generate<TAB>logits | reference/museglimmer |
+| `MG_OUT` | none | mg-ref: where each text's directory goes | reference/museglimmer |
+| `MG_RE` | none | mg-ref: a pattern of graph tensor names to write for the text's rows (l_out-3: [rows][6656]) | reference/museglimmer |
+| `MG_STRINGS` | none | mg-ref: a JSON list of strings whose ids go to MG_OUT/tokenizer.json | reference/museglimmer |
+| `MG_REF` | ~/models/nextcuda/muse-glimmer/work/ref | Where mg-ref is built (beside the llama.cpp image's libraries) | reference/museglimmer |
 | `NS_DS41_CHUNK` | 1024 | Rows a prompt pass takes at most (16 to 2048), and the plan sets work buffers aside for: a pass reads every expert a layer routes to once, so bigger passes read the experts not in VRAM fewer times, at the cost of VRAM expert slots (on a 16 GB card 512 rows leave 855 slots, 1024 rows 777: decode 9.85 against 9.78 tok/s over 1000 tokens, a 10K prompt 39.1 against 48.1 tok/s) (--opt-chunk) | llm deepseek41 |
 | `NS_DS41_COMP1` | unset | `1`: a one-row pass's compressors (ratio past 1) make their kv and gate rows in place in the pending block (one launch for both on the silo) and pool the block from there at its last row, in place of the copies through a scratch block and the history copy (up to 2 x 128 rows a layer): the same values. A rollback of such a pass restores nothing for those layers (it never wrote the rows before its own) | llm deepseek41 |
 | `NS_DS41_CPU_SILO` | unset | `1`: the host's expert products take the engine's tuned CPU kernels (`llm/deepseek41/src/cpu/silo.rs`: IQ1_M with the block delta folded into a 4096-entry codebook) where they have one, the plain ones (x86.rs, the reference) elsewhere; the same bits. `NS_SILO=0` keeps the plain ones | llm deepseek41 |
@@ -645,6 +651,21 @@ Mistral NemoChonk (`llm/nemochonk`, its kernels `kernels/llm/nemochonk`; the por
 | `NS_NC_ROUTE_TRACE` | unset | FILE: appended, a 32-byte record a routed row of each MoE layer (u32 pass, u32 position, u8 layer, u8 flags: bit 0 decode, bit 1 the pass's first row; u16 mask of picks already on the card; u16 x 10 picks) | llm nemochonk |
 | `NS_NC_PROFILE` | off | Debug: 1 drains the stream at each phase of a pass and prints the phases' wall time every 64 passes; gpu (with NS_PROFILE=gpu) times the card between the phases from events instead, no drains, with the host's time beside each | llm nemochonk |
 | `NS_NC_GAPS` | off | Debug (needs NS_PROFILE=gpu): 1 times the card in each decode segment (pass start or a MoE layer's experts issued, to the next picks), the MoE tails and picks-to-experts spans; 2 also holds the card at each segment's start until the host has issued all of it (the card's time with every launch queued) | llm nemochonk |
+
+### museglimmer
+
+Meta's Muse Glimmer (`llm/museglimmer`, its kernels `kernels/llm/museglimmer`; the port's log: docs/ports/museglimmer.md). One card, the weights resident; the DFlash2 drafter beside the model.
+
+| Variable | Default | What it does | Read by |
+|---|---|---|---|
+| `NS_MG_CHUNK` | 512 | a prompt pass's rows (--opt-chunk; 32 to the window, 2048) | llm museglimmer |
+| `NS_MG_DRAFT` | a dflash-*.gguf beside the model | the DFlash2 drafter's file (--opt-draft; none: no drafter) | llm museglimmer |
+| `NS_MG_DRAFTS` | 7 | tokens drafted a step, at most the drafter's block less one (--opt-drafts; 0: no drafter); 5 to 7 measured best on the A5000 laptop card, 15 about 5% slower | llm museglimmer |
+| `NS_MG_RESERVE_MIB` | 300 | VRAM left free when the load plans the largest context (--opt-reserve-mib) | llm museglimmer |
+| `NS_MG_TILES_FROM` | 1 with the drafter, else 17 | rows from which a product takes the tile kernels (--opt-tiles-from); 1: a 16-row verify pass costs ~1.25 one-row passes and drafted text is the same as undrafted, a plain row ~25% slower than decode's products | llm museglimmer |
+| `NS_MG_EMBED_HOST` | 1 | 0: the token table (0.76 GB) on the card instead of in mapped host memory (--opt-embed-host) | llm museglimmer |
+| `NS_MG_STATS` | off | 1: every 64 verify steps, the drafts made and kept on stderr | llm museglimmer |
+| `NS_MG_DEBUG` | off | Debug: each verify step's token, drafts and kept tokens on stderr | llm museglimmer |
 
 ### inkling2
 

@@ -1,0 +1,12 @@
+[package]
+name = "nextcuda-llm-museglimmer"
+description = "Muse Glimmer (Meta's dense 30B as llama.cpp's `muse-glimmer` stores it): gated attention over sliding windows and full layers, post norms, a soft-capped head, the DFlash2 drafter - on one CUDA card, the weights resident"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-gguf.workspace = true
+nextcuda-llm.workspace = true
+nextcuda-tok.workspace = true

@@ -188,7 +188,7 @@ fn gib(b: u64) -> f64 {
 pub(crate) fn engines() -> Vec<EngineKind> {
     vec![nextcuda_llm_nemotronh::engine::kind(), nextcuda_llm_qwen35::kind(), nextcuda_llm_qwen35loop::kind(), nextcuda_llm_inkling2::kind(),
          nextcuda_llm_llama::kind(), nextcuda_llm_qwen4::kind(), nextcuda_llm_ergo::engine::kind(), nextcuda_llm_glm5next::kind(),
-         nextcuda_llm_deepseek41::kind(), nextcuda_llm_nemochonk::kind()]
+         nextcuda_llm_deepseek41::kind(), nextcuda_llm_nemochonk::kind(), nextcuda_llm_museglimmer::kind()]
 }
 
 /// The engine for `f`'s architecture, loaded on `gpus` (nextcuda_llm::load)

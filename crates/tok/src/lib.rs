@@ -1305,6 +1305,182 @@ pub fn muse_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> Str
     s
 }
 
+/// Muse Glimmer 1.5's chat template (Meta's, the file's `tokenizer.chat_template`; 1.0's GGUF carried a persona of its
+/// own): BOS, then always a system block - who the model is, the knowledge cutoff (2026-02-28), today's date, the first
+/// system message's text, the tools, `Reasoning strength: N.` (low 8, medium 32, high 256, max 512 - the template's
+/// default, xhigh) unless that text sets one, the recipients (self, commentary, the tools, user) - its parts joined by a
+/// blank line. Later system messages are turns of their own. Caller text is escaped as the template does (`<|` written
+/// `< |`, `<image>` / `<video>` broken) except the picture marker `<|patch|>` the server puts where a picture goes. An
+/// assistant turn: its kept thinking `to=self` (closed by `<|eom|>`), with calls the text before them `to=commentary`
+/// and one `to=NAME` message a call, else its answer `to=user` closed by `<|eot|>`; a `tool` message names the call it
+/// answers. Then `<|start|>assistant` to generate.
+pub fn muse15_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    let strength = match effort {
+        // (the server's default reads as low, as with Muse 1.0's template)
+        Effort::Off | Effort::Default | Effort::Low => 8,
+        Effort::Medium => 32,
+        Effort::High => 256,
+        Effort::Max => 512,
+    };
+    let specs: Vec<serde_json::Value> = tools.iter().filter_map(|t| serde_json::from_str::<serde_json::Value>(t).ok()).collect();
+    let (instructions, rest) = match messages.first() {
+        Some(m) if m.role == "system" || m.role == "developer" => {
+            let t = muse15_esc(m.content).replace("Reasoning effort", "Reasoning strength").replace("Reasoning Effort", "Reasoning Strength")
+                .replace("reasoning effort", "reasoning strength").replace("REASONING EFFORT", "REASONING STRENGTH");
+            (Some(t), &messages[1..])
+        }
+        _ => (None, messages),
+    };
+    let mut parts = vec!["You are an open source large language model trained by Meta Superintelligence Labs".to_string(),
+                         "Knowledge cutoff: 2026-02-28.".to_string(), format!("Current date: {}.", today())];
+    if let Some(t) = instructions.as_ref().filter(|t| !t.is_empty()) {
+        parts.push(t.clone());
+    }
+    if !specs.is_empty() {
+        parts.push(muse15_tool_defs(&specs).trim().to_string());
+    }
+    if !instructions.as_ref().is_some_and(|t| t.to_lowercase().contains("reasoning strength:")) {
+        parts.push(format!("Reasoning strength: {strength}."));
+    }
+    parts.push(muse15_recipients(&specs).trim().to_string());
+    let mut s = format!("<|begin_of_text|><|start|>system<|message|>{}<|eot|>", parts.join("\n\n"));
+    // the names of the last assistant turn's calls, which the tool messages after it answer in order
+    let mut answering: Vec<String> = Vec::new();
+    let mut answered = 0;
+    for (i, m) in rest.iter().enumerate() {
+        match m.role {
+            "system" | "developer" => s += &format!("<|start|>{}<|message|>{}<|eot|>", m.role, muse15_esc(m.content)),
+            "user" => s += &format!("<|start|>user<|message|>{}<|eot|>", muse15_esc(m.content)),
+            "tool" => {
+                let name = answering.get(answered).cloned().unwrap_or_default();
+                answered += 1;
+                let h = muse15_header(&name);
+                s += &format!("<|start|>tool {h}<|message|><tool_output name=\"{}\">\n{}\n</tool_output><|eot|>", muse15_attr(&name), muse15_esc(m.content));
+            }
+            "assistant" => {
+                let reasoning = m.reasoning.filter(|r| !r.is_empty());
+                if let Some(r) = reasoning {
+                    s += &format!("<|start|>assistant to=self<|message|>{}<|eom|>", muse15_esc(r));
+                }
+                let body = muse15_esc(m.content);
+                if !m.calls.is_empty() {
+                    if !body.is_empty() {
+                        s += &format!("<|start|>assistant to=commentary<|message|>{body}<|eom|>");
+                    }
+                    let end = if rest.get(i + 1).is_some_and(|n| n.role == "assistant") { "<|eom|>" } else { "<|eot|>" };
+                    for (k, c) in m.calls.iter().enumerate() {
+                        s += &format!("<|start|>assistant to={}<|message|>{}", muse15_header(&c.name), muse15_atem(c));
+                        s += if k + 1 == m.calls.len() { end } else { "<|eom|>" };
+                    }
+                    answering = m.calls.iter().map(|c| c.name.clone()).collect();
+                    answered = 0;
+                } else if !body.is_empty() || reasoning.is_none() {
+                    s += &format!("<|start|>assistant to=user<|message|>{body}<|eot|>");
+                }
+            }
+            _ => {}
+        }
+    }
+    s += "<|start|>assistant";
+    s
+}
+
+/// The 1.5 template's `esc`: caller text cannot be read as structure - `<|` becomes `< |` (every special token is
+/// `<|...|>`), the bare media placeholders are broken - except the picture marker the server writes (`<|patch|>`)
+fn muse15_esc(v: &str) -> String {
+    v.split("<|patch|>").map(|p| p.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")).collect::<Vec<_>>().join("<|patch|>")
+}
+
+/// `esc_header`: escaped, line breaks as spaces
+fn muse15_header(v: &str) -> String {
+    muse15_esc(v).replace(['\r', '\n'], " ")
+}
+
+/// `esc_attr`: a header, then XML's entities
+fn muse15_attr(v: &str) -> String {
+    muse15_header(v).replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// One call as the 1.5 template's `render_atem` writes it: true / false / null as such, a list or object as JSON (Python's
+/// spacing), a string or number as its text - each escaped
+fn muse15_atem(c: &ToolCall) -> String {
+    let mut s = format!("<atem:function_calls>\n<atem:invoke name=\"{}\">\n", muse15_attr(&c.name));
+    for (k, v) in &c.args {
+        s += &format!("<atem:parameter name=\"{}\">", muse15_attr(k));
+        match serde_json::from_str::<serde_json::Value>(v) {
+            Ok(j) if j.is_array() || j.is_object() => s += &muse15_esc(&tojson(&j)),
+            _ => s += &muse15_esc(v),
+        }
+        s += "</atem:parameter>\n";
+    }
+    s += "</atem:invoke>\n</atem:function_calls>";
+    s
+}
+
+/// The 1.5 template's `render_tool_defs` for function tools: the call format, `// Tool metadata` (one unnamed entry for
+/// the functions outside a namespace), each function's line (`fn_line`: its parameters closed with
+/// `"additionalProperties": false` when they lack it, none an empty object schema), the examples and the constraint
+fn muse15_tool_defs(specs: &[serde_json::Value]) -> String {
+    let mut fns = String::new();
+    for t in specs {
+        let f = if t.get("function").is_some() { &t["function"] } else { t };
+        let desc = f.get("description").and_then(|d| d.as_str()).unwrap_or("");
+        let p = match f.get("parameters") {
+            Some(serde_json::Value::Object(o)) if o.is_empty() => "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string(),
+            Some(serde_json::Value::Object(o)) if !o.contains_key("additionalProperties") => {
+                let j = tojson(&f["parameters"]);
+                format!("{}, \"additionalProperties\": false}}", &j[..j.len() - 1])
+            }
+            Some(serde_json::Value::Null) | None => "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string(),
+            Some(x) => tojson(x),
+        };
+        let name = f.get("name").cloned().unwrap_or(serde_json::Value::String(String::new()));
+        fns += &format!("\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}", muse15_esc(&tojson(&name)),
+                        muse15_esc(&tojson(&serde_json::Value::String(desc.to_string()))), muse15_esc(&p));
+    }
+    let mut s = String::from("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
+    s += "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n";
+    s += "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n";
+    s += "String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n";
+    s += "Here are the functions available in JSONSchema format:\n";
+    s += "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas";
+    s += &fns;
+    s += "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n";
+    s += "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n";
+    s += "to=example_tool_name_1.example_function_name_1\n\n";
+    s += "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n";
+    s += "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n";
+    s += "</atem:invoke>\n</atem:function_calls>\n\n";
+    s += "to=example_tool_name_2.example_function_name_2\n\n";
+    s += "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n";
+    s += "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n";
+    s += "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n";
+    s += "</atem:invoke>\n</atem:function_calls>\n\n";
+    s += "Tool Use Constraints:\n";
+    s += "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.";
+    s
+}
+
+/// The 1.5 template's `render_valid_recipients`: self, commentary, with tools `[func_name] (e.g., FIRST)`, user - each
+/// described, then the list
+fn muse15_recipients(specs: &[serde_json::Value]) -> String {
+    let mut rec = vec!["\"self\"".to_string(), "\"commentary\"".to_string()];
+    let mut s = String::from("Use the appropriate recipient for each message:\n\n");
+    s += "- \"self\": private reasoning and tool planning.\n";
+    s += "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n";
+    if let Some(t) = specs.first() {
+        let f = if t.get("function").is_some() { &t["function"] } else { t };
+        let first = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        rec.push(format!("\"{}\"", muse15_header(&format!("[func_name] (e.g., {first})"))));
+        s += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
+    }
+    rec.push("\"user\"".to_string());
+    s += "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n";
+    s += &format!("\n# Valid recipients: {}.", rec.join(", "));
+    s
+}
+
+
 /// Muse Glimmer's answer as it streams (what the model writes after `<|start|>assistant`): its reasoning (the
 /// `to=self` message) and its answer (after `<|start|>assistant to=user<|message|>`; the reasoning may be skipped:
 /// ` to=user<|message|>` at once), each without the channel markers, and whether the answer has begun. The end of

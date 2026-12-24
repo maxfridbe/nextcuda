@@ -13,6 +13,7 @@ nextcuda-sys.workspace = true
 nextcuda-llm.workspace = true
 nextcuda-llm-nemotronh.workspace = true
 nextcuda-llm-nemochonk.workspace = true
+nextcuda-llm-museglimmer.workspace = true
 nextcuda-llm-ergo.workspace = true
 nextcuda-llm-qwen35.workspace = true
 nextcuda-llm-qwen35loop.workspace = true
