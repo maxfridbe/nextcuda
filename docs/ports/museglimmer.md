@@ -398,14 +398,133 @@ Tried, not kept:
 - **CUDA graphs.** The passes are already bound by the GPU. In a 4K tree step the host spends 87.5 ms on the pass
   and the GPU 87.4; the draft takes 10.9 ms on the host and 10.4 on the GPU. Graphs could save about 0.5 ms a step.
 
+## The products (phase H)
+
+Measured on 2026-12-25 (UTC) on the same card. Every change below keeps the bits: the plain runs with the new options
+off (NS_MG_TILE_OPTS=0) and on equal each other token for token on every prompt of the speed table, and every drafted
+run equals plain.
+
+The chat template writes the day's date into the prompt (token 39 of these prompts). When the UTC date changes, the
+prompt changes, and so does the text: today's plain runs differ from phase G's (2026-12-24) from the 6th to the 97th
+token. That is the date, not the numbers. Compare runs only within one UTC day.
+
+What holds mq_k back at one row, measured by switching its parts off (IQ3_S ffn_gate, one row; the results are wrong,
+only the times count): all of it 299 us; no codebook lookups 265; the weight loads served from L1 instead of DRAM 196;
+no mma 260; no lookups and no loads 143; everything skipped 93. Its loads are not overlapped with its work, and its
+kernels sit at the 128-register cap of two 256-thread blocks an SM (many spill).
+
+- **The last wave over every slot (NS_MG_TILE_OPTS bit 0, default on).** FFN gate and up have 19,968 rows: 156 tiles of
+  128 rows on 96 slots (two blocks on each of 48 SMs), so the second wave runs 60 tiles and leaves 36 slots idle. That
+  wave costs nearly as much as the first: on an IQ3_S gate at one row, 12,288 rows take 132 us, 13,824 rows 202 and
+  19,968 rows 248. Where plain tiling leaves the last wave under 90% full, the waves before it keep their 128-row
+  tiles, and the remaining rows go to every slot in tiles of a multiple of 16 rows (gate and up: 96 tiles of 80 rows).
+  Each row is still summed whole by one block in K order; only the block changes. Gate and up are 11-12% faster at 1,
+  16 and 32 rows (IQ3_S gate at one row 286 -> 253 us). A last wave fuller than 90% is left alone: output.weight's
+  1,579 tiles got slower split.
+- **IQ2_S's codebook in shared memory (bit 1, default on).** The 1,024-entry codebook (8 KB) was read from global
+  memory through L1. It now fits beside the tile at two blocks an SM, because the types without mins no longer reserve
+  the mins' 2 KB. That is 5% off IQ2_S alone. With bit 0, the IQ2_S gate and up of a layer take 599 -> 500 us at one
+  row and 758 -> 636 at 16.
+  Bits 0 and 1 together, over every distinct matrix of the model (layer 0's, each other type's first, output.weight):
+  one row 5,470 -> 5,077 us, 16 rows 6,661 -> 6,168, 32 rows 8,281 -> 7,800.
+- **One row on a warp-a-row kernel with the tiles' arithmetic (bit 2, default on).** This is candidate 3, "two kernels,
+  one arithmetic", without the opt-in. `v1_k` reproduces mq_k's sums exactly, so it is the default for one input row
+  of the wide IQ3_S, IQ3_XXS, IQ2_S and Q4_K matrices (the ones mq_k takes). The tensor-core kernel for 2 to 32 rows
+  is mq_k itself.
+  - A warp takes a matrix row and a lane takes one 32-value piece at a time. The lane's integer dot with x comes from
+    dp4a, which gives the same integer as mq_k's mma. It is multiplied by the piece's scale, and the half's four pieces
+    and the mins are summed as exact integers.
+  - One lane then takes mq_k's float steps in K order (`acc += (dx * d) * ai` a half; Q4_K
+    `acc += dx * (d * ai - dmin * mins)`). It restarts at each stream-k part that mq_go's blocks make of the row's tile
+    (`mq_blocks`, shared with mq_go), and adds the parts up in mq_fixup_k's order: the last one, plus the earlier ones
+    summed from the latest back.
+  - Its outputs equal mq_k's bit for bit on every distinct matrix, including the stream-k ones (attn_gate,
+    attn_output, ffn_down).
+
+  One row, us (mq_k -> v1_k):
+
+  | matrix | rows x K | mq_k | v1_k |
+  |---|---|---|---|
+  | ffn_gate IQ3_S | 19,968 x 6,656 | 243 | 173 |
+  | ffn_gate IQ3_XXS | 19,968 x 6,656 | 245 | 177 |
+  | ffn_gate IQ2_S | 19,968 x 6,656 | 248 | 167 |
+  | ffn_gate Q4_K | 19,968 x 6,656 | 235 | 215 |
+  | ffn_down IQ3_S | 6,656 x 19,968 | 238 | 187 |
+  | ffn_down Q4_K | 6,656 x 19,968 | 229 | 224 |
+  | attn_gate IQ3_XXS | 4,096 x 6,656 | 58 | 50 |
+  | attn_output IQ3_S | 6,656 x 4,096 | 59 | 50 |
+  | output.weight Q4_K | 202,048 x 6,656 | 2,316 | 2,199 |
+
+  The one-column products (no drafter, other bits) take 122-181 us on the same gate matrices, so about 25 us a matrix
+  is left.
+
+Where a tree+echo step goes after a long prompt (code, t=0, 256 tokens; ms on the GPU; NS_MG_TILE_OPTS=0 -> default).
+The rest of the pass is unchanged; it moved by 1-3% with the card's clock between the two runs:
+
+| | 4K | 16K |
+|---|---|---|
+| a step (host) | 99.5 -> 97.4 | 111.2 -> 108.5 |
+| a 16-row pass | 82.3 -> 80.2 | 92.8 -> 90.2 |
+| a 16-row pass: gate and up | 34.1 -> 30.9 | 34.9 -> 31.4 |
+| a 24-row pass | 94.1 -> 92.0 | 109.0 -> 106.2 |
+| a 32-row pass | 103.8 -> 101.4 | 125.2 -> 123.0 |
+| the draft | 10.9 -> 10.9 | 11.1 -> 11.0 |
+| tok/s | 48.5 -> 49.6 | 41.9 -> 42.9 |
+
+Tokens a second, 256 tokens (edit 1,100), seed 7, effort low; each cell t=0 / t=1. Every drafted run equals its plain
+run, and the plain runs with the options off equal those with them on:
+
+| mode | code | prose | JSON | edit |
+|---|---|---|---|---|
+| plain, tile products (the reference) | 17.1 / 17.3 | 17.4 / 17.3 | 17.3 / 17.3 | 16.9 / 16.7 |
+| chain, 7 drafts | 46.7 / 43.1 | 31.5 / 25.9 | 83.3 / 72.2 | 88.3 / 86.3 |
+| **tree + echo (default)** | **52.0 / 51.4** | **36.1 / 30.2** | **100.1 / 101.3** | **178.7 / 196.3** |
+| plain, NS_MG_TILE_OPTS=0 (phase G's products) | 15.1 / 15.1 | 15.2 / 15.1 | 15.1 / 15.1 | 14.8 / 14.7 |
+| tree + echo, NS_MG_TILE_OPTS=0 | 50.1 / 49.4 | 34.7 / 29.0 | 96.4 / 97.6 | 172.7 / 190.0 |
+
+After a long prompt (doc4k or 58 KB of Rust, then a code or prose request; 256 tokens, t=0 / t=1). Every drafted run
+equals its plain run; the plain runs with the options off equal those with them on:
+
+| prompt | plain, tile products | **tree+echo (default)** | plain, NS_MG_TILE_OPTS=0 | tree+echo, NS_MG_TILE_OPTS=0 |
+|---|---|---|---|---|
+| code, 1.5K | 16.8 / 16.9 | **59.8 / 46.1** | | |
+| prose, 1.5K | 16.9 / 16.9 | **35.1 / 32.3** | | |
+| code, 4K | 16.8 / 16.7 | **48.8 / 37.8** | 14.8 / 14.7 | 47.2 / 36.6 |
+| prose, 4K | 16.7 / 16.7 | **28.6 / 25.7** | | |
+| code, 16K | 16.3 / 16.2 | **43.0 / 42.4** | 14.5 / 14.4 | 41.8 / 41.2 |
+| prose, 16K | 16.3 / 16.2 | **28.6 / 26.4** | | |
+
+Peak VRAM, drafting after the 17K prompt in a 20,480-token session: 14,692 MiB (as before).
+
+Tried, not kept (all on the model's own weights, in a product bench that checks each variant's bits against the
+default's):
+
+| idea | result |
+|---|---|
+| an L2 prefetch of the tile's next chunk (`prefetch.global.L2`) | 30-50% slower |
+| a conflict-free swizzle of the staged weights (slot bit 3 into the bank) | about 1%, within the noise |
+| the grid types' raw bytes read a chunk ahead into registers | 5% slower (16 rows 933 -> 992 us on three gate matrices): at the register cap, more spills |
+| the weights laid out tile by tile, each tile's chunk contiguous | no gain (one row 729 -> 727 us, 16 rows 866 -> 921) |
+| kmm_k (the pipelined loader / multiplier kernel) for every matrix | gate and up keep their bits but take twice as long at 1-32 rows (the matrices of the model 4,706 -> 10,709 us at one row); where mq_k splits a row, the bits differ |
+| v1_k's loop unrolled by two | the same or slower (IQ3_S gate 173 -> 176 us, Q4_K gate 215 -> 233) |
+
+Not built:
+- A dp4a product for 2 to 32 rows on v1_k's plan. It would have to read each row's x for every matrix row. At 16 rows
+  that is 16 KB of shared-memory reads per warp step, about 270 us for a gate matrix at 128 bytes a clock. mq_k takes
+  about 300 us there, so it would not be cheaper.
+- q, k, v and attn_gate in one launch: about 1.5-1.9 ms a pass, because k and v each take 18 us for 1 MB. It needs
+  kmm_k's K split reproduced to keep the bits.
+- The Q5_K matrices (four layers' attention) on their tile products (`ns_q35_tiles_mmq_q5k`, which prompts already use)
+  at verify sizes too, not 8 rows a launch on the row products: about 1.5 ms a 16-row pass. It changes plain's
+  rounding, so it would be opt-in.
+
 ## Open
 
 - Tool calls in Muse 1.5's `<atem:function_calls>` form are not parsed from the answer yet. The card says
   `tools: false`; the template renders tool definitions and past calls.
-- The products are most of a pass now: about 65 of a 16-row pass's 82 ms at 4K. On layer 0's matrices (a bench on the
-  model's own weights), the tile products move 100-190 GB/s at 1 to 32 rows (ffn_gate, IQ2_S: 135 GB/s at one row,
-  129 at 16). The one-column products move 290-380 GB/s at one row, but each further row costs nearly a full read.
-  Gate and up also leave about a fifth of their second wave idle (156 tiles on 96 slots). The largest gain left is a
-  product for 1 to 32 rows that streams the weights at the one-column rate and keeps a row's result independent of
-  its pass. A new rounding would be opt-in.
+- The products are still most of a pass: about 64 of a 16-row pass's 80 ms at 4K (phase H). mq_k's weight loads are
+  not overlapped with its decoding, and its kernels sit at the register cap. With the loads served from L1 an IQ3_S
+  gate takes a third less (299 -> 196 us at one row), which bounds what a tile kernel that keeps its loads in flight
+  could gain with the same arithmetic. kmm_k, which stages the weights in a pipeline, is twice as slow at these
+  sizes. v1_k still leaves about 25 us a matrix against the one-column products at one row.
 - NS_MG_ATTN_TCV=1 could become the default if its rounding (KL 0.0015 to 0.0036) is acceptable.
