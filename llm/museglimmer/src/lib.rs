@@ -216,6 +216,9 @@ pub struct Muse {
     prof: prof::Prof,
     /// NS_MG_FUSE: the small kernels joined (the same bits; 0: one launch each)
     fuse: bool,
+    /// NS_MG_QKV: a verify pass's q, k, v and gate products in one launch where the kernels take them (the same bits; 0:
+    /// a launch each)
+    qkv_one: bool,
     /// NS_MG_TOP_DEV: a sampled tree's rows' likeliest logits picked on the card (0: each visited row read whole)
     top_dev: bool,
     /// NS_MG_Q5_TILES: Q5_K's tile products in prompt passes (0: the row products, 8 rows a launch)
@@ -525,6 +528,7 @@ impl Muse {
         let echo = std::env::var("NS_MG_ECHO").map_or(true, |v| v != "0");
         let plan_net = std::env::var("NS_MG_PLAN").map_or(PLAN_NET, |v| v == "net");
         let fuse = std::env::var("NS_MG_FUSE").map_or(true, |v| v != "0");
+        let qkv_one = std::env::var("NS_MG_QKV").map_or(true, |v| v != "0");
         let top_dev = std::env::var("NS_MG_TOP_DEV").map_or(true, |v| v != "0");
         let q5_tiles = std::env::var("NS_MG_Q5_TILES").map_or(true, |v| v != "0");
         let greedy_doubt = std::env::var("NS_MG_GREEDY_DOUBT").is_ok_and(|v| v == "1");
@@ -534,7 +538,7 @@ impl Muse {
             (f.len() == 3).then(|| [f[0], f[1], f[2]])
         }).unwrap_or(FLOORS);
         Ok(Muse { g, gpu, k, _slab: slab, _embd_host: embd_host, embd, layers, out_norm, out, arena, chunk, tiles_from, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), load_bytes, fit,
-                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, top_dev, q5_tiles, greedy_doubt, fast1 })
+                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, qkv_one, top_dev, q5_tiles, greedy_doubt, fast1 })
     }
 
     pub(crate) fn raw(&self) -> *mut std::ffi::c_void {
@@ -581,6 +585,51 @@ impl Muse {
         let out = if op == 1 { a.fp() } else { std::ptr::null_mut() };
         ffi::check(unsafe { (k.quant_fused)(self.raw(), op, a.fp(), b.fp(), out, t as i64, kk, f32::INFINITY, qb.ptr()) }, "fused quantize")?;
         Ok(Some(vec![(2, qb.view(0, qb.len)?)]))
+    }
+
+    /// ys[i] = x . ws[i]^T for 2..4 matrices of x's width in one launch where the kernels take them (tile option bit 4,
+    /// 2..32 rows, Q4_K then IQ3_XXS / IQ3_S: an attention's q, k, v and gate), with the bits of `matmul` a matrix.
+    /// false: nothing done (the caller runs `matmul` on each)
+    pub(crate) fn matmul_many(&self, ws: &[&Mat], x: &DevBuf, xq: &mut XQ, t: usize, ys: &[&DevBuf]) -> Result<bool> {
+        if !self.qkv_one || t < 2 || t > 32 || ws.len() < 2 || ws.len() > 4 || ws.len() != ys.len() {
+            return Ok(false);
+        }
+        let kk = ws[0].cols;
+        for w in ws {
+            let (q5, tiles) = self.tiles_for(w, t);
+            if q5 || !tiles || w.cols != kk {
+                return Ok(false);
+            }
+        }
+        let k = self.k;
+        let qty = ws[0].ty.code() as c_int;
+        // SAFETY: arithmetic only.
+        let layout = unsafe { (k.mmq_layout)(qty) };
+        if ws.iter().any(|w| unsafe { (k.mmq_layout)(w.ty.code() as c_int) } != layout) {
+            return Ok(false);
+        }
+        let found = xq.iter().find(|(l, _)| *l == layout).map(|(_, b)| b.view(0, b.len)).transpose()?;
+        let qb = match found {
+            Some(b) => b,
+            None => {
+                // SAFETY: arithmetic only; then x [t][cols] -> the tile products' layout for this type.
+                let qb = self.arena.bytes(unsafe { (k.mmq_q8_bytes)(kk as i64, t as i64) })?;
+                self.pm("quant");
+                ffi::check(unsafe { (k.mmq_quantize)(self.raw(), qty, x.fp(), t as i64, kk as i64, qb.ptr()) }, "mmq quantize")?;
+                self.prof.resume(self.raw());
+                xq.push((layout, qb.view(0, qb.len)?));
+                qb
+            }
+        };
+        let types: Vec<c_int> = ws.iter().map(|w| w.ty.code() as c_int).collect();
+        let wp: Vec<*const std::ffi::c_void> = ws.iter().map(|w| w.buf.ptr() as *const std::ffi::c_void).collect();
+        let rows: Vec<i64> = ws.iter().map(|w| w.rows as i64).collect();
+        let yp: Vec<*mut f32> = ys.iter().map(|y| y.fp()).collect();
+        let mut done: c_int = 0;
+        // SAFETY: the matrices' blocks, x quantized for them, each y [t][its rows]; the arrays ws.len() long.
+        ffi::check(unsafe { (k.mmq4)(self.raw(), ws.len() as c_int, types.as_ptr(), wp.as_ptr(), rows.as_ptr(), kk as i64, qb.ptr(), t as i64, yp.as_ptr(), &mut done) },
+                   "mmq4")?;
+        Ok(done != 0)
     }
 
     pub(crate) fn matmul(&self, w: &Mat, x: &DevBuf, xq: &mut XQ, t: usize, y: &DevBuf) -> Result<()> {
@@ -787,10 +836,12 @@ impl Muse {
             tap(&format!("attn_norm-{l}"), &h)?;
             let (q, kk, vv, gt) = (a.f32(t * nq)?, a.f32(t * nkv)?, a.f32(t * nkv)?, a.f32(t * nq)?);
             self.pm("p.qkvg");
-            self.matmul(&ly.q, &h, &mut xq, t, &q)?;
-            self.matmul(&ly.k, &h, &mut xq, t, &kk)?;
-            self.matmul(&ly.v, &h, &mut xq, t, &vv)?;
-            self.matmul(&ly.gate, &h, &mut xq, t, &gt)?;
+            if !self.matmul_many(&[&ly.q, &ly.k, &ly.v, &ly.gate], &h, &mut xq, t, &[&q, &kk, &vv, &gt])? {
+                self.matmul(&ly.q, &h, &mut xq, t, &q)?;
+                self.matmul(&ly.k, &h, &mut xq, t, &kk)?;
+                self.matmul(&ly.v, &h, &mut xq, t, &vv)?;
+                self.matmul(&ly.gate, &h, &mut xq, t, &gt)?;
+            }
             let swa = g.swa[l];
             let (kc, vc, cap) = &s.kv[l];
             self.pm("qknorm");

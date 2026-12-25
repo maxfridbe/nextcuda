@@ -54,6 +54,7 @@ pub struct Api {
     pub mmq_q8_bytes: unsafe extern "C" fn(i64, i64) -> usize,
     pub mmq_quantize: unsafe extern "C" fn(G, c_int, F, i64, i64, M) -> c_int,
     pub mmq: unsafe extern "C" fn(G, c_int, P, i64, i64, P, i64, FM) -> c_int,
+    pub mmq4: unsafe extern "C" fn(G, c_int, *const c_int, *const P, *const i64, i64, P, i64, *const FM, *mut c_int) -> c_int,
     pub topk_scratch: unsafe extern "C" fn(i64, i64) -> i64,
     pub topk: unsafe extern "C" fn(G, F, i64, i64, i64, *mut i32, FM) -> c_int,
     // ergo.h
@@ -121,6 +122,7 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             mmq_q8_bytes: sym!("ns_q35_mmq_q8_bytes"),
             mmq_quantize: sym!("ns_q35_mmq_quantize"),
             mmq: sym!("ns_q35_mmq"),
+            mmq4: sym!("ns_q35_tiles_mmq4"),
             topk_scratch: sym!("ns_q35_dsp_topk_scratch"),
             topk: sym!("ns_q35_dsp_topk"),
             kv_store: sym!("ns_llm_ergo_kv_store"),

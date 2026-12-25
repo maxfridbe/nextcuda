@@ -133,11 +133,16 @@ int ns_q35_tiles_layout(int type);
 int ns_q35_tiles_reserve(ns_gpu* g);
 /* the tile products' options for this process, the same bits either way (bit 0: the last wave's rows over every slot;
    bit 1: IQ2_S's codebook in shared memory; bit 2: one input row of a wide IQ3_S / IQ3_XXS / IQ2_S / Q4_K matrix on a
-   warp-a-row kernel with the tiles' arithmetic, stream-k parts included); returns the ones before */
+   warp-a-row kernel with the tiles' arithmetic, stream-k parts included; bit 4: 2..32 input rows of Q4_K, IQ3_XXS and split
+   IQ3_S matrices with the weights decoded into the mma fragments); returns the ones before */
 int ns_q35_tiles_options(int o);
 size_t ns_q35_tiles_q8_bytes(int64_t K, int64_t T);
 int ns_q35_tiles_quantize(ns_gpu* g, int type, const float* x, int64_t T, int64_t K, void* xq);
 int ns_q35_tiles_mmq(ns_gpu* g, int type, const void* w, int64_t n_out, int64_t K, const void* xq, int64_t T, float* y);
+/* 2..4 products of one x in one launch (2..32 input rows; the first n - 1 Q4_K, the last IQ3_XXS or IQ3_S), the bits of
+   ns_q35_tiles_mmq a matrix (option bit 4); *done 0 when it launched nothing (other types or shapes, the option off) */
+int ns_q35_tiles_mmq4(ns_gpu* g, int n, const int* types, const void* const* w, const int64_t* n_outs, int64_t K, const void* xq, int64_t T, float* const* ys,
+                      int* done);
 /* Q5_K's chunk products (x from ns_q35_tiles_quantize as for Q4_K); not in ns_q35_mmq_supported */
 int ns_q35_tiles_mmq_q5k(ns_gpu* g, const void* w, int64_t n_out, int64_t K, const void* xq, int64_t T, float* y);
 int ns_q35_tiles_vq8(ns_gpu* g, int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols);
