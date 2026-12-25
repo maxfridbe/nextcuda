@@ -216,6 +216,10 @@ pub struct Muse {
     prof: prof::Prof,
     /// NS_MG_FUSE: the small kernels joined (the same bits; 0: one launch each)
     fuse: bool,
+    /// NS_MG_DF_TC: the drafter's attention on the tensor cores (the drafts only)
+    pub(crate) df_tc: bool,
+    /// NS_MG_DTOP: the drafter's top candidates by ns_mg_dtop (the same result as ns_q35_dsp_topk)
+    pub(crate) dtop: bool,
     /// NS_MG_QKV: a verify pass's q, k, v and gate products in one launch where the kernels take them (the same bits; 0:
     /// a launch each)
     qkv_one: bool,
@@ -530,6 +534,8 @@ impl Muse {
         let echo = std::env::var("NS_MG_ECHO").map_or(true, |v| v != "0");
         let plan_net = std::env::var("NS_MG_PLAN").map_or(PLAN_NET, |v| v == "net");
         let fuse = std::env::var("NS_MG_FUSE").map_or(true, |v| v != "0");
+        let df_tc = std::env::var("NS_MG_DF_TC").map_or(true, |v| v != "0");
+        let dtop = std::env::var("NS_MG_DTOP").map_or(true, |v| v != "0");
         let qkv_one = std::env::var("NS_MG_QKV").map_or(true, |v| v != "0");
         let top_dev = std::env::var("NS_MG_TOP_DEV").map_or(true, |v| v != "0");
         let q5_tiles = std::env::var("NS_MG_Q5_TILES").map_or(true, |v| v != "0");
@@ -540,7 +546,7 @@ impl Muse {
             (f.len() == 3).then(|| [f[0], f[1], f[2]])
         }).unwrap_or(FLOORS);
         Ok(Muse { g, gpu, k, _slab: slab, _embd_host: embd_host, embd, layers, out_norm, out, arena, chunk, tiles_from, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), load_bytes, fit,
-                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, qkv_one, top_dev, q5_tiles, greedy_doubt, fast1 })
+                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, df_tc, dtop, qkv_one, top_dev, q5_tiles, greedy_doubt, fast1 })
     }
 
     pub(crate) fn raw(&self) -> *mut std::ffi::c_void {

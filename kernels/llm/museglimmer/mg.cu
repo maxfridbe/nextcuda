@@ -1377,6 +1377,300 @@ __global__ void attn_merge2_k(const float* pm, const float* pl, const float* pa,
 }
 
 
+// ---- the drafter's block attention on the tensor cores (NS_MG_DF_TC, the default): df_attn_k's splits (DSPLIT context
+// keys a split, the block's own rows last) and partials, attn_tc_k's arithmetic (mma m16n8k16, f16 queries and
+// weights, f32 sums, the softmax in base 2), merged by attn_merge2_k. A warp 16 of a key head's queries (its rows g and
+// g + 8: queries q0 + g and q0 + g + 8, numbered as df_attn_k numbers them, row t = q / R, head kvh R + q % R), a block
+// DFW warps; a tile of TCT keys and values staged in shared memory. The drafts only, like df_attn_k.
+constexpr int DFW = 4;
+__global__ void __launch_bounds__(DFW * 32) df_attn_tc_k(const float* q, const __half* kc, const __half* vc, int64_t cap, int64_t lo, int64_t hi,
+                                                          const float* kb, const float* vb, int T, int Hq, int Hkv, float sl2, float* pm, float* pl,
+                                                          float* pa, int sctx) {
+    __shared__ __align__(16) __half ks[TCT][TCP];
+    __shared__ __align__(16) __half vs[TCT][TCP];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int g = lane >> 2, tig = lane & 3;
+    const int R = Hq / Hkv, kvh = blockIdx.x, s = blockIdx.y;
+    const int NQ = T * R;
+    const int qb = ((int) blockIdx.z * DFW + warp) * 16;
+    const bool own = s >= sctx;
+    const int64_t k_lo = own ? 0 : lo + (int64_t) s * DSPLIT;
+    const int64_t k_hi = own ? T : (k_lo + DSPLIT < hi ? k_lo + DSPLIT : hi);
+    int qt[2], qh[2];
+    bool qok[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int qi = qb + g + 8 * h;
+        qok[h] = qi < NQ;
+        const int qc = qi < NQ ? qi : NQ - 1;
+        qt[h] = qc / R;
+        qh[h] = kvh * R + qc % R;
+    }
+    uint32_t qa[8][4];
+    {
+        const float* r0 = q + ((int64_t) qt[0] * Hq + qh[0]) * D + tig * 2;
+        const float* r1 = q + ((int64_t) qt[1] * Hq + qh[1]) * D + tig * 2;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const float2 a = *(const float2*) (r0 + c * 16), b = *(const float2*) (r1 + c * 16);
+            const float2 e = *(const float2*) (r0 + c * 16 + 8), f = *(const float2*) (r1 + c * 16 + 8);
+            qa[c][0] = tc_h2(a.x, a.y);
+            qa[c][1] = tc_h2(b.x, b.y);
+            qa[c][2] = tc_h2(e.x, e.y);
+            qa[c][3] = tc_h2(f.x, f.y);
+        }
+    }
+    float o[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float mx[2] = {-1e30f, -1e30f}, sum[2] = {0.f, 0.f};
+    for (int64_t k0 = k_lo; k0 < k_hi; k0 += TCT) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < TCT * (D / 8); i += DFW * 32) {
+            const int kk = i >> 4, c = (i & 15) * 8;
+            const int64_t kp = k0 + kk;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (kp < k_hi) {
+                if (own) {
+                    const float* kr = kb + (kp * Hkv + kvh) * D + c;
+                    const float* vr = vb + (kp * Hkv + kvh) * D + c;
+                    const float4 k0f = *(const float4*) kr, k1f = *(const float4*) (kr + 4);
+                    const float4 v0f = *(const float4*) vr, v1f = *(const float4*) (vr + 4);
+                    kv = make_uint4(tc_h2(k0f.x, k0f.y), tc_h2(k0f.z, k0f.w), tc_h2(k1f.x, k1f.y), tc_h2(k1f.z, k1f.w));
+                    vv = make_uint4(tc_h2(v0f.x, v0f.y), tc_h2(v0f.z, v0f.w), tc_h2(v1f.x, v1f.y), tc_h2(v1f.z, v1f.w));
+                } else {
+                    const int64_t row = ((kp % cap) * Hkv + kvh) * D + c;
+                    kv = *(const uint4*) (kc + row);
+                    vv = *(const uint4*) (vc + row);
+                }
+            }
+            *(uint4*) &ks[kk][c] = kv;
+            *(uint4*) &vs[kk][c] = vv;
+        }
+        __syncthreads();
+        if (qb >= NQ) continue;
+        float sc[8][4];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sc[i][0] = sc[i][1] = sc[i][2] = sc[i][3] = 0.f;
+#pragma unroll
+        for (int up = 0; up < 4; ++up) {
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                uint32_t b[4];
+                tc_ldsm(b, &ks[16 * up + (lane >> 4) * 8 + (lane & 7)][c * 16 + (lane & 8)]);
+                tc_mma(sc[2 * up], qa[c], b[0], b[1]);
+                tc_mma(sc[2 * up + 1], qa[c], b[2], b[3]);
+            }
+        }
+        uint32_t pw[4][4];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float best = mx[h];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int64_t kp = k0 + (i >> 1) * 8 + tig * 2 + (i & 1);
+                float& v = sc[i >> 1][2 * h + (i & 1)];
+                v = kp < k_hi ? v * sl2 : -1e30f;
+                best = fmaxf(best, v);
+            }
+            best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, 1));
+            best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, 2));
+            const float fade = exp2f(mx[h] - best);
+            mx[h] = best;
+            sum[h] *= fade;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                o[i][2 * h] *= fade;
+                o[i][2 * h + 1] *= fade;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float a = exp2f(sc[i][2 * h] - best), b = exp2f(sc[i][2 * h + 1] - best);
+                sum[h] += a + b;
+                pw[i >> 1][(i & 1) * 2 + h] = tc_h2(a, b);
+            }
+        }
+#pragma unroll
+        for (int part = 0; part < 8; ++part) {
+#pragma unroll
+            for (int up = 0; up < 4; ++up) {
+                uint32_t b[4];
+                tc_ldsm_t(b, &vs[16 * up + (lane & 15)][part * 16 + (lane >> 4) * 8]);
+                tc_mma(o[2 * part], pw[up], b[0], b[1]);
+                tc_mma(o[2 * part + 1], pw[up], b[2], b[3]);
+            }
+        }
+    }
+    if (qb >= NQ) return;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float all = sum[h] + __shfl_xor_sync(0xffffffffu, sum[h], 1);
+        all += __shfl_xor_sync(0xffffffffu, all, 2);
+        if (!qok[h]) continue;
+        const int64_t at = ((int64_t) s * T + qt[h]) * Hq + qh[h];
+        if (tig == 0) {
+            pm[at] = mx[h];
+            pl[at] = all;
+        }
+        float* orow = pa + at * D + tig * 2;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) *(float2*) (orow + i * 8) = make_float2(o[i][2 * h], o[i][2 * h + 1]);
+    }
+}
+
+
+// ---- the drafter's top K (at most 32) of each row of its logits (NS_MG_DTOP, the default): ns_q35_dsp_topk's result
+// (higher first, the lower index among equals) and the values beside it. Each chunk of DT_C values' maximum
+// (dtop_max_k); then a block a row (dtop_sel_k): the K-th largest chunk maximum t, the chunks that reach it, their
+// values >= t the candidates (each of the K best is one: K values reach t), the K best of those in order. Past DT_CAP
+// candidates (many equal values) the K best are found over the chunks that reach t, each pass the best below the last.
+constexpr int DT_C = 128, DT_TB = 256, DT_CAP = 1024, DT_MAXCH = 2048;
+__device__ __forceinline__ bool dt_better(float v, int i, float bv, int bi) { return v > bv || (v == bv && i < bi); }
+// the block's best of (v[j], ix[j]), j < n, that the pair (lv, li) beats (every pair when li < 0); every thread gets it
+__device__ void dt_best(const float* v, const int* ix, int n, float lv, int li, float* rv, int* ri, float& bv, int& bi) {
+    float m = -INFINITY;
+    int i = INT_MAX;
+    bool any = false;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        const float vj = v[j];
+        const int ij = ix[j];
+        if (li >= 0 && !dt_better(lv, li, vj, ij)) continue;
+        if (!any || dt_better(vj, ij, m, i)) {
+            m = vj;
+            i = ij;
+            any = true;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, m, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, i, o);
+        if (oi != INT_MAX && (i == INT_MAX || dt_better(om, oi, m, i))) {
+            m = om;
+            i = oi;
+        }
+    }
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    __syncthreads();
+    if (l == 0) {
+        rv[w] = m;
+        ri[w] = i;
+    }
+    __syncthreads();
+    bv = -INFINITY;
+    bi = INT_MAX;
+    for (int k = 0; k < (int) (blockDim.x >> 5); ++k)
+        if (ri[k] != INT_MAX && (bi == INT_MAX || dt_better(rv[k], ri[k], bv, bi))) {
+            bv = rv[k];
+            bi = ri[k];
+        }
+}
+
+__global__ void __launch_bounds__(DT_TB) dtop_max_k(const float* x, int64_t n, int nch, float* cm) {
+    const int64_t row = blockIdx.y;
+    const int w = (int) ((blockIdx.x * DT_TB + threadIdx.x) >> 5), lane = threadIdx.x & 31;
+    if (w >= nch) return;
+    const int64_t a = (int64_t) w * DT_C;
+    float m = -INFINITY;
+#pragma unroll
+    for (int u = 0; u < DT_C / 32; ++u) {
+        const int64_t i = a + u * 32 + lane;
+        if (i < n) m = fmaxf(m, x[row * n + i]);
+    }
+    m = warp_max(m);
+    if (lane == 0) cm[row * nch + w] = m;
+}
+
+__global__ void __launch_bounds__(DT_TB) dtop_sel_k(const float* x, int64_t n, int nch, const float* cm, int K, int32_t* idx, float* val) {
+    __shared__ float cv[DT_MAXCH];
+    __shared__ int ci[DT_MAXCH];
+    __shared__ int fl[DT_MAXCH];
+    __shared__ float rv[DT_TB / 32];
+    __shared__ int ri[DT_TB / 32];
+    __shared__ int nfl, nc;
+    const int64_t row = blockIdx.x;
+    const float* xr = x + row * n;
+    for (int j = threadIdx.x; j < nch; j += DT_TB) {
+        cv[j] = cm[row * nch + j];
+        ci[j] = j;
+    }
+    if (threadIdx.x == 0) nfl = nc = 0;
+    __syncthreads();
+    // the K-th largest chunk maximum (each pass the best the last one beats)
+    float tv = 0.f;
+    int ti = -1;
+    for (int k = 0; k < K; ++k) {
+        float bv;
+        int bi;
+        dt_best(cv, ci, nch, tv, ti, rv, ri, bv, bi);
+        tv = bv;
+        ti = bi;
+    }
+    const float tau = tv;
+    for (int j = threadIdx.x; j < nch; j += DT_TB)
+        if (cv[j] >= tau) fl[atomicAdd(&nfl, 1)] = j;
+    __syncthreads();
+    const int ne = nfl * DT_C;
+    for (int e = threadIdx.x; e < ne; e += DT_TB) {
+        const int64_t i = (int64_t) fl[e / DT_C] * DT_C + e % DT_C;
+        if (i >= n) continue;
+        const float v = xr[i];
+        if (v >= tau) {
+            const int at = atomicAdd(&nc, 1);
+            if (at < DT_CAP) {
+                cv[at] = v;
+                ci[at] = (int) i;
+            }
+        }
+    }
+    __syncthreads();
+    const int m = nc;
+    float lv = 0.f;
+    int li = -1;
+    if (m <= DT_CAP) {
+        for (int k = 0; k < K; ++k) {
+            float bv;
+            int bi;
+            dt_best(cv, ci, m, lv, li, rv, ri, bv, bi);
+            if (threadIdx.x == 0) {
+                idx[row * K + k] = bi;
+                val[row * K + k] = bv;
+            }
+            lv = bv;
+            li = bi;
+        }
+        return;
+    }
+    // many equal values: each pass over the chunks that reach t, staged DT_CAP values at a time
+    for (int k = 0; k < K; ++k) {
+        float best = -INFINITY;
+        int bix = INT_MAX;
+        for (int e0 = 0; e0 < ne; e0 += DT_CAP) {
+            __syncthreads();
+            const int cnt = min(DT_CAP, ne - e0);
+            for (int e = threadIdx.x; e < cnt; e += DT_TB) {
+                const int64_t i = (int64_t) fl[(e0 + e) / DT_C] * DT_C + (e0 + e) % DT_C;
+                cv[e] = i < n ? xr[i] : -INFINITY;
+                ci[e] = i < n ? (int) i : INT_MAX - 1;
+            }
+            __syncthreads();
+            float bv;
+            int bi;
+            dt_best(cv, ci, cnt, lv, li, rv, ri, bv, bi);
+            if (bi != INT_MAX && (bix == INT_MAX || dt_better(bv, bi, best, bix))) {
+                best = bv;
+                bix = bi;
+            }
+        }
+        if (threadIdx.x == 0) {
+            idx[row * K + k] = bix;
+            val[row * K + k] = best;
+        }
+        lv = best;
+        li = bix;
+    }
+}
+
+
 // ---- the SwiGLU (ns_q35_swiglu's arithmetic) or the attention gate (gate_k's) joined with the next product's input
 // quantization: the tile products' layout 2 for the 256-value block types, as ns_q35_tiles_quantize makes it
 // (q35_tiles.cu's xq_k<128>: a warp a (chunk, row), a lane 8 values, a scale a 128). The same values and bytes as the
@@ -1734,6 +2028,44 @@ int ns_mg_df_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, int
                                                                                             (int) T, (int) Hq, (int) Hkv, scale, pm, pl, pa, sctx);
     NS_LAUNCH_CHECK();
     attn_merge_k<<<dim3((unsigned) T, (unsigned) Hq), D, 0, g->q>>>(pm, pl, pa, out, (int) T, (int) Hq, S);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_mg_df_attn_tc(ns_gpu* g, const float* q, const void* kc, const void* vc, int64_t cap, int64_t lo, int64_t hi, const float* kb, const float* vb,
+                     float* out, int64_t T, int64_t Hq, int64_t Hkv, float scale, float* scratch) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    if (Hq % Hkv != 0) return ns_fail("ns_mg_df_attn_tc: query heads not a multiple of the key heads");
+    const int sctx = hi > lo ? (int) ((hi - lo + DSPLIT - 1) / DSPLIT) : 0;
+    const int S = sctx + 1;
+    const int nqg = (int) ((T * (Hq / Hkv) + DFW * 16 - 1) / (DFW * 16));
+    float* pm = scratch;
+    float* pl = pm + (int64_t) S * T * Hq;
+    float* pa = pl + (int64_t) S * T * Hq;
+    df_attn_tc_k<<<dim3((unsigned) Hkv, (unsigned) S, (unsigned) nqg), DFW * 32, 0, g->q>>>(q, (const __half*) kc, (const __half*) vc, cap, lo, hi, kb, vb,
+                                                                                         (int) T, (int) Hq, (int) Hkv, scale * 1.4426950408889634f, pm, pl,
+                                                                                         pa, sctx);
+    NS_LAUNCH_CHECK();
+    attn_merge2_k<<<dim3((unsigned) T, (unsigned) Hq), D, 0, g->q>>>(pm, pl, pa, out, (int) T, (int) Hq, S);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int64_t ns_mg_dtop_scratch(int64_t rows, int64_t n) { return rows * ((n + DT_C - 1) / DT_C); }
+
+int ns_mg_dtop(ns_gpu* g, const float* x, int64_t rows, int64_t n, int64_t K, int32_t* idx, float* val, float* scratch) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (rows <= 0) return 0;
+    const int64_t nch = (n + DT_C - 1) / DT_C;
+    if (K < 1 || K > 32 || nch > DT_MAXCH || K > nch) return ns_fail("ns_mg_dtop: 1..32 of a row of at most 262,144");
+    dtop_max_k<<<dim3((unsigned) ((nch * 32 + DT_TB - 1) / DT_TB), (unsigned) rows), DT_TB, 0, g->q>>>(x, n, (int) nch, scratch);
+    NS_LAUNCH_CHECK();
+    dtop_sel_k<<<(unsigned) rows, DT_TB, 0, g->q>>>(x, n, (int) nch, scratch, (int) K, idx, val);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

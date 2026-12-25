@@ -60,6 +60,14 @@ int64_t ns_mg_df_attn_scratch(int64_t T, int64_t Hq, int64_t nctx);
  * [T][Hq x 128]. Scratch: ns_mg_df_attn_scratch floats */
 int ns_mg_df_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, int64_t cap, int64_t lo, int64_t hi, const float* kb, const float* vb,
                   float* out, int64_t T, int64_t Hq, int64_t Hkv, float scale, float* scratch);
+/* ns_mg_df_attn on the tensor cores (f16 queries and weights, f32 sums), the same scratch: the drafts only */
+int ns_mg_df_attn_tc(ns_gpu* g, const float* q, const void* kc, const void* vc, int64_t cap, int64_t lo, int64_t hi, const float* kb, const float* vb,
+                     float* out, int64_t T, int64_t Hq, int64_t Hkv, float scale, float* scratch);
+/* Floats of scratch ns_mg_dtop needs */
+int64_t ns_mg_dtop_scratch(int64_t rows, int64_t n);
+/* Each row's K (1..32) largest of x [rows][n] (n at most 262,144), higher first and the lower index first among equals
+ * (ns_q35_dsp_topk's result): idx [rows][K] int32, their values val [rows][K]. Scratch: ns_mg_dtop_scratch floats */
+int ns_mg_dtop(ns_gpu* g, const float* x, int64_t rows, int64_t n, int64_t K, int32_t* idx, float* val, float* scratch);
 /* Each row's K largest of x [T][n] in the float total order (f32::total_cmp: -0 below +0; the lower index first
  * among equals), in index order: idx [T][K] int32 and their values val [T][K]; with ent (and heat > 0) each row's
  * entropy of softmax(x / heat) [T]. Scratch: ns_mg_top_scratch(T) bytes */

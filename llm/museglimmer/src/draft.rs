@@ -405,7 +405,7 @@ impl Muse {
                 ffi::check((k.df_rope)(self.raw(), q.fp(), b as i64, df.heads as i64, 128, p as i64, df.theta), "draft rope")?;
                 ffi::check((k.df_rope)(self.raw(), kx.fp(), b as i64, df.kvh as i64, 128, p as i64, df.theta), "draft rope")?;
                 self.pm("d.attn2");
-                ffi::check((k.dfa)(self.raw(), q.fp(), ds.kc[l].ptr(), ds.vc[l].ptr(), ds.cap as i64, lo as i64, p as i64, kx.fp(), vx.fp(), att.fp(), b as i64,
+                ffi::check((if self.df_tc { k.dfa_tc } else { k.dfa })(self.raw(), q.fp(), ds.kc[l].ptr(), ds.vc[l].ptr(), ds.cap as i64, lo as i64, p as i64, kx.fp(), vx.fp(), att.fp(), b as i64,
                                    df.heads as i64, df.kvh as i64, scale, scratch.fp()), "draft attention")?;
             }
             let o = a.f32(b * ne)?;
@@ -460,11 +460,17 @@ impl Muse {
         self.pm("d.topk");
         let tk = df.top_k;
         let idx = a.bytes(nd * tk * 4)?;
-        // SAFETY: arithmetic only; then logits [nd][vocab] -> each row's tk best (int32), their logits.
-        let ts = a.f32(unsafe { (k.topk_scratch)(nd as i64, tk as i64) }.max(1) as usize)?;
-        ffi::check(unsafe { (k.topk)(self.raw(), logits.fp(), nd as i64, v as i64, tk as i64, idx.ptr().cast(), ts.fp()) }, "draft top")?;
         let val = a.f32(nd * tk)?;
-        ffi::check(unsafe { (k.pick)(self.raw(), logits.fp(), idx.ptr().cast(), val.fp(), nd as i64, v as i64, tk as i64) }, "draft pick")?;
+        if self.dtop {
+            // SAFETY: arithmetic only; then logits [nd][vocab] -> each row's tk best (int32) and their logits.
+            let ts = a.f32(unsafe { (k.dtop_scratch)(nd as i64, v as i64) }.max(1) as usize)?;
+            ffi::check(unsafe { (k.dtop)(self.raw(), logits.fp(), nd as i64, v as i64, tk as i64, idx.ptr().cast(), val.fp(), ts.fp()) }, "draft top")?;
+        } else {
+            // SAFETY: arithmetic only; then logits [nd][vocab] -> each row's tk best (int32), their logits.
+            let ts = a.f32(unsafe { (k.topk_scratch)(nd as i64, tk as i64) }.max(1) as usize)?;
+            ffi::check(unsafe { (k.topk)(self.raw(), logits.fp(), nd as i64, v as i64, tk as i64, idx.ptr().cast(), ts.fp()) }, "draft top")?;
+            ffi::check(unsafe { (k.pick)(self.raw(), logits.fp(), idx.ptr().cast(), val.fp(), nd as i64, v as i64, tk as i64) }, "draft pick")?;
+        }
         self.prof.end(self.raw());
         let mut ib = vec![0u8; nd * tk * 4];
         idx.read(0, &mut ib)?;
