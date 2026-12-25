@@ -197,8 +197,8 @@ Speed (tokens a second; RTX A5000 laptop card; effort low; `--ignore-eos`; 256 t
 ## Row-invariant products (phase E, not kept)
 
 The open lever above was tried as a family of 1-32-row products, row-count invariant, meant for plain decode and the
-verify pass alike. The kernels, the bench and the full measurements are in `kernels/llm/museglimmer/bench/` (not
-built). There are two numerics:
+verify pass alike. The kernels, the bench and the full measurements were in `kernels/llm/museglimmer/bench/`
+(never built; removed afterwards, kept in the history at commit 4e797d2). There are two numerics:
 - int8 tensor cores, with Q8_1's per-32 activation scales;
 - half tensor cores, with f32 sums and no per-piece float work. Its error against the exact product is 3.5e-4 to
   7.3e-4, against 5.4e-3 for the int8 paths.
