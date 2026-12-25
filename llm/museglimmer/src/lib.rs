@@ -220,6 +220,8 @@ pub struct Muse {
     pub(crate) df_tc: bool,
     /// NS_MG_DTOP: the drafter's top candidates by ns_mg_dtop (the same result as ns_q35_dsp_topk)
     pub(crate) dtop: bool,
+    /// NS_MG_PQ: a post norm's launch also quantizes the next products' input for the tile products (with NS_MG_FUSE)
+    pq: bool,
     /// NS_MG_QKV: a verify pass's q, k, v and gate products in one launch where the kernels take them (the same bits; 0:
     /// a launch each)
     qkv_one: bool,
@@ -536,6 +538,7 @@ impl Muse {
         let fuse = std::env::var("NS_MG_FUSE").map_or(true, |v| v != "0");
         let df_tc = std::env::var("NS_MG_DF_TC").map_or(true, |v| v != "0");
         let dtop = std::env::var("NS_MG_DTOP").map_or(true, |v| v != "0");
+        let pq = std::env::var("NS_MG_PQ").map_or(true, |v| v != "0");
         let qkv_one = std::env::var("NS_MG_QKV").map_or(true, |v| v != "0");
         let top_dev = std::env::var("NS_MG_TOP_DEV").map_or(true, |v| v != "0");
         let q5_tiles = std::env::var("NS_MG_Q5_TILES").map_or(true, |v| v != "0");
@@ -546,7 +549,7 @@ impl Muse {
             (f.len() == 3).then(|| [f[0], f[1], f[2]])
         }).unwrap_or(FLOORS);
         Ok(Muse { g, gpu, k, _slab: slab, _embd_host: embd_host, embd, layers, out_norm, out, arena, chunk, tiles_from, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), load_bytes, fit,
-                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, df_tc, dtop, qkv_one, top_dev, q5_tiles, greedy_doubt, fast1 })
+                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, df_tc, dtop, pq, qkv_one, top_dev, q5_tiles, greedy_doubt, fast1 })
     }
 
     pub(crate) fn raw(&self) -> *mut std::ffi::c_void {
@@ -570,6 +573,17 @@ impl Muse {
         // SAFETY: arithmetic only.
         let tiles = q5 || (t >= self.tiles_from && !(self.fast1 && t == 1) && unsafe { (self.k.mmq_supported)(w.ty.code() as c_int) } != 0 && kk % 256 == 0);
         (q5, tiles)
+    }
+
+    /// Whether any of `ws` reads its input in the tile products' layout 2 at t rows (the layout a post norm can quantize
+    /// into: NS_MG_PQ)
+    fn reads_l2(&self, ws: &[&Mat], t: usize) -> bool {
+        self.fuse && self.pq && ws.iter().any(|w| {
+            let (q5, tiles) = self.tiles_for(w, t);
+            let qty = if q5 { GType::Q4K.code() as c_int } else { w.ty.code() as c_int };
+            // SAFETY: arithmetic only.
+            tiles && unsafe { (self.k.mmq_layout)(qty) } == 2
+        })
     }
 
     /// The input of `w`'s product made by the SwiGLU (op 0: a gate, b up) or the attention gate (op 1: a times the
@@ -828,6 +842,10 @@ impl Muse {
         let mp: *const u32 = mask.as_ref().map_or(std::ptr::null(), |b| b.ptr().cast());
         // the normed rows a layer's products read (kept across layers: a post norm's launch also writes the next norm)
         let h = a.f32(t * ne)?;
+        // h quantized by the last layer's post norm for this layer's products (NS_MG_PQ), kept across layers
+        // SAFETY: arithmetic only.
+        let hq = if self.fuse && self.pq { Some(a.bytes(unsafe { (k.mmq_q8_bytes)(ne as i64, t as i64) })?) } else { None };
+        let mut hq_ready = false;
         let mark = a.mark();
         for (l, ly) in self.layers.iter().enumerate() {
             a.rewind(mark);
@@ -837,6 +855,10 @@ impl Muse {
                 tb.copy_2d(j * ne * 4, self.taps.len() * ne * 4, &x, 0, ne * 4, ne * 4, t)?;
             }
             let mut xq: XQ = Vec::new();
+            if let (true, Some(b)) = (hq_ready, &hq) {
+                xq.push((2, b.view(0, b.len)?));
+            }
+            hq_ready = false;
             if l == 0 || !self.fuse {
                 self.pm("norm");
                 self.rms(&x, &ly.attn_norm, &h, t, ne, g.eps)?;
@@ -903,7 +925,15 @@ impl Muse {
             tap(&format!("attn_o_proj-{l}"), &o)?;
             let mut xq3: XQ = Vec::new();
             self.pm("post");
-            if self.fuse {
+            if self.reads_l2(&[&ly.ffn_gate, &ly.up], t) {
+                // SAFETY: arithmetic only; then x, o and h [t][n_embd]: the post norm into the residual, the MLP's norm,
+                // and h quantized for the gate and up products.
+                let qb = a.bytes(unsafe { (k.mmq_q8_bytes)(ne as i64, t as i64) })?;
+                ffi::check(unsafe { (k.post_rms_q)(self.raw(), x.fp(), o.fp(), ly.post_attn.fp(), ly.ffn_norm.fp(), h.fp(), t as i64, ne as i64, POST_EPS, g.eps,
+                                                   qb.ptr()) }, "post norm")?;
+                xq3.push((2, qb.view(0, qb.len)?));
+                tap(&format!("ffn_inp-{l}"), &x)?;
+            } else if self.fuse {
                 // SAFETY: x, o and h [t][n_embd]: the post norm into the residual, then the MLP's norm.
                 ffi::check(unsafe { (k.post_rms)(self.raw(), x.fp(), o.fp(), ly.post_attn.fp(), ly.ffn_norm.fp(), h.fp(), t as i64, ne as i64, POST_EPS, g.eps) },
                            "post norm")?;
@@ -933,6 +963,14 @@ impl Muse {
             tap(&format!("ffn_out-{l}"), &o)?;
             self.pm("post");
             match self.layers.get(l + 1).filter(|_| self.fuse) {
+                // SAFETY: x, o and h [t][n_embd]: the post norm into the residual, the next layer's norm, and h quantized
+                // for its q, k, v and gate products (kept in hq).
+                Some(next) if hq.is_some() && self.reads_l2(&[&next.q, &next.k, &next.v, &next.gate], t) => {
+                    let b = hq.as_ref().unwrap();
+                    ffi::check(unsafe { (k.post_rms_q)(self.raw(), x.fp(), o.fp(), ly.post_ffn.fp(), next.attn_norm.fp(), h.fp(), t as i64, ne as i64, POST_EPS,
+                                                       g.eps, b.ptr()) }, "post norm")?;
+                    hq_ready = true;
+                }
                 // SAFETY: x, o and h [t][n_embd]: the post norm into the residual, then the next layer's norm.
                 Some(next) => ffi::check(unsafe { (k.post_rms)(self.raw(), x.fp(), o.fp(), ly.post_ffn.fp(), next.attn_norm.fp(), h.fp(), t as i64, ne as i64, POST_EPS,
                                                                g.eps) }, "post norm")?,

@@ -36,6 +36,10 @@ int ns_mg_post_add(ns_gpu* g, float* x, const float* y, const float* w, int64_t 
 /* ns_mg_post_add then ns_nh_rms_norm in one launch, the same bits: x [T][C] += rms_norm(y, ep) * wp; h [T][C] =
  * rms_norm(x, en) * wn (C <= 8192) */
 int ns_mg_post_rms(ns_gpu* g, float* x, const float* y, const float* wp, const float* wn, float* h, int64_t T, int64_t C, float ep, float en);
+/* ns_mg_post_rms, and h quantized for the tile products (layout 2, ns_q35_mmq_quantize's bytes, rows padded as it pads
+ * them) into xq in the same launch. C a multiple of 256 */
+int ns_mg_post_rms_q(ns_gpu* g, float* x, const float* y, const float* wp, const float* wn, float* h, int64_t T, int64_t C, float ep, float en,
+                     void* xq);
 /* y [T][C] = x * rsqrt(mean(x^2) + eps) (no weight; in place allowed) */
 int ns_mg_rms_plain(ns_gpu* g, const float* x, float* y, int64_t T, int64_t C, float eps);
 /* x [n] = cap * tanh(x * scale / cap) (cap <= 0: x * scale) */

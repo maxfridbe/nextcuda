@@ -143,6 +143,9 @@ __global__ void post_add_k(float* x, const float* y, const float* w, int64_t C, 
 // so the same bits as the two kernels; one launch, and a row's values loaded before they are summed (one memory latency
 // a phase, not one an iteration: a decode row is a single block). C <= PR_T x PR_N
 constexpr int PR_T = 512, PR_N = 16;
+// the tile products' input layout 2 (ns_q35_tiles_quantize's): chunks of 256 values, a scale a 128, rows padded
+constexpr int XQ_CH = 256, XQ_G = 128;
+inline int64_t xq_tpad(int64_t t) { return t <= 32 ? 32 : t <= 64 ? 64 : (t + 127) / 128 * 128; }
 __global__ void __launch_bounds__(PR_T) post_rms_k(float* x, const float* y, const float* wp, const float* wn, float* h, int C, float ep, float en) {
     __shared__ float red[32];
     extern __shared__ float xs[];
@@ -1377,6 +1380,104 @@ __global__ void attn_merge2_k(const float* pm, const float* pl, const float* pa,
 }
 
 
+// ---- post_rms_k with the next product's input quantized in the same launch (NS_MG_PQ, the default): the same sums in
+// the same order (x, the post weights and the next norm's weights loaded with y, before the first sum), h also staged
+// in shared memory and quantized as xq_fused_k quantizes (the tile products' layout 2: xq_k<128>'s bytes), a warp a
+// chunk of 256. Blocks past the pass's rows zero their rows of the layout (rows T..tp, as the quantize writes them)
+__global__ void __launch_bounds__(PR_T) post_rms_q_k(float* x, const float* y, const float* wp, const float* wn, float* h, int C, float ep, float en,
+                                                    uint8_t* __restrict__ xq, int T, int tp) {
+    __shared__ float red[32];
+    extern __shared__ float xs[];
+    const int row = blockIdx.x, t = threadIdx.x;
+    const int nch = C / XQ_CH;
+    float* Dq = (float*) (xq + (int64_t) nch * tp * XQ_CH);
+    int16_t* Sq = (int16_t*) (Dq + (int64_t) nch * (XQ_CH / XQ_G) * tp);
+    if (row >= T) {
+        for (int i = t; i < nch * (XQ_CH / 16); i += PR_T)
+            *(uint4*) (xq + ((int64_t) (i / (XQ_CH / 16)) * tp + row) * XQ_CH + (i % (XQ_CH / 16)) * 16) = make_uint4(0, 0, 0, 0);
+        for (int i = t; i < nch * (XQ_CH / XQ_G); i += PR_T) Dq[(int64_t) i * tp + row] = 0.f;
+        for (int i = t; i < nch * 16; i += PR_T) Sq[((int64_t) (i / 16) * tp + row) * 16 + i % 16] = 0;
+        return;
+    }
+    const size_t at = (size_t) row * C;
+    float yv[PR_N], xv[PR_N], pv[PR_N], nv[PR_N];
+#pragma unroll
+    for (int k = 0; k < PR_N; ++k) {
+        const int c = t + k * PR_T;
+        yv[k] = c < C ? y[at + c] : 0.f;
+        xv[k] = c < C ? x[at + c] : 0.f;
+        pv[k] = c < C ? wp[c] : 0.f;
+        nv[k] = c < C ? wn[c] : 0.f;
+    }
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < PR_N; ++k)
+        if (t + k * PR_T < C) s += yv[k] * yv[k];
+    const float m = rsqrtf(block_sum(s, red) / (float) C + ep);
+#pragma unroll
+    for (int k = 0; k < PR_N; ++k) {
+        const int c = t + k * PR_T;
+        if (c < C) {
+            float v = xv[k];
+            v += yv[k] * m * pv[k];
+            x[at + c] = v;
+            xs[c] = v;
+        }
+    }
+    __syncthreads();
+    float ss = 0.f;
+    if (t < 256) {
+#pragma unroll
+        for (int k = 0; k < 2 * PR_N; ++k) {
+            const int c = t + k * 256;
+            if (c < C) ss += xs[c] * xs[c];
+        }
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float) C + en);
+#pragma unroll
+    for (int k = 0; k < PR_N; ++k) {
+        const int c = t + k * PR_T;
+        if (c < C) {
+            const float hv = xs[c] * inv * nv[k];
+            h[at + c] = hv;
+            yv[k] = hv;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < PR_N; ++k) {
+        const int c = t + k * PR_T;
+        if (c < C) xs[c] = yv[k];
+    }
+    __syncthreads();
+    const int warp = t >> 5, lane = t & 31;
+    for (int c = warp; c < nch; c += PR_T / 32) {
+        float v[8];
+        *(float4*) v = *(const float4*) &xs[c * XQ_CH + lane * 8];
+        *(float4*) (v + 4) = *(const float4*) &xs[c * XQ_CH + lane * 8 + 4];
+        float am = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(v[i]));
+#pragma unroll
+        for (int o = 1; o < XQ_G / 8; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        const float d = am / 127.f;
+        uint32_t w0 = 0, w1 = 0;
+        int sum = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int qv = am == 0.f ? 0 : (int) roundf(v[i] / d);
+            sum += qv;
+            if (i < 4) w0 |= (uint32_t) (qv & 255) << (8 * i);
+            else w1 |= (uint32_t) (qv & 255) << (8 * (i - 4));
+        }
+        *(uint2*) (xq + ((int64_t) c * tp + row) * XQ_CH + lane * 8) = make_uint2(w0, w1);
+        if (lane % (XQ_G / 8) == 0) Dq[((int64_t) c * (XQ_CH / XQ_G) + lane / (XQ_G / 8)) * tp + row] = d;
+        sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+        if ((lane & 1) == 0) Sq[((int64_t) c * tp + row) * 16 + lane / 2] = (int16_t) sum;
+    }
+}
+
+
 // ---- the drafter's block attention on the tensor cores (NS_MG_DF_TC, the default): df_attn_k's splits (DSPLIT context
 // keys a split, the block's own rows last) and partials, attn_tc_k's arithmetic (mma m16n8k16, f16 queries and
 // weights, f32 sums, the softmax in base 2), merged by attn_merge2_k. A warp 16 of a key head's queries (its rows g and
@@ -1676,8 +1777,6 @@ __global__ void __launch_bounds__(DT_TB) dtop_sel_k(const float* x, int64_t n, i
 // (q35_tiles.cu's xq_k<128>: a warp a (chunk, row), a lane 8 values, a scale a 128). The same values and bytes as the
 // two launches. OP 0: SwiGLU of a (gate) and b (up), limit as ns_q35_swiglu's; OP 1: a times the sigmoid of b, the
 // gated rows also written to `out` (when not null) for the taps
-constexpr int XQ_CH = 256, XQ_G = 128;
-inline int64_t xq_tpad(int64_t t) { return t <= 32 ? 32 : t <= 64 ? 64 : (t + 127) / 128 * 128; }
 template <int OP>
 __global__ void xq_fused_k(const float* a, const float* b, float* out, uint8_t* __restrict__ xq, int64_t T, int64_t tp, int64_t K,
                            float limit) {
@@ -1688,18 +1787,28 @@ __global__ void xq_fused_k(const float* a, const float* b, float* out, uint8_t* 
     const int64_t c = wid / tp, t = wid % tp;
     float v[8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        v[i] = 0.f;
-        if (t < T) {
-            const int64_t at = t * K + c * XQ_CH + lane * 8 + i;
+    for (int i = 0; i < 8; ++i) v[i] = 0.f;
+    if (t < T) {
+        // a lane's 8 values in two 16-byte loads of each input (the same values as one at a time)
+        const int64_t at = t * K + c * XQ_CH + lane * 8;
+        float av[8], bv[8];
+        *(float4*) av = *(const float4*) (a + at);
+        *(float4*) (av + 4) = *(const float4*) (a + at + 4);
+        *(float4*) bv = *(const float4*) (b + at);
+        *(float4*) (bv + 4) = *(const float4*) (b + at + 4);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
             if (OP == 0) {
-                const float g = fminf(a[at], limit);
-                const float u = fminf(fmaxf(b[at], -limit), limit);
+                const float g = fminf(av[i], limit);
+                const float u = fminf(fmaxf(bv[i], -limit), limit);
                 v[i] = g / (1.0f + expf(-g)) * u;
             } else {
-                v[i] = a[at] * (1.f / (1.f + __expf(-b[at])));
-                if (out) out[at] = v[i];
+                v[i] = av[i] * (1.f / (1.f + __expf(-bv[i])));
             }
+        }
+        if (OP == 1 && out) {
+            *(float4*) (out + at) = *(const float4*) v;
+            *(float4*) (out + at + 4) = *(const float4*) (v + 4);
         }
     }
     float am = 0.f;
@@ -1851,6 +1960,19 @@ int ns_mg_post_rms(ns_gpu* g, float* x, const float* y, const float* wp, const f
     if (T <= 0) return 0;
     if (C > PR_T * PR_N) return ns_fail("ns_mg_post_rms: rows of more than 8192");
     post_rms_k<<<(unsigned) T, PR_T, (size_t) C * sizeof(float), g->q>>>(x, y, wp, wn, h, (int) C, ep, en);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_mg_post_rms_q(ns_gpu* g, float* x, const float* y, const float* wp, const float* wn, float* h, int64_t T, int64_t C, float ep, float en,
+                     void* xq) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T <= 0) return 0;
+    if (C > PR_T * PR_N || C % XQ_CH != 0) return ns_fail("ns_mg_post_rms_q: rows of more than 8192, or not whole chunks of 256");
+    const int64_t tp = xq_tpad(T);
+    post_rms_q_k<<<(unsigned) tp, PR_T, (size_t) C * sizeof(float), g->q>>>(x, y, wp, wn, h, (int) C, ep, en, (uint8_t*) xq, (int) T, (int) tp);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
