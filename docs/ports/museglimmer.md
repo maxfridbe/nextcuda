@@ -621,13 +621,117 @@ Tried and not kept (bits checked in the product bench in each case):
 | IQ2_S on mr_k (two k16 mma a piece, a scale per 16) | bench gate 249 -> 232 us at 8 rows, 297 -> 286 at 16; engine step 79.4 / 81.6 -> 80.4 / 81.6 ms: nothing under the power cap |
 | the tree's growth floors (NS_MG_TREE_GROW; default 0.01, 0.03, 0.05); tree+echo tok/s, code and prose at t0 / t1, interleaved | 0.02, 0.06, 0.1: code +1.7%, prose -0.2% (means of four runs each); 0.01, 0.05, 0.1 and 0.03, 0.08, 0.15 the same within 1-3%; 0.005, 0.015, 0.03: 5% slower. The new pass costs leave the default near the best, so it is unchanged |
 
+## Fewer instructions under the power cap, and a tree's keys from the tile (phase J)
+
+Measured on 2026-12-25 (UTC) on the same card, so these runs can be compared with phase I's. Every change keeps the
+bits. The products match the kernels they replace on every distinct matrix of the model at 2 to 32 rows (product bench,
+the model's own weights). The attention's outputs hash the same as `attn_k`'s (a bench of random keys at 2 to 32 rows
+and 60 to 16K keys, chains and trees, in and out of a window, passes over tile edges). Every drafted run equals its
+plain run, and runs with phase I's products (NS_MG_TILE_OPTS=23) equal the default ones.
+
+The card holds its 115 W software power cap all through generation: nvidia-smi samples every 100 ms in a code run read
+about 114 W, the SM clock at 1,170-1,305 MHz (1,815 uncapped), and the throttle reason is the software power cap. An
+instruction left out of a product therefore makes room for a faster clock, even where the bytes should set the pace.
+
+- **mr_k with fewer instructions (NS_MG_TILE_OPTS bit 32; the default options are now 119 with bit 64).**
+  - IQ3_S's index bits, scales and signs come from words read once a chunk. Its codebook bytes are odd (1..15), so a
+    negative value is the byte xor 0xfe: the sign mask spreads with one multiply and one byte permute, and no select.
+  - Every type's raw blocks are copied with pointers set once a tile. Only the matrix's last row can run past its end,
+    at the last chunk, where the old per-word copy still runs.
+  - mr_k<IQ3_S, 16>'s loop is 763 instructions a chunk instead of 867, at 105 registers instead of 122.
+    <IQ3_S, 32> no longer spills.
+  - 16 rows, us (opts 23 -> 55): IQ3_S gate 255 -> 182, up 256 -> 181, down 286 -> 217; IQ3_XXS gate 269 -> 195,
+    attn_gate 60 -> 48; every distinct matrix 2,792 -> 2,442. Q4_K was already at the memory bound: unchanged.
+  - Engine, code t=0, three interleaved rounds: a step 79.6 -> 70.7 ms, a 16-row pass 66.3 -> 57.5 ms (gate and up
+    28.8 -> 23.1, down 13.8 -> 11.4, q/k/v/gate 8.1 -> 7.35).
+- **IQ2_S's verify passes on mr_k (bit 64).** Each 16 values get their own k16 product and scale. The halves' integer
+  sums are the tiles' sums, and the float steps are the same. IQ2_S gate at 16 rows: 302-328 -> 220-238 us. In the
+  engine, gate and up in a 16-row pass went 23.0 -> 21.8 ms and a step 70.2 / 70.9 -> 69.2 / 69.8 ms (two interleaved
+  rounds). Phase I's attempt saved nothing. With bit 32's fetch and the lower power draw, it now does.
+- **A tree's own keys from the staged tile (`attn_mq_k`).**
+  - The tile stages the pass's nodes at their positions; it used to stage zeros there. A row's path node at each depth
+    comes once a block from the mask, a lane a depth. Its dot is the staged node's, from the lane that holds it, and its
+    value comes from the tile.
+  - The cache is read only for a node past the tile. A node's slot is never before its key's position.
+  - Past the pass's keys, the value loop added a weight and a value of zero for each remaining key. fmaf(0, 0, a) is
+    a + 0, however many times, so one + 0 does the same.
+  - A 16-row pass's attention at a short context took 4.33 -> 3.52 ms, 24 rows 5.34 -> 4.16, 32 rows 7.38 -> 5.30.
+- **The verify attention's block shape by waves.** Four rows a block (16 warps, one block an SM) or one (8 warps, two
+  an SM), whichever's waves take less time. A four-row block takes about 1.9 times a one-row block (A5000 laptop, 8-32
+  rows, 0.2K-16K keys). In a window, where the first split is short, it is always one row a block. For a 16-row pass:
+  at 4K keys 289 -> 245 us, in a 2K window 149 -> 140.
+- The drafter's products are listed by kind in NS_MG_PROF (d.proj, d.qkv, d.o, d.gu, d.down).
+
+Where a tree+echo step goes (code, t=0, 256 tokens; ms on the GPU; phase I -> phase J):
+
+| | short prompt (187) | 4K | 16K |
+|---|---|---|---|
+| a step (host) | 79.3 -> 68.4 | 88.5 -> 79.3 | 98.7 -> 89.6 |
+| a 16-row pass | 66.3 -> 55.5 | 72.7 -> 63.9 | 81.8 -> 72.3 |
+| a 24-row pass | 74.0 -> 63.2 | 84.6 -> 74.2 | 98.3 -> 90.2 |
+| a 32-row pass | 83.6 -> 70.9 | 95.4 -> 86.3 | 115.7 -> 103.6 |
+| 16-row pass: gate and up | 28.9 -> 21.9 | 28.3 -> 21.9 | 28.4 -> 21.5 |
+| 16-row pass: down | 13.8 -> 11.6 | 13.6 -> 11.6 | 13.6 -> 11.5 |
+| 16-row pass: q, k, v, gate | 8.1 -> 7.3 | 8.0 -> 7.4 | 8.0 -> 7.2 |
+| 16-row pass: attn_output | 4.1 -> 4.0 | 4.1 -> 4.0 | 4.1 -> 3.9 |
+| 16-row pass: attention | 4.3 -> 3.5 | 11.7 -> 11.7 | 20.6 -> 20.9 |
+| 16-row pass: output head | 1.9 -> 1.9 | 1.9 -> 1.9 | 1.9 -> 1.9 |
+| 16-row pass: norms, quantizing, SwiGLU, gate | 4.7 -> 4.8 | 4.6 -> 4.8 | 4.7 -> 4.8 |
+| the draft (16 rows) | 8.6 -> 8.5 | 9.4 -> 9.4 | 9.3 -> 9.4 |
+| tok/s | 58.7 -> 68.1 | 54.6 -> 60.9 | 47.2 -> 52.0 |
+
+The attention at 4K and 16K moved within the runs' spread in 16-row passes. A 16-row pass there mostly keeps the
+four-row shape it had. The tree's own keys save about 0.8 ms of a 16-row pass and 1.2 of a 24-row one at any length.
+The "phase I products" runs below still have phase J's attention: at 4K and 16K they match phase I's table.
+
+Tokens a second, 256 tokens (edit 1,100), seed 7, effort low; each cell is t=0 / t=1. Every drafted run equals its
+plain run:
+
+| mode | code | prose | JSON | edit |
+|---|---|---|---|---|
+| plain, tile products (the reference) | 18.0 / 17.5 | 17.4 / 17.3 | 17.3 / 17.4 | 17.0 / 16.7 |
+| chain, 7 drafts | 65.0 / 58.5 | 42.9 / 35.1 | 113.3 / 97.1 | 118.8 / 115.0 |
+| **tree + echo (default)** | **68.6 / 66.9** | **47.2 / 39.5** | **125.2 / 127.4** | **224.4 / 244.5** |
+| tree + echo, phase I products (NS_MG_TILE_OPTS=23) | 58.9 / 57.6 | 40.5 / 33.8 | 109.4 / 111.1 | 197.7 / 216.3 |
+| tree + echo in phase I's table | 57.6 / 56.9 | 40.2 / 33.6 | 108.2 / 110.0 | 192.9 / 211.0 |
+
+After a long prompt (doc4k, or 58 KB of Rust, then a code or prose request; 256 tokens, t=0 / t=1). Every drafted run
+equals its plain run:
+
+| prompt | plain, tile products | **tree+echo (default)** | tree+echo, phase I products | phase I's table |
+|---|---|---|---|---|
+| code, 1.5K | 16.8 / 16.8 | **75.3 / 58.1** |  | 65.6 / 50.5 |
+| prose, 1.5K | 16.9 / 16.8 | **44.7 / 41.3** |  | 38.7 / 35.7 |
+| code, 4K | 16.8 / 16.8 | **61.1 / 47.5** | 53.6 / 41.5 | 53.6 / 41.7 |
+| prose, 4K | 16.7 / 16.6 | **36.0 / 32.4** |  | 31.7 / 28.6 |
+| code, 16K | 16.4 / 16.2 | **52.3 / 51.2** | 46.4 / 45.5 | 46.9 / 46.1 |
+| prose, 16K | 16.3 / 16.2 | **35.4 / 32.5** |  | 31.4 / 28.9 |
+
+Tried and not kept:
+
+| idea | result |
+|---|---|
+| the odd-byte sign alone (on top of the once-a-chunk words) | a step 70.6 -> 70.6 ms: nothing measurable; kept inside bit 32 for its fewer instructions |
+| the drafter's q, k and v in one launch (`matmul_many`, as the target's q/k/v/gate) | d.qkv 0.732 -> 0.730 ms: each matrix's blocks fill the card on their own, so one launch saves nothing |
+| fewer, longer stream-k shares for the 4K-row products (least chunks a block 4, 13 or 26 against 2) | the bits change (the K split moves), and q/gate/attn_output at 16 rows took 274 -> 274-302 us |
+| the tree's growth floors, prose t=1 (means of three interleaved runs) | default (0.01, 0.03, 0.05) 39.4 tok/s; 0.005, 0.02, 0.04: 38.5; 0.02, 0.05, 0.08: 39.0; the soft planner 35.7 |
+| tree size, draft count and echo at t=1 (means of three interleaved runs) | code: default 67.1, 23 nodes 67.2, 11 drafts 67.0, no echo 67.8; prose: 39.6 for all four. All within the runs' spread: the defaults stay (the echo is what makes edits fast) |
+| 82 or 164 for every verify attention (bench, us a call, 16 rows) | short context 39.5 / 82.5, 2K 144.5 / 151, 4K 245 / 289, 16K 892 / 876: neither wins everywhere, hence the wave count |
+
 ## Open
 
 - Tool calls in Muse 1.5's `<atem:function_calls>` form are not parsed from the answer yet. The card says
   `tools: false`; the template renders tool definitions and past calls.
-- The products are still most of a pass: about 56 of a 16-row pass's 73 ms at 4K (phase I). Q4_K on mr_k runs at the
-  memory bound. IQ3_S does not: its fetches alone take 176 us of a gate's 265 at 16 rows, its arithmetic alone 184.
-  Under the power cap, cutting a kernel's time in the bench did not always shorten a step: IQ2_S on mr_k and the
-  one-barrier x saved 4-7% in the bench and nothing in the engine. v1_k still leaves about 25 us a matrix against the
-  one-column products at one row.
+- The products are still most of a pass: about 46 of a 16-row pass's 55.5 ms at a short context (phase J). Q4_K on
+  mr_k runs at the memory bound (~390 GB/s). The IQ3 types and IQ2_S run at 190-315 GB/s, held by their decoding
+  under the 115 W cap. Each piece's integer scale step (four multiply-adds an mma) and the codebook's random-bank
+  lookups are what is left. v1_k still leaves about 25 us a matrix against the one-column products at one row
+  (plain decoding only).
+- The verify attention runs at about a third of the card's FP32 rate at 16K keys. Its sums are fixed by `attn_k`'s
+  bits: 128 multiply-adds a key, in order. Its dot loop already needs a shared-memory wavefront for every four
+  multiply-adds (16 for 64 a step at four queries a warp), so a large gain needs another arrangement of the same sums.
+- In the draft: d.topk (0.44 ms) runs K rounds of block reductions over 128 parts a row, where one exact pass would do.
+  The drafter's attention (d.attn2, 0.46 ms) is mostly launch and latency at short contexts.
+- The small kernels of a 16-row pass take about 4.8 ms: the post norms 2.0, quantizing 0.9, SwiGLU 0.8, the gate 0.7
+  and the q/k norms 0.4. Most of that is launch and latency (16 blocks a norm).
 - NS_MG_ATTN_TCV=1 could become the default if its rounding (KL 0.0015 to 0.0036) is acceptable.
