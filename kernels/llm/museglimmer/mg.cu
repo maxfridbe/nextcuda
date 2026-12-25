@@ -391,7 +391,9 @@ __global__ void attn_merge_k(const float* pm, const float* pl, const float* pa, 
 // tile's keys in order, the lane that holds each key and feature - so a row's bits are those of its one-row pass. What
 // differs is the work's shape: a block holds MQ_W warps x QWM queries (up to four rows of a key head's 16), a tile's keys and
 // values are staged once for all of them, and each key and value element is converted once a warp. Under a mask the
-// rows' own (pass) keys differ by row: they are not staged; a query reads its path's keys and values from the cache.
+// rows' own (pass) keys differ by row: the tile stages the pass's nodes at their positions, and a query reads its path's
+// node from the staged tile when the node falls in it (an ancestor's slot is never before the key's position), else from
+// the cache - the same halves either way.
 constexpr int MKP = D + 8;   // a staged key row: 68 words, a lane a key reads 16 bytes at a time without bank conflicts
 
 template <int MQ_W, int QWM>
@@ -450,6 +452,18 @@ __global__ void __launch_bounds__(MQ_W * 32) attn_mq_k(const float* q, int64_t q
         rpj[j] = row_pos(rpos, p0, trow[j]);
         mj[j] = mask ? mask[trow[j]] : 0u;
     }
+    // under a mask, lane d's anc[j]: the node of query j's path at depth d (path_slot's p0 + anc; -1 none)
+    int anc[QWM];
+#pragma unroll
+    for (int j = 0; j < QWM; ++j) {
+        uint32_t m = mj[j];
+        int a = -1;
+        if (lane < __popc(m)) {
+            for (int i = 0; i < lane; ++i) m &= m - 1;
+            a = __ffs(m) - 1;
+        }
+        anc[j] = a;
+    }
     float m[QWM], l[QWM], acc[QWM][4];
 #pragma unroll
     for (int j = 0; j < QWM; ++j) {
@@ -460,8 +474,7 @@ __global__ void __launch_bounds__(MQ_W * 32) attn_mq_k(const float* q, int64_t q
     const int64_t first = lo < hi ? (lo / TILE) * TILE : hi;
     for (int64_t k0 = first; k0 < hi; k0 += TILE) {
         __syncthreads();
-        // the tile's keys and values (under a mask only those before p0: the rest are each row's own): every load issued
-        // before the first store
+        // the tile's keys and values (under a mask past p0 the pass's nodes, by slot): every load issued before the first store
         {
             constexpr int IT = TILE * (D / 8) / (MQ_W * 32);
             const int64_t base = k0 % cap;
@@ -473,7 +486,7 @@ __global__ void __launch_bounds__(MQ_W * 32) attn_mq_k(const float* q, int64_t q
                 const int64_t kp = k0 + kk;
                 kv[it] = make_uint4(0, 0, 0, 0);
                 vv[it] = make_uint4(0, 0, 0, 0);
-                if (kp >= lo && kp < hi && !(mask && kp >= p0)) {
+                if (kp >= lo && kp < hi) {
                     int64_t slot = base + kk;
                     if (slot >= cap) slot -= cap;
                     const int64_t row = ((int64_t) kvh * cap + slot) * D + c;
@@ -525,18 +538,28 @@ __global__ void __launch_bounds__(MQ_W * 32) attn_mq_k(const float* q, int64_t q
                 }
             }
         }
-        // under a mask, the keys at or past p0: each query's path keys, read from the cache, the dot in the same order
+        // under a mask, the keys at or past p0: each query's path node's dot - the staged node's, from the lane that holds
+        // it, when the node is in this tile, else read from the cache, the dot in the same order
         const bool pass = mask && k0 + TILE > p0;
         if (pass) {
 #pragma unroll
             for (int j = 0; j < QWM; ++j) {
                 if (j >= jn) continue;
+                float nd[2];
 #pragma unroll
                 for (int u = 0; u < 2; ++u) {
                     const int64_t kp = k0 + lane + 32 * u;
-                    if (kp < p0 || kp >= hi) continue;
-                    const int64_t ks = path_slot(mj[j], kp, p0);
+                    const bool in = kp >= p0 && kp < hi;
+                    const int a = __shfl_sync(0xffffffffu, anc[j], in ? (int) (kp - p0) : 0);
+                    const int64_t ks = in && a >= 0 ? p0 + a : -1;
+                    const int r = ks >= 0 ? (int) (ks - k0) : 0;
+                    const float s0 = __shfl_sync(0xffffffffu, dot[j][0], r & 31), s1 = __shfl_sync(0xffffffffu, dot[j][1], r & 31);
+                    nd[u] = dot[j][u];
                     if (ks < 0) continue;
+                    if (r < TILE) {
+                        nd[u] = r < 32 ? s0 : s1;
+                        continue;
+                    }
                     const __half2* kr = (const __half2*) (kc + ((int64_t) kvh * cap + ks % cap) * D);
                     const float2* qr = (const float2*) sm.q[warp + MQ_W * j];
                     float dt = 0.f;
@@ -546,8 +569,10 @@ __global__ void __launch_bounds__(MQ_W * 32) attn_mq_k(const float* q, int64_t q
                         dt = fmaf(qf.x, kf.x, dt);
                         dt = fmaf(qf.y, kf.y, dt);
                     }
-                    dot[j][u] = dt;
+                    nd[u] = dt;
                 }
+                dot[j][0] = nd[0];
+                dot[j][1] = nd[1];
             }
         }
         bool live[QWM];
@@ -619,16 +644,20 @@ __global__ void __launch_bounds__(MQ_W * 32) attn_mq_k(const float* q, int64_t q
                 acc[j][3] = fmaf(pw, v1.y, acc[j][3]);
             }
         }
-        // the path's values past p0 (zero where the row has none, as attn_k stages them)
-        for (int kk = kpass; kk < TILE; ++kk) {
+        // the path's values past p0 (zero where the row has none, as attn_k stages them); past the pass's keys (hi) a
+        // weight and value of zero each: fmaf(0, 0, a) is a + 0 (-0 to +0, else a), however many times
+        const int kend = pass && hi - k0 < TILE ? (int) (hi - k0) : TILE;
+        for (int kk = kpass; kk < kend; ++kk) {
             const int64_t kp = k0 + kk;
+            const bool in = kp >= lo && kp < hi;
 #pragma unroll
             for (int j = 0; j < QWM; ++j) {
                 if (!live[j]) continue;
-                const int64_t ks = kp >= lo && kp < hi ? path_slot(mj[j], kp, p0) : -1;
+                const int a = __shfl_sync(0xffffffffu, anc[j], in ? (int) (kp - p0) : 0);
+                const int64_t ks = in && a >= 0 ? p0 + a : -1;
                 float2 v0 = make_float2(0.f, 0.f), v1 = make_float2(0.f, 0.f);
                 if (ks >= 0) {
-                    const __half2* vr = (const __half2*) (vc + ((int64_t) kvh * cap + ks % cap) * D + lane * 4);
+                    const __half2* vr = ks - k0 < TILE ? (const __half2*) &sm.v[ks - k0][lane * 4] : (const __half2*) (vc + ((int64_t) kvh * cap + ks % cap) * D + lane * 4);
                     v0 = __half22float2(vr[0]);
                     v1 = __half22float2(vr[1]);
                 }
@@ -637,6 +666,16 @@ __global__ void __launch_bounds__(MQ_W * 32) attn_mq_k(const float* q, int64_t q
                 acc[j][1] = fmaf(pw, v0.y, acc[j][1]);
                 acc[j][2] = fmaf(pw, v1.x, acc[j][2]);
                 acc[j][3] = fmaf(pw, v1.y, acc[j][3]);
+            }
+        }
+        if (kend < TILE) {
+#pragma unroll
+            for (int j = 0; j < QWM; ++j) {
+                if (!live[j]) continue;
+                acc[j][0] += 0.f;
+                acc[j][1] += 0.f;
+                acc[j][2] += 0.f;
+                acc[j][3] += 0.f;
             }
         }
         __syncwarp();
@@ -1616,12 +1655,30 @@ int ns_mg_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void
         NS_LAUNCH_CHECK();
         return 0;
     }
-    // a verify pass of 2..32 rows: up to four rows a block (fewer while the blocks would not fill two waves)
+    // a verify pass of 2..32 rows: four rows a block or one
     if (T >= 2 && Hq == 16 * Hkv && mq_mode() != 0) {
         int wq = mq_mode();
-        // four rows a block (16 warps) once they fill about a wave of the card's SMs, else a row a block (8 warps, two
-        // blocks an SM): measured best or within a few percent of it at 1.5K-16K keys and 8-32 rows (A5000 laptop)
-        if (wq == 1) wq = (T + 3) / 4 * Hkv * S >= 40 ? 164 : 82;
+        // four rows a block (16 warps) where its waves take less time than a row a block's (8 warps): a block of four
+        // rows takes about 1.9 times one of a row (A5000 laptop, 8-32 rows at 0.2K-16K keys); in a window the first
+        // split is short, and a row a block measured as fast or faster (8-32 rows; a 16-row pass's attention at 4K
+        // keys 289 -> 245 us, in a window of 2K 149 -> 140)
+        if (wq == 1) {
+            static int per4 = 0, per1 = 0, nsm = 0;
+            if (!nsm) {
+                int dev = 0;
+                NS_CU(cudaGetDevice(&dev));
+                NS_CU(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
+                NS_CU(cudaFuncSetAttribute(attn_mq_k<16, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(MqSmem<16, 4>)));
+                NS_CU(cudaFuncSetAttribute(attn_mq_k<8, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(MqSmem<8, 2>)));
+                NS_CU(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per4, attn_mq_k<16, 4>, 16 * 32, sizeof(MqSmem<16, 4>)));
+                NS_CU(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per1, attn_mq_k<8, 2>, 8 * 32, sizeof(MqSmem<8, 2>)));
+                per4 = per4 > 0 ? per4 : 1;
+                per1 = per1 > 0 ? per1 : 1;
+            }
+            const int64_t s4 = (int64_t) per4 * nsm, s1 = (int64_t) per1 * nsm;
+            const int64_t w4 = ((T + 3) / 4 * Hkv * S + s4 - 1) / s4, w1 = (T * Hkv * S + s1 - 1) / s1;
+            wq = window <= 0 && 19 * w4 < 10 * w1 ? 164 : 82;
+        }
         int rc;
         switch (wq) {
             case 88: rc = launch_mq<8, 8>(g, q, qs, kc, vc, T, Hq, Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0, S); break;
