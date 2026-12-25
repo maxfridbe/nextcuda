@@ -132,7 +132,8 @@ int ns_q35_tiles_layout(int type);
 /* the split products' room on the GPU (32 MiB), allocated now: a graph's capture cannot */
 int ns_q35_tiles_reserve(ns_gpu* g);
 /* the tile products' options for this process, the same bits either way (bit 0: the last wave's rows over every slot;
-   bit 1: IQ2_S's codebook in shared memory); returns the ones before */
+   bit 1: IQ2_S's codebook in shared memory; bit 2: one input row of a wide IQ3_S / IQ3_XXS / IQ2_S / Q4_K matrix on a
+   warp-a-row kernel with the tiles' arithmetic, stream-k parts included); returns the ones before */
 int ns_q35_tiles_options(int o);
 size_t ns_q35_tiles_q8_bytes(int64_t K, int64_t T);
 int ns_q35_tiles_quantize(ns_gpu* g, int type, const float* x, int64_t T, int64_t K, void* xq);

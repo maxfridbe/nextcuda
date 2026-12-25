@@ -354,8 +354,8 @@ __global__ void __launch_bounds__(32 * NW, 1) xmm_k(const uint8_t* __restrict__ 
 // ready (named barriers a stage: full, the producers arrive and the multipliers wait; empty, the other way)
 namespace k2 {
 // options a process sets (ns_q35_tiles_options), both the same bits (only which block computes a row, and where the
-// codebook is read from): bit 0 the last wave's rows spread over every slot; bit 1 IQ2_S's codebook in shared memory up to
-// 32 input rows
+// codebook is read from, or which kernel takes one input row): bit 0 the last wave's rows spread over every slot; bit 1
+// IQ2_S's codebook in shared memory up to 32 input rows; bit 2 one input row on v1_k
 inline int& opts() { static int o = 0; return o; }
 constexpr int CH = 256, SV = 128;        // a chunk's values (one block a row); a step's
 constexpr int BM = 64;
@@ -1243,6 +1243,21 @@ __global__ void mq_fixup_k(float* __restrict__ y, const float* __restrict__ fixu
     y[(size_t) (tok0 + t) * n_out + row0 + r] += v;
 }
 
+// mq_go's thread blocks for a launch (stream-k when fewer than the tiles): the one-row products (v1_k) split a row's sums
+// where these blocks do
+inline int mq_blocks(bool q8, int J, int64_t n_out, int64_t K, int64_t ntok, int nsm, int major) {
+    const int ntiles = (int) (((ntok + J - 1) / J) * ((n_out + MI - 1) / MI)), slots = (J <= 64 ? 2 : 1) * nsm;
+    const int waves = (ntiles + slots - 1) / slots;
+    const int total = ntiles * (int) (K / CH);
+    const bool spread = q8 && major < 9;
+    const int minch = q8 ? 2 : 8;
+    int nb = 100 * ntiles / (slots * waves) >= 90 ? ntiles : spread && ntiles >= slots ? slots : std::max(ntiles, std::min(slots, total / minch));
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if ((size_t) nb * MI * J > wspace(dev).floats) nb = ntiles;   // (no room reserved: plain tiling)
+    return nb;
+}
+
 template<int T, int J>
 void mq_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
     constexpr size_t sm = msmem<T, J>();
@@ -1261,15 +1276,11 @@ void mq_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t*
     const int ntiles = (int) (((ntok + J - 1) / J) * ((n_out + MI - 1) / MI)), slots = (J <= 64 ? 2 : 1) * nsm[dev & 63];
     const int waves = (ntiles + slots - 1) / slots;
     const Ws& wsp = wspace(dev);
-    const int total = ntiles * (int) (K / CH);
     // (fewer tiles than slots: a block for each slot, 8 chunks a block at least. More, for Q8_0 on the 3060: a block a
     // slot, each its share of the iterations across the tiles - MMQ's stream-k - not a last wave of few tiles; measured
-    // slower on the 5070, and for the other types the plain tiles kept as they were measured)
-    const bool spread = T == nsq::Q8_0 && major[dev & 63] < 9;
-    // (Q8_0's blocks at least 2 chunks: the narrow k / v matrices' short prompts on every slot, as MMQ - 3-5% there)
-    const int minch = T == nsq::Q8_0 ? 2 : 8;
-    int nb = 100 * ntiles / (slots * waves) >= 90 ? ntiles : spread && ntiles >= slots ? slots : std::max(ntiles, std::min(slots, total / minch));
-    if ((size_t) nb * MI * J > wsp.floats) nb = ntiles;   // (no room reserved: plain tiling)
+    // slower on the 5070, and for the other types the plain tiles kept as they were measured. Q8_0's blocks at least 2
+    // chunks: the narrow k / v matrices' short prompts on every slot, as MMQ - 3-5% there): mq_blocks
+    int nb = mq_blocks(T == nsq::Q8_0, J, n_out, K, ntok, nsm[dev & 63], major[dev & 63]);
     // (option bit 0, plain tiling of one column tile in two waves or more, the last under 90 % full: the waves before the last of MI-row tiles, the
     // rest's rows spread over every slot in tiles of h2 - a multiple of 16 - so the last wave is as long as it needs)
     int full = 0, h2 = 0;
@@ -1312,9 +1323,154 @@ void kmm_g(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t*
     else if (ntok <= 64) kmm_go<T, 8, 1, 8, G, 3>(W, rb, n_out, K, x, ntok, y, s);
     else kmm_go<T, 8, 2, 8, G, 2>(W, rb, n_out, K, x, ntok, y, s);
 }
+// ---- one input row with mq_k's arithmetic (ns_q35_tiles_options bit 2: a decode pass at the one-column products' speed
+// with the tile products' bits). A warp a matrix row, a lane a piece (32 values) of it at a time: the piece's integer
+// dot with x (dp4a: the same integer as the tensor cores' mma) times its scale, summed over the half's 4 pieces (exact
+// integers, any order), and for the types with mins the half's mins against x's sums; then one lane takes the halves in
+// mq_k's order - acc += (dx * d) * ai a half, from 0 at each part's first chunk - over the parts mq_go's thread blocks
+// make of the row's tile (stream-k), added up as mq_fixup_k adds them (the last part, plus the earlier ones from the
+// latest back)
+template<int T>
+__global__ void __launch_bounds__(128) v1_k(const uint8_t* __restrict__ w, size_t rb, const uint8_t* __restrict__ xq, float* __restrict__ y, int K,
+                                            int n_out, int tp, int nb) {
+    constexpr bool HV = nsq::Halves<T>::v;
+    constexpr int MN = Fmt<T>::mins;
+    using GE = typename Grid<T>::E;
+    constexpr int GB = (Grid<T>::N * (int) sizeof(GE) + 15) / 16 * 16;
+    extern __shared__ __align__(16) uint8_t sm[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int nch = K / CH;
+    const GE* grid = (const GE*) sm;
+    if constexpr (Grid<T>::N > 0) {
+        for (int i = threadIdx.x; i < Grid<T>::N; i += 128) ((GE*) sm)[i] = Grid<T>::src()[i];
+        __syncthreads();
+    }
+    int* AI = (int*) (sm + GB) + (size_t) warp * 4 * nch;
+    int* MS = AI + 2 * nch;
+    float2* DD = (float2*) ((int*) (sm + GB) + (size_t) 4 * 4 * nch) + (size_t) warp * nch;
+    const int r = blockIdx.x * 4 + warp;
+    if (r >= n_out) return;
+    const float* xD = (const float*) (xq + (size_t) nch * tp * CH);
+    const int16_t* xS = (const int16_t*) (xD + (size_t) nch * 2 * tp);
+    const uint8_t* wr = w + (size_t) r * rb;
+    const bool al16 = (((uintptr_t) wr | (uintptr_t) Fmt<T>::bytes) & 15) == 0;
+    for (int i0 = 0; i0 < nch * 8; i0 += 32) {
+        const int i = i0 + lane, c = i >> 3, p = i & 7;
+        int a = 0, mn = 0;
+        float d = 0.f, dm = 0.f;
+        if (i < nch * 8) {
+            const uint8_t* blk = wr + (size_t) c * Fmt<T>::bytes;
+            int s0, s1, m0, m1;
+            iscale<T>(blk, p, s0, s1, m0, m1, d, dm);
+            int v[8];
+            if constexpr (T == nsq::Q4_K) {
+                // (the pair's 32 bytes in two 16-byte loads where the rows are 16-byte aligned: 144-byte blocks)
+                const uint8_t* q = blk + 16 + 32 * (p >> 1);
+                uint32_t u[8];
+                if (al16) {
+                    const int4 qa = ((const int4*) q)[0], qb = ((const int4*) q)[1];
+                    u[0] = qa.x; u[1] = qa.y; u[2] = qa.z; u[3] = qa.w; u[4] = qb.x; u[5] = qb.y; u[6] = qb.z; u[7] = qb.w;
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) u[j] = nsq::u32_at(q + 4 * j);
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) v[j] = (int) ((p & 1) ? (u[j] >> 4) & 0x0f0f0f0fu : u[j] & 0x0f0f0f0fu);
+            } else {
+                Sub sb;
+                gsub<T>(blk, p, sb, grid);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) v[j] = sb.v[j];
+            }
+            const int4* xw = (const int4*) (xq + (size_t) c * tp * CH + p * 32);
+            const int4 x0 = xw[0], x1 = xw[1];
+            int c0 = __dp4a(v[0], x0.x, 0);
+            c0 = __dp4a(v[1], x0.y, c0);
+            c0 = __dp4a(v[2], x0.z, c0);
+            c0 = __dp4a(v[3], x0.w, c0);
+            int c1 = __dp4a(v[4], x1.x, 0);
+            c1 = __dp4a(v[5], x1.y, c1);
+            c1 = __dp4a(v[6], x1.z, c1);
+            c1 = __dp4a(v[7], x1.w, c1);
+            a = HV ? c0 * (int) (int8_t) s0 + c1 * (int) (int8_t) s1 : (c0 + c1) * (int) (int8_t) s0;
+            if constexpr (MN != 0) {
+                const int16_t* xs = xS + (size_t) c * tp * 16 + (p >> 2) * 8 + 2 * (p & 3);
+                mn = (int) (int8_t) m0 * (int) xs[0] + (int) (int8_t) m1 * (int) xs[1];
+            }
+        }
+        a += __shfl_xor_sync(0xffffffffu, a, 1);
+        a += __shfl_xor_sync(0xffffffffu, a, 2);
+        if constexpr (MN != 0) {
+            mn += __shfl_xor_sync(0xffffffffu, mn, 1);
+            mn += __shfl_xor_sync(0xffffffffu, mn, 2);
+        }
+        if (i < nch * 8 && (p & 3) == 0) {
+            AI[2 * c + (p >> 2)] = a;
+            MS[2 * c + (p >> 2)] = mn;
+            if (p == 0) DD[c] = make_float2(d, dm);
+        }
+    }
+    __syncwarp();
+    if (lane != 0) return;
+    // the halves of chunks [ca, cb) from 0, as one of mq_k's blocks sums its part of a tile
+    auto part = [&](int ca, int cb) {
+        float acc = 0.f;
+        for (int c = ca; c < cb; ++c) {
+            const float2 da = DD[c];
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                const float dx = xD[(size_t) (c * 2 + hh) * tp];
+                if constexpr (MN != 0) acc += dx * (da.x * (float) AI[2 * c + hh] - da.y * (float) MS[2 * c + hh]);
+                else acc += (dx * da.x) * (float) AI[2 * c + hh];
+            }
+        }
+        return acc;
+    };
+    if (nb == 0) {
+        y[r] = part(0, nch);
+        return;
+    }
+    const int ntiles = (n_out + MI - 1) / MI, total = ntiles * nch, tile = r / MI, s0 = tile * nch, e0 = s0 + nch;
+    auto bs = [&](int b) { return (int) ((int64_t) b * total / nb); };
+    int bl = (int) ((int64_t) (e0 - 1) * nb / total);   // the block holding the tile's last iteration
+    while (bs(bl) > e0 - 1) --bl;
+    while (bs(bl + 1) <= e0 - 1) ++bl;
+    const float last = part(max(bs(bl), s0) - s0, nch);
+    float v = 0.f;
+    for (int j = bl - 1; j >= 0 && bs(j + 1) > s0; --j) {
+        v += part(max(bs(j), s0) - s0, min(bs(j + 1), e0) - s0);
+        if (bs(j) <= s0) break;
+    }
+    y[r] = bl > 0 && bs(bl) > s0 ? last + v : last;
+}
+template<int T>
+void v1_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, float* y, cudaStream_t s) {
+    static int nsm[64] = {}, major[64] = {};
+    static bool set[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int nch = (int) (K / CH);
+    const size_t sm = (size_t) (Grid<T>::N * (int) sizeof(typename Grid<T>::E) + 15) / 16 * 16 + (size_t) 4 * 24 * nch;
+    if (!set[dev & 63]) {
+        cudaFuncSetAttribute(v1_k<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024);
+        cudaDeviceGetAttribute(&nsm[dev & 63], cudaDevAttrMultiProcessorCount, dev);
+        cudaDeviceGetAttribute(&major[dev & 63], cudaDevAttrComputeCapabilityMajor, dev);
+        set[dev & 63] = true;
+    }
+    const int ntiles = (int) ((n_out + MI - 1) / MI);
+    const int nb = mq_blocks(false, 8, n_out, K, 1, nsm[dev & 63], major[dev & 63]);
+    v1_k<T><<<(unsigned) ((n_out + 3) / 4), 128, sm, s>>>(W, rb, x, y, (int) K, (int) n_out, (int) tpad(1), nb == ntiles ? 0 : nb);
+}
 template<int T>
 void kmm_launch(const void* w, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
     const size_t rb = (size_t) (K / Fmt<T>::qk) * Fmt<T>::bytes;
+    // (option bit 2: one input row of a matrix mq_k takes, on v1_k - the same bits)
+    if constexpr (T == nsq::IQ3_S || T == nsq::IQ3_XXS || T == nsq::IQ2_S || T == nsq::Q4_K) {
+        if ((opts() & 4) && ntok == 1 && n_out > 2048 && K <= 65536) {
+            v1_go<T>((const uint8_t*) w, rb, n_out, K, x, y, s);
+            return;
+        }
+    }
     // which of the two kernels, by timing both on Qwen3.8-27B's matrices (16 / 47 / 128 / 512 input rows, the 5070 and
     // the 3060): MMQ's structure (mq_k) for short prompts and, past them, for the grid i-quants (their decode the larger
     // share, every warp at it); the producer / multiplier pipeline (kmm_k) for the rest and for narrow matrices

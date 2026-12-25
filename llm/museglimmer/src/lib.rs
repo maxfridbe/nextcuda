@@ -34,7 +34,7 @@ use nextcuda_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, E
 pub const ARCH: &str = "muse-glimmer";
 
 pub const OPTIONS: &[EngineOption] = &[
-    EngineOption { name: "tile-opts", env: "NS_MG_TILE_OPTS", value: "0-3", help: "the tile products' scheduling, the same bits either way (default 3: 1 the last wave's rows over every slot, 2 IQ2_S's codebook in shared memory)", at: At::Load },
+    EngineOption { name: "tile-opts", env: "NS_MG_TILE_OPTS", value: "0-7", help: "the tile products' scheduling, the same bits either way (default 7: 1 the last wave's rows over every slot, 2 IQ2_S's codebook in shared memory, 4 one input row on a warp-a-row kernel)", at: At::Load },
     EngineOption { name: "chunk", env: "NS_MG_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 512)", at: At::Load },
     EngineOption { name: "draft", env: "NS_MG_DRAFT", value: "FILE", help: "the DFlash2 drafter's GGUF (default: a dflash-*.gguf beside the model; none: no drafter)",
                    at: At::Load },
@@ -466,9 +466,10 @@ impl Muse {
         let out_norm = norm("output_norm.weight")?;
         // SAFETY: the GPU's handle.
         ffi::check(unsafe { (k.mmq_reserve)(gpu.raw()) }, "the prompt products' room")?;
-        // the tile products' options for this process, both the same bits (NS_MG_TILE_OPTS, default 3): 1 the last wave's
-        // rows over every slot (FFN gate and up: 156 tiles on 96 slots), 2 IQ2_S's codebook in shared memory
-        let tile_opts = env_usize("NS_MG_TILE_OPTS").unwrap_or(3) as c_int;
+        // the tile products' options for this process, all the same bits (NS_MG_TILE_OPTS, default 7): 1 the last wave's
+        // rows over every slot (FFN gate and up: 156 tiles on 96 slots), 2 IQ2_S's codebook in shared memory, 4 one input
+        // row of the wide IQ3_S / IQ3_XXS / IQ2_S / Q4_K matrices on a warp-a-row kernel with the tiles' arithmetic
+        let tile_opts = env_usize("NS_MG_TILE_OPTS").unwrap_or(7) as c_int;
         // SAFETY: a process-wide setting read by the launches.
         unsafe { (k.tiles_options)(tile_opts) };
         let chunk = env_usize("NS_MG_CHUNK").unwrap_or(512).clamp(32, g.window);
