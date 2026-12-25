@@ -356,7 +356,7 @@ namespace k2 {
 // options a process sets (ns_q35_tiles_options), all the same bits (only which block computes a row, where the codebook
 // is read from, or which kernel takes the rows): bit 0 the last wave's rows spread over every slot; bit 1 IQ2_S's
 // codebook in shared memory up to 32 input rows; bit 2 one input row on v1_k; bit 4 2..32 input rows of Q4_K, IQ3_XXS
-// and IQ3_S on mr_k; bit 5 mr_k with fewer instructions (mr_dev's F)
+// and IQ3_S on mr_k; bit 5 mr_k with fewer instructions (mr_dev's F); bit 6 IQ2_S's on mr_k too
 inline int& opts() { static int o = 0; return o; }
 constexpr int CH = 256, SV = 128;        // a chunk's values (one block a row); a step's
 constexpr int BM = 64;
@@ -1483,6 +1483,8 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                 hg[2] = nsq::u32_at(bg + 70); h8[2] = nsq::u32_at(b8 + 70);
             } else if constexpr (T == nsq::IQ3_XXS) {
                 da = make_float2(0.25f * nsq::half_at(bg), 0.f); db = make_float2(0.25f * nsq::half_at(b8), 0.f);
+            } else if constexpr (T == nsq::IQ2_S) {
+                da = make_float2(0.125f * nsq::half_at(bg), 0.f); db = make_float2(0.125f * nsq::half_at(b8), 0.f);
             } else {
                 da = make_float2(nsq::half_at(bg), nsq::half_at(bg + 2)); db = make_float2(nsq::half_at(b8), nsq::half_at(b8 + 2));
 #pragma unroll
@@ -1522,6 +1524,17 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                     v1 = sgn4nz(grid[i2], sg >> 4);
                     sc = 1 + 2 * (int) ((h[0] >> (4 * p)) & 15);
                     mn = 0;
+                } else if constexpr (T == nsq::IQ2_S) {
+                    // (a scale a 16: v0 lane q's 4 values 4q..4q+3 of the piece's first 16 - mma k16's order, nothing
+                    // permuted - v1 of its second 16; sc and mn the two 16s' scales)
+                    const uint32_t* g32 = (const uint32_t*) grid;
+                    const int l = q >> 1, hf = q & 1, qh = b[66 + p];
+                    const int i1 = b[2 + 4 * p + l] | ((qh << (8 - 2 * l)) & 0x300), i2 = b[4 + 4 * p + l] | ((qh << (4 - 2 * l)) & 0x300);
+                    v0 = sgn4nz(g32[2 * i1 + hf], (uint32_t) b[34 + 4 * p + l] >> (4 * hf));
+                    v1 = sgn4nz(g32[2 * i2 + hf], (uint32_t) b[36 + 4 * p + l] >> (4 * hf));
+                    const int s2 = b[74 + p];
+                    sc = 2 * (s2 & 15) + 1;
+                    mn = 2 * (s2 >> 4) + 1;
                 } else if constexpr (T == nsq::IQ3_XXS) {
                     const uint32_t aux = nsq::u32_at(b + 66 + 4 * p), qs = nsq::u16_at(b + 2 + 8 * p + 2 * q);
                     const uint32_t sg = nsq::signs7(aux >> (7 * q));
@@ -1567,6 +1580,27 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                     if (MN != 0) {
                         ug[pl >> 1] |= (uint32_t) (mg | (mg << 8)) << (16 * (pl & 1));
                         u8[pl >> 1] |= (uint32_t) (m8 | (m8 << 8)) << (16 * (pl & 1));
+                    }
+                    if constexpr (T == nsq::IQ2_S) {
+                        // each 16 its own product (x's same 4 values, the halves' units 2p and 2p + 1) and scale
+#pragma unroll
+                        for (int nt = 0; nt < NT; ++nt) {
+                            const int t = nt * 8 + g;
+                            const uint8_t* xr0 = sm + S::X + t * CH + 4 * q;
+                            const int b0 = *(const int*) (xr0 + (((2 * p) ^ (t & 7)) << 4)), b1 = *(const int*) (xr0 + (((2 * p + 1) ^ (t & 7)) << 4));
+                            int cc[4], ce[4];
+                            imma16(cc, (int) a0, (int) a1, b0);
+                            imma16(ce, (int) a2, (int) a3, b1);
+                            ai[nt][0] += cc[0] * sg;
+                            ai[nt][1] += cc[1] * sg;
+                            ai[nt][2] += cc[2] * s8;
+                            ai[nt][3] += cc[3] * s8;
+                            ai[nt][0] += ce[0] * mg;
+                            ai[nt][1] += ce[1] * mg;
+                            ai[nt][2] += ce[2] * m8;
+                            ai[nt][3] += ce[3] * m8;
+                        }
+                        continue;
                     }
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
@@ -1787,6 +1821,7 @@ bool mr4_launch(int n, const uint8_t* const* W, const int64_t* n_outs, int64_t K
 }
 template<int T> bool mr_ok(const uint8_t* W, size_t rb) {
     if constexpr (T == nsq::Q4_K) return ((uintptr_t) W & 15) == 0 && rb % 16 == 0;
+    else if constexpr (T == nsq::IQ2_S) return (opts() & 64) != 0;
     else return T == nsq::IQ3_S || T == nsq::IQ3_XXS;
 }
 // mmq_x the way MMQ picks it (mul_mat_q_switch_J): the fewest column tiles, then the narrowest; 8 .. 64 here
@@ -1800,7 +1835,7 @@ void mq_launch(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint
     }
     // (option bit 4: 2..32 input rows of Q4_K, IQ3_XXS and IQ3_S on mr_k - the same sums; in the engine, under the
     // card's power cap, faster on every shape of Muse Glimmer's matrices)
-    if constexpr (T == nsq::IQ3_S || T == nsq::IQ3_XXS || T == nsq::Q4_K) {
+    if constexpr (T == nsq::IQ3_S || T == nsq::IQ3_XXS || T == nsq::Q4_K || T == nsq::IQ2_S) {
         if ((opts() & 16) && ntok >= 2 && ntok <= 32 && mr_ok<T>(W, rb)) {
             if (ntok <= 8) mr_go<T, 8>(W, rb, n_out, K, x, ntok, y, s);
             else if (ntok <= 16) mr_go<T, 16>(W, rb, n_out, K, x, ntok, y, s);
@@ -2157,7 +2192,7 @@ int ns_q35_tiles_layout(int type) { return layout(type); }
 
 // the tile products' options for this process (k2::opts; the same bits either way): bit 0 the last wave's rows over
 // every slot, bit 1 IQ2_S's codebook in shared memory, bit 2 one input row on v1_k, bit 4 verify-size passes on mr_k,
-// bit 5 those with fewer instructions (k2's notes). 0 unless a process sets them. Returns the ones before
+// bit 5 those with fewer instructions, bit 6 IQ2_S's on mr_k too (k2's notes). 0 unless a process sets them. Returns the ones before
 int ns_q35_tiles_options(int o) {
     const int was = k2::opts();
     k2::opts() = o;
