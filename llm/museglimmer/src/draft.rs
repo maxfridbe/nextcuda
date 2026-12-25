@@ -382,7 +382,7 @@ impl Muse {
             self.pm("d.small");
             self.rms(&xs, &ly.attn_norm, &nn, b, ne, df.eps)?;
             let dyn_ = a.f32(b * ly.attn_proj.rows)?;
-            self.pm("d.prod");
+            self.pm("d.proj");
             self.matmul(&ly.attn_proj, &nn, &mut Vec::new(), b, &dyn_)?;
             self.pm("d.small");
             let c0 = a.f32(b * ne)?;
@@ -391,7 +391,7 @@ impl Muse {
                        "draft conv")?;
             let (q, kx, vx) = (a.f32(b * qd)?, a.f32(b * kd)?, a.f32(b * kd)?);
             let mut xq: XQ = Vec::new();
-            self.pm("d.prod");
+            self.pm("d.qkv");
             self.matmul(&ly.q, &c0, &mut xq, b, &q)?;
             self.matmul(&ly.k, &c0, &mut xq, b, &kx)?;
             self.matmul(&ly.v, &c0, &mut xq, b, &vx)?;
@@ -409,7 +409,7 @@ impl Muse {
                                    df.heads as i64, df.kvh as i64, scale, scratch.fp()), "draft attention")?;
             }
             let o = a.f32(b * ne)?;
-            self.pm("d.prod");
+            self.pm("d.o");
             self.matmul(&ly.o, &att, &mut Vec::new(), b, &o)?;
             self.pm("d.small");
             let c1 = a.f32(b * ne)?;
@@ -420,7 +420,7 @@ impl Muse {
             let fx = a.f32(b * ne)?;
             self.rms(&xs, &ly.ffn_norm, &fx, b, ne, df.eps)?;
             let dyn2 = a.f32(b * ly.ffn_proj.rows)?;
-            self.pm("d.prod");
+            self.pm("d.proj");
             self.matmul(&ly.ffn_proj, &fx, &mut Vec::new(), b, &dyn2)?;
             self.pm("d.small");
             let f0 = a.f32(b * ne)?;
@@ -429,14 +429,14 @@ impl Muse {
                        "draft conv")?;
             let (gt, u) = (a.f32(b * ly.gate.rows)?, a.f32(b * ly.up.rows)?);
             let mut xq4: XQ = Vec::new();
-            self.pm("d.prod");
+            self.pm("d.gu");
             self.matmul(&ly.gate, &f0, &mut xq4, b, &gt)?;
             self.matmul(&ly.up, &f0, &mut xq4, b, &u)?;
             self.pm("d.small");
             // SAFETY: b x n_ff floats each; the result over the gate.
             ffi::check(unsafe { (k.swiglu)(self.raw(), gt.fp(), u.fp(), gt.fp(), (b * ly.gate.rows) as i64, f32::INFINITY) }, "draft swiglu")?;
             let d = a.f32(b * ne)?;
-            self.pm("d.prod");
+            self.pm("d.down");
             self.matmul(&ly.down, &gt, &mut Vec::new(), b, &d)?;
             self.pm("d.small");
             let c2 = a.f32(b * ne)?;
