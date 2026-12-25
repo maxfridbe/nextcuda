@@ -356,7 +356,7 @@ namespace k2 {
 // options a process sets (ns_q35_tiles_options), all the same bits (only which block computes a row, where the codebook
 // is read from, or which kernel takes the rows): bit 0 the last wave's rows spread over every slot; bit 1 IQ2_S's
 // codebook in shared memory up to 32 input rows; bit 2 one input row on v1_k; bit 4 2..32 input rows of Q4_K, IQ3_XXS
-// and IQ3_S on mr_k
+// and IQ3_S on mr_k; bit 5 mr_k with fewer instructions (mr_dev's F)
 inline int& opts() { static int o = 0; return o; }
 constexpr int CH = 256, SV = 128;        // a chunk's values (one block a row); a step's
 constexpr int BM = 64;
@@ -1310,6 +1310,13 @@ __device__ __forceinline__ uint32_t sgn4nz(uint32_t v, uint32_t sbits) {
     const uint32_t lo = ((sbits & 15u) * 0x204081u) & 0x01010101u;
     return (v ^ (lo * 255u)) + lo;
 }
+// (F) IQ3_S's codebook bytes are odd (1..15), and -v is v ^ 0xfe for an odd byte: a 4-bit sign mask's bytes 0xff (the
+// bit's sign replicated by prmt from the byte's top bit), and the byte xor 0xfe where it is set - the same bytes as sgn4nz
+__device__ __forceinline__ uint32_t sgnodd(uint32_t v, uint32_t s4) {
+    uint32_t m;
+    asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(m) : "r"(s4 * 0x10204080u));
+    return v ^ (m & 0xfefefefeu);
+}
 template<int T> struct RDf {
     static constexpr int CB = Fmt<T>::bytes;
     static constexpr int RU = T == nsq::Q4_K ? CB / 16 : (CB + 14 + 15) / 16;   // (Q4_K: aligned blocks only)
@@ -1324,7 +1331,10 @@ template<int T, int J> constexpr size_t rsmem() { return (size_t) RSt<T, J>::BYT
 // (a thread block blk of nblk: P 0, mq_k's stream-k shares - a finished tile to y, an unfinished one to the fixup room;
 // P > 0, kmm_k's K split - (tile, part) = (blk / P, blk % P), part z's chunks z nch / P .. (z + 1) nch / P, its sums to
 // y + z ntok n_out, added up in part order after (ksum_k))
-template<int T, int J>
+// (F, option bit 32: the same units, values, sums and float steps with fewer instructions: each lane's copies of a
+// chunk from pointers set once a tile, whole 16-byte units; IQ3_S's index bits, scales and signs from words read once a
+// chunk)
+template<int T, int J, bool F>
 __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uint8_t* __restrict__ w, size_t rb, const uint8_t* __restrict__ xq,
                                        float* __restrict__ y, int K, int n_out, int ntok, int tp, float* __restrict__ fixup, int full, int h2, int P) {
     constexpr int NT = J / 8;
@@ -1372,6 +1382,50 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                 for (int j = 0; j < 4 && 16 * k + 4 * j < mis + D::CB; ++j) cp_async4(d + 4 * j, u + 4 * j);
         }
     };
+    // (F) the same units from pointers set once a tile: the lane's unit i = lane + 32 j (row i / RU, unit i % RU) is the
+    // 16 bytes at the row's start + the chunk's offset + 16 k, rounded down to 16, copied whole (its bytes past the block
+    // are not decoded); a unit past the matrix's end as fetch has it
+    constexpr int NU = 16 * D::RU, JU = (NU + 31) / 32;
+    const uint8_t* fsrc[JU];
+    uint32_t fdst[JU];
+    int flim[JU];   // the last chunk whose unit is whole before the matrix's end (by the unrounded start: a sufficient test)
+    if constexpr (F) {
+        const uint8_t* const wend = w + (size_t) n_out * rb;
+#pragma unroll
+        for (int j = 0; j < JU; ++j) {
+            const int i = min(lane + 32 * j, NU - 1), r = i / D::RU, k = i % D::RU;
+            fsrc[j] = rowsrc(r, 0) + 16 * k;
+            fdst[j] = (uint32_t) __cvta_generic_to_shared(rawb + r * D::RS + 16 * k);
+            const int64_t room = (int64_t) (wend - fsrc[j]) - 16;
+            flim[j] = room < 0 ? -1 : (int) min(room / D::CB, (int64_t) (1 << 30));
+        }
+    }
+    auto fetchF = [&](int c) {
+        const uint32_t bo = (uint32_t) ((c & 1) * 16 * D::RS);
+        const size_t co = (size_t) c * D::CB;
+        unsigned slow = 0;
+#pragma unroll
+        for (int j = 0; j < JU; ++j) {
+            if (NU % 32 != 0 && lane + 32 * j >= NU) continue;
+            const uint8_t* a = (const uint8_t*) ((uintptr_t) (fsrc[j] + co) & ~(uintptr_t) 15);
+            if (c <= flim[j]) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(fdst[j] + bo), "l"(a));
+            else slow |= 1u << j;
+        }
+        if (slow) {
+#pragma unroll 1
+            for (int j = 0; j < JU; ++j) {
+                if (!((slow >> j) & 1)) continue;
+                const int i = lane + 32 * j, r = i / D::RU, k = i % D::RU;
+                const uint8_t* pp = rowsrc(r, c);
+                const int mis = (int) ((uintptr_t) pp & 15);
+                const uint8_t* u = pp - mis + 16 * k;
+                uint8_t* d = rawb + (c & 1) * 16 * D::RS + r * D::RS + 16 * k;
+                if (16 * k + 16 <= mis + D::CB) cp16(d, u);
+                else
+                    for (int jj = 0; jj < 4 && 16 * k + 4 * jj < mis + D::CB; ++jj) cp_async4(d + 4 * jj, u + 4 * jj);
+            }
+        }
+    };
     // x's chunk (both halves, 256 values a row, its 16-byte units swizzled by the row), its scales a half, its sums of 16
     constexpr int XU = (J * 16 + 255) / 256;
     int4 xr[XU], xs4 = make_int4(0, 0, 0, 0);
@@ -1390,12 +1444,18 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
     for (int i = 0; i < NT; ++i)
 #pragma unroll
         for (int k = 0; k < 4; ++k) acc[i][k] = 0.f;
-    if (act) fetch(c0);
+    if (act) {
+        if constexpr (F) fetchF(c0);
+        else fetch(c0);
+    }
     cp_commit();
     xload(c0);
 #pragma unroll 1
     for (int c = c0; c < c1; ++c) {
-        if (act && c + 1 < c1) fetch(c + 1);
+        if (act && c + 1 < c1) {
+            if constexpr (F) fetchF(c + 1);
+            else fetch(c + 1);
+        }
         cp_commit();
         cp_wait<1>();
         __syncwarp();
@@ -1428,6 +1488,31 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
 #pragma unroll
                 for (int i = 0; i < 3; ++i) { hg[i] = *(const uint32_t*) (bg + 4 + 4 * i); h8[i] = *(const uint32_t*) (b8 + 4 + 4 * i); }
             }
+            // (F, IQ3_S) a row's index bit 8 of group 2q a byte a piece (x[0]: pieces 0-3, x[1]: 4-7) and of 2q + 1 (x[2],
+            // x[3]); its odd scales 1 + 2 s a byte a piece pair (s2[0] the even pieces', s2[1] the odd ones')
+            uint32_t xg[4] = {}, x8[4] = {}, sg2[2] = {}, s82[2] = {};
+            if constexpr (F && T == nsq::IQ3_S) {
+                auto prep = [&](const uint32_t (&h)[3], uint32_t (&x)[4], uint32_t (&s2)[2]) {
+                    const uint32_t a = h[1] >> (2 * q), b = h[2] >> (2 * q);
+                    x[0] = a & 0x01010101u;
+                    x[1] = b & 0x01010101u;
+                    x[2] = (a >> 1) & 0x01010101u;
+                    x[3] = (b >> 1) & 0x01010101u;
+                    s2[0] = ((h[0] << 1) & 0x1e1e1e1eu) | 0x01010101u;
+                    s2[1] = ((h[0] >> 3) & 0x1e1e1e1eu) | 0x01010101u;
+                };
+                prep(hg, xg, sg2);
+                prep(h8, x8, s82);
+            }
+            // (F, IQ3_S) dec's values and scale: the index from the u16 and the bit's byte in one permute, the scale's byte
+            auto decF = [&](const uint8_t* b, const uint32_t (&x)[4], const uint32_t (&s2)[2], int p, uint32_t& v0, uint32_t& v1, int& sc) {
+                const uint32_t qs = nsq::u16_at(b + 2 + 8 * p + 2 * q), sb = b[74 + 4 * p + q];
+                const uint32_t sel = (4u + (uint32_t) (p & 3)) << 4;
+                const uint32_t i1 = __byte_perm(qs, x[p >> 2], 0x2200u | sel), i2 = __byte_perm(qs, x[2 + (p >> 2)], 0x2201u | sel);
+                v0 = sgnodd(grid[i1], sb & 15u);
+                v1 = sgnodd(grid[i2], sb >> 4);
+                sc = (int) __byte_perm(s2[p & 1], 0u, 0x4440u | (uint32_t) (p >> 1));
+            };
             // piece p of a row: lane q's two 4-value groups (2q, 2q + 1) and the piece's integer scale (and min)
             auto dec = [&](const uint8_t* b, const uint32_t (&h)[3], int p, uint32_t& v0, uint32_t& v1, int& sc, int& mn) {
                 if constexpr (T == nsq::IQ3_S) {
@@ -1471,8 +1556,14 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                     const int p = 4 * hh + pl;
                     uint32_t a0, a1, a2, a3;
                     int sg, s8, mg, m8;
-                    dec(bg, hg, p, a0, a2, sg, mg);
-                    dec(b8, h8, p, a1, a3, s8, m8);
+                    if constexpr (F && T == nsq::IQ3_S) {
+                        decF(bg, xg, sg2, p, a0, a2, sg);
+                        decF(b8, x8, s82, p, a1, a3, s8);
+                        mg = m8 = 0;
+                    } else {
+                        dec(bg, hg, p, a0, a2, sg, mg);
+                        dec(b8, h8, p, a1, a3, s8, m8);
+                    }
                     if (MN != 0) {
                         ug[pl >> 1] |= (uint32_t) (mg | (mg << 8)) << (16 * (pl & 1));
                         u8[pl >> 1] |= (uint32_t) (m8 | (m8 << 8)) << (16 * (pl & 1));
@@ -1540,11 +1631,11 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
     }
     }
 }
-template<int T, int J>
+template<int T, int J, bool F>
 __global__ void __launch_bounds__(256, 2) mr_k(const uint8_t* __restrict__ w, size_t rb, const uint8_t* __restrict__ xq, float* __restrict__ y,
                                                int K, int n_out, int ntok, int tp, float* __restrict__ fixup, int full, int h2) {
     extern __shared__ __align__(16) uint8_t sm[];
-    mr_dev<T, J>(sm, (int) blockIdx.x, (int) gridDim.x, w, rb, xq, y, K, n_out, ntok, tp, fixup, full, h2, 0);
+    mr_dev<T, J, F>(sm, (int) blockIdx.x, (int) gridDim.x, w, rb, xq, y, K, n_out, ntok, tp, fixup, full, h2, 0);
 }
 // several products of one x in one launch (ns_q35_tiles_mmq4: an attention's q, k, v and gate): each matrix's thread
 // blocks as its own launch would have them - mr_go's stream-k shares, or kmm_go's K split for the narrow ones - the
@@ -1552,15 +1643,15 @@ __global__ void __launch_bounds__(256, 2) mr_k(const uint8_t* __restrict__ w, si
 // order): the same bits as the products a launch each
 struct MrSeg { const uint8_t* w; float* y; float* fix; size_t rb; int n_out, nb, P, b0, e0, ntiles; };
 struct MrSegs { MrSeg s[4]; int n; };
-template<int T1, int T2, int J>
+template<int T1, int T2, int J, bool F>
 __global__ void __launch_bounds__(256, 2) mrf_k(const MrSegs sg, const uint8_t* __restrict__ xq, int K, int ntok, int tp) {
     extern __shared__ __align__(16) uint8_t sm[];
     int i = 0;
     while (i + 1 < sg.n && (int) blockIdx.x >= sg.s[i + 1].b0) ++i;
     const MrSeg& m = sg.s[i];
     float* out = m.P > 1 ? m.fix : m.y;
-    if (i + 1 < sg.n) mr_dev<T1, J>(sm, (int) blockIdx.x - m.b0, m.nb, m.w, m.rb, xq, out, K, m.n_out, ntok, tp, m.fix, 0, 0, m.P);
-    else mr_dev<T2, J>(sm, (int) blockIdx.x - m.b0, m.nb, m.w, m.rb, xq, out, K, m.n_out, ntok, tp, m.fix, 0, 0, m.P);
+    if (i + 1 < sg.n) mr_dev<T1, J, F>(sm, (int) blockIdx.x - m.b0, m.nb, m.w, m.rb, xq, out, K, m.n_out, ntok, tp, m.fix, 0, 0, m.P);
+    else mr_dev<T2, J, F>(sm, (int) blockIdx.x - m.b0, m.nb, m.w, m.rb, xq, out, K, m.n_out, ntok, tp, m.fix, 0, 0, m.P);
 }
 template<int J>
 __global__ void mrf_fix_k(const MrSegs sg, int ntok, int nch) {
@@ -1598,12 +1689,14 @@ __global__ void mrf_fix_k(const MrSegs sg, int ntok, int nch) {
 template<int T, int J>
 void mr_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
     constexpr size_t sm = rsmem<T, J>();
+    const bool F = (opts() & 32) != 0;
     static bool set[64] = {};
     static int nsm[64] = {}, major[64] = {};
     int dev = 0;
     cudaGetDevice(&dev);
     if (!set[dev & 63]) {
-        cudaFuncSetAttribute(mr_k<T, J>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
+        cudaFuncSetAttribute(mr_k<T, J, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
+        cudaFuncSetAttribute(mr_k<T, J, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
         cudaDeviceGetAttribute(&nsm[dev & 63], cudaDevAttrMultiProcessorCount, dev);
         cudaDeviceGetAttribute(&major[dev & 63], cudaDevAttrComputeCapabilityMajor, dev);
         set[dev & 63] = true;
@@ -1619,7 +1712,8 @@ void mr_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t*
         h2 = (int) (((rest + slots - 1) / slots + 15) / 16 * 16);
         nb = full + (int) ((rest + h2 - 1) / h2);
     }
-    mr_k<T, J><<<nb, 256, sm, s>>>(W, rb, x, y, (int) K, (int) n_out, (int) ntok, (int) tpad(ntok), wsp.p, full, h2);
+    if (F) mr_k<T, J, true><<<nb, 256, sm, s>>>(W, rb, x, y, (int) K, (int) n_out, (int) ntok, (int) tpad(ntok), wsp.p, full, h2);
+    else mr_k<T, J, false><<<nb, 256, sm, s>>>(W, rb, x, y, (int) K, (int) n_out, (int) ntok, (int) tpad(ntok), wsp.p, full, h2);
     if (nb != ntiles && !h2) mq_fixup_k<J><<<dim3((unsigned) nb, (unsigned) (MI * J / 256)), 256, 0, s>>>(y, wsp.p, (int) n_out, (int) ntok, (int) (K / CH), nb);
 }
 // ns_q35_tiles_mmq4's launches, when every product would take mr_go (wide Q4_K, IQ3_XXS, IQ3_S) or kmm_go (narrow Q4_K)
@@ -1633,7 +1727,8 @@ bool mr4_go(int n, const uint8_t* const* W, const int64_t* n_outs, int64_t K, co
     int dev = 0;
     cudaGetDevice(&dev);
     if (!set[dev & 63]) {
-        cudaFuncSetAttribute(mrf_k<T1, T2, J>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
+        cudaFuncSetAttribute(mrf_k<T1, T2, J, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
+        cudaFuncSetAttribute(mrf_k<T1, T2, J, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
         cudaDeviceGetAttribute(&nsm[dev & 63], cudaDevAttrMultiProcessorCount, dev);
         cudaDeviceGetAttribute(&major[dev & 63], cudaDevAttrComputeCapabilityMajor, dev);
         set[dev & 63] = true;
@@ -1677,7 +1772,8 @@ bool mr4_go(int n, const uint8_t* const* W, const int64_t* n_outs, int64_t K, co
         }
     }
     if (used > wsp.floats) return false;
-    mrf_k<T1, T2, J><<<b0, 256, sm, s>>>(sg, x, (int) K, (int) ntok, (int) tpad(ntok));
+    if (opts() & 32) mrf_k<T1, T2, J, true><<<b0, 256, sm, s>>>(sg, x, (int) K, (int) ntok, (int) tpad(ntok));
+    else mrf_k<T1, T2, J, false><<<b0, 256, sm, s>>>(sg, x, (int) K, (int) ntok, (int) tpad(ntok));
     if (e0 > 0) mrf_fix_k<J><<<e0, 256, 0, s>>>(sg, (int) ntok, nall);
     return true;
 }
@@ -2060,8 +2156,8 @@ extern "C" {
 int ns_q35_tiles_layout(int type) { return layout(type); }
 
 // the tile products' options for this process (k2::opts; the same bits either way): bit 0 the last wave's rows over
-// every slot, bit 1 IQ2_S's codebook in shared memory, bit 2 one input row on v1_k, bit 4 verify-size passes on mr_k
-// (k2's notes). 0 unless a process sets them. Returns the ones before
+// every slot, bit 1 IQ2_S's codebook in shared memory, bit 2 one input row on v1_k, bit 4 verify-size passes on mr_k,
+// bit 5 those with fewer instructions (k2's notes). 0 unless a process sets them. Returns the ones before
 int ns_q35_tiles_options(int o) {
     const int was = k2::opts();
     k2::opts() = o;
