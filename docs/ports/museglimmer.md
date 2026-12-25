@@ -518,13 +518,116 @@ Not built:
   at verify sizes too, not 8 rows a launch on the row products: about 1.5 ms a 16-row pass. It changes plain's
   rounding, so it would be opt-in.
 
+## Verify passes on fragment-decoding tiles (phase I)
+
+Measured on 2026-12-25 (UTC) on the same card, so these runs can be compared with phase H's. Every change keeps the
+bits. Each kernel matches the one it replaces on every distinct matrix of the model at 2 to 32 input rows, checked in a
+product bench on the model's own weights. Every drafted run equals its plain run, and runs with phase H's products
+(NS_MG_TILE_OPTS=7 NS_MG_QKV=0) equal the default ones.
+
+Where mq_k's time went at 2 to 32 rows. Parts were switched off one at a time in a copy of the new kernel; the results
+are wrong, and only the times count. IQ3_S ffn_gate at 16 rows took 265-271 us with everything on, 259 without the
+codebook lookups, 276 without the mma, 184 without the weight fetches and 176 with fetches only (324 GB/s). Q4_K
+ffn_gate took 193 with everything on, 121 for the arithmetic alone and 184 for the fetches alone (406 GB/s). Q4_K is
+therefore at the memory bound. IQ3_S's fetches and decoding overlap poorly.
+
+- **mr_k: the weights decoded straight into the mma fragments (NS_MG_TILE_OPTS bit 16, default on; the default
+  options are now 23).** Q4_K, IQ3_XXS and IQ3_S at 2 to 32 input rows.
+  - mq_k decodes a tile's 128 rows into an int8 tile in shared memory, then reads the tile back through ldmatrix.
+    mr_k skips that tile. Each warp copies the raw blocks of its 16 rows one chunk ahead (cp.async, two buffers per
+    warp), and each lane decodes only the values that its A fragments hold.
+  - Lane q takes 4-value groups 2q and 2q+1 of a 32-value piece. x's B fragments read the same values, so the piece's
+    k order is permuted alike on both sides and the integer dot products are unchanged. IQ3 codebook bytes are never
+    0, so the signs go on with a 4-bit mask and no select.
+  - Tiles, stream-k shares, the last-wave spread, the fixup, the integer sums and the float steps are all mq_k's, so
+    the bits are too.
+  - 16 rows, us (option 7 -> 23):
+
+    | matrix | rows x K | before | after |
+    |---|---|---|---|
+    | ffn_gate Q4_K | 19,968 x 6,656 | 282 | 202 |
+    | ffn_down Q4_K | 6,656 x 19,968 | 287 | 227 |
+    | ffn_gate IQ3_XXS | 19,968 x 6,656 | 316 | 288 |
+    | ffn_down IQ3_S | 6,656 x 19,968 | 251 | 236 |
+    | attn_q Q4_K | 4,096 x 6,656 | 67 | 57 |
+    | attn_output IQ3_S | 6,656 x 4,096 | 70 | 60 |
+    | attn_gate IQ3_XXS | 4,096 x 6,656 | 65 | 60 |
+    | output.weight Q4_K | 202,048 x 6,656 | 3,208 | 2,060 |
+    | every distinct matrix | | 6,619 | 5,142 |
+
+    The same over every distinct matrix: 2 rows 4,923 -> 4,213 us, 24 rows 7,822 -> 6,273, 31 rows 7,723 -> 6,902.
+  - The IQ3_S gate and up are even in the bench (325 -> 322 us at 16 rows) but faster in the engine, where the card
+    runs at its power cap: 30.5 -> 29.2 ms of a 16-row pass. So every IQ3_S shape takes mr_k.
+  - IQ2_S (gate and up in 8 layers) and the Q5_K matrices stay on mq_k and the row products.
+- **q, k, v and attn_gate in one launch (NS_MG_QKV, default on).** `ns_q35_tiles_mmq4` runs 2 to 4 products of one x
+  (Q4_K, then IQ3_XXS or IQ3_S) as one mrf_k launch. Each matrix gets the thread blocks its own launch would have had:
+  mr_go's stream-k shares for q and the gate, and kmm_go's K split for the 256-row k and v, through the same mr_k
+  body. A second launch then adds up the parts in mq_fixup_k's and ksum_k's order. That is 2 launches a layer instead
+  of 8. q/k/v/gate in a 16-row pass took 10.4 -> 8.3 ms.
+
+Where a tree+echo step goes (t=0, 256 tokens; ms on the GPU; phase H's products -> phase I's):
+
+| | short prompt (187) | 4K | 16K |
+|---|---|---|---|
+| a step (host) | 87.7 -> 79.3 | 96.9 -> 88.5 | 106.9 -> 98.7 |
+| a 16-row pass | 73.6 -> 66.3 | 79.9 -> 72.7 | 89.0 -> 81.8 |
+| a 24-row pass | 80.7 -> 74.0 | 91.5 -> 84.6 | 104.4 -> 98.3 |
+| a 32-row pass | 87.8 -> 83.6 | 100.6 -> 95.4 | 121.0 -> 115.7 |
+| 16-row pass: gate and up | 31.2 -> 28.9 | 30.8 -> 28.3 | 31.0 -> 28.4 |
+| 16-row pass: down | 15.1 -> 13.8 | 14.9 -> 13.6 | 15.0 -> 13.6 |
+| 16-row pass: q, k, v, gate | 10.9 -> 8.1 | 10.7 -> 8.0 | 10.8 -> 8.0 |
+| 16-row pass: attn_output | 4.5 -> 4.1 | 4.5 -> 4.1 | 4.5 -> 4.1 |
+| 16-row pass: attention | 4.1 -> 4.3 | 11.3 -> 11.7 | 20.0 -> 20.6 |
+| 16-row pass: output head | 2.4 -> 1.9 | 2.4 -> 1.9 | 2.4 -> 1.9 |
+| the draft (16 rows) | 10.2 -> 8.6 | 10.9 -> 9.4 | 10.9 -> 9.3 |
+| the draft: d.prod | 6.0 -> 4.9 | 5.9 -> 4.8 | 5.9 -> 4.8 |
+| the draft: d.head | 2.4 -> 1.9 | 2.4 -> 1.9 | 2.4 -> 1.9 |
+| tok/s | 52.9 -> 58.7 | 49.8 -> 54.6 | 43.5 -> 47.2 |
+
+Tokens a second, 256 tokens (edit 1,100), seed 7, effort low; each cell is t=0 / t=1. Every drafted run equals its
+plain run:
+
+| mode | code | prose | JSON | edit |
+|---|---|---|---|---|
+| plain, tile products (the reference) | 17.3 / 17.3 | 17.3 / 17.3 | 17.3 / 17.3 | 16.9 / 16.7 |
+| chain, 7 drafts | 53.0 / 48.8 | 35.6 / 29.3 | 94.2 / 81.6 | 99.5 / 97.3 |
+| **tree + echo (default)** | **57.6 / 56.9** | **40.2 / 33.6** | **108.2 / 110.0** | **192.9 / 211.0** |
+| plain, phase H products (NS_MG_TILE_OPTS=7 NS_MG_QKV=0) | 17.1 / 17.1 | 17.2 / 17.1 | 17.2 / 17.1 | 16.8 / 16.6 |
+| tree + echo, phase H products | 51.7 / 51.0 | 35.9 / 30.0 | 99.4 / 100.5 | 177.6 / 195.0 |
+
+After a long prompt (doc4k, or 58 KB of Rust, then a code or prose request; 256 tokens, t=0 / t=1). Every drafted run
+equals its plain run:
+
+| prompt | plain, tile products | **tree+echo (default)** | tree+echo, phase H products |
+|---|---|---|---|
+| code, 1.5K | 16.8 / 16.9 | **65.6 / 50.5** |  |
+| prose, 1.5K | 16.9 / 16.9 | **38.7 / 35.7** |  |
+| code, 4K | 16.8 / 16.7 | **53.6 / 41.7** | 48.6 / 37.8 |
+| prose, 4K | 16.8 / 16.7 | **31.7 / 28.6** |  |
+| code, 16K | 16.4 / 16.2 | **46.9 / 46.1** | 43.1 / 42.4 |
+| prose, 16K | 16.3 / 16.2 | **31.4 / 28.9** |  |
+
+Peak VRAM, drafting after the 17K prompt in a 20,480-token session: 14,694 MiB (as before).
+
+Tried and not kept (bits checked in the product bench in each case):
+
+| idea | result |
+|---|---|
+| mq_k in half-tile blocks (64 rows, 128 threads, four blocks an SM) for every launch | gate and up slower (IQ2_S 282 -> 360 us at 16 rows, IQ3_S 242 -> 267); split matrices 3-5% faster (IQ3_S down 266 -> 254). Briefly kept for split IQ3_S with K > 8,192, then replaced by mr_k |
+| L2::128B / 256B prefetch hints on mr_k's cp.async | no gain; with 256B, Q4_K gate 192 -> 236 us |
+| mr_k's x read from global (L2) inside the loop, not staged | IQ3_S gate 273 -> 433 us |
+| three copy stages instead of two | IQ3_XXS gate 305 -> 301 us, within the noise |
+| x in two shared buffers, one barrier a chunk instead of two (where two blocks an SM still fit: 8 and 16 rows) | engine step 79.4 / 81.6 -> 80.0 / 81.7 ms (two interleaved rounds): nothing |
+| IQ2_S on mr_k (two k16 mma a piece, a scale per 16) | bench gate 249 -> 232 us at 8 rows, 297 -> 286 at 16; engine step 79.4 / 81.6 -> 80.4 / 81.6 ms: nothing under the power cap |
+| the tree's growth floors (NS_MG_TREE_GROW; default 0.01, 0.03, 0.05); tree+echo tok/s, code and prose at t0 / t1, interleaved | 0.02, 0.06, 0.1: code +1.7%, prose -0.2% (means of four runs each); 0.01, 0.05, 0.1 and 0.03, 0.08, 0.15 the same within 1-3%; 0.005, 0.015, 0.03: 5% slower. The new pass costs leave the default near the best, so it is unchanged |
+
 ## Open
 
 - Tool calls in Muse 1.5's `<atem:function_calls>` form are not parsed from the answer yet. The card says
   `tools: false`; the template renders tool definitions and past calls.
-- The products are still most of a pass: about 64 of a 16-row pass's 80 ms at 4K (phase H). mq_k's weight loads are
-  not overlapped with its decoding, and its kernels sit at the register cap. With the loads served from L1 an IQ3_S
-  gate takes a third less (299 -> 196 us at one row), which bounds what a tile kernel that keeps its loads in flight
-  could gain with the same arithmetic. kmm_k, which stages the weights in a pipeline, is twice as slow at these
-  sizes. v1_k still leaves about 25 us a matrix against the one-column products at one row.
+- The products are still most of a pass: about 56 of a 16-row pass's 73 ms at 4K (phase I). Q4_K on mr_k runs at the
+  memory bound. IQ3_S does not: its fetches alone take 176 us of a gate's 265 at 16 rows, its arithmetic alone 184.
+  Under the power cap, cutting a kernel's time in the bench did not always shorten a step: IQ2_S on mr_k and the
+  one-barrier x saved 4-7% in the bench and nothing in the engine. v1_k still leaves about 25 us a matrix against the
+  one-column products at one row.
 - NS_MG_ATTN_TCV=1 could become the default if its rounding (KL 0.0015 to 0.0036) is acceptable.
