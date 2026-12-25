@@ -1386,30 +1386,27 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
     // 16 bytes at the row's start + the chunk's offset + 16 k, rounded down to 16, copied whole (its bytes past the block
     // are not decoded); a unit past the matrix's end as fetch has it
     constexpr int NU = 16 * D::RU, JU = (NU + 31) / 32;
-    const uint8_t* fsrc[JU];
-    uint32_t fdst[JU];
-    int flim[JU];   // the last chunk whose unit is whole before the matrix's end (by the unrounded start: a sufficient test)
+    // (offsets from w: a matrix is under 4 GB; only the matrix's last row can have a unit past its end, at the last chunk)
+    uint32_t fsrc[JU], fdst[JU];
+    unsigned flast = 0;
     if constexpr (F) {
-        const uint8_t* const wend = w + (size_t) n_out * rb;
 #pragma unroll
         for (int j = 0; j < JU; ++j) {
             const int i = min(lane + 32 * j, NU - 1), r = i / D::RU, k = i % D::RU;
-            fsrc[j] = rowsrc(r, 0) + 16 * k;
+            fsrc[j] = (uint32_t) (rowsrc(r, 0) - w) + 16 * k;
             fdst[j] = (uint32_t) __cvta_generic_to_shared(rawb + r * D::RS + 16 * k);
-            const int64_t room = (int64_t) (wend - fsrc[j]) - 16;
-            flim[j] = room < 0 ? -1 : (int) min(room / D::CB, (int64_t) (1 << 30));
+            if (lane + 32 * j < NU && row0 + R0 + r >= n_out - 1) flast |= 1u << j;
         }
     }
     auto fetchF = [&](int c) {
         const uint32_t bo = (uint32_t) ((c & 1) * 16 * D::RS);
-        const size_t co = (size_t) c * D::CB;
-        unsigned slow = 0;
+        const uint8_t* const wc = w + (size_t) c * D::CB;
+        const unsigned slow = c == nch - 1 ? flast : 0u;
 #pragma unroll
         for (int j = 0; j < JU; ++j) {
             if (NU % 32 != 0 && lane + 32 * j >= NU) continue;
-            const uint8_t* a = (const uint8_t*) ((uintptr_t) (fsrc[j] + co) & ~(uintptr_t) 15);
-            if (c <= flim[j]) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(fdst[j] + bo), "l"(a));
-            else slow |= 1u << j;
+            const uint8_t* a = (const uint8_t*) ((uintptr_t) (wc + fsrc[j]) & ~(uintptr_t) 15);
+            if (!((slow >> j) & 1)) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(fdst[j] + bo), "l"(a));
         }
         if (slow) {
 #pragma unroll 1
