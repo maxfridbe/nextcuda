@@ -3,8 +3,8 @@
 // (rows that may see the pass's keys through a mask, keys split at fixed positions so a row's result does not depend
 // on the rows beside it). Plain kernels first (llama.cpp's src/models/muse-glimmer.cpp is the reference).
 //
-// The prompt passes' tensor-core attention (attn_tc_k) is adapted from Sneo (https://github.com/oscarsantanaarias/Sneo,
-// src/muse.h's museLook), under the MIT License:
+// The tensor-core attention (attn_tc_k for prompt passes, and attn_tcv_k built on it for decode and verify passes, opt-in)
+// is adapted from Sneo (https://github.com/oscarsantanaarias/Sneo, src/muse.h's museLook), under the MIT License:
 //
 // MIT License
 //

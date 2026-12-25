@@ -8,7 +8,8 @@ tokens of context beside them. Card: model-cards/llm/muse-glimmer-1.5-30b-iq3xxs
 Phase A of the port (2026-12-24, branch muse-port): plain decode and prompt passes matched against llama.cpp, the
 drafter's chain exact, the speed table below. Phases B-D (same day): a tree of up to 32 drafts verified in one pass,
 with acceptance that keeps the text exactly the undrafted text, the context's echoes in the tree, and Sneo's fitted
-tree planner; see "The tree" at the end.
+tree planner; see "The tree" at the end. Phases E-G: the time outside the products, prefill, and long contexts (the
+verify attention, fused small kernels, an opt-in tensor-core decode attention); see "Long contexts".
 
 ## The model
 
@@ -294,13 +295,117 @@ Peak VRAM, with a 6K prompt and drafting in an 8K session: 14,536 MiB. The load 
 The code prompt's text changed at token 35 with the new prompt path, so its acceptance moved: t=0 now accepts fewer
 drafts and t=1 more. On the old text, the drafter attention alone took code from 47.6 / 39.0 to 51.1 / 43.0.
 
+## Long contexts (phase G)
+
+Measured on 2026-12-24 on the same card. Every change below except the opt-in keeps the bits: the plain runs of the
+speed table equal phase F's token for token, and every drafted run equals plain.
+
+- **Verify attention, many queries a block (`attn_mq_k`, the default).** A chain or tree pass (2 to 32 rows) used to
+  stage each 64-key tile once per row and convert every key and value half once per query. `attn_mq_k` keeps
+  attn_k's arithmetic for every query (the dot over d in order, tiles and splits at absolute positions, the softmax
+  per tile, the lane that holds each key and feature). Only the shape changes:
+  - up to four rows (64 queries) a block, 16 warps;
+  - the tile staged once for them, every load issued first, 16 bytes at a time (68-word rows, no bank conflicts);
+  - each element converted once a warp, four weights a load;
+  - under a mask, a row's own pass keys are read from the cache by that row.
+  Its outputs equal attn_k's bit for bit on 30 synthetic configurations (1.5K, 4K and 16K keys; full and windowed;
+  8 to 32 rows; random trees). NS_MG_ATTN_MQ=0 brings attn_k back. The kernel is bound by its arithmetic: without its
+  staging loads a 32-row pass at 16K goes from 1,546 to 1,463 us, without its arithmetic to 212.
+  One layer's attention, us (attn_k -> attn_mq_k):
+
+  | rows | 1.5K | 4K | 16K | 16K, windowed layer |
+  |---|---|---|---|---|
+  | 8 (chain) | 68 -> 68 | 236 -> 148 | 757 -> 433 | 128 -> 85 |
+  | 16 (tree) | 145 -> 113 | 460 -> 309 | 1,706 -> 851 | 223 -> 145 |
+  | 24 (tree) | 215 -> 173 | 643 -> 312 | 2,626 -> 1,143 | 353 -> 225 |
+  | 32 (tree) | 286 -> 195 | 842 -> 452 | 3,346 -> 1,536 | 458 -> 265 |
+
+  A tree pass's attention, 16 / 24 / 32 rows: after a 4K prompt 19.4 / 26.9 / 35.4 -> 11.3 / 16.6 / 20.4 ms; after
+  16K 40.3 / 57.8 / 74.1 -> 20.3 / 30.3 / 42.9 ms.
+- **Fused small kernels (same bits, under NS_MG_FUSE).** The attention gate and the SwiGLU now run inside the launch
+  that quantizes the next product's input for the tile products. The q and k norms run in one launch that also stores
+  the keys and values. In a 16-row pass at 4K those kernels went from 3.37 to 2.69 ms; plain decode went from 16.0 to
+  16.2 tok/s.
+- **Opt-in: tensor-core decode and verify attention (`NS_MG_ATTN_TCV=1`).** `attn_tcv_k` uses the arithmetic of the
+  prompt's attn_tc_k (adapted from Sneo's museLook; MIT notice in mg.cu) for passes of 1 to 32 rows. It splits and
+  tiles at absolute key positions like attn_k, so a row's result does not depend on the rows beside it, and drafted
+  text still equals undrafted text with it on. Each warp takes a row and each block 8 rows (4 and 16 measured slower).
+  Under a mask, the pass's own keys sit in a shared slab, and each lane points its matrix loads at its row's path
+  keys. Its rounding differs from attn_k's (f16 queries and weights), so it is not the default.
+  - One layer's attention, 16 / 32 tree rows: at 4K 309 / 452 -> 66 / 127 us; at 16K 851 / 1,536 -> 203 / 393 us. A
+    decode row costs about the same as before (41 -> 39 us at 1.5K; 172 -> 94 us at 16K on a full layer).
+  - Scored against the default path, 256 tokens a prompt, 16 rows a pass (each prompt's plain continuation):
+
+    | prompt | KL mean | KL max | top-1 same | perplexity (default -> TCV) |
+    |---|---|---|---|---|
+    | code, 1.5K | 0.00147 | 0.052 | 98.4% | 1.1143 -> 1.1156 |
+    | code, 4K | 0.00176 | 0.121 | 99.6% | 1.1190 -> 1.1207 |
+    | code, 16K | 0.00158 | 0.036 | 98.0% | 1.1663 -> 1.1705 |
+    | prose, 4K | 0.00351 | 0.063 | 97.7% | 1.3240 -> 1.3351 |
+    | prose, 16K | 0.00360 | 0.068 | 96.9% | 1.3058 -> 1.3093 |
+
+    For scale: the default path scored against itself in 16-row and 512-row passes gives KL 0.0092 (phase F).
+
+Tokens a second, 256 tokens (edit 1,100), seed 7, effort low; each cell t=0 / t=1. Runs repeat within about 2%:
+
+| mode | code | prose | JSON | edit |
+|---|---|---|---|---|
+| plain, tile products (the reference) | 16.1 / 15.8 | 15.8 / 15.7 | 15.7 / 15.7 | 15.4 / 15.2 |
+| chain, 7 drafts | 38.8 / 43.8 | 30.2 / 29.3 | 75.6 / 77.2 | 87.8 / 86.1 |
+| **tree + echo (default)** | **47.8 / 51.7** | **35.5 / 34.7** | **99.8 / 103.4** | **177.3 / 194.5** |
+| tree + echo, NS_MG_ATTN_TCV=1 | 48.2 / 50.8 | 35.6 / 33.3 | 101.0 / 101.5 | 223.2 / 212.0 |
+| phase F, tree + echo | 47.2 / 51.2 | 35.3 / 34.4 | 99.1 / 102.8 | 170.2 / 186.6 |
+
+After a long prompt (doc4k or 58 KB of Rust, then a code or prose request; 256 tokens, t=0 / t=1):
+
+| prompt | plain, tile products | tree+echo, attn_k (NS_MG_ATTN_MQ=0) | **tree+echo (default)** | tree+echo, NS_MG_ATTN_TCV=1 |
+|---|---|---|---|---|
+| code, 1.5K | 15.4 / 15.4 | 56.5 / 42.4 | **57.2 / 43.1** | 52.8 / 46.0 |
+| prose, 1.5K | 15.4 / 15.4 | 33.8 / 31.1 | **34.6 / 32.0** | 35.9 / 32.2 |
+| code, 4K | 15.3 / 15.2 | 43.7 / 36.9 | **46.3 / 39.3** | 51.6 / 46.4 |
+| prose, 4K | 15.3 / 15.2 | 28.5 / 26.9 | **30.2 / 28.5** | 30.6 / 32.5 |
+| code, 16K | 14.9 / 14.8 | 35.3 / 43.2 | **41.7 / 51.7** | 41.4 / 56.5 |
+| prose, 16K | 14.9 / 14.8 | 23.6 / 21.8 | **27.8 / 25.6** | 29.6 / 30.6 |
+
+The attn_k column at 4K and 16K was run before the fused kernels, which save about 0.5 ms a pass. Runs of the same
+text repeat within about 5% here, because the tree's shape depends on measured pass costs.
+
+With NS_MG_ATTN_TCV=1 the text differs from the default's (other rounding), so its acceptance differs too. Its drafted
+runs equal its own plain runs.
+
+Where a tree+echo step goes (code, t=0, 256 tokens; ms a pass on the GPU):
+
+| | before (94da015) | after (default) | NS_MG_ATTN_TCV=1 |
+|---|---|---|---|
+| 4K: a step (host) | 107.2 | 99.1 | 91.8 |
+| 4K: the draft | 10.7 | 11.1 | 11.5 |
+| 4K: a 16-row pass: attention / products / the rest | 19.4 / 63.0 / 5.8 | 11.6 / 65.1 / 5.3 | 4.3 / 66.7 / 5.4 |
+| 4K: a 32-row pass: attention / products / the rest | 35.4 / 74.4 / 6.7 | 20.9 / 77.4 / 6.2 | 5.6 / 80.5 / 6.4 |
+| 16K: a step (host) | 126.5 | 108.6 | 95.4 |
+| 16K: a 16-row pass: attention / products / the rest | 40.3 / 61.9 / 5.7 | 20.4 / 64.9 / 5.3 | 6.5 / 67.0 / 5.4 |
+| 16K: a 24-row pass: attention / products / the rest | 57.8 / 67.3 / 6.1 | 30.5 / 70.8 / 5.6 | 8.7 / 74.3 / 5.8 |
+
+The products and the drafter run the same kernels in all three columns. Their times rose by 3-8% over the later
+runs, most likely because the clock varies under the card's 113 W cap.
+
+Peak VRAM, drafting after the 17K prompt in a 20,480-token session: 14,692 MiB.
+
+Tried, not kept:
+- **A smaller drafter.** Its matrices were requantized from unsloth's Q8_0 drafter with ggml's own quantizers, the
+  rest kept as in the Q4_K_M file. With ffn in IQ3_S the drafter's products went from 5.69 to 6.37 ms a pass, and
+  with Q2_K to 7.31 ms; acceptance stayed the same (194, 195 and 193 of 256 on code). The tile products for those
+  types are bound by decoding the weights, not by reading them, so Q4_K stays.
+- **CUDA graphs.** The passes are already bound by the GPU. In a 4K tree step the host spends 87.5 ms on the pass
+  and the GPU 87.4; the draft takes 10.9 ms on the host and 10.4 on the GPU. Graphs could save about 0.5 ms a step.
+
 ## Open
 
 - Tool calls in Muse 1.5's `<atem:function_calls>` form are not parsed from the answer yet. The card says
   `tools: false`; the template renders tool definitions and past calls.
-- The verify pass's attention at long contexts. At ~1.5K it takes 11-16 ms of an 82-94 ms tree pass; at 4K it takes
-  18-30 ms of 86-114. It is still the f32 kernel because it must keep the plain pass's bits. A tensor-core tree
-  attention (attn_tc_k with per-row path keys) would cut most of it, but it changes the rounding, so it would be
-  opt-in with a KL report.
-- CUDA graphs and further fusions (gate into the merge, SwiGLU into the quantize, q/k norms with the cache store):
-  about 2-3 ms a pass in all. The drafter's products (5.7 of its 9.2 ms) are bound by weight reads.
+- The products are most of a pass now: about 65 of a 16-row pass's 82 ms at 4K. On layer 0's matrices (a bench on the
+  model's own weights), the tile products move 100-190 GB/s at 1 to 32 rows (ffn_gate, IQ2_S: 135 GB/s at one row,
+  129 at 16). The one-column products move 290-380 GB/s at one row, but each further row costs nearly a full read.
+  Gate and up also leave about a fifth of their second wave idle (156 tiles on 96 slots). The largest gain left is a
+  product for 1 to 32 rows that streams the weights at the one-column rate and keeps a row's result independent of
+  its pass. A new rounding would be opt-in.
+- NS_MG_ATTN_TCV=1 could become the default if its rounding (KL 0.0015 to 0.0036) is acceptable.
