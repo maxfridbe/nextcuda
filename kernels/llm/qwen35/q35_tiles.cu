@@ -353,9 +353,10 @@ __global__ void __launch_bounds__(32 * NW, 1) xmm_k(const uint8_t* __restrict__ 
 // each step's 64 x 128 weights into int8 there - the multipliers never wait on a decode, only on the step being
 // ready (named barriers a stage: full, the producers arrive and the multipliers wait; empty, the other way)
 namespace k2 {
-// options a process sets (ns_q35_tiles_options), both the same bits (only which block computes a row, and where the
-// codebook is read from, or which kernel takes one input row): bit 0 the last wave's rows spread over every slot; bit 1
-// IQ2_S's codebook in shared memory up to 32 input rows; bit 2 one input row on v1_k
+// options a process sets (ns_q35_tiles_options), all the same bits (only which block computes a row, where the codebook
+// is read from, or which kernel takes the rows): bit 0 the last wave's rows spread over every slot; bit 1 IQ2_S's
+// codebook in shared memory up to 32 input rows; bit 2 one input row on v1_k; bit 4 2..32 input rows of Q4_K, IQ3_XXS
+// and some IQ3_S matrices on mr_k (or mq_k in half-tile blocks: mq_launch)
 inline int& opts() { static int o = 0; return o; }
 constexpr int CH = 256, SV = 128;        // a chunk's values (one block a row); a step's
 constexpr int BM = 64;
@@ -849,9 +850,9 @@ constexpr int MI = 128;
 __device__ __forceinline__ int swz2(int r, int k) { return r * CH + ((k ^ (r & 7)) << 4); }   // 256-byte rows
 
 // (XN: x's scales a half - 1, a scale a 128; Q8_0's 4, a scale a 32. Q8_0's own scales, a float a piece, in WS..WD)
-template<int J, bool SUMS, int XN = 1> struct MSt {
+template<int J, bool SUMS, int XN = 1, int MR = MI> struct MSt {
     // (the mins' room only for the types with mins, and Q8_0 - its float scales fill WS..WD: 2 KB more for IQ2_S's codebook)
-    static constexpr int W = 0, WS = W + MI * CH, WM = WS + MI * 16, WD = WM + (SUMS || XN > 1 ? MI * 16 : 0), X = WD + MI * 8, XD = X + J * SV, XS = XD + J * 4 * XN,
+    static constexpr int W = 0, WS = W + MR * CH, WM = WS + MR * 16, WD = WM + (SUMS || XN > 1 ? MR * 16 : 0), X = WD + MR * 8, XD = X + J * SV, XS = XD + J * 4 * XN,
                          BYTES = XS + (SUMS ? J * 16 : 0);
 };
 // Q8_0's 4 pieces a half unrolled, from 33 input rows, by this many: all 4 on the 5070 (its loads, products and scaling
@@ -869,24 +870,29 @@ template<int T> __host__ __device__ constexpr bool msgrid() { return Grid<T>::N 
 // IQ2_S's 8 KB codebook in shared memory too where two blocks an SM still fit (up to 32 input rows), when the process asks
 // (ns_q35_tiles_options bit 1: the same values from a nearer place)
 template<int T, int J> __host__ __device__ constexpr bool msgrid2() { return msgrid<T>() || (T == nsq::IQ2_S && J <= 32); }
-template<int T, int J> constexpr size_t msmem() {
-    return (size_t) MSt<J, Fmt<T>::mins != 0, SV / mqg<T>()>::BYTES + (msgrid2<T, J>() ? (size_t) Grid<T>::N * sizeof(typename Grid<T>::E) : 0);
+template<int T, int J, int MR = MI> constexpr size_t msmem() {
+    return (size_t) MSt<J, Fmt<T>::mins != 0, SV / mqg<T>(), MR>::BYTES + (msgrid2<T, J>() ? (size_t) Grid<T>::N * sizeof(typename Grid<T>::E) : 0);
 }
 
 // Stream-k (mmq.cuh's mul_mat_q stream-k path and mul_mat_q_stream_k_fixup; ggml, MIT): the thread blocks share the
 // (tile, chunk) iterations evenly, a tile at a time; a tile finished in a block goes to y, a block's last, unfinished
 // tile to its own fixup room, added into y after (in block order) by the block that finishes that tile
-template<int T, int J>
-__global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __restrict__ w, size_t rb, const uint8_t* __restrict__ xq, float* __restrict__ y,
+// (MR 64, ns_q35_tiles_options bit 4: a thread block half a tile's rows - 128 threads, four blocks an SM - the tiles and
+// their stream-k shares as at 128, two blocks for each: the same sums for every row)
+template<int T, int J, int MR = MI>
+__global__ void __launch_bounds__(2 * MR, MR < MI ? 4 : J <= 64 ? 2 : 1) mq_k(const uint8_t* __restrict__ w, size_t rb, const uint8_t* __restrict__ xq, float* __restrict__ y,
                                                int K, int n_out, int ntok, int tp, float* __restrict__ fixup, int full, int h2, int gs) {
     constexpr int NT = J / 8;
     constexpr bool HV = nsq::Halves<T>::v;
     constexpr int MN = Fmt<T>::mins;
     constexpr bool Q8 = T == nsq::Q8_0;
     constexpr int XN = SV / mqg<T>();
-    using S = MSt<J, MN != 0, XN>;
+    constexpr int NTH = 2 * MR, NWP = NTH / 32;
+    using S = MSt<J, MN != 0, XN, MR>;
     using GE = typename Grid<T>::E;
     extern __shared__ __align__(16) uint8_t sm[];
+    const int vb = MR == MI ? (int) blockIdx.x : (int) blockIdx.x / (MI / MR), rb0 = MR == MI ? 0 : ((int) blockIdx.x % (MI / MR)) * MR;
+    const int NBK = (int) gridDim.x / (MI / MR);
     const GE* grid = (const GE*) (sm + S::BYTES);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, q = lane & 3;
     const int R0 = warp * 16;
@@ -898,13 +904,13 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
     uint32_t i4t[4];
     nsq::iq4nl_table(i4t);
     const int nch = K / CH, ntx = (ntok + J - 1) / J, nty = (n_out + MI - 1) / MI;
-    const int total = h2 ? (int) gridDim.x * nch : ntx * nty * nch;   // (h2: a tile a block)
-    int kbc = (int) ((int64_t) blockIdx.x * total / gridDim.x);
-    const int kbc_stop = (int) ((int64_t) (blockIdx.x + 1) * total / gridDim.x);
+    const int total = h2 ? NBK * nch : ntx * nty * nch;   // (h2: a tile a block)
+    int kbc = (int) ((int64_t) vb * total / NBK);
+    const int kbc_stop = (int) ((int64_t) (vb + 1) * total / NBK);
     const float* xD = (const float*) (xq + (size_t) nch * tp * CH);
     const int16_t* xS = (const int16_t*) (xD + (size_t) nch * 2 * XN * tp);
     if (msgrid<T>() || (msgrid2<T, J>() && gs))
-        for (int i = tid; i < Grid<T>::N; i += 256) ((GE*) (sm + S::BYTES))[i] = Grid<T>::src()[i];
+        for (int i = tid; i < Grid<T>::N; i += NTH) ((GE*) (sm + S::BYTES))[i] = Grid<T>::src()[i];
     else
         grid = (GE*) Grid<T>::src();
     __syncthreads();
@@ -922,19 +928,19 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
 #pragma unroll
         for (int k = 0; k < 4; ++k) acc[i][k] = 0.f;
     // x a half ahead in registers: read during the products, stored after the barrier that ends them
-    constexpr int XU = (J * 8 + 255) / 256, DU = (J * XN + 255) / 256;
+    constexpr int XU = (J * 8 + NTH - 1) / NTH, DU = (J * XN + NTH - 1) / NTH;
     int4 xr[XU], xs4 = make_int4(0, 0, 0, 0);
     float xd[DU];
     auto xload = [&](int c, int hh) {
 #pragma unroll
         for (int u = 0; u < XU; ++u) {
-            const int i = tid + 256 * u, t = i >> 3, k = i & 7;
+            const int i = tid + NTH * u, t = i >> 3, k = i & 7;
             if (i < J * 8) xr[u] = *(const int4*) (xq + ((size_t) c * tp + tok0 + t) * CH + hh * SV + k * 16);
         }
         // its scales [XN][J]: scale pp of the half for input row t
 #pragma unroll
         for (int u = 0; u < DU; ++u) {
-            const int i = tid + 256 * u;
+            const int i = tid + NTH * u;
             if (i < J * XN) xd[u] = xD[((size_t) c * 2 * XN + hh * XN + i / J) * tp + tok0 + i % J];
         }
         if (MN != 0 && tid < J) xs4 = *(const int4*) (xS + ((size_t) c * tp + tok0 + tid) * 16 + hh * 8);
@@ -947,7 +953,7 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
         // chunk, not a branch a piece
         // a row's block: its word k into the int8 row at byte 4j of piece p (both nibble halves for the 4-bit types)
         auto put4 = [&](int r, int p, int j, uint32_t v) { *(uint32_t*) (sm + S::W + swz2(r, 2 * p + (j >> 2)) + 4 * (j & 3)) = v; };
-        auto rowp = [&](int r) { return w + (size_t) min(row0 + r, n_out - 1) * rb + (size_t) c * Fmt<T>::bytes; };
+        auto rowp = [&](int r) { return w + (size_t) min(row0 + rb0 + r, n_out - 1) * rb + (size_t) c * Fmt<T>::bytes; };
         auto load = [&](auto al) {
             constexpr int AL = decltype(al)::value;
             if constexpr (Q8) {
@@ -958,8 +964,8 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
                 (void) AL;
 #pragma unroll
                 for (int u = 0; u < 4; ++u) {
-                    const int item = tid + 256 * u, r = item >> 3, p = item & 7;
-                    const uint8_t* blk = w + (size_t) min(row0 + r, n_out - 1) * rb + (size_t) (c * 8 + p) * 34;
+                    const int item = tid + NTH * u, r = item >> 3, p = item & 7;
+                    const uint8_t* blk = w + (size_t) min(row0 + rb0 + r, n_out - 1) * rb + (size_t) (c * 8 + p) * 34;
                     const uint32_t* wd = (const uint32_t*) ((uintptr_t) blk & ~(uintptr_t) 3);
                     const bool odd = ((uintptr_t) blk & 2) != 0;
                     uint32_t v[9];
@@ -978,9 +984,9 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
                 // load_tiles_iq4_xs / _q6_K's mapping (ggml, MIT): a warp a row, a lane a word of its values -
                 // 16 rows a thread, each word read once, the rows' 128 bytes a coalesced read
 #pragma unroll
-                for (int i0 = 0; i0 < MI; i0 += 8) {
+                for (int i0 = 0; i0 < MR; i0 += NWP) {
                     const int r = i0 + warp;
-                    if (r >= hr) continue;
+                    if (rb0 + r >= hr) continue;
                     const uint8_t* b = (const uint8_t*) __builtin_assume_aligned(rowp(r), AL);
                     if constexpr (T == nsq::Q4_K) {
                         const uint32_t q = *(const uint32_t*) (b + 16 + 4 * lane);   // pair k = lane / 8, word lane % 8
@@ -1002,8 +1008,8 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
                 // the scales (and mins): a thread a (row, piece), 4 of them
 #pragma unroll
                 for (int u = 0; u < 4; ++u) {
-                    const int item = tid + 256 * u, r = item >> 3, p = item & 7;
-                    if (r >= hr) continue;
+                    const int item = tid + NTH * u, r = item >> 3, p = item & 7;
+                    if (rb0 + r >= hr) continue;
                     const uint8_t* b = (const uint8_t*) __builtin_assume_aligned(rowp(r), AL);
                     int s0, s1, m0, m1;
                     float d, dm;
@@ -1016,10 +1022,10 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
             }
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
-                const int item = tid + 256 * u, r = item >> 3, p = item & 7;
-                if (r >= hr) continue;
+                const int item = tid + NTH * u, r = item >> 3, p = item & 7;
+                if (rb0 + r >= hr) continue;
                 const uint8_t* blk = (const uint8_t*) __builtin_assume_aligned(
-                    w + (size_t) min(row0 + r, n_out - 1) * rb + (size_t) c * Fmt<T>::bytes, AL);
+                    w + (size_t) min(row0 + rb0 + r, n_out - 1) * rb + (size_t) c * Fmt<T>::bytes, AL);
                 Sub sb;
                 int s0, s1, m0, m1;
                 float d, dm;
@@ -1033,7 +1039,7 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
             }
         };
         {
-            const uintptr_t a0 = (uintptr_t) (w + (size_t) row0 * rb + (size_t) c * Fmt<T>::bytes) | (rb & 15);
+            const uintptr_t a0 = (uintptr_t) (w + (size_t) (row0 + rb0) * rb + (size_t) c * Fmt<T>::bytes) | (rb & 15);
             if ((a0 & 15) == 0) load(std::integral_constant<int, 16>());
             else if ((a0 & 3) == 0) load(std::integral_constant<int, 4>());
             else load(std::integral_constant<int, 2>());
@@ -1043,12 +1049,12 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
             // x's half (read a half ago) into shared memory; then the next half's read
 #pragma unroll
             for (int u = 0; u < XU; ++u) {
-                const int i = tid + 256 * u, t = i >> 3, k = i & 7;
+                const int i = tid + NTH * u, t = i >> 3, k = i & 7;
                 if (i < J * 8) *(int4*) (sm + S::X + swz(t, k)) = xr[u];
             }
 #pragma unroll
             for (int u = 0; u < DU; ++u)
-                if (tid + 256 * u < J * XN) ((float*) (sm + S::XD))[tid + 256 * u] = xd[u];
+                if (tid + NTH * u < J * XN) ((float*) (sm + S::XD))[tid + NTH * u] = xd[u];
             if (MN != 0 && tid < J) *(int4*) (sm + S::XS + tid * 16) = xs4;
             constexpr int o = 0;
             __syncthreads();
@@ -1091,7 +1097,7 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
                         }
                     }
                 }
-            } else if (R0 < hr) {
+            } else if (rb0 + R0 < hr) {
             // vec_dot: 4 pieces, the warp's 16 rows' A fragments by ldmatrix against the NT n-tiles
 #pragma unroll
             for (int i = 0; i < NT; ++i)
@@ -1196,12 +1202,12 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
             __syncthreads();
         }
     }
-    if (RB >= hr) {
+    if (rb0 + RB >= hr) {
         // (rows past a short tile's height: another block's)
     } else if (c1 == nch) {
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
-            const int r = row0 + RB + (nt / NTW) * 16 + g, t = tok0 + (NB + nt % NTW) * 8 + 2 * q;
+            const int r = row0 + rb0 + RB + (nt / NTW) * 16 + g, t = tok0 + (NB + nt % NTW) * 8 + 2 * q;
             if (t < ntok && r < n_out) y[(size_t) t * n_out + r] = acc[nt][0];
             if (t < ntok && r + 8 < n_out) y[(size_t) t * n_out + r + 8] = acc[nt][2];
             if (t + 1 < ntok && r < n_out) y[(size_t) (t + 1) * n_out + r] = acc[nt][1];
@@ -1209,10 +1215,10 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
         }
     } else {
         // the unfinished tile (the block's last): [input in tile][row in tile], as y's rows run
-        float* f = fixup + (size_t) blockIdx.x * MI * J;
+        float* f = fixup + (size_t) vb * MI * J;
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
-            const int r = RB + (nt / NTW) * 16 + g, t = (NB + nt % NTW) * 8 + 2 * q;
+            const int r = rb0 + RB + (nt / NTW) * 16 + g, t = (NB + nt % NTW) * 8 + 2 * q;
             f[t * MI + r] = acc[nt][0];
             f[(t + 1) * MI + r] = acc[nt][1];
             f[t * MI + r + 8] = acc[nt][2];
@@ -1258,15 +1264,15 @@ inline int mq_blocks(bool q8, int J, int64_t n_out, int64_t K, int64_t ntok, int
     return nb;
 }
 
-template<int T, int J>
+template<int T, int J, int MR = MI>
 void mq_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
-    constexpr size_t sm = msmem<T, J>();
+    constexpr size_t sm = msmem<T, J, MR>();
     static bool set[64] = {};
     static int nsm[64] = {}, major[64] = {};
     int dev = 0;
     cudaGetDevice(&dev);
     if (!set[dev & 63]) {
-        cudaFuncSetAttribute(mq_k<T, J>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
+        cudaFuncSetAttribute(mq_k<T, J, MR>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
         cudaDeviceGetAttribute(&nsm[dev & 63], cudaDevAttrMultiProcessorCount, dev);
         cudaDeviceGetAttribute(&major[dev & 63], cudaDevAttrComputeCapabilityMajor, dev);
         set[dev & 63] = true;
@@ -1291,9 +1297,277 @@ void mq_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t*
         nb = full + (int) ((rest + h2 - 1) / h2);
     }
     const int gs = (opts() >> 1) & 1;
-    mq_k<T, J><<<nb, 256, msgrid<T>() || gs ? sm : sm - (msgrid2<T, J>() ? Grid<T>::N * sizeof(typename Grid<T>::E) : 0), s>>>(
+    mq_k<T, J, MR><<<nb * (MI / MR), 2 * MR, msgrid<T>() || gs ? sm : sm - (msgrid2<T, J>() ? Grid<T>::N * sizeof(typename Grid<T>::E) : 0), s>>>(
         W, rb, x, y, (int) K, (int) n_out, (int) ntok, (int) tpad(ntok), wsp.p, full, h2, gs);
     if (nb != ntiles && !h2) mq_fixup_k<J><<<dim3((unsigned) nb, (unsigned) (MI * J / 256)), 256, 0, s>>>(y, wsp.p, (int) n_out, (int) ntok, (int) (K / CH), nb);
+}
+// ---- verify-size passes (2..32 input rows) with the weights decoded straight into the mma's A fragments
+// (ns_q35_tiles_options bit 4; IQ3_S, IQ3_XXS and 16-byte aligned Q4_K): mq_k's tiles, stream-k shares, fixup and
+// arithmetic - the same int8 values, the same integer sums a half, the same float steps a half - with no int8 tile in
+// shared memory. Each warp copies its own 16 rows' blocks a chunk ahead (cp.async, two buffers of its own) and each lane
+// decodes just the values its fragments hold: within a piece of 32, lane q's take the piece's 4-value groups 2q and
+// 2q + 1, and x's B fragments the same values of x (one 8-byte read) - the products' integers the same, the k order
+// within the piece permuted. x a chunk at a time in shared memory (read a chunk ahead into registers): two block-wide
+// barriers a chunk, against mq_k's four
+// signed4 for codebook bytes that are never 0 (IQ3_S's 1..15, IQ3_XXS's 4..62): a byte's negation ~v + 1 carries
+// nowhere, so one 32-bit add does it - the same bytes as signed4's __vsub4
+__device__ __forceinline__ uint32_t sgn4nz(uint32_t v, uint32_t sbits) {
+    const uint32_t lo = ((sbits & 15u) * 0x204081u) & 0x01010101u;
+    return (v ^ (lo * 255u)) + lo;
+}
+template<int T> struct RDf {
+    static constexpr int CB = Fmt<T>::bytes;
+    static constexpr int RU = T == nsq::Q4_K ? CB / 16 : (CB + 14 + 15) / 16;   // (Q4_K: aligned blocks only)
+    static constexpr int RS0 = RU * 16, RS = (RS0 / 4) % 8 == 4 ? RS0 : RS0 + 16; // a row's bytes: 8 rows on 8 bank groups
+};
+template<int T, int J> struct RSt {
+    static constexpr int RAW = 0, X = RAW + 8 * 2 * 16 * RDf<T>::RS, XD = X + J * CH, XS = XD + 2 * J * 4,
+                         BYTES = XS + (Fmt<T>::mins != 0 ? J * 32 : 0);
+};
+template<int T, int J> constexpr size_t rsmem() { return (size_t) RSt<T, J>::BYTES + (size_t) Grid<T>::N * sizeof(typename Grid<T>::E); }
+
+template<int T, int J>
+__global__ void __launch_bounds__(256, 2) mr_k(const uint8_t* __restrict__ w, size_t rb, const uint8_t* __restrict__ xq, float* __restrict__ y,
+                                               int K, int n_out, int ntok, int tp, float* __restrict__ fixup, int full, int h2) {
+    constexpr int NT = J / 8;
+    constexpr int MN = Fmt<T>::mins;
+    using D = RDf<T>;
+    using S = RSt<T, J>;
+    using GE = typename Grid<T>::E;
+    extern __shared__ __align__(16) uint8_t sm[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, q = lane & 3;
+    const int R0 = warp * 16;
+    const int nch = K / CH, ntx = (ntok + J - 1) / J, nty = (n_out + MI - 1) / MI;
+    const int total = h2 ? (int) gridDim.x * nch : ntx * nty * nch;
+    int kbc = (int) ((int64_t) blockIdx.x * total / gridDim.x);
+    const int kbc_stop = (int) ((int64_t) (blockIdx.x + 1) * total / gridDim.x);
+    const float* xD = (const float*) (xq + (size_t) nch * tp * CH);
+    const int16_t* xS = (const int16_t*) (xD + (size_t) nch * 2 * tp);
+    const GE* grid = (const GE*) (sm + S::BYTES);
+    if constexpr (Grid<T>::N > 0)
+        for (int i = tid; i < Grid<T>::N; i += 256) ((GE*) (sm + S::BYTES))[i] = Grid<T>::src()[i];
+    uint8_t* const rawb = sm + S::RAW + (size_t) warp * 2 * 16 * D::RS;
+#pragma unroll 1
+    while (kbc < kbc_stop) {
+    const int tile = kbc / nch, c0 = kbc % nch, c1 = min(nch, c0 + kbc_stop - kbc);
+    kbc += c1 - c0;
+    const int row0 = h2 && tile >= full ? full * MI + (tile - full) * h2 : (tile / ntx) * MI, tok0 = (tile % ntx) * J;
+    const int hr = h2 && tile >= full ? min(h2, n_out - row0) : MI;
+    const bool act = R0 < hr;
+    // the warp's rows' blocks of chunk c into its buffer c & 1: whole 16-byte units, the last one's words past the block not read
+    auto rowsrc = [&](int r, int c) { return w + (size_t) min(row0 + R0 + r, n_out - 1) * rb + (size_t) c * D::CB; };
+    auto fetch = [&](int c) {
+        uint8_t* d0 = rawb + (c & 1) * 16 * D::RS;
+        for (int i = lane; i < 16 * D::RU; i += 32) {
+            const int r = i / D::RU, k = i % D::RU;
+            const uint8_t* p = rowsrc(r, c);
+            const int mis = (int) ((uintptr_t) p & 15);
+            const uint8_t* u = p - mis + 16 * k;
+            uint8_t* d = d0 + r * D::RS + 16 * k;
+            if (16 * k + 16 <= mis + D::CB) cp16(d, u);
+            else
+                for (int j = 0; j < 4 && 16 * k + 4 * j < mis + D::CB; ++j) cp_async4(d + 4 * j, u + 4 * j);
+        }
+    };
+    // x's chunk (both halves, 256 values a row, its 16-byte units swizzled by the row), its scales a half, its sums of 16
+    constexpr int XU = (J * 16 + 255) / 256;
+    int4 xr[XU], xs4 = make_int4(0, 0, 0, 0);
+    float xd = 0.f;
+    auto xload = [&](int c) {
+#pragma unroll
+        for (int u = 0; u < XU; ++u) {
+            const int i = tid + 256 * u, t = i >> 4, k = i & 15;
+            if (i < J * 16) xr[u] = *(const int4*) (xq + ((size_t) c * tp + tok0 + t) * CH + k * 16);
+        }
+        if (tid < 2 * J) xd = xD[((size_t) c * 2 + tid / J) * tp + tok0 + tid % J];
+        if (MN != 0 && tid < 2 * J) xs4 = *(const int4*) (xS + ((size_t) c * tp + tok0 + (tid >> 1)) * 16 + (tid & 1) * 8);
+    };
+    float acc[NT][4];
+#pragma unroll
+    for (int i = 0; i < NT; ++i)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) acc[i][k] = 0.f;
+    if (act) fetch(c0);
+    cp_commit();
+    xload(c0);
+#pragma unroll 1
+    for (int c = c0; c < c1; ++c) {
+        if (act && c + 1 < c1) fetch(c + 1);
+        cp_commit();
+        cp_wait<1>();
+        __syncwarp();
+        __syncthreads();   // x's last chunk read by every warp
+#pragma unroll
+        for (int u = 0; u < XU; ++u) {
+            const int i = tid + 256 * u, t = i >> 4, k = i & 15;
+            if (i < J * 16) *(int4*) (sm + S::X + t * CH + ((k ^ (t & 7)) << 4)) = xr[u];
+        }
+        if (tid < 2 * J) ((float*) (sm + S::XD))[tid] = xd;
+        if (MN != 0 && tid < 2 * J) *(int4*) (sm + S::XS + tid * 16) = xs4;
+        __syncthreads();
+        if (c + 1 < c1) xload(c + 1);
+        if (act) {
+            const uint8_t* rbuf = rawb + (c & 1) * 16 * D::RS;
+            const uint8_t* bg = rbuf + g * D::RS + ((uintptr_t) rowsrc(g, c) & 15);
+            const uint8_t* b8 = rbuf + (g + 8) * D::RS + ((uintptr_t) rowsrc(g + 8, c) & 15);
+            // the rows' d (and dmin), their scales' (and mins') words
+            float2 da, db;
+            uint32_t hg[3] = {0u, 0u, 0u}, h8[3] = {0u, 0u, 0u};
+            if constexpr (T == nsq::IQ3_S) {
+                da = make_float2(nsq::half_at(bg), 0.f); db = make_float2(nsq::half_at(b8), 0.f);
+                hg[0] = nsq::u32_at(bg + 106); h8[0] = nsq::u32_at(b8 + 106);
+                hg[1] = nsq::u32_at(bg + 66); h8[1] = nsq::u32_at(b8 + 66);
+                hg[2] = nsq::u32_at(bg + 70); h8[2] = nsq::u32_at(b8 + 70);
+            } else if constexpr (T == nsq::IQ3_XXS) {
+                da = make_float2(0.25f * nsq::half_at(bg), 0.f); db = make_float2(0.25f * nsq::half_at(b8), 0.f);
+            } else {
+                da = make_float2(nsq::half_at(bg), nsq::half_at(bg + 2)); db = make_float2(nsq::half_at(b8), nsq::half_at(b8 + 2));
+#pragma unroll
+                for (int i = 0; i < 3; ++i) { hg[i] = *(const uint32_t*) (bg + 4 + 4 * i); h8[i] = *(const uint32_t*) (b8 + 4 + 4 * i); }
+            }
+            // piece p of a row: lane q's two 4-value groups (2q, 2q + 1) and the piece's integer scale (and min)
+            auto dec = [&](const uint8_t* b, const uint32_t (&h)[3], int p, uint32_t& v0, uint32_t& v1, int& sc, int& mn) {
+                if constexpr (T == nsq::IQ3_S) {
+                    const uint32_t qs = nsq::u16_at(b + 2 + 8 * p + 2 * q), qh = (h[1 + (p >> 2)] >> (8 * (p & 3))) & 255, sg = b[74 + 4 * p + q];
+                    const int i1 = (int) ((qs & 255) | (((qh >> (2 * q)) & 1) << 8)), i2 = (int) ((qs >> 8) | (((qh >> (2 * q + 1)) & 1) << 8));
+                    v0 = sgn4nz(grid[i1], sg);
+                    v1 = sgn4nz(grid[i2], sg >> 4);
+                    sc = 1 + 2 * (int) ((h[0] >> (4 * p)) & 15);
+                    mn = 0;
+                } else if constexpr (T == nsq::IQ3_XXS) {
+                    const uint32_t aux = nsq::u32_at(b + 66 + 4 * p), qs = nsq::u16_at(b + 2 + 8 * p + 2 * q);
+                    const uint32_t sg = nsq::signs7(aux >> (7 * q));
+                    v0 = sgn4nz(grid[qs & 255], sg);
+                    v1 = sgn4nz(grid[qs >> 8], sg >> 4);
+                    sc = 2 * (int) (aux >> 28) + 1;
+                    mn = 0;
+                } else {
+                    const uint2 qw = *(const uint2*) (b + 16 + 32 * (p >> 1) + 8 * q);
+                    v0 = (qw.x >> (4 * (p & 1))) & 0x0f0f0f0fu;
+                    v1 = (qw.y >> (4 * (p & 1))) & 0x0f0f0f0fu;
+                    const int k = (p & 3) * 8;
+                    if (p < 4) {
+                        sc = (int) ((h[0] >> k) & 63);
+                        mn = (int) ((h[1] >> k) & 63);
+                    } else {
+                        sc = (int) (((h[2] >> k) & 15) | (((h[0] >> k) >> 6 & 3) << 4));
+                        mn = (int) (((h[2] >> k) >> 4 & 15) | (((h[1] >> k) >> 6 & 3) << 4));
+                    }
+                }
+            };
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                int ai[NT][4];
+#pragma unroll
+                for (int i = 0; i < NT; ++i)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) ai[i][k] = 0;
+                uint32_t ug[2] = {0u, 0u}, u8[2] = {0u, 0u};
+#pragma unroll
+                for (int pl = 0; pl < 4; ++pl) {
+                    const int p = 4 * hh + pl;
+                    uint32_t a0, a1, a2, a3;
+                    int sg, s8, mg, m8;
+                    dec(bg, hg, p, a0, a2, sg, mg);
+                    dec(b8, h8, p, a1, a3, s8, m8);
+                    if (MN != 0) {
+                        ug[pl >> 1] |= (uint32_t) (mg | (mg << 8)) << (16 * (pl & 1));
+                        u8[pl >> 1] |= (uint32_t) (m8 | (m8 << 8)) << (16 * (pl & 1));
+                    }
+#pragma unroll
+                    for (int nt = 0; nt < NT; ++nt) {
+                        const int t = nt * 8 + g;
+                        const uint2 bx = *(const uint2*) (sm + S::X + t * CH + (((2 * p + (q >> 1)) ^ (t & 7)) << 4) + 8 * (q & 1));
+                        int cc[4];
+                        imma32(cc, (int) a0, (int) a1, (int) a2, (int) a3, (int) bx.x, (int) bx.y);
+                        ai[nt][0] += cc[0] * sg;
+                        ai[nt][1] += cc[1] * sg;
+                        ai[nt][2] += cc[2] * s8;
+                        ai[nt][3] += cc[3] * s8;
+                    }
+                }
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    const int t = nt * 8 + 2 * q;
+                    const float2 dx = *(const float2*) (sm + S::XD + (hh * J + t) * 4);
+                    if (MN != 0) {
+                        const int4 x0 = *(const int4*) (sm + S::XS + (2 * t + hh) * 16), x1 = *(const int4*) (sm + S::XS + (2 * t + 2 + hh) * 16);
+                        auto mins = [](const int4& xs, uint32_t m0, uint32_t m1) {
+                            int r = __dp2a_lo(xs.x, (int) m0, 0);
+                            r = __dp2a_hi(xs.y, (int) m0, r);
+                            r = __dp2a_lo(xs.z, (int) m1, r);
+                            return __dp2a_hi(xs.w, (int) m1, r);
+                        };
+                        acc[nt][0] += dx.x * (da.x * (float) ai[nt][0] - da.y * (float) mins(x0, ug[0], ug[1]));
+                        acc[nt][1] += dx.y * (da.x * (float) ai[nt][1] - da.y * (float) mins(x1, ug[0], ug[1]));
+                        acc[nt][2] += dx.x * (db.x * (float) ai[nt][2] - db.y * (float) mins(x0, u8[0], u8[1]));
+                        acc[nt][3] += dx.y * (db.x * (float) ai[nt][3] - db.y * (float) mins(x1, u8[0], u8[1]));
+                    } else {
+                        acc[nt][0] += (dx.x * da.x) * (float) ai[nt][0];
+                        acc[nt][1] += (dx.y * da.x) * (float) ai[nt][1];
+                        acc[nt][2] += (dx.x * db.x) * (float) ai[nt][2];
+                        acc[nt][3] += (dx.y * db.x) * (float) ai[nt][3];
+                    }
+                }
+            }
+        }
+        __syncwarp();
+    }
+    cp_wait<0>();
+    if (!act) {
+    } else if (c1 == nch) {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            const int r = row0 + R0 + g, t = tok0 + nt * 8 + 2 * q;
+            if (t < ntok && r < n_out) y[(size_t) t * n_out + r] = acc[nt][0];
+            if (t < ntok && r + 8 < n_out) y[(size_t) t * n_out + r + 8] = acc[nt][2];
+            if (t + 1 < ntok && r < n_out) y[(size_t) (t + 1) * n_out + r] = acc[nt][1];
+            if (t + 1 < ntok && r + 8 < n_out) y[(size_t) (t + 1) * n_out + r + 8] = acc[nt][3];
+        }
+    } else {
+        float* f = fixup + (size_t) blockIdx.x * MI * J;
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            const int r = R0 + g, t = nt * 8 + 2 * q;
+            f[t * MI + r] = acc[nt][0];
+            f[(t + 1) * MI + r] = acc[nt][1];
+            f[t * MI + r + 8] = acc[nt][2];
+            f[(t + 1) * MI + r + 8] = acc[nt][3];
+        }
+    }
+    }
+}
+// mr_k for a launch mq_go would make: the same thread blocks, stream-k shares, last-wave spread and fixup
+template<int T, int J>
+void mr_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
+    constexpr size_t sm = rsmem<T, J>();
+    static bool set[64] = {};
+    static int nsm[64] = {}, major[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!set[dev & 63]) {
+        cudaFuncSetAttribute(mr_k<T, J>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
+        cudaDeviceGetAttribute(&nsm[dev & 63], cudaDevAttrMultiProcessorCount, dev);
+        cudaDeviceGetAttribute(&major[dev & 63], cudaDevAttrComputeCapabilityMajor, dev);
+        set[dev & 63] = true;
+    }
+    const int ntiles = (int) (((ntok + J - 1) / J) * ((n_out + MI - 1) / MI)), slots = 2 * nsm[dev & 63];
+    const int waves = (ntiles + slots - 1) / slots;
+    const Ws& wsp = wspace(dev);
+    int nb = mq_blocks(false, J, n_out, K, ntok, nsm[dev & 63], major[dev & 63]);
+    int full = 0, h2 = 0;
+    if ((opts() & 1) && nb == ntiles && ntok <= J && waves >= 2 && 100 * ntiles / (slots * waves) < 90) {
+        full = (waves - 1) * slots;
+        const int64_t rest = n_out - (int64_t) full * MI;
+        h2 = (int) (((rest + slots - 1) / slots + 15) / 16 * 16);
+        nb = full + (int) ((rest + h2 - 1) / h2);
+    }
+    mr_k<T, J><<<nb, 256, sm, s>>>(W, rb, x, y, (int) K, (int) n_out, (int) ntok, (int) tpad(ntok), wsp.p, full, h2);
+    if (nb != ntiles && !h2) mq_fixup_k<J><<<dim3((unsigned) nb, (unsigned) (MI * J / 256)), 256, 0, s>>>(y, wsp.p, (int) n_out, (int) ntok, (int) (K / CH), nb);
+}
+template<int T> bool mr_ok(const uint8_t* W, size_t rb) {
+    if constexpr (T == nsq::Q4_K) return ((uintptr_t) W & 15) == 0 && rb % 16 == 0;
+    else return T == nsq::IQ3_S || T == nsq::IQ3_XXS;
 }
 // mmq_x the way MMQ picks it (mul_mat_q_switch_J): the fewest column tiles, then the narrowest; 8 .. 64 here
 template<int T>
@@ -1303,6 +1577,34 @@ void mq_launch(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint
     if (T == nsq::Q8_0 && ntok > 64) {
         mq_go<T, 64>(W, rb, n_out, K, x, ntok, y, s);
         return;
+    }
+    // (option bit 4, 2..32 input rows: Q4_K and IQ3_XXS on mr_k; IQ3_S on mr_k where its rows are split over thread
+    // blocks (fewer tiles than slots) and K is 8192 or less, the split ones of longer rows on mq_k in half-tile blocks, the
+    // rest - the long matrices, whole tiles a block - on mq_k as before: the fastest of the three a shape, measured on
+    // Muse Glimmer's matrices on the A5000 laptop card; the same sums every way)
+    if constexpr (T == nsq::IQ3_S || T == nsq::IQ3_XXS || T == nsq::Q4_K) {
+        if ((opts() & 16) && ntok >= 2 && ntok <= 32 && mr_ok<T>(W, rb)) {
+            static int nsm[64] = {};
+            int dev = 0;
+            cudaGetDevice(&dev);
+            if (!nsm[dev & 63]) cudaDeviceGetAttribute(&nsm[dev & 63], cudaDevAttrMultiProcessorCount, dev);
+            const bool split = (n_out + MI - 1) / MI < 2 * nsm[dev & 63];
+            const int how = T != nsq::IQ3_S ? 1 : !split ? 0 : K <= 8192 ? 1 : 2;
+            if (how == 1) {
+                if (ntok <= 8) mr_go<T, 8>(W, rb, n_out, K, x, ntok, y, s);
+                else if (ntok <= 16) mr_go<T, 16>(W, rb, n_out, K, x, ntok, y, s);
+                else if (ntok <= 24) mr_go<T, 24>(W, rb, n_out, K, x, ntok, y, s);
+                else mr_go<T, 32>(W, rb, n_out, K, x, ntok, y, s);
+                return;
+            }
+            if (how == 2) {
+                if (ntok <= 8) mq_go<T, 8, 64>(W, rb, n_out, K, x, ntok, y, s);
+                else if (ntok <= 16) mq_go<T, 16, 64>(W, rb, n_out, K, x, ntok, y, s);
+                else if (ntok <= 24) mq_go<T, 24, 64>(W, rb, n_out, K, x, ntok, y, s);
+                else mq_go<T, 32, 64>(W, rb, n_out, K, x, ntok, y, s);
+                return;
+            }
+        }
     }
     if (ntok <= 8) mq_go<T, 8>(W, rb, n_out, K, x, ntok, y, s);
     else if (ntok <= 16) mq_go<T, 16>(W, rb, n_out, K, x, ntok, y, s);
@@ -1651,7 +1953,8 @@ extern "C" {
 int ns_q35_tiles_layout(int type) { return layout(type); }
 
 // the tile products' options for this process (k2::opts; the same bits either way): bit 0 the last wave's rows over
-// every slot, bit 1 IQ2_S's codebook in shared memory. Returns the ones before
+// every slot, bit 1 IQ2_S's codebook in shared memory, bit 2 one input row on v1_k, bit 4 verify-size passes on mr_k
+// (k2's notes). 0 unless a process sets them. Returns the ones before
 int ns_q35_tiles_options(int o) {
     const int was = k2::opts();
     k2::opts() = o;

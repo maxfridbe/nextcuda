@@ -466,10 +466,12 @@ impl Muse {
         let out_norm = norm("output_norm.weight")?;
         // SAFETY: the GPU's handle.
         ffi::check(unsafe { (k.mmq_reserve)(gpu.raw()) }, "the prompt products' room")?;
-        // the tile products' options for this process, all the same bits (NS_MG_TILE_OPTS, default 7): 1 the last wave's
+        // the tile products' options for this process, all the same bits (NS_MG_TILE_OPTS, default 23): 1 the last wave's
         // rows over every slot (FFN gate and up: 156 tiles on 96 slots), 2 IQ2_S's codebook in shared memory, 4 one input
-        // row of the wide IQ3_S / IQ3_XXS / IQ2_S / Q4_K matrices on a warp-a-row kernel with the tiles' arithmetic
-        let tile_opts = env_usize("NS_MG_TILE_OPTS").unwrap_or(7) as c_int;
+        // row of the wide IQ3_S / IQ3_XXS / IQ2_S / Q4_K matrices on a warp-a-row kernel with the tiles' arithmetic, 16
+        // verify-size passes (2..32 rows) of Q4_K, IQ3_XXS and the split IQ3_S matrices with the weights decoded straight
+        // into the mma fragments (mr_k), or for long split rows in half-tile blocks
+        let tile_opts = env_usize("NS_MG_TILE_OPTS").unwrap_or(23) as c_int;
         // SAFETY: a process-wide setting read by the launches.
         unsafe { (k.tiles_options)(tile_opts) };
         let chunk = env_usize("NS_MG_CHUNK").unwrap_or(512).clamp(32, g.window);
