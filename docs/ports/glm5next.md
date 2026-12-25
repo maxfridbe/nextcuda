@@ -20,6 +20,11 @@ VNNI/VBMI, 124 GB of DDR4-3200). Then the plan it started from, whose speeds wer
 - **The two tokens of such a pass go one behind the other** (`line.rs`): while the CPU multiplies one token's experts of a layer, the card does the
   other's attention. A token's attention needs the one before it only as far as that layer's attention, not its experts. Here an expert crosses
   only when the token misses 5 or more for each that does, since the other token waits for the copy too.
+- **Echoes** (`NS_GLM_ECHO=1`, off by default): drafts taken from the conversation itself, where its last tokens stood before and
+  what followed them there (`echo.rs`). An edit of a file the conversation holds is mostly the file again. A step drafts up to 5 of them
+  in place of the draft block's one; the pass checks them the same way, so the text is the same.
+- **A pass of more than two tokens goes as two units one behind the other** (`NS_GLM_LINE_UNITS`, default 2): the tokens of a unit side by side,
+  sharing the reads of the experts they have in common, each product of the card still a token at a time, so that a token has the bits of a pass of its own.
 - **A prompt** goes layer by layer in groups of up to 8192 tokens, so an expert crosses at most once a layer and a group. The CPU
   takes the experts that few tokens want, as many as it can do while the others cross.
 
@@ -42,7 +47,12 @@ Against llama.cpp (commit 6790357d4) with the same weights, every position of th
   over the same cuts: encyclopedia 0.0078 against 0.0078, technical text 0.0187 against 0.0183, code 0.135 against 0.139, chat 0.0243 against 0.0229. Not told apart.
 - So **two identical greedy requests may be answered in different words**: where an expert is at that moment decides who rounds its product.
 - Passes of 2 to 6 tokens and every rollback give the same bits as single tokens, from position 40 and from 2100 (with no
-  expert moving, products a row at a time, the draft block off).
+  expert moving, products a row at a time, the draft block off): one behind the other, all side by side, in two units, in three.
+- **Drafts do not change the text**: with no expert moving (`NS_GLM_CROSS=0`), one answer a process, two edits and two chats,
+  greedy and sampled (seed 7), the settings switching every 8 tokens among no drafts, the draft block, echoes one behind the other,
+  in two and three units, side by side, and after the block's draft (`NS_GLM_ECHO_MODE=1`): the same tokens as without drafts
+  over all 1143 to 1200 of each of the 16 answers. Through the engine's own step (`nextcuda llm generate`, the conversation
+  from `set_context`) echoes off and on gave the same 783 tokens, 561 of 567 echoes kept.
 - 32 kernel checks against plain definitions in double precision pass.
 
 ## Speed
@@ -72,6 +82,44 @@ Single turns range from 14 to 24 tok/s, by how well the text can be guessed; 85 
 - **Where the time goes**: without drafts 65 ms a token: 35 the experts, 24 waiting for the card, 6 the rest. With a draft 86 ms for two tokens checked: 72 the experts, 14 waiting; and 5 for drafting.
 - **The ceiling** (calculated from those rates): with the experts alone, and nothing else taking time, about 25 tok/s. RAM delivers 40 GB/s, PCIe and RAM together 38.
   30 tok/s is out of reach on this machine with every expert kept and the file's bits.
+
+### Copies: drafts from the conversation (echoes)
+
+`NS_GLM_ECHO=1` (off by default) drafts from the conversation itself (`echo.rs`: museglimmer's echo index, after Sneo, MIT).
+It keeps every pair of neighbouring tokens and where it stood; the latest 64 places of the last pair vote for the token that
+followed them, each by the length of its match squared. A step drafts the winner when its match is at least 12 tokens
+(`NS_GLM_ECHO_MIN`) and it has at least half the votes (`NS_GLM_ECHO_SHARE`), then goes on from it, up to 5 (`NS_GLM_ECHO_MAX`).
+They take the place of the draft block's draft in that step, and the block is not run. The pass checks them as it checks the
+block's, so the text is the same. The server gives the engine the conversation through `set_context`; the CLI and the server
+count them as prompt-lookup drafts.
+
+Two edits of files the prompt holds (a Python class, a Rust module: about 1250 prompt tokens each), context 16384, the settings
+taking turns of 32 tokens along the same answers, the machine cooled down between processes; sampled at temperature 1.0, top-p 0.95, seed 11:
+
+| tok/s | greedy, two runs | sampled | steps with echoes | echoes right |
+|---|---|---|---|---|
+| no drafts | 13.58, 13.58 | | | |
+| the draft block (installed) | 19.19, 19.21 | 18.98 | | |
+| echoes from 12 tokens | 21.95, 21.98 | **22.35** | 79 %, 80 % | 96.6 %, 99.2 % |
+| echoes from 8 tokens | **22.13, 22.20** | 22.10 | 83 %, 85 % | 97.7 %, 97.9 % |
+| from 8, a pass's tokens one behind the other (`NS_GLM_LINE_UNITS=0`) | 19.76, 19.78 | | 80 % | 98.4 % |
+
+The five answers of the table above, in turns of 16 tokens rotated over four processes so that each setting had every turn
+once; the sums of the four, so the same tokens give or take a draft at a turn's end (the spread is about 1 %):
+
+| tok/s | greedy | sampled | steps with echoes, greedy / sampled | echoes right, greedy / sampled |
+|---|---|---|---|---|
+| the draft block | 19.55 | 18.59 | | |
+| echoes from 12 tokens | 19.85 | 18.45 | 1.1 % / 0.4 % | 48 of 50 / 1 of 20 |
+| echoes from 8 tokens | 19.54 | 18.48 | 1.8 % / 1.3 % | 56 of 80 / 18 of 60 |
+| from 8, while 3 in 4 lately were right (`NS_GLM_ECHO_TRUST=0.75`) | 19.42 | 18.41 | 0.9 % / 1.2 % | 26 of 37 / 33 of 55 |
+
+- **Why units**: with a pass's tokens one behind the other each costs about 48 ms however many there are, since each reads
+  its own experts from RAM (41 ms of the CPU's products). On these edits the draft block's one draft is already right 240
+  times of 240, so five echoes gained only the block's 5 ms and the 4 ms a pass costs besides its tokens: 19.2 to 19.8 tok/s.
+  Two units of neighbouring tokens share the reads of the experts they have in common: a pass of 5.3 tokens takes 233 ms instead of 255.
+- **Chats** hold few long repeats: echoes in about 1 % of the steps, and none of the settings differs from the draft block
+  beyond the spread. Sampled text strays from its earlier wording more often, so most echoes there were wrong.
 
 ### Prompts
 
@@ -109,6 +157,16 @@ With `--parallel 2` the server reads three groups in a go beside an answer, whic
 - No expert or two a layer over PCIe instead of one: 14.6 and 14.0 against 15.0 tok/s without drafts.
 - Up to 5 drafts: 15.9 tok/s, against 17.0 to 17.7 with 1 to 3.
 - Pages of 2 MiB, prefetch instructions, reading experts twice into the CPU's caches: no gain.
+- Echoes with all tokens of a pass side by side (each product of the card a token at a time, the same bits): 17.6 against 20.4
+  tok/s one behind the other. The experts' products drop to 36 ms a token, but the card waits 88 ms a pass for the CPU.
+- Three units instead of two: 21.4 against 22.1 tok/s.
+- Echoes from 4 tokens: on the edits as from 8 (19.8 against 20.0, one behind the other); on the chats 27 of 45 right against 8 of 20.
+- The draft block run every step and echoes only where its draft agrees (`NS_GLM_ECHO_MODE=1`): 19.6 against 20.0 on the edits
+  (its 5 ms every step), and no better on the chats.
+- More than 5 drafts a pass: the indexer's ring holds 8 positions, so a pass checks at most 6 tokens.
+- Each setting alone over the five chats, one process after the other: 19.07 tok/s for the draft block, then 18.2, 17.8, 16.8,
+  15.5 and 15.0 for the next ones, whatever they were. The machine slowed down over the hour of runs, so the tables above come from
+  processes with pauses between them.
 
 ## The server
 

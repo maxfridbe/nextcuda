@@ -15,6 +15,7 @@ use nextcuda_gguf::{GType, Gguf};
 mod card;
 pub mod cpu;
 pub mod dense;
+pub mod echo;
 pub mod engine;
 mod ffi;
 mod line;
@@ -77,13 +78,15 @@ pub struct Options {
     pub line_cost: f32,
     /// the rows of a verify pass one behind the other (line.rs), not side by side
     pub line: bool,
+    /// such a pass of more rows as this many units of neighbouring rows, each side by side within itself (0: one a row)
+    pub units: usize,
     /// the dense matrices' types on the card (`dense::Spec`; empty: as the file has them)
     pub dense: String,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { group: 8192, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_share: 1.0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, line: true, line_cost: 5.0, lend: true, dense: String::new() }
+        Options { group: 8192, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_share: 1.0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, line: true, units: 2, line_cost: 5.0, lend: true, dense: String::new() }
     }
 }
 
@@ -176,6 +179,10 @@ pub struct Times {
     pub read_experts: f64,
     pub read_cpu: f64,
     pub read_cpu_n: u64,
+    /// steps that verified the context's echoes, the echoes and how many were kept
+    pub echo_steps: u64,
+    pub echo_drafts: u64,
+    pub echo_right: u64,
 }
 
 pub struct Glm<'g> {
@@ -818,6 +825,12 @@ impl<'g> Glm<'g> {
     /// The work memory: bytes used at most so far, all there are, and how often something did not fit
     pub fn work(&self) -> (usize, usize, usize) {
         (self.card.arena.peak.load(Relaxed), self.card.arena.len(), self.card.arena.spills.load(Relaxed))
+    }
+
+    /// The context's echoes verified so far, and kept
+    pub fn echo_counts(&self) -> (u64, u64) {
+        let t = self.times.lock().unwrap_or_else(|x| x.into_inner());
+        (t.echo_drafts, t.echo_right)
     }
 
     /// For checks: each row's products apart from the others', so that its bits do not depend on how many there are
