@@ -718,11 +718,128 @@ Tried and not kept:
 | tree size, draft count and echo at t=1 (means of three interleaved runs) | code: default 67.1, 23 nodes 67.2, 11 drafts 67.0, no echo 67.8; prose: 39.6 for all four. All within the runs' spread: the defaults stay (the echo is what makes edits fast) |
 | 82 or 164 for every verify attention (bench, us a call, 16 rows) | short context 39.5 / 82.5, 2K 144.5 / 151, 4K 245 / 289, 16K 892 / 876: neither wins everywhere, hence the wave count |
 
+## The drafter's attention and top candidates, a post norm with the next quantize (phase K)
+
+Measured on 2026-12-25 (UTC) on the same card, the same day as phase J, so plain runs compare token for token. Every
+change to the target keeps the bits: scored logits after a 4K prompt (256 tokens, 16 rows a pass, 202,048 floats a row)
+are byte-identical with and without NS_MG_PQ, every drafted run equals its plain run, and the plain runs equal phase
+J's. The drafter's changes move only which drafts are offered.
+
+- **The drafter's attention on the tensor cores (`ns_mg_df_attn_tc`, NS_MG_DF_TC=1, the default).** `df_attn_tc_k`
+  keeps `df_attn_k`'s splits (256 context keys a split, the block's own rows last) and partials, with attn_tc_k's
+  arithmetic: mma m16n8k16 on f16 queries and weights, f32 sums, the softmax in base 2, merged by attn_merge2_k. A warp
+  takes 16 of a key head's queries (the drafter has 4 query heads a key head, so 4 block rows x 4 heads), a block 4
+  warps, a tile of 64 keys and values in shared memory. After a 4K prompt (a 2,048-key window): 1.39 -> 0.28 ms a draft.
+  The drafts kept were the same on every prompt checked (code 4K t=0: 206; prose 4K t=1: 150; code 16K t=1: 200; JSON
+  t=0: 234); the drafts offered moved by 2.3% at most (995 -> 987, 1,639 -> 1,631, 1,033 -> 1,041, 702 -> 686).
+- **The drafter's top candidates (`ns_mg_dtop`, NS_MG_DTOP=1, the default).** `ns_q35_dsp_topk`'s result (higher
+  first, the lower index among equals) and the values beside it, so `pick` goes: each chunk of 128 logits' maximum,
+  then a block a row finds the 16th largest maximum t, collects the values >= t from the chunks that reach it (each of
+  the 16 best is one), and takes the 16 best of those in order (when more than 1,024 values reach t, a fallback takes
+  them 1,024 at a time). 0.45 -> 0.09 ms a draft, the same candidates: the drafts made and kept are unchanged.
+- **A post norm's launch also quantizes the next products' input (`ns_mg_post_rms_q`, NS_MG_PQ=1, the default with
+  NS_MG_FUSE).** When the next products read the tile products' layout 2 (q/k/v/gate after the FFN's post norm, gate
+  and up after the attention's), post_rms_k's sums run unchanged, the normed rows are staged in shared memory, and each
+  warp quantizes chunks of 256 as `xq_fused_k` does (`xq_k<128>`'s bytes); blocks past the pass's rows zero the padded
+  rows. x and both weight rows are loaded with y, one memory latency fewer. The fused SwiGLU and gate quantize read a
+  lane's 8 values in two 16-byte loads. In a 16-row pass at 4K: post norms 1.98 -> 1.64 ms, separate quantizing 0.90
+  -> 0.08, SwiGLU 0.84 -> 0.74, the gate 0.66 -> 0.45.
+
+Where a tree+echo step goes (code, t=0, 256 tokens; ms on the GPU; phase J -> phase K; the drafted ids are the same in
+both):
+
+| | short prompt (187) | 4K | 16K |
+|---|---|---|---|
+| a step (host) | 68.4 -> 67.0 | 79.3 -> 75.9 | 89.6 -> 86.2 |
+| a 16-row pass | 55.5 -> 55.2 | 63.9 -> 62.3 | 72.3 -> 71.2 |
+| a 24-row pass | 63.2 -> 62.7 | 74.2 -> 72.5 | 90.2 -> 89.1 |
+| a 32-row pass | 70.9 -> 69.6 | 86.3 -> 84.2 | 103.6 -> 100.8 |
+| 16-row pass: gate and up | 21.9 -> 22.4 | 21.9 -> 21.9 | 21.5 -> 21.6 |
+| 16-row pass: down | 11.6 -> 11.9 | 11.6 -> 11.6 | 11.5 -> 11.5 |
+| 16-row pass: q, k, v, gate | 7.3 -> 7.4 | 7.4 -> 7.3 | 7.2 -> 7.2 |
+| 16-row pass: attn_output | 4.0 -> 4.0 | 4.0 -> 4.0 | 3.9 -> 4.0 |
+| 16-row pass: attention | 3.5 -> 3.6 | 11.7 -> 11.7 | 20.9 -> 21.1 |
+| 16-row pass: output head | 1.9 -> 1.9 | 1.9 -> 1.9 | 1.9 -> 1.9 |
+| 16-row pass: norms, quantizing, SwiGLU, gate | 4.8 -> 3.4 | 4.8 -> 3.3 | 4.8 -> 3.3 |
+| the draft (16 rows) | 8.5 -> 8.0 | 9.4 -> 8.0 | 9.4 -> 8.0 |
+| tok/s (speed tables below) | 68.6 -> 70.8 | 61.1 -> 62.7 | 52.3 -> 54.9 |
+
+The products move with the clock under the power cap (the short prompt's ran about 2% slower in this run). Against
+phase J's code with the same build and session, a step at 4K went 77.2 -> 75.9 ms.
+
+Speed (256 tokens, edit 1,100; ctx 8192; seed 7; tok/s; 2026-12-25 UTC). Every drafted run's ids equal the plain run's,
+and every plain run equals phase J's. "Phase J settings" is today's build with NS_MG_DF_TC=0 NS_MG_DTOP=0 NS_MG_PQ=0.
+
+| prompt | t | plain | chain | tree+echo, phase J settings | tree+echo | phase J's tree+echo |
+|---|---|---|---|---|---|---|
+| code | 0 | 18.1 | 66.0 | 68.0 | **70.8** | 68.6 |
+| code | 1 | 17.4 | 58.3 | 66.4 | **67.3** | 66.9 |
+| prose | 0 | 17.4 | 43.5 | 47.3 | **47.8** | 47.2 |
+| prose | 1 | 17.5 | 35.8 | 39.7 | **40.1** | 39.5 |
+| json | 0 | 17.5 | 115.6 | 125.8 | **128.0** | 125.2 |
+| json | 1 | 17.5 | 101.2 | 127.2 | **128.4** | 127.4 |
+| edit | 0 | 17.1 | 121.5 | 225.7 | **228.4** | 224.4 |
+| edit | 1 | 16.8 | 118.0 | 246.5 | **249.3** | 244.5 |
+
+Long prompts (ctx 20480; L1 = 1,455 tokens, L4 = 4,066, L16 = 17,069; tok/s). The TCV columns run NS_MG_ATTN_TCV=1,
+whose plain output differs from the default's; its drafted runs equal its own plain runs.
+
+| prompt | t | plain | tree+echo, phase J settings | tree+echo | phase J's tree+echo | TCV plain | TCV tree+echo |
+|---|---|---|---|---|---|---|---|
+| L1code | 0 | 16.9 | | **77.0** | 75.3 | | |
+| L1code | 1 | 17.0 | | **60.4** | 58.1 | | |
+| L1prose | 0 | 17.1 | | **45.9** | 44.7 | | |
+| L1prose | 1 | 17.1 | | **42.3** | 41.3 | | |
+| L4code | 0 | 17.0 | 61.5 | **62.7** | 61.1 | 17.0 | 68.6 |
+| L4code | 1 | 16.9 | 47.7 | **48.7** | 47.5 | 17.0 | 60.8 |
+| L4prose | 0 | 16.9 | | **36.5** | 36.0 | | |
+| L4prose | 1 | 16.8 | | **33.1** | 32.4 | | |
+| L16code | 0 | 16.5 | 52.4 | **54.9** | 52.3 | 16.7 | 64.8 |
+| L16code | 1 | 16.3 | 51.4 | **52.0** | 51.2 | 16.6 | 62.5 |
+| L16prose | 0 | 16.4 | 35.5 | **36.2** | 35.4 | 16.7 | 39.4 |
+| L16prose | 1 | 16.4 | 32.7 | **33.3** | 32.5 | 16.6 | 40.4 |
+
+Peak VRAM during the tables: 14,694 MiB.
+
+**NS_MG_ATTN_TCV=1 on today's tree (opt-in, unchanged default).** At 4K, code t=0 gives the same ids as the default, so
+its gain there is the step's alone: a step 75.9 -> 71.0 ms, the 16-row pass's attention 11.7 -> 4.7. At 16K: a step
+86.2 -> 73.6 ms, attention 21.1 -> 7.0. These TCV profiles ran after two others and their products read about 6%
+slower, so the gain may be understated. Plain decoding (one row) barely moves (16.5 -> 16.7 tok/s at 16K). Scored
+against references made the same day (256 tokens a prompt, 16 rows a pass):
+
+| prompt | KL mean | KL max | top-1 the same | perplexity (default's) |
+|---|---|---|---|---|
+| code 1.5K | 0.00120 | 0.0269 | 99.2% | 1.1156 (1.1165) |
+| code 4K | 0.00151 | 0.0508 | 99.6% | 1.1193 (1.1202) |
+| code 16K | 0.00155 | 0.0213 | 98.4% | 1.1684 (1.1656) |
+| prose 4K | 0.00400 | 0.0451 | 97.3% | 1.3309 (1.3313) |
+| prose 16K | 0.00342 | 0.0457 | 96.1% | 1.3091 (1.3096) |
+
+Tried and not kept:
+
+- **The drafter's SwiGLU in the launch that quantizes its down product's input** (`fused_input`, as the target does).
+  d.small 0.57 -> 0.58 ms, quantizing 0.26 -> 0.21, the down product 1.14 -> 1.12: a draft 7.98 -> 7.98 ms. Reverted.
+- **A 16-column Q5_K one-column product** for the four Q5_K layers' q/k/v/o (a variant of `ns_nh_mmvq_one`): the same
+  logits, 0.03 ms a pass (q/k/v/gate 7.265 -> 7.237, attn_output 4.015 -> 4.002). Not worth a change to a shared
+  kernel. It also shows those matrices are cheap already, so Q5_K on the tile products (0.16 GB, 1.3% of a pass's
+  bytes) was not built.
+- **A drafter head over a prefix of the vocabulary.** The vocabulary isn't ordered by frequency: of 14,336 generated
+  ids, 24.4% are past 16K, 15.0% past 32K, 6.0% past 64K and 1.5% past 131K. A prefix would lose drafts, and a gathered
+  head costs VRAM. Not built.
+- **CUDA graphs.** A pass's host time equals its GPU time (68.9 ms both): the passes aren't waiting on launches.
+
+Measured, not changed: the fused q/k/v/gate products take 139 us a layer and attn_output 77 us in a 16-row pass,
+about 190 GB/s, while the large matrices run at 290-370 GB/s (product bench, 16 rows: IQ3_S gate 163-198 us for
+57 MB, the output head 2,048 us for 756 MB). A single attn_q (Q4_K, 15.3 MB) takes 54-57 us even at one row. The
+fixed cost a launch, wave quantization and each block's re-read of x leave about 5 ms a pass. Its scheduling lives in
+the tile products (`mq_blocks`, `mr_go`), now moving to museglimmer's silo; a change must keep v1_k's, mr_k's and
+mq_k's splits giving the same bits.
+
 ## Open
 
 - Tool calls in Muse 1.5's `<atem:function_calls>` form are not parsed from the answer yet. The card says
   `tools: false`; the template renders tool definitions and past calls.
-- The products are still most of a pass: about 46 of a 16-row pass's 55.5 ms at a short context (phase J). Q4_K on
+- The products are still most of a pass: about 47 of a 16-row pass's 55.2 ms at a short context (phase K). Q4_K on
   mr_k runs at the memory bound (~390 GB/s). The IQ3 types and IQ2_S run at 190-315 GB/s, held by their decoding
   under the 115 W cap. Each piece's integer scale step (four multiply-adds an mma) and the codebook's random-bank
   lookups are what is left. v1_k still leaves about 25 us a matrix against the one-column products at one row
@@ -730,8 +847,11 @@ Tried and not kept:
 - The verify attention runs at about a third of the card's FP32 rate at 16K keys. Its sums are fixed by `attn_k`'s
   bits: 128 multiply-adds a key, in order. Its dot loop already needs a shared-memory wavefront for every four
   multiply-adds (16 for 64 a step at four queries a warp), so a large gain needs another arrangement of the same sums.
-- In the draft: d.topk (0.44 ms) runs K rounds of block reductions over 128 parts a row, where one exact pass would do.
-  The drafter's attention (d.attn2, 0.46 ms) is mostly launch and latency at short contexts.
-- The small kernels of a 16-row pass take about 4.8 ms: the post norms 2.0, quantizing 0.9, SwiGLU 0.8, the gate 0.7
-  and the q/k norms 0.4. Most of that is launch and latency (16 blocks a norm).
-- NS_MG_ATTN_TCV=1 could become the default if its rounding (KL 0.0015 to 0.0036) is acceptable.
+- The draft takes about 8.0 ms, almost all products: gate and up 2.0, the head 1.9 (the target's output.weight, at the
+  memory bound), down 1.1, q/k/v 0.7, the projection 0.6. Its small kernels and quantizing are 0.8 ms.
+- The small kernels of a 16-row pass take about 3.3 ms: the post norms 1.6, SwiGLU 0.7, the gate 0.45 and the q/k
+  norms 0.4. Most of that is launch and latency (16 blocks a norm).
+- The small matrices' products (q/k/v/gate and attn_output, 11.3 ms of a 16-row pass) run at about 190 GB/s against
+  290-370 for the large ones: about 5 ms a pass, in the tile products' scheduling (phase K).
+- NS_MG_ATTN_TCV=1 could become the default if its rounding is acceptable: KL 0.0012 to 0.0040, top-1 the same
+  96.1-99.6% (phase K). It takes a 4K step 75.9 -> 71.0 ms and a 16K step 86.2 -> 73.6.
