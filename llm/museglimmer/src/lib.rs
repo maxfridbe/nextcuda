@@ -15,6 +15,7 @@
 
 mod draft;
 mod ffi;
+mod long;
 mod odds;
 mod prof;
 mod tree;
@@ -180,6 +181,12 @@ struct Layer {
 }
 
 pub struct Muse {
+    /// NS_MG_LONG: the full layers' caches grow, layers' matrices stream from host memory past the card (long.rs)
+    long: Option<Mutex<long::Long>>,
+    /// the most tokens a session may grow to in the long mode
+    long_max: usize,
+    /// the layers' matrices when the long mode is off (else long.rs holds them)
+    _layer_bufs: Vec<DevBuf>,
     g: Geometry,
     gpu: Arc<Gpu>,
     k: &'static ffi::Api,
@@ -403,26 +410,56 @@ impl Muse {
                 names.push(format!("blk.{l}.{p}.weight"));
             }
         }
-        let mut at = Vec::with_capacity(names.len());
-        let mut total = 0usize;
+        // each layer's matrices in a buffer of its own, which can leave the card (long.rs); the norms and the head in the
+        // one that stays. NS_MG_LONG=0: one slab, the caches fixed (the program before 2026-12-26)
+        let long_env = std::env::var("NS_MG_LONG").ok();
+        let long_on = long_env.as_deref() != Some("0");
+        const MATS: [&str; 8] = ["attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "ffn_gate", "ffn_up", "ffn_down"];
+        // per name: (its buffer, its offset); buffer 0 the slab, 1 + l layer l's matrices (long)
+        let mut at: Vec<(usize, usize)> = Vec::with_capacity(names.len());
+        let mut sizes = vec![0usize; if long_on { 1 + g.layers } else { 1 }];
+        let mut places: Vec<long::Place> = (0..if long_on { g.layers } else { 0 }).map(|_| long::Place { off: [0; 8], bytes: 0 }).collect();
         for n in &names {
             let t = get(n)?;
-            total = total.next_multiple_of(256);
-            at.push(total);
-            total += t.bytes as usize;
+            let b = if long_on {
+                let mut it = n.strip_prefix("blk.").map(|r| r.splitn(2, '.'));
+                match (it.as_mut().and_then(|i| i.next()).and_then(|x| x.parse::<usize>().ok()), it.as_mut().and_then(|i| i.next())) {
+                    (Some(l), Some(rest)) => match MATS.iter().position(|m| rest == format!("{m}.weight")) {
+                        Some(j) => {
+                            let off = sizes[1 + l].next_multiple_of(256);
+                            places[l].off[j] = off;
+                            1 + l
+                        }
+                        None => 0,
+                    },
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            sizes[b] = sizes[b].next_multiple_of(256);
+            at.push((b, sizes[b]));
+            sizes[b] += t.bytes as usize;
         }
-        let slab = DevBuf::new(&gpu, total)?;
+        let total: usize = sizes.iter().sum();
+        let mut bufs: Vec<DevBuf> = Vec::with_capacity(sizes.len());
+        for &n in &sizes {
+            bufs.push(DevBuf::new(&gpu, n.max(256))?);
+        }
+        for (l, p) in places.iter_mut().enumerate() {
+            p.bytes = sizes[1 + l];
+        }
         let mut buf = Vec::new();
-        for (n, off) in names.iter().zip(&at) {
+        for (n, (b, off)) in names.iter().zip(&at) {
             let t = get(n)?;
             buf.resize(t.bytes as usize, 0);
             f.read_into(t, 0, &mut buf).map_err(|x| e(x.0))?;
-            slab.write(*off, &buf)?;
+            bufs[*b].write(*off, &buf)?;
         }
         drop(buf);
         let view = |name: &str| -> Result<DevBuf> {
             let i = names.iter().position(|n| n == name).ok_or_else(|| e(format!("{name} not loaded")))?;
-            slab.view(at[i], get(name)?.bytes as usize)
+            bufs[at[i].0].view(at[i].1, get(name)?.bytes as usize)
         };
         let mat = |name: &str| -> Result<Mat> {
             let t: &Tensor = get(name)?;
@@ -525,9 +562,37 @@ impl Muse {
                     df.as_ref().map_or(String::new(), |d| format!(" + the drafter's {:.2} GiB ({drafts} drafts a step)", d.bytes as f64 / (1u64 << 30) as f64)),
                     arena_bytes >> 20, per_token >> 10, fixed >> 20));
         let want = o.kv.0;
-        if want != usize::MAX && want > fit {
-            log(format!("museglimmer: the sessions asked for {want} tokens, the card holds {fit}"));
-        }
+        // the long mode: the layers' buffers handed to long.rs (their views in `layers` stay valid while they are on the card)
+        let slab = bufs.remove(0);
+        // the long mode when the sessions asked for more than the card holds beside the weights (`--ctx max` included),
+        // or NS_MG_LONG=1; else the layers' buffers just stay
+        let long_mode = match long_env.as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => want > fit,
+        };
+        let mut layer_bufs = Vec::new();
+        let (long, long_max) = if long_mode {
+            let cap0 = env_usize("NS_MG_KV_START").unwrap_or(16384).max(long::ALIGN).next_multiple_of(long::ALIGN);
+            let mut lg = long::Long::new(&gpu, std::mem::take(&mut bufs), places, cap0, reserve);
+            // what a session can grow to with every layer's matrices streamed (the slots' room taken out)
+            let room = (free + lg.evictable()).saturating_sub(2 * lg.slot_bytes() + reserve + fixed);
+            let cap = env_usize("NS_MG_LONG_CTX").unwrap_or(g.ctx).min(g.ctx);
+            let max = (room / per_token).min(cap);
+            // NS_MG_LONG_STREAM=n: n layers streamed from the start (a check of the streaming path)
+            for _ in 0..env_usize("NS_MG_LONG_STREAM").unwrap_or(0) {
+                lg.evict_one(&layers)?;
+            }
+            log(format!("museglimmer: long contexts (NS_MG_LONG): sessions grow to {max} tokens; {} layers' matrices ({:.2} GiB) may stream from host memory, {} streamed now",
+                        g.layers, lg.evictable() as f64 / (1u64 << 30) as f64, lg.streamed.len()));
+            (Some(Mutex::new(lg)), max)
+        } else {
+            if want != usize::MAX && want > fit {
+                log(format!("museglimmer: the sessions asked for {want} tokens, the card holds {fit}"));
+            }
+            layer_bufs = std::mem::take(&mut bufs);
+            (None, 0)
+        };
         // with the drafter every product takes the tile kernels (a verify row is its one-row pass bit for bit, and 16
         // rows cost ~1.25 one row's); without it, decode's products (a row 25% faster)
         let tiles_from = env_usize("NS_MG_TILES_FROM").unwrap_or(if drafts > 0 { 1 } else { 17 }).max(1);
@@ -548,7 +613,7 @@ impl Muse {
             let f: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             (f.len() == 3).then(|| [f[0], f[1], f[2]])
         }).unwrap_or(FLOORS);
-        Ok(Muse { g, gpu, k, _slab: slab, _embd_host: embd_host, embd, layers, out_norm, out, arena, chunk, tiles_from, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), load_bytes, fit,
+        Ok(Muse { long, long_max, _layer_bufs: layer_bufs, g, gpu, k, _slab: slab, _embd_host: embd_host, embd, layers, out_norm, out, arena, chunk, tiles_from, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), load_bytes, fit,
                   df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, df_tc, dtop, pq, qkv_one, top_dev, q5_tiles, greedy_doubt, fast1 })
     }
 
@@ -825,6 +890,17 @@ impl Muse {
         }
         let (ne, nf, nq, nkv, hd) = (g.n_embd, g.n_ff, g.heads * g.head, g.heads_kv * g.head, g.head);
         let p0 = s.pos;
+        // the long mode: the full caches grown to the pass's end, the streamed layers' first copies queued
+        let lg_guard = match &self.long {
+            Some(m) => {
+                let mut lg = m.lock().unwrap();
+                self.ensure_cap(&mut lg, s, p0 + t, true)?;
+                lg.begin_pass()?;
+                Some(lg)
+            }
+            None => None,
+        };
+        let lg: Option<&long::Long> = lg_guard.as_deref();
         // the drafter's taps [t][taps x n_embd]
         let tapped = if self.df.is_some() && !self.taps.is_empty() { Some(a.f32(t * ne * self.taps.len())?) } else { None };
         let (rpos, mask) = match tree {
@@ -847,8 +923,12 @@ impl Muse {
         let hq = if self.fuse && self.pq { Some(a.bytes(unsafe { (k.mmq_q8_bytes)(ne as i64, t as i64) })?) } else { None };
         let mut hq_ready = false;
         let mark = a.mark();
-        for (l, ly) in self.layers.iter().enumerate() {
+        for (l, ly0) in self.layers.iter().enumerate() {
             a.rewind(mark);
+            let ly = match lg {
+                Some(lg) => lg.enter(l, ly0)?,
+                None => ly0,
+            };
             if let (Some(tb), Some(j)) = (&tapped, self.taps.iter().position(|&x| x == l)) {
                 self.pm("taps");
                 // rows of x into the taps' column block j
@@ -977,8 +1057,12 @@ impl Muse {
                 // SAFETY: x and o [t][n_embd].
                 None => ffi::check(unsafe { (k.post_add)(self.raw(), x.fp(), o.fp(), ly.post_ffn.fp(), t as i64, ne as i64, POST_EPS) }, "post norm")?,
             }
+            if let Some(lg) = lg {
+                lg.leave(l)?;
+            }
             tap(&format!("l_out-{l}"), &x)?;
         }
+        drop(lg_guard);
         a.rewind(mark);
         // the drafter's rows of this pass (fc of the taps), kept with the session until they are known to stay
         if let (Some(tb), Some(df)) = (&tapped, &self.df) {
@@ -1004,27 +1088,123 @@ impl Muse {
             if read > 0 && stop(read) {
                 break;
             }
-            last = match self.pass(s, c, 1, false, None, &mut *tap)? {
-                Out::Logits(mut v) => v.pop().unwrap_or_default(),
-                Out::Ids(..) | Out::Dev(_) => unreachable!(),
-            };
+            // a short chunk (the attention's splits path) past ~240K positions in passes the scratch holds
+            let r = if c.len() <= MAX_VERIFY { rows_fit(&self.g, s.pos) } else { c.len() };
+            for p in c.chunks(r) {
+                last = match self.pass(s, p, 1, false, None, &mut *tap)? {
+                    Out::Logits(mut v) => v.pop().unwrap_or_default(),
+                    Out::Ids(..) | Out::Dev(_) => unreachable!(),
+                };
+            }
             read += c.len();
         }
         Ok((read, last))
     }
 
     fn logits_rows(&self, s: &mut MSession, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
-        match self.pass(s, tokens, n_out, false, None, tap)? {
-            Out::Logits(v) => Ok(v),
-            Out::Ids(..) | Out::Dev(_) => unreachable!(),
+        let r = rows_fit(&self.g, s.pos);
+        if tokens.len() > MAX_VERIFY || tokens.len() <= r {
+            return match self.pass(s, tokens, n_out, false, None, tap)? {
+                Out::Logits(v) => Ok(v),
+                Out::Ids(..) | Out::Dev(_) => unreachable!(),
+            };
         }
+        // past ~240K positions: in passes the attention's scratch holds, the last n_out rows gathered
+        let from = tokens.len() - n_out.min(tokens.len());
+        let mut rows = Vec::new();
+        for (i, p) in tokens.chunks(r).enumerate() {
+            let a = i * r;
+            let want = (a + p.len()).saturating_sub(from.max(a));
+            match self.pass(s, p, want.max(1), false, None, &mut *tap)? {
+                Out::Logits(mut v) => {
+                    if want > 0 {
+                        rows.extend(v.drain(v.len() - want..));
+                    }
+                }
+                Out::Ids(..) | Out::Dev(_) => unreachable!(),
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The long mode: the session's full-layer caches hold `need` positions (grown by half again at least, in steps of
+    /// long::ALIGN); `keep`: the positions so far copied over (else the caches are about to be written whole)
+    fn ensure_cap(&self, lg: &mut long::Long, s: &mut MSession, need: usize, keep: bool) -> Result<()> {
+        let g = &self.g;
+        let Some(first) = g.swa.iter().position(|w| !*w) else { return Ok(()) };
+        let cur = s.kv[first].2;
+        if need <= cur {
+            return Ok(());
+        }
+        let target = need.max(cur + cur / 2).next_multiple_of(long::ALIGN).min(s.max_ctx).max(need);
+        self.resize_full(lg, s, target, keep)
+    }
+
+    /// The long mode: the full layers' caches made `cap` positions (bigger or smaller; positions [0, pos) copied when
+    /// `keep`), room made by streaming layers first
+    fn resize_full(&self, lg: &mut long::Long, s: &mut MSession, cap: usize, keep: bool) -> Result<()> {
+        let g = &self.g;
+        let row = g.head * 2;
+        let full = g.swa.iter().filter(|w| !**w).count();
+        let Some(first) = g.swa.iter().position(|w| !*w) else { return Ok(()) };
+        let cur = s.kv[first].2;
+        if cap == cur {
+            return Ok(());
+        }
+        let one = g.heads_kv * cap * row;
+        if cap > cur {
+            // the growth, and one new buffer beside its old one for a moment (half the reserve may take that: a session
+            // the card holds whole grows without streaming a layer)
+            lg.make_room(2 * full * g.heads_kv * (cap - cur) * row + one.saturating_sub(lg.reserve / 2), &self.layers)?;
+        }
+        let n = if keep { s.pos.min(cap) } else { 0 };
+        for l in 0..g.layers {
+            if g.swa[l] {
+                continue;
+            }
+            for j in 0..2 {
+                let nb = loop {
+                    match DevBuf::new(&self.gpu, one) {
+                        Ok(b) => break b,
+                        Err(x) => {
+                            if !lg.evict_one(&self.layers)? {
+                                return Err(x);
+                            }
+                        }
+                    }
+                };
+                let old_cap = s.kv[l].2;
+                {
+                    let old = if j == 0 { &s.kv[l].0 } else { &s.kv[l].1 };
+                    nb.copy_2d(0, cap * row, old, 0, old_cap * row, n * row, g.heads_kv)?;
+                }
+                if j == 0 {
+                    s.kv[l].0 = nb;
+                } else {
+                    s.kv[l].1 = nb;
+                }
+            }
+            s.kv[l].2 = cap;
+        }
+        Ok(())
     }
 
     fn new_session(&self, max_ctx: usize) -> Result<MSession> {
         let g = &self.g;
         let mut kv = Vec::with_capacity(g.layers);
+        // the long mode: the full layers' caches start at NS_MG_KV_START and grow (room made for them first)
+        let mut lg = self.long.as_ref().map(|m| m.lock().unwrap());
+        let start = lg.as_ref().map(|lg| lg.cap0.min(max_ctx));
+        if let (Some(lg), Some(c0)) = (lg.as_mut(), start) {
+            let full = g.swa.iter().filter(|w| !**w).count();
+            lg.make_room(2 * full * g.heads_kv * g.head * 2 * c0, &self.layers)?;
+        }
+        drop(lg);
         for l in 0..g.layers {
-            let cap = slots(g, l, max_ctx, self.chunk);
+            let cap = match start {
+                Some(c0) if !g.swa[l] => c0,
+                _ => slots(g, l, max_ctx, self.chunk),
+            };
             let bytes = g.heads_kv * cap * g.head * 2;
             kv.push((DevBuf::new(&self.gpu, bytes)?, DevBuf::new(&self.gpu, bytes)?, cap));
         }
@@ -1053,7 +1233,7 @@ impl Muse {
     /// grown into a tree, one pass of its nodes, plain decoding walked down it (tree.rs), the kept path's keys,
     /// values and drafter rows made a line
     fn tree_step(&self, s: &mut MSession, d: &mut MDecoder, x: u32, smp: &mut dyn Sampler, greedy: bool, tap: Tap) -> Result<Vec<u32>> {
-        let budget = self.tree.min(s.max_ctx.saturating_sub(s.pos + 1));
+        let budget = self.tree.min(s.max_ctx.saturating_sub(s.pos + 1)).min(rows_fit(&self.g, s.pos) - 1);
         let ts = Instant::now();
         let rows = self.df_lattice(s, x)?;
         let t_draft = ts.elapsed().as_secs_f64();
@@ -1185,6 +1365,26 @@ impl Muse {
     }
 }
 
+/// Positions [lo, hi) as runs (start, length) that wrap in neither of two rings of `a` and `b` slots
+fn runs(lo: usize, hi: usize, a: usize, b: usize) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    let mut p = lo;
+    while p < hi {
+        let n = (a - p % a).min(b - p % b).min(hi - p);
+        v.push((p, n));
+        p += n;
+    }
+    v
+}
+
+/// The attention's scratch a verify pass may take (the arena's share), and so the rows a pass at `pos` can verify:
+/// every row keeps a partial result per split of 512 keys (2 + 128 floats a query head)
+const SCRATCH: usize = 240 << 20;
+fn rows_fit(g: &Geometry, pos: usize) -> usize {
+    let splits = (pos + MAX_VERIFY) / 512 + 2;
+    (SCRATCH / (splits * g.heads * (2 + g.head) * 4)).max(1)
+}
+
 /// A layer's cache slots: the window and a pass's rows (windowed), or the context
 fn slots(g: &Geometry, l: usize, max_ctx: usize, chunk: usize) -> usize {
     if g.swa[l] { max_ctx.min(g.window + chunk.max(MAX_VERIFY)) } else { max_ctx }
@@ -1222,13 +1422,20 @@ impl Engine for Muse {
         self.chunk
     }
     fn report(&self, _tokens: usize) -> Vec<String> {
-        self.prof.report()
+        let mut v = self.prof.report();
+        if let Some(m) = &self.long {
+            let lg = m.lock().unwrap();
+            v.push(format!("museglimmer long: {} of {} layers' matrices streamed ({:.2} GiB of pinned host memory, {:.2} GiB copied a pass); {} moves out, {} back",
+                           lg.streamed.len(), self.g.layers, lg.streamed_bytes() as f64 / (1u64 << 30) as f64, lg.streamed_bytes() as f64 / (1u64 << 30) as f64,
+                           lg.evicted.get(), lg.promoted.get()));
+        }
+        v
     }
     fn max_verify(&self) -> usize {
         (self.drafts.max(self.tree) + 1).max(1)
     }
     fn max_ctx(&self) -> Option<usize> {
-        Some(self.fit.min(self.g.ctx))
+        Some(if self.long.is_some() { self.long_max } else { self.fit.min(self.g.ctx) })
     }
     fn cache_fingerprint(&self) -> String {
         format!("museglimmer f16-kv nsmuse-1 chunk={}{}", self.chunk, if self.drafts > 0 { " dflash" } else { "" })
@@ -1240,6 +1447,13 @@ impl Engine for Muse {
         let s = sess_mut(s)?;
         s.pos = 0;
         s.last_rows = 0;
+        // the long mode: the caches back to their start, streamed layers back to the card while there is room
+        if let Some(m) = &self.long {
+            let mut lg = m.lock().unwrap();
+            let c0 = lg.cap0.min(s.max_ctx);
+            self.resize_full(&mut lg, s, c0, false)?;
+            lg.promote(&self.layers)?;
+        }
         s.echo.clear();
         if let Some(d) = s.df.as_mut() {
             d.reset();
@@ -1253,17 +1467,22 @@ impl Engine for Muse {
             return Err(e(format!("a session of {} tokens into one of {}", src.pos, dst.max_ctx)));
         }
         let row = self.g.head * 2;
+        if let Some(m) = &self.long {
+            let mut lg = m.lock().unwrap();
+            let need = src.pos.max(lg.cap0.min(dst.max_ctx));
+            self.resize_full(&mut lg, dst, need.next_multiple_of(long::ALIGN).min(dst.max_ctx).max(src.pos), false)?;
+        }
         for ((dk, dv, dcap), (sk, sv, scap)) in dst.kv.iter().zip(&src.kv) {
             if dcap == scap {
                 dk.copy_within(0, sk, 0, sk.len)?;
                 dv.copy_within(0, sv, 0, sv.len)?;
             } else {
-                // positions [lo, pos) slot by slot (the rings differ)
+                // positions [lo, pos) in runs that wrap in neither ring
                 let lo = src.pos.saturating_sub((*scap).min(*dcap));
-                for h in 0..self.g.heads_kv {
-                    for p in lo..src.pos {
-                        dk.copy_within((h * dcap + p % dcap) * row, sk, (h * scap + p % scap) * row, row)?;
-                        dv.copy_within((h * dcap + p % dcap) * row, sv, (h * scap + p % scap) * row, row)?;
+                for (p, n) in runs(lo, src.pos, *dcap, *scap) {
+                    for h in 0..self.g.heads_kv {
+                        dk.copy_within((h * dcap + p % dcap) * row, sk, (h * scap + p % scap) * row, n * row)?;
+                        dv.copy_within((h * dcap + p % dcap) * row, sv, (h * scap + p % scap) * row, n * row)?;
                     }
                 }
             }
@@ -1323,7 +1542,7 @@ impl Engine for Muse {
                 // pick from its own row: the tokens a pass at a time gives); the pass rolled back to the rows kept
                 let s = sess_mut(s)?;
                 let mut drafts = self.df_draft(s, x)?;
-                drafts.truncate(self.drafts);
+                drafts.truncate(self.drafts.min(rows_fit(&self.g, s.pos) - 1));
                 let toks = [&[x][..], &drafts[..]].concat();
                 let out = match self.pass(s, &toks, toks.len(), greedy, None, tap)? {
                     Out::Ids(ids, _) => {
@@ -1386,9 +1605,9 @@ impl Engine for Muse {
             for c in [kc, vc] {
                 let mut b = vec![0u8; self.g.heads_kv * n * row];
                 for h in 0..self.g.heads_kv {
-                    for (i, p) in (lo..s.pos).enumerate() {
-                        let at = (h * n + i) * row;
-                        c.read((h * cap + p % cap) * row, &mut b[at..at + row])?;
+                    for (p, m) in runs(lo, s.pos, *cap, usize::MAX) {
+                        let at = (h * n + p - lo) * row;
+                        c.read((h * cap + p % cap) * row, &mut b[at..at + m * row])?;
                     }
                 }
                 bufs.push(b);
@@ -1411,6 +1630,13 @@ impl Engine for Muse {
             return Err(e("a checkpoint of another shape"));
         }
         let row = self.g.head * 2;
+        // the long mode: the caches sized for the checkpoint (bigger or smaller), streamed layers back while there is room
+        if let Some(m) = &self.long {
+            let mut lg = m.lock().unwrap();
+            let need = ck.pos.max(lg.cap0.min(s.max_ctx)).next_multiple_of(long::ALIGN).min(s.max_ctx).max(ck.pos);
+            self.resize_full(&mut lg, s, need, false)?;
+            lg.promote(&self.layers)?;
+        }
         for (i, (kc, vc, cap)) in s.kv.iter().enumerate() {
             for (j, c) in [kc, vc].into_iter().enumerate() {
                 let b = &ck.bufs[2 * i + j];
@@ -1420,9 +1646,9 @@ impl Engine for Muse {
                 }
                 let lo = ck.pos - n;
                 for h in 0..self.g.heads_kv {
-                    for (r, p) in (lo..ck.pos).enumerate() {
-                        let at = (h * n + r) * row;
-                        c.write((h * cap + p % cap) * row, &b[at..at + row])?;
+                    for (p, m) in runs(lo, ck.pos, *cap, usize::MAX) {
+                        let at = (h * n + p - lo) * row;
+                        c.write((h * cap + p % cap) * row, &b[at..at + m * row])?;
                     }
                 }
             }
@@ -1445,5 +1671,41 @@ impl Engine for Muse {
         let (total, free) = self.gpu.memory().unwrap_or((0, None));
         vec![GpuInfo { index: self.gpu.index, name: self.gpu.name.clone(), pci: self.gpu.pci.clone(), total, free, layers: (0, self.g.layers as u64),
                        expert_slots: 0, host_slots: 0 }]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_cover_the_span_and_wrap_in_neither_ring() {
+        for &(lo, hi, a, b) in &[(0, 100, 64, 48), (5, 9000, 2080, 8192), (700, 700, 16, 16), (3, 4099, 4096, usize::MAX), (0, 30000, 16384, 24576)] {
+            let v = runs(lo, hi, a, b);
+            let mut p = lo;
+            for &(s, n) in &v {
+                assert_eq!(s, p);
+                assert!(n > 0);
+                assert!(s % a + n <= a, "wraps ring a: {s} {n} {a}");
+                assert!(b == usize::MAX || s % b + n <= b, "wraps ring b: {s} {n} {b}");
+                p += n;
+            }
+            assert_eq!(p, hi.max(lo));
+        }
+    }
+
+    #[test]
+    fn rows_fit_keeps_the_scratch_and_leaves_short_contexts_alone() {
+        let g = Geometry { layers: 52, n_embd: 6656, n_ff: 19968, heads: 32, heads_kv: 2, head: 128, theta: 1e4, eps: 1e-6, window: 2048,
+                           swa: (0..52).map(|l| l % 4 != 3).collect(), logit_scale: 1.0, softcap: 30.0, vocab: 202048, ctx: 1 << 20 };
+        assert!(rows_fit(&g, 64 * 1024) >= MAX_VERIFY);
+        assert!(rows_fit(&g, 200_000) >= MAX_VERIFY);
+        for pos in [300_000usize, 716_800, 1 << 20] {
+            let r = rows_fit(&g, pos);
+            assert!(r >= 1 && r < MAX_VERIFY);
+            // the kernels' own scratch for r rows at the pass's end fits the share
+            let s = ((pos + r - 1) / 512 + 1) * r * g.heads * (2 + g.head) * 4;
+            assert!(s <= SCRATCH, "{pos}: {r} rows take {s}");
+        }
     }
 }
