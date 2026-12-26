@@ -858,7 +858,10 @@ token table in host memory) and the drafter (1.45 GiB) leave room for about 70K 
   slot's last reader, a ticket for the copy). The products read the same bytes at another address: the same bits. The
   norms stay on the card (a post norm reads the next layer's).
 - **A new conversation gives the room back.** A reset or a restored checkpoint shrinks the caches to what it needs, and
-  the streamed layers return to the card while there is room.
+  the streamed layers return to the card while there is room. A layer back on the card runs from views into its new buffer: the
+  engine's own table keeps the load's addresses, freed when the layer left (the first install read them, 2026-12-26:
+  HTTP 500 for a new conversation after a 116K one, fixed the same day). Each move is logged
+  (`[museglimmer long: ...]`).
 - Short verify passes (up to 32 rows) keep a partial result per split of 512 keys. Past about 240K positions the tree
   and the chained drafts are held to the rows the arena's 240 MB share holds (10 rows at 700K), and a prompt's short
   last chunk is read in passes of that many rows.

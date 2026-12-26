@@ -39,6 +39,9 @@ pub(crate) struct Long {
     pub streamed: Vec<usize>,
     /// their views into the slots (by `streamed` index parity)
     staged: Vec<Option<Layer>>,
+    /// per layer back on the card after streaming: its views into its new buffer (the engine's `layers` point into the
+    /// buffer it had at the load, freed when it left)
+    moved: Vec<Option<Layer>>,
     slots: Option<[DevBuf; 2]>,
     slot_bytes: usize,
     /// per slot: the main stream's ticket after its last reader, the copy's ticket into it
@@ -65,7 +68,7 @@ impl Long {
         order.extend((0..n).rev().filter(|l| l % 2 == 0));
         let slot_bytes = places.iter().map(|p| p.bytes).max().unwrap_or(0);
         Long { gpu: gpu.clone(), bufs: bufs.into_iter().map(Some).collect(), host: (0..n).map(|_| None).collect(), places, streamed: Vec::new(),
-               staged: (0..n).map(|_| None).collect(), slots: None, slot_bytes, free_t: [Cell::new(None), Cell::new(None)],
+               staged: (0..n).map(|_| None).collect(), moved: (0..n).map(|_| None).collect(), slots: None, slot_bytes, free_t: [Cell::new(None), Cell::new(None)],
                ready_t: [Cell::new(None), Cell::new(None)], order, cap0, reserve, evicted: Cell::new(0), promoted: Cell::new(0) }
     }
 
@@ -93,6 +96,7 @@ impl Long {
     /// Layer `l`'s matrices to pinned host memory, its VRAM freed
     fn evict_layer(&mut self, l: usize) -> Result<()> {
         let buf = self.bufs[l].take().expect("a resident layer");
+        self.moved[l] = None;
         let mut hb = HostBuf::new(&self.gpu, buf.len)?;
         buf.read(0, hb.as_mut_slice())?;
         drop(buf);
@@ -123,6 +127,8 @@ impl Long {
             self.ready_t = [Cell::new(None), Cell::new(None)];
         }
         self.restage(layers)?;
+        eprintln!("[museglimmer long: {} of {} layers' matrices streamed from host memory ({:.2} GiB pinned)]", self.streamed.len(), self.bufs.len(),
+                  self.streamed_bytes() as f64 / (1u64 << 30) as f64);
         Ok(true)
     }
 
@@ -150,13 +156,16 @@ impl Long {
                 Ok(b) => b,
                 Err(_) => {
                     if last {
+                        // new slots: the streamed layer's views made again below
                         self.slots = Some([DevBuf::new(&self.gpu, self.slot_bytes)?, DevBuf::new(&self.gpu, self.slot_bytes)?]);
+                        changed = true;
                     }
                     break;
                 }
             };
             let hb = self.host[l].take().expect("a streamed layer's host copy");
             b.write(0, &hb.as_slice()[..bytes])?;
+            self.moved[l] = Some(views(&b, &layers[l], &self.places[l])?);
             self.bufs[l] = Some(b);
             self.streamed.retain(|&m| m != l);
             self.promoted.set(self.promoted.get() + 1);
@@ -166,6 +175,7 @@ impl Long {
             self.free_t = [Cell::new(None), Cell::new(None)];
             self.ready_t = [Cell::new(None), Cell::new(None)];
             self.restage(layers)?;
+            eprintln!("[museglimmer long: layers back on the card, {} of {} still streamed]", self.streamed.len(), self.bufs.len());
         }
         Ok(())
     }
@@ -175,27 +185,7 @@ impl Long {
         let mut staged: Vec<Option<Layer>> = (0..self.staged.len()).map(|_| None).collect();
         if let Some(slots) = &self.slots {
             for (i, &l) in self.streamed.iter().enumerate() {
-                let slot = &slots[i % 2];
-                let ly = &layers[l];
-                let p = &self.places[l];
-                let m = |w: &Mat, j: usize| -> Result<Mat> { Ok(Mat { buf: slot.view(p.off[j], w.buf.len)?, ty: w.ty, rows: w.rows, cols: w.cols }) };
-                let n = |b: &DevBuf| b.view(0, b.len);
-                staged[l] = Some(Layer {
-                    attn_norm: n(&ly.attn_norm)?,
-                    q: m(&ly.q, 0)?,
-                    k: m(&ly.k, 1)?,
-                    v: m(&ly.v, 2)?,
-                    gate: m(&ly.gate, 3)?,
-                    o: m(&ly.o, 4)?,
-                    q_norm: n(&ly.q_norm)?,
-                    k_norm: n(&ly.k_norm)?,
-                    post_attn: n(&ly.post_attn)?,
-                    ffn_norm: n(&ly.ffn_norm)?,
-                    ffn_gate: m(&ly.ffn_gate, 5)?,
-                    up: m(&ly.up, 6)?,
-                    down: m(&ly.down, 7)?,
-                    post_ffn: n(&ly.post_ffn)?,
-                });
+                staged[l] = Some(views(&slots[i % 2], &layers[l], &self.places[l])?);
             }
         }
         self.staged = staged;
@@ -224,7 +214,7 @@ impl Long {
     /// Layer `l` about to run: the layer to run it with (its staged views once its copy is in, when streamed)
     pub fn enter<'a>(&'a self, l: usize, resident: &'a Layer) -> Result<&'a Layer> {
         if self.bufs[l].is_some() {
-            return Ok(resident);
+            return Ok(self.moved[l].as_ref().unwrap_or(resident));
         }
         let i = self.streamed.iter().position(|&m| m == l).expect("a streamed layer");
         if let Some(t) = self.ready_t[i % 2].get() {
@@ -250,4 +240,26 @@ impl Long {
     pub fn streamed_bytes(&self) -> usize {
         self.streamed.iter().map(|&l| self.places[l].bytes).sum()
     }
+}
+
+/// Layer `ly`'s matrices as views into `buf` at their places (its norms, which stay in the slab, as they are)
+fn views(buf: &DevBuf, ly: &Layer, p: &Place) -> Result<Layer> {
+    let m = |w: &Mat, j: usize| -> Result<Mat> { Ok(Mat { buf: buf.view(p.off[j], w.buf.len)?, ty: w.ty, rows: w.rows, cols: w.cols }) };
+    let n = |b: &DevBuf| b.view(0, b.len);
+    Ok(Layer {
+        attn_norm: n(&ly.attn_norm)?,
+        q: m(&ly.q, 0)?,
+        k: m(&ly.k, 1)?,
+        v: m(&ly.v, 2)?,
+        gate: m(&ly.gate, 3)?,
+        o: m(&ly.o, 4)?,
+        q_norm: n(&ly.q_norm)?,
+        k_norm: n(&ly.k_norm)?,
+        post_attn: n(&ly.post_attn)?,
+        ffn_norm: n(&ly.ffn_norm)?,
+        ffn_gate: m(&ly.ffn_gate, 5)?,
+        up: m(&ly.up, 6)?,
+        down: m(&ly.down, 7)?,
+        post_ffn: n(&ly.post_ffn)?,
+    })
 }
