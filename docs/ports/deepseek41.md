@@ -1041,3 +1041,75 @@ Time a picture (ViT and aligner): 1.6 s at 35 x 46 patches (0.4 s of it reading 
 4.8 s at 66 x 126. Answers (AtomicChat tested pictures on AD-MXFP4 only; here on IQ2_XXS): a 1969 newspaper front page read word
 for word (headline, date, edition, price), ggml's matmul layout diagram described right (C^T = A B^T against C = B A^T, the ne
 labels, row- against column-major), a browser screenshot read in detail.
+
+## 12. Drafts from the conversation: echoes (2026-12-26, opt-in)
+
+DeepSeek has no MTP block, and the DSpark drafter lost (37-47 % of its drafts right against a break-even of ~55 %), so
+until now every decode step was one row. `NS_DS41_ECHO=1` drafts from the conversation itself: where the context's last
+tokens stood before and what followed them there (glm5next's echo index, `echo.rs`: every pair of neighbouring tokens and its
+places; each earlier place of the last pair votes for the token after it by its match's length squared; museglimmer's
+`tree::Echo`, after Sneo, MIT). A step drafts only when the match is long (`NS_DS41_ECHO_MIN`, default 12 tokens) and holds
+at least half the votes (`NS_DS41_ECHO_SHARE`), up to `NS_DS41_ECHO_MAX` (default 5, at most 7: a verify pass is 8 rows at
+most). The verify pass and its acceptance are the drafter's: one draw of the sampler a committed row, the pass rolled back
+behind the first draft that differs. So the text is the same with and without echoes; they only change how many tokens a
+pass keeps. The index lives in the decoder, made from the session's tokens at its first step and kept in step with them
+(a rollback trims it, a new conversation makes it again), so the server, checkpoints and the prompt cache need nothing new.
+
+Bench support: `NS_DS41_ECHO_SEQ` gives each new decoder the next setting of a list (`0` or MIN:MAX:SHARE), so that
+`llm generate --prompt-files A,A,...` runs echo off and on in one load; `--ids-out F` writes each prompt's ids to `F.N` there,
+and `--seed S` starts each prompt's sampler afresh. `NS_DS41_ECHO_STATS=1`: a line a generation (steps, steps with echoes,
+echoes kept). `llm spec-check --rows A-B` checks every width from A to B in one load.
+
+Checks (2026-12-26, the installed settings: no drafter, chunk 1024, every keeper flag, `--ctx 32768`):
+
+- Verify passes of 2 to 8 rows against one-row decode (`spec-check --rows 2-8`), every row's logits: bit for bit at a short
+  prompt (40 tokens, 1,232 rows) and after a ~9K-token prompt (p10k, 24 tokens, 672 rows; `NS_DS41_RESERVE_MIB=800` there: with 300
+  spec-check's own plan, 2 sessions of exactly the prompt, ran out of VRAM by 11 MB - not seen with the server's plan).
+  `--replay` (passes undone by rollbacks): 0 of 40 steps differ.
+- Echo off and on in one load, every generation's ids against the first of its prompt: equal on all 2 edits, 5 chats and
+  the 9K-token copy, greedy and sampled (temperature 1, top-p 0.95, seed 7): 25 + 25 chat and 10 + 10 edit comparisons, 3
+  long-copy ones, and the reruns: 106 comparisons in all, every one equal.
+- Unit tests 32 of 32 (the echo index's 6 among them), architecture 19 of 19.
+
+Cost of a verify pass by rows (`--rows-bench`, ctx 32768): 79 / 134 / 152 / 169 / 192 / 233 / 265 / 312 ms for 1 to 8 rows.
+The second row costs most (55 ms: a pass of more than one row leaves the one-row paths - RECENT8's VRAM admission, the
+host's inline experts, the next layer's prefetch), each one after it 20 to 45 ms (its own experts from RAM). So a 6-row
+pass that keeps all its echoes (5.9 tokens on edits) runs at ~25 tokens/s against 12.7 a row.
+
+Speed, tokens/s of decode (prompt time apart); echo off and on alternate in one load in mirrored order (off, 12:5, 8:7, 8:7,
+12:5, off), because the machine's speed drifts from process to process (power shared with the card, the page cache: a
+plain process anywhere from 9.5 to 14 tokens/s) and within one. MIN:MAX are NS_DS41_ECHO_MIN and _MAX.
+
+Edits (an ~1,300-token Python file with a rename and a docstring, an ~1,400-token Rust file with a rename; the whole file
+back; 5,410 tokens a setting):
+
+| | off | echo 12:5 | echo 8:7 |
+|---|---|---|---|
+| greedy, each prompt's first generation a warm-up not counted | 11.64 | 16.70 (+43 %) | 17.38 (+49 %) |
+| greedy (another session's build ran during part of it) | 13.32 | 18.35 (+38 %) | 18.98 (+42 %) |
+| sampled, temperature 1, seed 7 | 9.67 | 14.42 (+49 %) | 15.13 (+56 %) |
+| steps with echoes | - | 69 % | 72 % |
+| echoes kept | - | 98.5 % (4,186 of 4,250) | 96.6 % (4,492 of 4,650) |
+
+A copy out of a 9,016-token prompt (its last 60 lines with a word replaced; 273 tokens, greedy): off 13.04 and 14.40, 12:5
+20.12 and 19.93 (+45 %), 214 of 215 echoes kept, 73 % of the steps.
+
+Chat (the template's default effort; facts, chat_bread, code_py, and in the sampled and first greedy runs chat_trip and
+math too; 400 tokens each):
+
+| | off | echo 12:5 | echo 8:7 |
+|---|---|---|---|
+| greedy, warm-up not counted (3 prompts, 1,860 tokens a setting) | 10.66 | 11.12 | 11.16 |
+| greedy (5 prompts; the build ran during part of it) | 10.11 | 10.88 | 10.66 |
+| sampled, temperature 1, seed 7 (5 prompts) | 9.81 | 10.63 | 10.54 |
+| steps with echoes | - | 0.1-0.3 % | 0.1-1.0 % |
+| echoes kept | - | 0-56 % (34 of 90 in all) | 23-57 % (140 of 452 in all) |
+
+Echoes come in at most 1 % of chat's steps, so chat is as fast as without them. The differences in that table are the
+order of the runs: the off runs stand at the ends of each prompt's group, and a prompt's first generation is slow while the
+VRAM placement moves to its experts (facts: 6.1 tokens/s for the warm-up, then 13.07 / 13.00 / 13.00).
+
+Not done here: GLM's units (a pass's rows in two groups one behind the other, so the host's experts of one overlap the
+card's work of the other: glm5next gained 4 % -> 15 % on edits from it) need a row pipeline that deepseek41 does not have.
+The larger lever is the second row's 55 ms: passes of 2 to 8 rows taking the one-row paths (RECENT8's admission, inline
+host experts, the prefetch) would make every echo step cheaper.
