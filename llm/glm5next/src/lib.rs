@@ -82,11 +82,15 @@ pub struct Options {
     pub units: usize,
     /// the dense matrices' types on the card (`dense::Spec`; empty: as the file has them)
     pub dense: String,
+    /// the decode products of Q8_0 and Q4_K matrices through glm's own kernels (`Card::mv`): the same bits, fewer loads
+    pub mv: bool,
+    /// in a verify pass one behind the other, the dense layers before the first of experts once for all its rows (line.rs)
+    pub line_dense: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { group: 8192, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_share: 1.0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, line: true, units: 2, line_cost: 5.0, lend: true, dense: String::new() }
+        Options { group: 8192, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_share: 1.0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, line: true, units: 2, line_cost: 5.0, lend: true, dense: String::new(), mv: false, line_dense: false }
     }
 }
 
@@ -342,6 +346,7 @@ impl<'g> Glm<'g> {
         let t = opt.group;
         let mut card = Card::new(gpu, g.work(t))?;
         card.dense = dense::Spec::parse(&opt.dense).map_err(e)?;
+        card.mv.store(opt.mv, std::sync::atomic::Ordering::Relaxed);
         let mut bl = Vec::new();
         for l in 0..blocks {
             bl.push(Glm::block(&card, &m, l)?);
@@ -569,7 +574,11 @@ impl<'g> Glm<'g> {
                 return Ok(y);
             }
             let xq = c.quantized(x, t * h, n_in)?;
-            run!(c, mmvq_ptrs(ty, table.ptr(), self.ident.ptr().cast(), xq.ptr(), y.fp(), n_in as i64, n_out as i64, (t * h) as i64))?;
+            if c.mv.load(std::sync::atomic::Ordering::Relaxed) {
+                run!(c, mv_ptrs(ty, table.ptr(), self.ident.ptr().cast(), xq.ptr(), y.fp(), n_in as i64, n_out as i64, (t * h) as i64))?;
+            } else {
+                run!(c, mmvq_ptrs(ty, table.ptr(), self.ident.ptr().cast(), xq.ptr(), y.fp(), n_in as i64, n_out as i64, (t * h) as i64))?;
+            }
             Ok(y)
         };
         let qt = heads(b.mat(Role::MlaKB)?, kt, &q, hd, lat)?;
@@ -831,6 +840,11 @@ impl<'g> Glm<'g> {
     pub fn echo_counts(&self) -> (u64, u64) {
         let t = self.times.lock().unwrap_or_else(|x| x.into_inner());
         (t.echo_drafts, t.echo_right)
+    }
+
+    /// The decode products through the engine's own kernels or nemotronh's (`Options::mv`), from now on
+    pub fn mv(&self, on: bool) {
+        self.card.mv.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// For checks: each row's products apart from the others', so that its bits do not depend on how many there are

@@ -61,7 +61,16 @@ impl Glm<'_> {
             Ok(w)
         }).collect::<Result<Vec<_>>>()?;
         let nu = rows.len();
-        let part = c.arena.f32(widest * 800)?;
+        // (`Options::line_dense`: the dense layers before the first of experts, all the rows of the pass as one unit; nothing on the
+        // CPU to overlap there, and each of their matrices read once)
+        let first = (0..g.n_layer as usize).find(|l| self.store.layers[*l].is_some()).unwrap_or(g.n_layer as usize);
+        let mut all = if self.opt.line_dense && nu > 1 && first > 0 {
+            Some(Row { r0: 0, t: n, x: streams[0].view(0, n * 4 * row)?, x1: streams[1].view(0, n * 4 * row)?, normed: c.arena.f32(n * (d + ne))?, y: c.arena.f32(n * d)?,
+                       post: c.arena.f32(n * 4)?, comb: c.arena.f32(n * 16)?, ready: None, due: false })
+        } else {
+            None
+        };
+        let part = c.arena.f32(if all.is_some() { n.max(widest) } else { widest } * 800)?;
         // (each product of a unit's rows a row at a time, until the pass is over or has failed)
         struct Back<'a>(&'a std::sync::atomic::AtomicBool, bool);
         impl Drop for Back<'_> {
@@ -94,8 +103,14 @@ impl Glm<'_> {
             rest = b;
         }
         let layers = g.n_layer as usize;
-        let first = (0..layers).find(|l| self.store.layers[*l].is_some()).unwrap_or(layers);
         for l in 0..(first + 1).min(layers) {
+            if let (true, Some(w)) = (l < first, all.as_mut()) {
+                c.arena.rewind(m0);
+                // (each product of the rows still a row at a time)
+                let _one = Back(&c.by_row, c.by_row.swap(true, std::sync::atomic::Ordering::Relaxed));
+                self.dense_half(s, l, w, n, pos, &part, undo.rows[l].as_ref(), back[0])?;
+                continue;
+            }
             for r in 0..if l < first { nu } else { 1 } {
                 c.arena.rewind(m0);
                 self.dense_half(s, l, &mut rows[r], n, pos, &part, undo.rows[l].as_ref(), back[r])?;

@@ -312,6 +312,7 @@ GLM-5.3-Flash (`llm/glm5next`, `kernels/llm/glm5next`; docs/ports/glm5next.md).
 | `NS_GLM_PROFILE` | glm-5.3-flash.routes beside the model | The routing counts of earlier runs, read at the start: which experts are held in VRAM (--opt-profile) | llm glm5next |
 | `NS_GLM_LINE` | 1 | The rows of a verify pass one behind the other: the card does one row's dense part while the CPU has the experts of another; 0: side by side (--opt-line) | llm glm5next |
 | `NS_GLM_LINE_COST` | 5 | With NS_GLM_LINE: a missing expert crosses to the card when the row lacks this many for each that does (--opt-line-cost) | llm glm5next |
+| `NS_GLM_LINE_DENSE` | 0 | With NS_GLM_LINE: the dense layers before the first of experts once for all the rows of a pass (nothing on the CPU to overlap there; with NS_GLM_MV each of their matrices read once), the same bits (--opt-line-dense) | llm glm5next |
 | `NS_GLM_LINE_UNITS` | 2 | With NS_GLM_LINE: a pass of more rows than this goes as this many units of neighbouring rows one behind the other, each side by side within itself; 0: one a row (--opt-line-units) | llm glm5next |
 | `NS_GLM_ECHO` | 0 | 1: drafts taken from the conversation itself where its last tokens stood before (prompt lookup), in place of the draft block's when the match is long enough (--opt-echo) | llm glm5next |
 | `NS_GLM_ECHO_MIN` | 12 | With NS_GLM_ECHO: tokens the context's end must match there at least, 2 to 24 (--opt-echo-min) | llm glm5next |
@@ -319,6 +320,7 @@ GLM-5.3-Flash (`llm/glm5next`, `kernels/llm/glm5next`; docs/ports/glm5next.md).
 | `NS_GLM_ECHO_SHARE` | 0.5 | With NS_GLM_ECHO: the share of the earlier places' votes (weighed by their match's length squared) an echo needs (--opt-echo-share) | llm glm5next |
 | `NS_GLM_ECHO_TRUST` | 0 | With NS_GLM_ECHO: echoes only while at least this share of those verified lately in the conversation were right (--opt-echo-trust) | llm glm5next |
 | `NS_GLM_ECHO_MODE` | 0 | With NS_GLM_ECHO: 0 the draft block is not run when there are echoes; 1 it runs and echoes are taken when its draft is theirs (--opt-echo-mode) | llm glm5next |
+| `NS_GLM_MV` | 0 | 1: the card's products of a token's rows through the engine's own kernels (glm_mv.cu): fewer, wider loads of the Q8_0 and Q4_K matrices, the attention heads with every lane busy, a unit's rows in one launch; the same bits (--opt-mv) | llm glm5next |
 | `NS_GLM_LEND` | 1 | The work memory that only prompts need holds experts while it answers (--opt-lend) | llm glm5next |
 | `NS_GLM_RESERVE_MIB` | 300 | VRAM kept free beside the weights, the caches and the experts (--opt-reserve-mib) | llm glm5next |
 | `NS_GLM_THREADS` | the physical cores | CPU threads for the experts that are not in VRAM (--opt-threads) | llm glm5next |

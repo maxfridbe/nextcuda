@@ -39,6 +39,9 @@ pub struct Card {
     pub arena: Arena,
     /// for checks: small products a row at a time, as the shared ones split their work (so round) by the number of rows
     pub by_row: std::sync::atomic::AtomicBool,
+    /// the decode products of Q8_0 and Q4_K blocks through glm's own kernels (fewer, wider loads; NS_GLM_MV), the same bits;
+    /// with `by_row` a launch for all the rows, each with the bits of a product of its own
+    pub mv: std::sync::atomic::AtomicBool,
     /// for measuring: the card's time by section (it is waited for at every boundary)
     pub sections: Mutex<Option<Vec<(&'static str, f64)>>>,
     last: Mutex<std::time::Instant>,
@@ -64,7 +67,7 @@ pub(crate) use run;
 
 impl Card {
     pub fn new(gpu: &Arc<Gpu>, arena: usize) -> Result<Card> {
-        Ok(Card { gpu: gpu.clone(), k: ffi::api()?, arena: Arena::new(gpu, arena)?, by_row: false.into(), sections: Mutex::new(None), last: Mutex::new(std::time::Instant::now()), dense: Default::default(), post: Mutex::new(Post { buf: HostBuf::new(gpu, 16 << 20)?, at: 0 }) })
+        Ok(Card { gpu: gpu.clone(), k: ffi::api()?, arena: Arena::new(gpu, arena)?, by_row: false.into(), mv: false.into(), sections: Mutex::new(None), last: Mutex::new(std::time::Instant::now()), dense: Default::default(), post: Mutex::new(Post { buf: HostBuf::new(gpu, 16 << 20)?, at: 0 }) })
     }
 
     /// The time since the last boundary belongs to `name`, when sections are measured
@@ -169,6 +172,10 @@ impl Card {
         match m.form {
             Form::Float if t > SMALL => run!(self, gemm_f32(m.w.fp(), x.fp(), y.fp(), n, r, c)),
             Form::Float => run!(self, gemv_f32(m.w.fp(), x.fp(), y.fp(), n, r, c)),
+            Form::Blocks(ty) if t <= SMALL && self.mv.load(std::sync::atomic::Ordering::Relaxed) => {
+                let one = self.by_row.load(std::sync::atomic::Ordering::Relaxed) as i32;
+                run!(self, mv(ty, m.w.ptr(), act()?, y.fp(), c, r, n, one))
+            }
             Form::Blocks(ty) if t <= SMALL && self.by_row.load(std::sync::atomic::Ordering::Relaxed) => (0..t).try_for_each(|i| {
                 // SAFETY: a size, from two numbers.
                 let a = act()?.cast::<u8>().wrapping_add(i * unsafe { (self.k.q8_1_bytes)(c, 1) });

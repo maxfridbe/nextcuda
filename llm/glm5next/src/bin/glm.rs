@@ -4,7 +4,7 @@
 //!                                 that match one of --tap PREFIX,..}
 //!   glm MODEL rows FILE [--at N]  short passes against single rows from position N on: the logits' bits, and after a rollback
 //!   glm MODEL turns FILE,FILE.. [--n 256] [--turn 16] [--pols 0,1:0.7:0.6,..]   the policies in turns along the files' answers,
-//!                                 at most --n tokens each; a policy: DRAFTS[:FLOOR[:ALL[:CROSS[:COST[:AHEAD[:WARM[:LINE[:LCOST[:UNITS]]]]]]]]]
+//!                                 at most --n tokens each; a policy: DRAFTS[:FLOOR[:ALL[:CROSS[:COST[:AHEAD[:WARM[:LINE[:LCOST[:UNITS[:MV[:LDENSE]]]]]]]]]]]
 //!                                 [/ECHO_MIN[:ECHO_MAX[:ECHO_SHARE[:ECHO_MODE[:ECHO_TRUST]]]]] (the context's echoes, engine::EchoPolicy)
 //!                                 [--temp T --top-p P --seed N]: sampled answers instead of the likeliest tokens
 //!                                 [--ids DIR]: each answer's tokens to DIR/<file's name>.ids (u32)
@@ -265,12 +265,13 @@ fn main() -> R<()> {
             let (n, turn) = (num("--n", 256.0) as usize, num("--turn", 16.0) as usize);
             let line = (m.opt.line, m.opt.line_cost, m.opt.units);
             let (cross, cost, ahead, warm) = (m.opt.cross, m.opt.cross_cost, m.opt.ahead, m.opt.warm);
-            let pols: Vec<(String, Policy, usize, f32, usize, usize, (bool, f32, usize))> = opt("--pols").unwrap_or_else(|| "0,1,2".into()).split(',').map(|p| {
+            let (mv, ldense) = (m.opt.mv, m.opt.line_dense);
+            let pols: Vec<(String, Policy, usize, f32, usize, usize, (bool, f32, usize), (bool, bool))> = opt("--pols").unwrap_or_else(|| "0,1,2".into()).split(',').map(|p| {
                 let (main, echo) = p.split_once('/').unwrap_or((p, ""));
                 let v: Vec<f32> = main.split(':').filter_map(|x| x.parse().ok()).collect();
                 (p.to_string(), Policy { max: v.first().map_or(0, |x| *x as usize), floor: v.get(1).copied().unwrap_or(0.3), all: v.get(2).copied().unwrap_or(0.0), echo: echo_policy(echo) },
                  v.get(3).map_or(cross, |x| *x as usize), v.get(4).copied().unwrap_or(cost), v.get(5).map_or(ahead, |x| *x as usize), v.get(6).map_or(warm, |x| *x as usize),
-                 (v.get(7).map_or(line.0, |x| *x != 0.0), v.get(8).map_or(line.1, |x| *x as f32), v.get(9).map_or(line.2, |x| *x as usize)))
+                 (v.get(7).map_or(line.0, |x| *x != 0.0), v.get(8).map_or(line.1, |x| *x as f32), v.get(9).map_or(line.2, |x| *x as usize)), (v.get(10).map_or(mv, |x| *x != 0.0), v.get(11).map_or(ldense, |x| *x != 0.0)))
             }).collect();
             let (temp, top_p, mut seed) = (num("--temp", 0.0) as f32, num("--top-p", 0.95) as f32, nextcuda_llm::sampling::Rng(num("--seed", 1.0) as u64));
             let mut pick = move |l: &[f32]| nextcuda_llm::sampling::sample(l, temp, top_p, &mut seed);
@@ -294,6 +295,8 @@ fn main() -> R<()> {
                     let i = if (k / pols.len()) % 2 == 0 { k % pols.len() } else { pols.len() - 1 - k % pols.len() };
                     (m.opt.cross, m.opt.cross_cost, m.opt.ahead, m.opt.warm) = (pols[i].2, pols[i].3, pols[i].4, pols[i].5);
                     (m.opt.line, m.opt.line_cost, m.opt.units) = pols[i].6;
+                    m.mv(pols[i].7 .0);
+                    m.opt.line_dense = pols[i].7 .1;
                     *m.times.lock().unwrap() = Default::default();
                     let (t0, mut made) = (Instant::now(), 0);
                     while made < turn && !over {

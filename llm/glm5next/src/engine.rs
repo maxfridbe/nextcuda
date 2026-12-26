@@ -29,6 +29,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "line", env: "NS_GLM_LINE", value: "0|1", help: "the rows of a verify pass one behind the other: the card does one row's dense part while the CPU has the experts of another (default 1; 0: side by side)", at: At::Load },
     EngineOption { name: "line-units", env: "NS_GLM_LINE_UNITS", value: "N", help: "a verify pass of more rows than this goes as this many units of neighbouring rows one behind the other, each unit side by side (its rows share the reads of their experts; each product of the card a row at a time: the same bits). Default 2 (passes of 2 rows: one a row); 0: one unit a row", at: At::Load },
     EngineOption { name: "dense", env: "NS_GLM_DENSE", value: "SPEC", help: "the dense matrices' types on the card: file (as stored, the default), q5k, q4k, or a list such as q4k,attn_=q5k,output=file - faster with room for more experts, other numbers (docs/ports/glm5next.md has what it costs)", at: At::Load },
+    EngineOption { name: "mv", env: "NS_GLM_MV", value: "0|1", help: "the card's products of a token's rows through the engine's own kernels: fewer, wider loads of the Q8_0 and Q4_K matrices and the attention heads, a pass's rows in one launch, the same bits (default 0)", at: At::Load },
+    EngineOption { name: "line-dense", env: "NS_GLM_LINE_DENSE", value: "0|1", help: "in a verify pass one behind the other, the dense layers before the first of experts once for all its rows (with mv each of their matrices read once), the same bits (default 0)", at: At::Load },
     EngineOption { name: "draft-max", env: "NS_GLM_DRAFT_MAX", value: "N", help: "drafts a verify pass takes at most (default 1, at most 5; 0: none)", at: At::Load },
     EngineOption { name: "draft-floor", env: "NS_GLM_DRAFT_FLOOR", value: "P", help: "a draft is verified when the draft block gives it at least this chance (default 0.3)", at: At::Load },
     EngineOption { name: "draft-all", env: "NS_GLM_DRAFT_ALL", value: "P", help: "and while all of them together are at least this likely to be right (default 0)", at: At::Load },
@@ -81,6 +83,8 @@ impl Options {
             line: var("NS_GLM_LINE").map_or(d.line, |v: usize| v != 0),
             units: var("NS_GLM_LINE_UNITS").unwrap_or(d.units),
             dense: var("NS_GLM_DENSE").unwrap_or_default(),
+            mv: var("NS_GLM_MV").map_or(d.mv, |v: usize| v != 0),
+            line_dense: var("NS_GLM_LINE_DENSE").map_or(d.line_dense, |v: usize| v != 0),
             ..d
         }
     }
