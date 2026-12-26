@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::ffi::c_int;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nextcuda_core::{At, DevBuf, EngineOption, Gpu, Result};
@@ -30,6 +31,11 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "cpu-rows", env: "NS_DS41_CPU_ROWS", value: "N", help: "an expert more rows of a pass take than this goes to the card (default 8)", at: At::Load },
     EngineOption { name: "prefetch", env: "NS_DS41_PREFETCH", value: "0|1", help: "a decode step reads the experts it guesses the next layer takes (that layer's router on this one's input) while this one computes (default 1)", at: At::Load },
     EngineOption { name: "expert-math", env: "NS_DS41_EXPERT_MATH", value: "q8|f32", help: "q8 (default): the card's expert products the host's int8 ones bit for bit, so that where an expert is multiplied does not change the result; f32: float32 on the card", at: At::Load },
+    EngineOption { name: "echo", env: "NS_DS41_ECHO", value: "0|1", help: "drafts taken from the conversation itself where its last tokens stood before (prompt lookup), verified as the drafter's are: the same text, fewer passes on copies (default 0)", at: At::Load },
+    EngineOption { name: "echo-min", env: "NS_DS41_ECHO_MIN", value: "N", help: "with echo: tokens the context's end must match there at least, 2 to 24 (default 12)", at: At::Load },
+    EngineOption { name: "echo-max", env: "NS_DS41_ECHO_MAX", value: "N", help: "with echo: echoes a step drafts at most, 1 to 7 (default 5)", at: At::Load },
+    EngineOption { name: "echo-share", env: "NS_DS41_ECHO_SHARE", value: "P", help: "with echo: the share of the earlier places' votes an echo needs (default 0.5)", at: At::Load },
+    EngineOption { name: "echo-seq", env: "NS_DS41_ECHO_SEQ", value: "LIST", help: "a bench's echo setting for each decoder in turn, cycling: 0 (none) or MIN:MAX:SHARE, comma-separated (default: the echo options for all)", at: At::Load },
     EngineOption { name: "upload", env: "NS_DS41_UPLOAD", value: "SHARE", help: "of the experts the host would multiply, the share copied to the card all the same, so that VRAM follows what is used (default 0.15)", at: At::Load },
 ];
 
@@ -142,7 +148,12 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     }
     let block = model.draft.as_ref().map_or(0, |d| d.block);
     let pol = Policy { max: dmax.min(block), p_min: var("NS_DS41_DRAFT_P_MIN").unwrap_or(0.0) };
-    Ok(Box::new(Served { m: model, pol, work: Mutex::new(()), last: Mutex::new(Default::default()) }))
+    let echo = EchoPol::of_env();
+    let echo_seq = std::env::var("NS_DS41_ECHO_SEQ").ok().filter(|v| !v.trim().is_empty()).map(|v| EchoPol::list(&v)).transpose()?.unwrap_or_default();
+    if echo.is_some() || !echo_seq.is_empty() {
+        log(format!("deepseek41 echo: {echo:?}{}", if echo_seq.is_empty() { String::new() } else { format!(", decoders in turn {echo_seq:?}") }));
+    }
+    Ok(Box::new(Served { m: model, pol, work: Mutex::new(()), last: Mutex::new(Default::default()), echo, echo_seq, decoders: AtomicUsize::new(0) }))
 }
 
 /// A session's state in host memory (`Engine::save`)
@@ -169,6 +180,49 @@ pub struct Served<'g> {
     work: Mutex<()>,
     /// NS_DS41_TRACE: the counts at the last session's start
     last: Mutex<(crate::forward::Times, crate::store::Stats)>,
+    /// NS_DS41_ECHO: drafts from the conversation; NS_DS41_ECHO_SEQ: a setting for each decoder in turn (a bench's)
+    echo: Option<EchoPol>,
+    echo_seq: Vec<Option<EchoPol>>,
+    decoders: AtomicUsize,
+}
+
+/// When the conversation's own continuation is drafted: its match at least `min` tokens long with at least `share` of the
+/// votes, `max` drafts at most
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EchoPol {
+    pub min: usize,
+    pub max: usize,
+    pub share: f32,
+}
+
+/// A verify pass's rows at most (`Engine::max_verify`)
+const VERIFY: usize = 8;
+
+impl EchoPol {
+    fn of_env() -> Option<EchoPol> {
+        (var::<u8>("NS_DS41_ECHO").unwrap_or(0) != 0).then(|| EchoPol {
+            min: var("NS_DS41_ECHO_MIN").unwrap_or(12usize).clamp(2, crate::echo::REACH),
+            max: var("NS_DS41_ECHO_MAX").unwrap_or(5usize).clamp(1, VERIFY - 1),
+            share: var("NS_DS41_ECHO_SHARE").unwrap_or(0.5),
+        })
+    }
+    /// "0,12:5:0.5,...": none, or MIN:MAX:SHARE
+    fn list(v: &str) -> Result<Vec<Option<EchoPol>>> {
+        v.split(',').map(|x| {
+            let x = x.trim();
+            if x == "0" {
+                return Ok(None);
+            }
+            let f: Vec<&str> = x.split(':').collect();
+            match f[..] {
+                [a, b, c] => match (a.parse::<usize>(), b.parse::<usize>(), c.parse::<f32>()) {
+                    (Ok(a), Ok(b), Ok(c)) => Ok(Some(EchoPol { min: a.clamp(2, crate::echo::REACH), max: b.clamp(1, VERIFY - 1), share: c })),
+                    _ => Err(e(format!("NS_DS41_ECHO_SEQ: {x:?} is not MIN:MAX:SHARE"))),
+                },
+                _ => Err(e(format!("NS_DS41_ECHO_SEQ: {x:?} is not 0 or MIN:MAX:SHARE"))),
+            }
+        }).collect()
+    }
 }
 
 /// How a block is drafted and cut: `max` rows (0: no drafts), cut before the first draft whose confidence is below `p_min`
@@ -206,11 +260,35 @@ pub struct Ds41Decoder {
     draft: bool,
     /// drafts verified, accepted
     counts: (u64, u64),
+    /// the conversation's index for echoes (built at the first step from the session's tokens), when they are drafted
+    echo: Option<EchoPol>,
+    ix: crate::echo::Echo,
+    /// steps, those with echoes, echoes verified, accepted
+    ecount: (u64, u64, u64, u64),
+}
+
+impl Ds41Decoder {
+    fn new(logits: Option<Vec<f32>>, next: Option<u32>, draft: bool, echo: Option<EchoPol>) -> Ds41Decoder {
+        Ds41Decoder { logits, next, draft, counts: (0, 0), echo, ix: Default::default(), ecount: (0, 0, 0, 0) }
+    }
+}
+
+impl Drop for Ds41Decoder {
+    fn drop(&mut self) {
+        // NS_DS41_ECHO_STATS=1: a bench's line for each generation
+        if self.echo.is_some() && std::env::var("NS_DS41_ECHO_STATS").as_deref() == Ok("1") {
+            let (n, k, t, a) = self.ecount;
+            eprintln!("[deepseek41 echo {:?}: {n} steps, {k} with echoes ({:.1}%), {a} of {t} echoes accepted]", self.echo.unwrap(), 100.0 * k as f64 / n.max(1) as f64);
+        }
+    }
 }
 
 impl DecoderState for Ds41Decoder {
     fn drafts(&self) -> (u64, u64) {
         self.counts
+    }
+    fn lookup_drafts(&self) -> (u64, u64) {
+        (self.ecount.2, self.ecount.3)
     }
     fn pending(&mut self) -> Option<u32> {
         self.next.take()
@@ -225,6 +303,14 @@ fn sess_mut(s: &mut Session) -> Result<&mut Sess> {
 }
 
 impl Served<'_> {
+    /// A new decoder's echo setting: NS_DS41_ECHO_SEQ's next, else NS_DS41_ECHO's
+    fn echo_pol(&self) -> Option<EchoPol> {
+        if self.echo_seq.is_empty() {
+            return self.echo;
+        }
+        self.echo_seq[self.decoders.fetch_add(1, Ordering::Relaxed) % self.echo_seq.len()]
+    }
+
     /// NS_DS41_TRACE=1: at each new session (a request read from its start), what the engine did since the last one -
     /// the times and the store's counts as differences, the token hashes, the RAM slots held - one line on stderr
     fn trace(&self) {
@@ -329,7 +415,7 @@ impl Engine for Served<'_> {
         self.m.chunk
     }
     fn max_verify(&self) -> usize {
-        8
+        VERIFY
     }
     fn cache_fingerprint(&self) -> String {
         // (the drafter's windows are part of a session: a checkpoint with them fits only an engine with the same drafter)
@@ -386,22 +472,34 @@ impl Engine for Served<'_> {
         false
     }
     fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
-        Decoder::new(Ds41Decoder { logits: Some(logits), next: None, draft, counts: (0, 0) })
+        Decoder::new(Ds41Decoder::new(Some(logits), None, draft, self.echo_pol()))
     }
     fn decoder_after(&self, next: u32, draft: bool) -> Decoder {
-        Decoder::new(Ds41Decoder { logits: None, next: Some(next), draft, counts: (0, 0) })
+        Decoder::new(Ds41Decoder::new(None, Some(next), draft, self.echo_pol()))
     }
     fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let d = d.get_mut::<Ds41Decoder>().ok_or_else(|| e("a decoder of another engine"))?;
         let l = match (d.logits.take(), d.next.take()) {
             (Some(l), _) => l,
-            (None, Some(x)) if d.draft && self.has_draft() => {
+            (None, Some(x)) if d.draft && (self.has_draft() || d.echo.is_some()) => {
                 let _w = self.work.lock().unwrap();
                 let s = sess_mut(s)?;
-                // a block of the policy's rows always (its rows see each other), as many of its drafts as are confident and fit
-                let block = self.m.draft(s, x, self.pol.max, &mut *tap)?;
-                let n = self.pol.cut(&block).min(s.max_ctx.saturating_sub(s.pos + 1));
-                let rows: Vec<u32> = std::iter::once(x).chain(block[..n].iter().map(|b| b.0)).collect();
+                let room = s.max_ctx.saturating_sub(s.pos + 1);
+                let mut rows = vec![x];
+                // the conversation's own continuation when its match is long enough, else the drafter's block: a block of
+                // the policy's rows always (its rows see each other), as many of its drafts as are confident and fit
+                let mut echoes = 0;
+                if let Some(p) = d.echo {
+                    d.ix.sync(&s.toks);
+                    rows.extend(d.ix.chain(x, p.min, p.max.min(room), p.share));
+                    echoes = rows.len() - 1;
+                }
+                if echoes == 0 && self.has_draft() {
+                    let block = self.m.draft(s, x, self.pol.max, &mut *tap)?;
+                    let n = self.pol.cut(&block).min(room);
+                    rows.extend(block[..n].iter().map(|b| b.0));
+                }
+                let n = rows.len() - 1;
                 let p0 = s.pos;
                 let logits = self.m.pass(s, &rows, rows.len(), &mut *tap)?;
                 let mut out = Vec::with_capacity(rows.len());
@@ -416,6 +514,11 @@ impl Engine for Served<'_> {
                     self.m.rollback(s, p0 + out.len())?;
                 }
                 d.counts = (d.counts.0 + n as u64, d.counts.1 + out.len() as u64 - 1);
+                let ec = &mut d.ecount;
+                ec.0 += 1;
+                if echoes > 0 {
+                    (ec.1, ec.2, ec.3) = (ec.1 + 1, ec.2 + echoes as u64, ec.3 + out.len() as u64 - 1);
+                }
                 d.next = out.last().copied();
                 return Ok(out);
             }
@@ -465,6 +568,9 @@ impl Engine for Served<'_> {
         let mut v = vec![format!("deepseek41: {:?}; experts {:?}", self.m.times.lock().unwrap(), s)];
         if self.has_draft() {
             v.push(format!("deepseek41 drafts: {:?}", self.pol));
+        }
+        if let Some(p) = self.echo {
+            v.push(format!("deepseek41 echoes: {p:?}"));
         }
         v
     }
