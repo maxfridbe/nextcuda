@@ -36,6 +36,8 @@ verify attention, fused small kernels, an opt-in tensor-core decode attention); 
   - nemotronh's `ns_nh_mmvq_one` for decode rows when no drafter is loaded, and for Q5_K, which the tiles lack;
   - ergo's ring store.
 - The token table lives in mapped host memory (NS_MG_EMBED_HOST, default on), which frees 0.76 GB for context.
+- Past what the card holds (to the model's 1M tokens) the full layers' caches grow and layers' matrices stream from
+  pinned host memory (`long.rs`, NS_MG_LONG; "Contexts past the card" below).
 - The drafter (`draft.rs`):
   - Taps the residual going into layers 2, 14, 26, 38 and 50.
   - fc and the encoder norm turn those rows into each drafter layer's keys and values, stored in its own window ring
@@ -835,6 +837,88 @@ fixed cost a launch, wave quantization and each block's re-read of x leave about
 the tile products (`mq_blocks`, `mr_go`), now moving to museglimmer's silo; a change must keep v1_k's, mr_k's and
 mq_k's splits giving the same bits.
 
+## Contexts past the card (to 700K and beyond; 2026-12-26)
+
+The model is trained to 1,048,576 tokens. Of its 52 layers, 39 attend over a 2,048-token window ring; only the 13 full
+layers keep the whole context, 13 KB a token in all (9.5 GB at 716,800 tokens). The weights (11.5 GiB here with the
+token table in host memory) and the drafter (1.45 GiB) leave room for about 70K tokens.
+
+`long.rs` takes a session past that. It is on by itself when the sessions asked for more than the card holds
+(`--ctx max`, or a context above the room the load reports), and NS_MG_LONG=1 or 0 forces it:
+
+- **The full layers' caches grow with the session.** They start at NS_MG_KV_START (16,384 positions) and grow to the
+  next multiple of 16,384, or less when that much would stream a layer and less would not. A grown cache is a new
+  allocation with the positions so far copied in (rows are [kv head][cap][128] halves, so only the stride changes).
+  The attention kernels index keys by absolute position and split them at absolute multiples of 512, so a session's
+  bits do not depend on its caches' sizes.
+- **When the card runs out of room** (less than NS_MG_LONG_RESERVE_MIB, 128, would stay free), **layers' matrices move
+  to pinned host memory**, a layer at a time: odd layers from
+  the top first, then the even ones, so a pass's copies overlap the resident layers between them. They stream through
+  two VRAM slots, each layer copied into its slot on the copy lane while the layers before it run (a ticket for the
+  slot's last reader, a ticket for the copy). The products read the same bytes at another address: the same bits. The
+  norms stay on the card (a post norm reads the next layer's).
+- **A new conversation gives the room back.** A reset or a restored checkpoint shrinks the caches to what it needs, and
+  the streamed layers return to the card while there is room.
+- Short verify passes (up to 32 rows) keep a partial result per split of 512 keys. Past about 240K positions the tree
+  and the chained drafts are held to the rows the arena's 240 MB share holds (10 rows at 700K), and a prompt's short
+  last chunk is read in passes of that many rows.
+- Checkpoints (save, restore, copying a session) move contiguous runs of positions, not a row at a time: a 700K
+  checkpoint (9.5 GB) is a few copies a head.
+
+The cost is a little VRAM: each layer's matrices are an allocation of their own, and the rounding takes about 57 MB
+(the load's plan reports room for 65,932 tokens against 70,343; a 63K prompt still runs with no layer streamed). NS_MG_LONG=0 gives the single slab and fixed caches back.
+
+### Exactness
+
+Token ids against the single slab (NS_MG_LONG=0), 256 tokens, `--ignore-eos`, seed 7, on a 9.0K-token prompt (Rust
+sources) and the 17K-token code prompt, at temperature 0 and 1: 20 of 20 the same.
+
+| run | how | vs |
+|---|---|---|
+| big | `--ctx 716800`: the long mode on by itself, caches from 16K, grown to 24K (the 17K prompt) | the slab, drafted |
+| grow | NS_MG_LONG=1, NS_MG_KV_START=8192: caches grown 8K -> 16K -> 24K during the prompt | the slab, drafted |
+| stream | as grow, with NS_MG_LONG_STREAM=26: half the layers streamed every pass | the slab, drafted |
+| pstream | as stream, plain (`--no-mtp`, NS_MG_TILES_FROM=1) | the slab, plain |
+
+The slab's drafted text is its plain text in all four as well. `spec-check` with 26 layers streamed and the caches
+from 8K: 0 of 126 rows not bit for bit (2-row passes against one-token passes). Unit tests: the copy runs cover a span
+and wrap in neither ring; the verify rows held past ~240K fit the attention's scratch.
+
+### Speed
+
+RTX A5000 laptop card (16 GB, PCIe 4.0 x8: ~11.5 GB/s from pinned memory), drafter on, temperature 0, seed 7,
+reasoning strength low. "installed" is the program before this (6cf231d, one slab) at its card's `--ctx max:65536`;
+"700K" is this one at `--ctx 716800`, the long mode on by itself.
+
+| prompt | installed: load, prompt, writing | 700K: load, prompt, writing | layers streamed |
+|---|---|---|---|
+| 1.4K edit | 6.2 s, 774 tok/s, 186.9 tok/s | 6.1 s, 774 tok/s, 187.1 tok/s | 0 |
+| 4.1K code | 6.2 s, 760 tok/s, 83.8 tok/s | 6.2 s, 758 tok/s, 83.4 tok/s | 0 |
+| 17K code | 6.1 s, 729 tok/s, 65.4 tok/s | 6.2 s, 722 tok/s, 64.9 tok/s | 0 |
+| 63K Rust sources | 6.1 s, 657 tok/s, 84.6 tok/s 6.1 s, 666 tok/s, 84.9 tok/s | 0 |
+| 133K Rust sources | - | 572 tok/s (3.9 min), 27.3 tok/s | 7 (1.7 GiB a pass) |
+| 263K Rust sources | - | 468 tok/s (9.4 min), 10.8 tok/s | 18 (3.9 GiB a pass) |
+| 696K Rust sources | - | 286 tok/s (40.5 min), 6.0 tok/s | 41 (8.75 GiB a pass) |
+
+The 133K and 263K runs grew their caches by half again (the first policy): the 263K one to 331,776 positions, about
+four layers more streamed than it needed. Steps of 16,384 now hold that to about one. The first policy also streamed
+3 layers at 63K (74.1 tok/s): growth past the card's room and the plan's whole 300 MB reserve asked of a card whose
+first passes had taken part of it. The steps stop at what fits, and growth keeps NS_MG_LONG_RESERVE_MIB (128) free.
+
+A pass's time past the card is the copies: each streamed layer is ~0.23 GB at ~11.5 GB/s, ~20 ms, and a 16-row verify
+pass is ~55 ms of work on the card. Reading a prompt overlaps them (a 512-row chunk is ~0.7 s of products), so the
+prompt rate falls with the attention's length, not with the streaming: about 1.33 ms a token plus 6.3 us a token of
+context. Writing falls with the layers streamed. Plain decoding (no drafter) with 26 layers streamed wrote 2.1 tokens
+a second against 17.
+
+Pinned host memory: none until a conversation outgrows the card, then the streamed layers' matrices (about 0.23 GB a
+layer). At 696K tokens that was 41 layers, 8.75 GiB, besides the token table's 0.76 GB (pinned as before). A server's
+prompt cache keeps a checkpoint at a prompt's stops: at 700K one is 9.5 GB of host memory (or of `--cache-dir`), and
+it saves a follow-up turn the 40 minutes.
+
+The 696K run (the repo's Rust sources, a codename planted after the third file, 0.3% in): 41.3 minutes end to end, and
+the answer gave the codename and what the last file does, both right. The 133K run did as well.
+
 ## Open
 
 - Tool calls in Muse 1.5's `<atem:function_calls>` form are not parsed from the answer yet. The card says
@@ -853,6 +937,9 @@ mq_k's splits giving the same bits.
   norms 0.4. Most of that is launch and latency (16 blocks a norm).
 - The small matrices' products (q/k/v/gate and attn_output, 11.3 ms of a 16-row pass) run at about 190 GB/s against
   290-370 for the large ones: about 5 ms a pass, in the tile products' scheduling (phase K).
+- Past the card, writing is the copies: 41 streamed layers at 696K are 8.75 GiB a pass over a link that runs at x8
+  (~11.5 GB/s), so 6 tokens a second with the drafter (2-ish plain). Larger verify trees past ~240K positions (more
+  attention scratch) would spread a pass's copies over more tokens; so would a narrower card-side cache format.
 - NS_MG_ATTN_TCV=1 is the default since 2026-12-26 (the user accepted its rounding: KL 0.0012 to 0.0040, top-1 the
   same 96.1-99.6%, phase K). It takes a 4K step 75.9 -> 71.0 ms and a 16K step 86.2 -> 73.6. NS_MG_ATTN_TCV=0 gives
   the earlier bits (attn_mq_k / attn_k); the tables above it ran with them.

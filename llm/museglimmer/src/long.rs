@@ -17,8 +17,11 @@ use nextcuda_core::{DevBuf, Gpu, HostBuf};
 
 use crate::{e, Layer, Mat, Result};
 
-/// A cache's growth step (positions)
+/// A session's first caches and a restored checkpoint's are multiples of this (positions)
 pub(crate) const ALIGN: usize = 8192;
+/// A cache's growth: to the next multiple of this (positions; 16,384 are 218 MB of the full layers' caches, about a
+/// layer's matrices)
+pub(crate) const STEP: usize = 16384;
 
 /// Where a layer's eight matrices sit in its own buffer (q, k, v, gate, o, ffn_gate, up, down)
 pub(crate) struct Place {

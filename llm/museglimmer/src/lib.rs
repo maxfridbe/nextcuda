@@ -574,7 +574,10 @@ impl Muse {
         let mut layer_bufs = Vec::new();
         let (long, long_max) = if long_mode {
             let cap0 = env_usize("NS_MG_KV_START").unwrap_or(16384).max(long::ALIGN).next_multiple_of(long::ALIGN);
-            let mut lg = long::Long::new(&gpu, std::mem::take(&mut bufs), places, cap0, reserve);
+            // what a pass keeps free when the caches grow (the plan's reserve less what the first passes take: their
+            // kernels' modules, the products' scratch)
+            let rt_reserve = env_usize("NS_MG_LONG_RESERVE_MIB").unwrap_or(128) << 20;
+            let mut lg = long::Long::new(&gpu, std::mem::take(&mut bufs), places, cap0, rt_reserve);
             // what a session can grow to with every layer's matrices streamed (the slots' room taken out)
             let room = (free + lg.evictable()).saturating_sub(2 * lg.slot_bytes() + reserve + fixed);
             let cap = env_usize("NS_MG_LONG_CTX").unwrap_or(g.ctx).min(g.ctx);
@@ -1127,8 +1130,9 @@ impl Muse {
         Ok(rows)
     }
 
-    /// The long mode: the session's full-layer caches hold `need` positions (grown by half again at least, in steps of
-    /// long::ALIGN); `keep`: the positions so far copied over (else the caches are about to be written whole)
+    /// The long mode: the session's full-layer caches hold `need` positions. They grow to the next multiple of
+    /// long::STEP, or less when that much would push a layer off the card and less would not: a step streams at most
+    /// about one layer more than the context needs
     fn ensure_cap(&self, lg: &mut long::Long, s: &mut MSession, need: usize, keep: bool) -> Result<()> {
         let g = &self.g;
         let Some(first) = g.swa.iter().position(|w| !*w) else { return Ok(()) };
@@ -1136,8 +1140,15 @@ impl Muse {
         if need <= cur {
             return Ok(());
         }
-        let target = need.max(cur + cur / 2).next_multiple_of(long::ALIGN).min(s.max_ctx).max(need);
-        self.resize_full(lg, s, target, keep)
+        let full = g.swa.iter().filter(|w| !**w).count();
+        let per = 2 * full * g.heads_kv * g.head * 2;
+        let free = (self.gpu.free_or_guess()? as usize).saturating_sub(lg.reserve);
+        let fit_now = cur + free / per;
+        let mut target = need.next_multiple_of(long::STEP);
+        if target > fit_now && fit_now >= need {
+            target = fit_now;
+        }
+        self.resize_full(lg, s, target.min(s.max_ctx).max(need), keep)
     }
 
     /// The long mode: the full layers' caches made `cap` positions (bigger or smaller; positions [0, pos) copied when
