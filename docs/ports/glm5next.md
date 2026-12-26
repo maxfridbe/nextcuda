@@ -53,7 +53,7 @@ Against llama.cpp (commit 6790357d4) with the same weights, every position of th
   in two and three units, side by side, and after the block's draft (`NS_GLM_ECHO_MODE=1`): the same tokens as without drafts
   over all 1143 to 1200 of each of the 16 answers. Through the engine's own step (`nextcuda llm generate`, the conversation
   from `set_context`) echoes off and on gave the same 783 tokens, 561 of 567 echoes kept.
-- 32 kernel checks against plain definitions in double precision pass.
+- 32 kernel checks against plain definitions in double precision pass, and the engine's own products (`NS_GLM_MV`) give nemotronh's bits.
 
 ## Speed
 
@@ -144,6 +144,34 @@ What made the difference, at 4181 tokens unless noted:
 
 A request that comes while a long prompt is being read waits for the group's end: up to 21 s (calculated), less with a smaller `NS_GLM_GROUP`.
 With `--parallel 2` the server reads three groups in a go beside an answer, which then pauses for up to a minute (calculated): take 2048 there.
+
+### The card's products (`NS_GLM_MV`, `NS_GLM_LINE_DENSE`, both off)
+
+- `NS_GLM_MV=1`: the card's products of a pass's rows through the engine's own kernels (`glm_mv.cu`). A Q8_0 block is nine aligned
+  words where nemotronh's kernel reads 17 halves, Q4_K's 16-byte head one load, a row a warp. The latent attention's 64 heads
+  (8 or 16 pieces a row) keep every lane busy. A unit's rows go in one launch that reads each matrix once, and each row still gets the
+  bits of a product of its own: each lane adds the same pieces in the same order and the sums meet as in nemotronh's kernel.
+- `NS_GLM_LINE_DENSE=1`: the three dense layers before the first of experts go once for all the rows of a verify pass instead of a
+  unit at a time. Nothing on the CPU overlaps them, and with MV each of their matrices is read once.
+- **Alone on the card** (cudaEvent, the engine's shapes, a column, best of 5): nemotronh's products of a token 20.7 ms back to back,
+  ours 19.3. The output head 1723 to 1561 µs (391 to 432 GB/s), the dense layers' 143 to 128 µs, the latent attention's output 187 to 169,
+  the k_b heads 41.5 to 25.3. The large matrices already ran at 370 to 410 GB/s, so a token's card work has little more to give.
+- **Answers**: one process for each setting over the whole answer, the installed settings otherwise (experts crossing), context 16384:
+
+| tok/s (ms a token) | installed | MV | MV + LDENSE |
+|---|---|---|---|
+| edit, greedy (414 tokens, 73 passes) | 22.90 (43.7) | 24.96 (40.1) | **25.16 (39.7)** |
+| edit, sampled, seed 7 (the same 414 and 73) | 22.83 (43.8) | 24.71 (40.5) | **24.94 (40.1)** |
+| chat, greedy (311 tokens, 176 passes) | 20.02 (50.0) | 20.65 (48.4) | **21.23 (47.1)** |
+| chat, sampled, seed 7 (313 tokens, 191 passes) | 18.90 (52.9) | 19.54 (51.2) | **20.06 (49.9)** |
+
+  Waiting for the card fell from 17.2 to 5.0 ms an edit pass and from 16.0 to 12.2 ms a chat pass. Without drafts (settings taking
+  turns of 16 tokens over the five chats, two runs) MV gave 15.63 and 15.62 tok/s against 15.36 and 15.29.
+- **The same bits**: `test/check.cpp` checks mv and mv_ptrs against nemotronh's products bit for bit (6 shapes, 1 to 8 columns
+  alone and together, both kinds of heads). `glm rows` with both on: 2 to 6 rows at once the same bits as one at a time, at
+  position 40 and at 2100. With no expert moving, two edits and two chats, greedy and sampled, the installed setting against MV and
+  LDENSE taking turns of 8 tokens with the draft block, no drafts, three units and nemotronh's products: the same tokens over
+  all 800 to 810 of each answer. With experts crossing, the runs of the table: the same tokens in all three columns.
 
 ### Tried and not kept
 
