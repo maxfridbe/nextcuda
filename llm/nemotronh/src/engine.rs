@@ -83,13 +83,18 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     Ok(Box::new(Served { m, work: Mutex::new(()), profile }))
 }
 
+/// VRAM a split leaves unplanned on each card: `load` reads what is free again and finds a little less (2 MiB on the
+/// 5070). Cascade-3 Q4_K_S over a 3060 and a 5070 cut at layer 27, which fit by 1 MiB here and missed by 1 MiB there: one
+/// layer's experts went through the cache (decode 138 -> 110 tok/s)
+const SPLIT_SPARE: u64 = 64 << 20;
+
 /// Where the layers split over `gpus` (cut points, 0 first and the layer count last): NS_SPLIT=A[,B..] (each GPU's layers
 /// but the last's) pins them. Else two cards take the split that puts the most layers on the last (the head's) with both
 /// whole in what they report free (none: the first card as many as fit, the rest on the last, its experts through its
 /// cache); more cards from the last back, each as many of the last layers left as fit, the first whatever remains
 fn split(f: &Gguf, g: &crate::Geometry, gpus: &[Arc<Gpu>], o: &Options, log: &mut dyn FnMut(String)) -> Result<Vec<usize>> {
     let n = gpus.len();
-    let free: Vec<u64> = gpus.iter().map(|gp| gp.memory().map(|(t, f)| f.unwrap_or(t))).collect::<Result<_>>()?;
+    let free: Vec<u64> = gpus.iter().map(|gp| gp.memory().map(|(t, f)| f.unwrap_or(t).saturating_sub(SPLIT_SPARE))).collect::<Result<_>>()?;
     // (two cards: layers 0..c on the first, c.. and the head on the second, each part whole in what its card has free)
     let fits = |c: usize| n == 2 && NemotronH::part_need(f, g, o, 0, c) <= free[0] && NemotronH::part_need(f, g, o, c, g.layers) <= free[1];
     let mut cuts = vec![0usize; n + 1];
