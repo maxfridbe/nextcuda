@@ -277,6 +277,8 @@ pub struct Times {
     /// the silo's one-row decode paths taken (n == 1 products alone, batched launches, the few-row attention)
     pub mv1: u64,
     pub mv1_many: u64,
+    /// NS_DS41_ROWS_SILO: the silo's few-row product launches
+    pub mvn: u64,
     pub attend1: u64,
     /// a one-row pass's router readbacks: how many, their wall time, the main thread's CPU time in them
     /// (CLOCK_THREAD_CPUTIME_ID): near the wall time, the thread spun while it waited; near 0, it slept
@@ -289,6 +291,35 @@ pub struct Times {
     /// FNV-1a over the tokens of passes of more than one token (the prompts as read), and over every token fed
     pub prompt_hash: u64,
     pub fed_hash: u64,
+    /// passes of 1 to 8 rows by their rows (a decode step, a draft's check): passes, seconds, and of them the layers', the
+    /// FFN's, the experts', the store's `place`, the host's products, the card waited for, ex_s; the store's uploads,
+    /// host products and demand reads in them; NS_DS41_STAGE_TIMES' six stages
+    pub by_rows: [[f64; 18]; 9],
+}
+
+/// NS_DS41_ROWS_SILO=1: the products of a pass of 2 to 8 rows (a draft's check) on the silo's few-row kernel
+/// (ns_ds41s_mvn_many: the same bits as one row at a time, the weights decoded once for the rows; a layer's q_a and kv,
+/// its o_a groups, its shared expert's gate and up and its two routers each in one launch). ROWS_FORCE: a bench's
+/// setting for the passes from now on (0: the environment's, 1 off, 2 on; NS_DS41_ROWS_SEQ)
+pub static ROWS_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub fn rows_silo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match ROWS_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => *ON.get_or_init(|| std::env::var("NS_DS41_ROWS_SILO").as_deref() == Ok("1")),
+    }
+}
+
+/// NS_DS41_ROWS_HG4: with NS_DS41_ROWS_SILO and NS_DS41_ATT_ROPE, the fewest rows of a pass whose attention takes four
+/// heads a block (default 3; the same bits). 0 or past 15: never
+fn rows_hg4() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| match std::env::var("NS_DS41_ROWS_HG4").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => 3,
+    })
 }
 
 /// NS_DS41_AHEAD_ROWS: the fewest rows of a prompt pass whose layers read the next layer's uncached experts ahead
@@ -864,6 +895,10 @@ impl<'g> Model<'g> {
 
     #[allow(clippy::too_many_arguments)]
     fn mv(&self, m: &Mat, row0: usize, rows: usize, x: *const f32, xs: usize, y: *mut f32, ys: usize, n: usize) -> Result<()> {
+        // a draft's check (NS_DS41_ROWS_SILO): the silo's few-row product, the same bits
+        if (2..=8).contains(&n) && self.mvn_many(n, &[(m, row0, rows, x, xs, y, ys)])? {
+            return Ok(());
+        }
         // SAFETY: rows [row0, row0 + rows) of the matrix; x n rows of xs floats (cols read), y n rows of ys (rows written).
         let w = unsafe { (m.buf.ptr() as *const u8).add(row0 * m.rb) };
         // a one-row pass on the silo's product of the same bits (Q5_K: the faster one; F32 and Q8_0 alone stay on the
@@ -912,6 +947,39 @@ impl<'g> Model<'g> {
         Ok(true)
     }
 
+    /// Products of a pass of `t` rows (2 to 8) in one launch of the silo's few-row kernel (NS_DS41_ROWS_SILO; the same bits
+    /// as one row at a time): entries (the matrix, its first row, rows, x, x's row stride, y, y's row stride), all of one
+    /// type and width. False when it is off, the silo has none or does not take them (nothing done)
+    #[allow(clippy::type_complexity)]
+    fn mvn_many(&self, t: usize, e: &[(&Mat, usize, usize, *const f32, usize, *mut f32, usize)]) -> Result<bool> {
+        if !(2..=8).contains(&t) || e.is_empty() || e.len() > 8 || !rows_silo() {
+            return Ok(false);
+        }
+        let Some((s, f)) = self.silo.and_then(|s| s.mvn_many.map(|f| (s, f))) else { return Ok(false) };
+        let m = e[0].0;
+        let ty = m.ty.code() as c_int;
+        // SAFETY: arithmetic only.
+        if e.iter().any(|a| a.0.ty != m.ty || a.0.cols != m.cols || !(a.3 as usize).is_multiple_of(16) || !a.4.is_multiple_of(4)) || unsafe { (s.mv1_supported)(ty, m.cols as i64) } == 0 {
+            return Ok(false);
+        }
+        // SAFETY: rows [r0, r0 + n) of each matrix (rb bytes apart).
+        let w: Vec<*const c_void> = e.iter().map(|a| unsafe { (a.0.buf.ptr() as *const u8).add(a.1 * a.0.rb) as *const c_void }).collect();
+        if w.iter().any(|p| !(*p as usize).is_multiple_of(16)) {
+            return Ok(false);
+        }
+        let rb: Vec<i64> = e.iter().map(|a| a.0.rb as i64).collect();
+        let rows: Vec<i64> = e.iter().map(|a| a.2 as i64).collect();
+        let xs: Vec<*const f32> = e.iter().map(|a| a.3).collect();
+        let xst: Vec<i64> = e.iter().map(|a| a.4 as i64).collect();
+        let ys: Vec<*mut f32> = e.iter().map(|a| a.5).collect();
+        let yst: Vec<i64> = e.iter().map(|a| a.6 as i64).collect();
+        self.times.lock().unwrap().mvn += 1;
+        // SAFETY: as above: x t rows of xst floats (cols read), y t rows of yst (rows written), each entry.
+        ffi::check(unsafe { f(self.raw(), ty, e.len() as c_int, w.as_ptr(), rb.as_ptr(), xs.as_ptr(), xst.as_ptr(), ys.as_ptr(), yst.as_ptr(), rows.as_ptr(), m.cols as i64, t as i64) },
+                   "silo mvn_many")?;
+        Ok(true)
+    }
+
     /// (m1 . x1, m2 . x2) for T rows: one launch of the silo's for a one-row pass when it takes both
     fn mm_pair(&self, m1: &Mat, x1: &DevBuf, m2: &Mat, x2: &DevBuf, t: usize) -> Result<(DevBuf, DevBuf)> {
         if t == 1 {
@@ -921,6 +989,15 @@ impl<'g> Model<'g> {
             }
             self.mv(m1, 0, m1.rows, x1.fp(), m1.cols, y1.fp(), m1.rows, 1)?;
             self.mv(m2, 0, m2.rows, x2.fp(), m2.cols, y2.fp(), m2.rows, 1)?;
+            return Ok((y1, y2));
+        }
+        if (2..=8).contains(&t) && rows_silo() {
+            let (y1, y2) = (self.arena.f32(t * m1.rows)?, self.arena.f32(t * m2.rows)?);
+            if self.mvn_many(t, &[(m1, 0, m1.rows, x1.fp(), m1.cols, y1.fp(), m1.rows), (m2, 0, m2.rows, x2.fp(), m2.cols, y2.fp(), m2.rows)])? {
+                return Ok((y1, y2));
+            }
+            self.mv(m1, 0, m1.rows, x1.fp(), m1.cols, y1.fp(), m1.rows, t)?;
+            self.mv(m2, 0, m2.rows, x2.fp(), m2.cols, y2.fp(), m2.rows, t)?;
             return Ok((y1, y2));
         }
         Ok((self.mm(m1, x1, t)?, self.mm(m2, x2, t)?))
@@ -966,6 +1043,7 @@ impl<'g> Model<'g> {
             return Err(e(format!("{} tokens past a session of {}", s.pos + toks.len(), s.max_ctx)));
         }
         let t0 = std::time::Instant::now();
+        let snap = (toks.len() <= 8).then(|| (*self.times.lock().unwrap(), self.store.lock().unwrap().stats));
         // a picture's rows made before the chunks take the arena (the tower runs in it)
         if toks.iter().any(|&x| crate::vision::is_image(x)) {
             self.images_ready(toks)?;
@@ -988,7 +1066,17 @@ impl<'g> Model<'g> {
             out.extend(self.chunk(s, &toks[at..end], want.start - at..want.end - at, tap)?);
             at = end;
         }
+        let sb = snap.map(|_| self.store.lock().unwrap().stats);
         let mut tm = self.times.lock().unwrap();
+        if let (Some((a, sa)), Some(sb)) = (snap, sb) {
+            let d = [1.0, t0.elapsed().as_secs_f64(), tm.layers_s - a.layers_s, tm.ffn_s - a.ffn_s, tm.experts_s - a.experts_s, tm.place_s - a.place_s,
+                     tm.host_s - a.host_s, tm.card_s - a.card_s, tm.ex_s.iter().sum::<f64>() - a.ex_s.iter().sum::<f64>(),
+                     (sb.uploads - sa.uploads) as f64, (sb.host - sa.host) as f64, (sb.demand_reads - sa.demand_reads) as f64,
+                     tm.stage_s[0] - a.stage_s[0], tm.stage_s[1] - a.stage_s[1], tm.stage_s[2] - a.stage_s[2], tm.stage_s[3] - a.stage_s[3],
+                     tm.stage_s[4] - a.stage_s[4], tm.stage_s[5] - a.stage_s[5]];
+            let b = &mut tm.by_rows[toks.len()];
+            b.iter_mut().zip(d).for_each(|(x, y)| *x += y);
+        }
         tm.tokens += toks.len() as u64;
         tm.passes += 1;
         tm.fed_hash = fnv(tm.fed_hash, toks);
@@ -1573,7 +1661,8 @@ impl<'g> Model<'g> {
         let rp = &self.ropes[usize::from(l.ratio != 0)];
         let folded = fast.filter(|_| att_rope() && d == 512 && rp.n_dims == rd).and_then(|sl| sl.attend_rope);
         if let Some(ar) = folded {
-            let hg = if pair.is_some() { 2 } else { 1 };
+            // (a draft's check of rows_hg4() rows or more, NS_DS41_ROWS_SILO: four heads a block, each key row read once for four)
+            let hg = if t >= rows_hg4() && rows_silo() && h % 4 == 0 && hp.window + kk <= 1024 { 4 } else if pair.is_some() { 2 } else { 1 };
             // SAFETY: as below.
             ffi::check(unsafe {
                 ar(self.raw(), hg, q.fp(), ring.fp(), ring_rows(self.chunk) as i64, comp, cs as i64, sp, kk as i64, w.sinks.fp(), out.fp(), t as i64, h as i64, d as i64,
@@ -1612,6 +1701,9 @@ impl<'g> Model<'g> {
         // SAFETY: as below.
         let groups: Vec<(usize, usize, *const f32, *mut f32)> = (0..og).map(|gi| (gi * ol, ol, unsafe { out.fp().add(gi * gw) } as *const f32, unsafe { oa.fp().add(gi * ol) })).collect();
         let one = t == 1 && self.mv1_many(&w.o_a, &groups, &[])?;
+        // (a draft's check: the groups in one launch of the silo's few-row products)
+        let few: Vec<(&Mat, usize, usize, *const f32, usize, *mut f32, usize)> = groups.iter().map(|&(r0, n, x, y)| (&w.o_a, r0, n, x, h * d, y, og * ol)).collect();
+        let one = one || (t > 1 && self.mvn_many(t, &few)?);
         for gi in (0..og).filter(|_| !one) {
             // SAFETY: group gi's columns of out, its rows of oa.
             self.mv(&w.o_a, gi * ol, ol, unsafe { out.fp().add(gi * gw) }, h * d, unsafe { oa.fp().add(gi * ol) }, og * ol, t)?;
@@ -1785,6 +1877,8 @@ impl<'g> Model<'g> {
         let gl = unsafe { back.fp().add(t * c + t * ne) };
         let both = match (wn, &gx) {
             (Some(wn), Some(gx)) if t == 1 => self.mv1_many(&w.gate_inp, &[(0, ne, fx.fp(), lg.fp())], &[(&wn.gate_inp, 0, ne, gx.fp(), gl)])?,
+            // (a draft's check: both routers in one launch of the silo's few-row products)
+            (Some(wn), Some(gx)) => self.mvn_many(t, &[(&w.gate_inp, 0, ne, fx.fp(), c, lg.fp(), ne), (&wn.gate_inp, 0, ne, gx.fp(), c, gl, ne)])?,
             _ => false,
         };
         if !both {

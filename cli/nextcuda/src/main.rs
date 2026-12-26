@@ -633,6 +633,9 @@ fn generate(args: &[String]) -> Result<(), String> {
             }
             drop(dec);
         }
+        for line in eng.report(0) {
+            eprintln!("{line}");
+        }
         return Ok(());
     }
     let mut sess = eng.session(ctx).map_err(e)?;

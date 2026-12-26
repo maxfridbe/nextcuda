@@ -279,12 +279,15 @@ int ns_ds41s_attend_rope(ns_gpu* g, int hg, const float* q, const float* ring, i
                          const float* sinks, float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale, int64_t n_dims,
                          float theta_scale, float freq_scale, float ext_factor, float corr0, float corr1, float mscale) {
     NS_TRY
-    if (!ns_ds41s_attend_supported(T, H, D, window, K) || window > cap || D != NT || (n_dims & 1) || n_dims <= 0 || n_dims > D || (hg != 1 && hg != 2) || H % hg)
+    if (!ns_ds41s_attend_supported(T, H, D, window, K) || window > cap || D != NT || (n_dims & 1) || n_dims <= 0 || n_dims > D || (hg != 1 && hg != 2 && hg != 4) || H % hg ||
+        (hg == 4 && window + K > MAXK / 2))
         return ns_fail("ns_ds41s_attend_rope: a shape it does not take");
     NS_CU(cudaSetDevice(g->dev));
     const RopeQ r{n_dims, theta_scale, freq_scale, ext_factor, corr0, corr1, mscale};
     const int64_t rt = ratio > 0 ? ratio : 1;
-    if (hg == 2)
+    if (hg == 4)
+        attendx_k<4, false, false, true><<<(unsigned) (T * H / 4), NT, 0, g->q>>>(q, ring, cap, comp, cs, sel, K, sinks, out, H, D, pos0, window, rt, scale, r);
+    else if (hg == 2)
         attendx_k<2, false, false, true><<<(unsigned) (T * H / 2), NT, 0, g->q>>>(q, ring, cap, comp, cs, sel, K, sinks, out, H, D, pos0, window, rt, scale, r);
     else
         attendx_k<1, false, false, true><<<(unsigned) (T * H), NT, 0, g->q>>>(q, ring, cap, comp, cs, sel, K, sinks, out, H, D, pos0, window, rt, scale, r);

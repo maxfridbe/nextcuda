@@ -450,9 +450,18 @@ pub unsafe fn experts(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], out: &mu
 /// # Safety
 /// Every job's pointers hold whole matrices of this layout for the length of the call.
 pub unsafe fn expert_rows(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &mut [f32]) {
-    let tile = if x.len() == l.d { cpu_tile() } else { ROWS };
+    let few = rows_host() && x.len() <= MAX_ROWS * l.d;
+    let tile = if x.len() == l.d || few { cpu_tile() } else { ROWS };
     // SAFETY: the caller's word
     unsafe { expert_rows_tiled(pool, jobs, l, x, y, host_mid(), tile) }
+}
+
+/// NS_DS41_ROWS_HOST=1: a draft's check (a call of 2 to MAX_ROWS rows) made on the host as a one-row call is: its
+/// parts NS_DS41_CPU_TILE rows, its middles as NS_DS41_HOST_MID says (by a group's last gate/up part with `last`), in
+/// place of ROWS-row parts and a run of their own. The same products
+pub fn rows_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_ROWS_HOST").as_deref() == Ok("1"))
 }
 
 /// expert_rows_tiled with ROWS-row parts
@@ -531,7 +540,7 @@ pub(crate) unsafe fn expert_rows_tiled(pool: &Pool, jobs: &[Job], l: &Layout, x:
         // SAFETY: as above
         unsafe { *ho.at(j) = Some(Act::new(l.down, g, LOSS_MIDDLE)) };
     };
-    let how = if x.len() == d { how } else { Mid::Run };
+    let how = if x.len() == d || (rows_host() && x.len() <= MAX_ROWS * d) { how } else { Mid::Run };
     // (Mid::Last: a group's gate/up parts left; the one that takes it to 0 sees every other part's writes)
     let left: Vec<std::sync::atomic::AtomicUsize> =
         if how == Mid::Last { groups.iter().map(|_| std::sync::atomic::AtomicUsize::new(2 * uc)).collect() } else { Vec::new() };

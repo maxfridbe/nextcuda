@@ -34,6 +34,13 @@ int ns_ds41s_mv1(ns_gpu* g, int type, const void* w, int64_t rowb, const float* 
  * and up */
 #define NS_DS41S_MANY 8
 int ns_ds41s_mv1_many(ns_gpu* g, int type, int n, const void* const* w, const int64_t* rowb, const float* const* x, float* const* y, const int64_t* rows, int64_t cols);
+/* a few rows (a draft's check: 2 to 8 columns): n (1 to NS_DS41S_MANY) products as ns_ds41s_mv1_many's, each with ncols
+ * columns - y[i][c * ys[i] + r] = w[i][r] . x[i][c * xs[i] + :] - every (row, column) the same bits as ns_ds41s_mv1 and
+ * as ns_llm_deepseek41_mv; the weights decoded once for the columns. Types and alignment as ns_ds41s_mv1 (xs a multiple of 4).
+ * NS_DS41S_MVN_U: pieces of a row read ahead (default 1, or 2); NS_DS41S_MVN_R: rows a warp (1, 2 or 4; default by the columns);
+ * NS_DS41S_MVN_SMEM: the fewest columns whose activations go through shared memory, a block's 8 warps reading them once (default 0: never) */
+int ns_ds41s_mvn_many(ns_gpu* g, int type, int n, const void* const* w, const int64_t* rowb, const float* const* x, const int64_t* xs, float* const* y,
+                      const int64_t* ys, const int64_t* rows, int64_t cols, int64_t ncols);
 /* ns_ds41s_mv1_many in one of its variants, the same bits (for NS_DS41_MV_BENCH): cfg = U | R << 4 | W << 8 | S << 12 - a
  * warp R rows, U pieces loaded ahead, W warps a block, S Q8_0 through shared memory; 0 the default */
 int ns_ds41s_mv1_cfg(ns_gpu* g, int cfg, int type, int n, const void* const* w, const int64_t* rowb, const float* const* x, float* const* y, const int64_t* rows, int64_t cols);
@@ -49,7 +56,7 @@ int ns_ds41s_attend(ns_gpu* g, const float* q, const float* ring, int64_t cap, c
 int ns_ds41s_attend_cfg(ns_gpu* g, int cfg, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K,
                         const float* sinks, float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale);
 
-/* ns_ds41s_attend_cfg's variant hg (1 or 2 heads a block) with the output's inverse rope folded in: the same bits as
+/* ns_ds41s_attend_cfg's variant hg (1, 2 or 4 heads a block; 4: window + K at most 1024) with the output's inverse rope folded in: the same bits as
  * the attention and then ns_llm_deepseek41_rope (inverse, dims [D - n_dims, D) of each head, positions pos0 + t); D 512 */
 int ns_ds41s_attend_rope(ns_gpu* g, int hg, const float* q, const float* ring, int64_t cap, const float* comp, int64_t cs, const int32_t* sel, int64_t K,
                          const float* sinks, float* out, int64_t T, int64_t H, int64_t D, int64_t pos0, int64_t window, int64_t ratio, float scale, int64_t n_dims,

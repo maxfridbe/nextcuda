@@ -36,6 +36,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "echo-max", env: "NS_DS41_ECHO_MAX", value: "N", help: "with echo: echoes a step drafts at most, 1 to 7 (default 5)", at: At::Load },
     EngineOption { name: "echo-share", env: "NS_DS41_ECHO_SHARE", value: "P", help: "with echo: the share of the earlier places' votes an echo needs (default 0.5)", at: At::Load },
     EngineOption { name: "echo-seq", env: "NS_DS41_ECHO_SEQ", value: "LIST", help: "a bench's echo setting for each decoder in turn, cycling: 0 (none) or MIN:MAX:SHARE, comma-separated (default: the echo options for all)", at: At::Load },
+    EngineOption { name: "rows-silo", env: "NS_DS41_ROWS_SILO", value: "1", help: "a draft's check (a pass of 2 to 8 rows) on the silo's few-row products: the same bits, the weights decoded once for the rows (default off)", at: At::Load },
     EngineOption { name: "upload", env: "NS_DS41_UPLOAD", value: "SHARE", help: "of the experts the host would multiply, the share copied to the card all the same, so that VRAM follows what is used (default 0.15)", at: At::Load },
 ];
 
@@ -153,7 +154,12 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     if echo.is_some() || !echo_seq.is_empty() {
         log(format!("deepseek41 echo: {echo:?}{}", if echo_seq.is_empty() { String::new() } else { format!(", decoders in turn {echo_seq:?}") }));
     }
-    Ok(Box::new(Served { m: model, pol, work: Mutex::new(()), last: Mutex::new(Default::default()), echo, echo_seq, decoders: AtomicUsize::new(0) }))
+    // NS_DS41_ROWS_SEQ: a bench's NS_DS41_ROWS_SILO for each decoder in turn (0 or 1, comma-separated)
+    let rows_seq: Vec<u8> = std::env::var("NS_DS41_ROWS_SEQ").ok().map(|v| v.split(',').filter_map(|x| match x.trim() { "0" => Some(1), "1" => Some(2), _ => None }).collect()).unwrap_or_default();
+    if !rows_seq.is_empty() {
+        log(format!("deepseek41 few-row products: decoders in turn {rows_seq:?} (1 off, 2 on)"));
+    }
+    Ok(Box::new(Served { m: model, pol, work: Mutex::new(()), last: Mutex::new(Default::default()), echo, echo_seq, decoders: AtomicUsize::new(0), rows_seq }))
 }
 
 /// A session's state in host memory (`Engine::save`)
@@ -184,6 +190,8 @@ pub struct Served<'g> {
     echo: Option<EchoPol>,
     echo_seq: Vec<Option<EchoPol>>,
     decoders: AtomicUsize,
+    /// NS_DS41_ROWS_SEQ: forward::ROWS_FORCE for each decoder in turn (a bench's)
+    rows_seq: Vec<u8>,
 }
 
 /// When the conversation's own continuation is drafted: its match at least `min` tokens long with at least `share` of the
@@ -305,10 +313,14 @@ fn sess_mut(s: &mut Session) -> Result<&mut Sess> {
 impl Served<'_> {
     /// A new decoder's echo setting: NS_DS41_ECHO_SEQ's next, else NS_DS41_ECHO's
     fn echo_pol(&self) -> Option<EchoPol> {
+        let i = self.decoders.fetch_add(1, Ordering::Relaxed);
+        if !self.rows_seq.is_empty() {
+            crate::forward::ROWS_FORCE.store(self.rows_seq[i % self.rows_seq.len()], Ordering::Relaxed);
+        }
         if self.echo_seq.is_empty() {
             return self.echo;
         }
-        self.echo_seq[self.decoders.fetch_add(1, Ordering::Relaxed) % self.echo_seq.len()]
+        self.echo_seq[i % self.echo_seq.len()]
     }
 
     /// NS_DS41_TRACE=1: at each new session (a request read from its start), what the engine did since the last one -
@@ -565,7 +577,18 @@ impl Engine for Served<'_> {
     }
     fn report(&self, _tokens: usize) -> Vec<String> {
         let s = self.m.store.lock().unwrap().stats;
-        let mut v = vec![format!("deepseek41: {:?}; experts {:?}", self.m.times.lock().unwrap(), s)];
+        let tm = *self.m.times.lock().unwrap();
+        let mut v = vec![format!("deepseek41: {:?}; experts {:?}", tm, s)];
+        // passes of 1 to 8 rows: ms a pass in all and in its parts, the store's work a pass
+        for (t, b) in tm.by_rows.iter().enumerate().filter(|(_, b)| b[0] > 0.0) {
+            let (n, ms) = (b[0], |i: usize| b[i] * 1e3 / b[0]);
+            v.push(format!("deepseek41 rows {t}: {n} passes, {:.1} ms (layers {:.1}, ffn {:.1}, experts {:.1}: place {:.1}, host {:.1}, card {:.1}, ex {:.1}); a pass: {:.2} uploads, {:.2} host products, {:.2} demand reads",
+                ms(1), ms(2), ms(3), ms(4), ms(5), ms(6), ms(7), ms(8), b[9] / n, b[10] / n, b[11] / n));
+            if b[12..].iter().any(|&x| x > 0.0) {
+                v.push(format!("deepseek41 rows {t} stages (ms a pass): mixes {:.2}, projections {:.2}, compressor+indexer {:.2}, core {:.2}, output {:.2}, ffn {:.2}",
+                    ms(12), ms(13), ms(14), ms(15), ms(16), ms(17)));
+            }
+        }
         if self.has_draft() {
             v.push(format!("deepseek41 drafts: {:?}", self.pol));
         }
