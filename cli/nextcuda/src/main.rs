@@ -191,6 +191,29 @@ pub(crate) fn engines() -> Vec<EngineKind> {
          nextcuda_llm_deepseek41::kind(), nextcuda_llm_nemochonk::kind(), nextcuda_llm_museglimmer::kind()]
 }
 
+/// The architectures whose prompts run products on cuBLAS. It is opened at its first call, inside the first prompt; with
+/// eager loading all of its kernels came with it: 1.2-1.8 s more on that prompt, and VRAM (Looped Qwen3.8 over a 3060
+/// and a 5070 had no room left for its session). These load each kernel at its first launch.
+/// (nemochonk calls cuBLAS too, but was not measured either way: as it was.)
+const CUBLAS_PROMPTS: &[&str] = &["nemotron_h_moe", "qwen35", "qwen35_loop", "inkling2_loop", "inkling2"];
+
+/// CUDA_MODULE_LOADING for an `llm` command (its arguments after `llm`), by the engine of the model file it names: LAZY
+/// for CUBLAS_PROMPTS; EAGER for the rest, whose first prompt would pay each kernel's load (5070, 2026-12-26:
+/// Janus-Pro-7B, 1,155 tokens 1,700 -> 2,865 tok/s; Qwen4-35B-A3B NVFP4, 1,133 tokens 1,575 -> 2,060). None when it names
+/// no file (`llm start ID`): the process that opens the file decides, and must not inherit a choice made without it.
+fn module_loading(args: &[String]) -> Option<&'static str> {
+    let file = args.iter().skip(1).map(Path::new).find(|p| p.extension().is_some_and(|e| e == "gguf" || e == "basalt") && p.is_file())?;
+    // (a file that does not open: its command says why)
+    let g = Gguf::open(file).ok()?;
+    let lazy = nextcuda_llm::kind_for(&engines(), &g).is_ok_and(|k| lazy_kernels(k.archs));
+    Some(if lazy { "LAZY" } else { "EAGER" })
+}
+
+/// Whether an engine serving these architectures is one of CUBLAS_PROMPTS
+fn lazy_kernels(archs: &[&str]) -> bool {
+    archs.iter().any(|a| CUBLAS_PROMPTS.contains(a))
+}
+
 /// The engine for `f`'s architecture, loaded on `gpus` (nextcuda_llm::load)
 fn load_engine<'g>(f: &'g Gguf, gpus: &[std::sync::Arc<nextcuda_core::Gpu>], o: LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>, String> {
     nextcuda_llm::load::load_engine(&engines(), engine_opts(), f, gpus, o, log)
@@ -1199,12 +1222,13 @@ fn main() -> ExitCode {
         unsafe { std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID") };
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // an `llm` command's kernels loaded with its libraries, not at each kernel's first launch (CUDA's lazy default): the
-    // first prompt after a load paid the loads (Qwen4-35B-A3B on the 5070: 913 tokens 0.70 -> 0.52 s, 6,834 1.47 ->
-    // 1.35 s; the load no slower measurably). CUDA_MODULE_LOADING given: as given
+    // how CUDA loads an `llm` command's kernels: with their libraries or at each kernel's first launch (module_loading).
+    // CUDA_MODULE_LOADING given: as given
     if args.first().is_some_and(|a| a == "llm") && std::env::var_os("CUDA_MODULE_LOADING").is_none() {
-        // SAFETY: before any thread starts and before CUDA initializes.
-        unsafe { std::env::set_var("CUDA_MODULE_LOADING", "EAGER") };
+        if let Some(how) = module_loading(&args[1..]) {
+            // SAFETY: before any thread starts and before CUDA initializes.
+            unsafe { std::env::set_var("CUDA_MODULE_LOADING", how) };
+        }
     }
     // every --opt-NAME [VALUE]: the engine's own options, checked and forwarded where it loads (nextcuda_core::options)
     let _ = ENGINE_OPTS.set(nextcuda_core::options::given(&args));
@@ -1316,3 +1340,25 @@ mod ctx_max_tests {
     }
 }
 
+#[cfg(test)]
+mod module_loading_tests {
+    use super::{engines, lazy_kernels, module_loading, CUBLAS_PROMPTS};
+
+    #[test]
+    fn every_cublas_architecture_is_an_engines() {
+        let all = engines();
+        for a in CUBLAS_PROMPTS {
+            assert!(all.iter().any(|k| k.archs.contains(a)), "{a}: no engine serves it");
+        }
+        let lazy = all.iter().filter(|k| lazy_kernels(k.archs)).count();
+        assert_eq!(lazy, 4, "nemotronh, qwen35, qwen35loop and inkling2; the others load eagerly");
+    }
+
+    #[test]
+    fn a_command_that_names_no_model_file_chooses_nothing() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(module_loading(&args(&["start", "qwen3.8-27b-gsq-iq3s"])), None);
+        assert_eq!(module_loading(&args(&["generate", "/no/such/model.gguf"])), None);
+        assert_eq!(module_loading(&args(&[])), None);
+    }
+}
