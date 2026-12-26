@@ -3,7 +3,7 @@
 // (rows that may see the pass's keys through a mask, keys split at fixed positions so a row's result does not depend
 // on the rows beside it). Plain kernels first (llama.cpp's src/models/muse-glimmer.cpp is the reference).
 //
-// The tensor-core attention (attn_tc_k for prompt passes, and attn_tcv_k built on it for decode and verify passes, opt-in)
+// The tensor-core attention (attn_tc_k for prompt passes, and attn_tcv_k built on it for decode and verify passes, the default)
 // is adapted from Sneo (https://github.com/oscarsantanaarias/Sneo, src/muse.h's museLook), under the MIT License:
 //
 // MIT License
@@ -1197,7 +1197,7 @@ __global__ void __launch_bounds__(TCW * 32) attn_tc_k(const float* q, int64_t qs
     }
 }
 
-// ---- opt-in (NS_MG_ATTN_TCV=1): decode and verify passes on the tensor cores (attn_tcv_k), f16 queries and weights
+// ---- the default (NS_MG_ATTN_TCV=0 turns it off): decode and verify passes on the tensor cores (attn_tcv_k), f16 queries and weights
 // as the prompt's attn_tc_k, so not attn_k's bits; but a row's own bits whatever rows share its pass, so drafted text
 // stays the same as undrafted: a warp a row (its key head's 16 query heads the products' rows), keys split at absolute
 // multiples of SPLIT and tiled at absolute multiples of TCT, each product element a function of its query and key
@@ -1863,11 +1863,12 @@ static int launch_mq(ns_gpu* g, const float* q, int64_t qs, const void* kc, cons
     return 0;
 }
 
-// NS_MG_ATTN_TCV=1: decode and verify passes on attn_tcv_k (opt-in; not attn_k's bits); 4 / 8 / 16: rows a block forced
+// NS_MG_ATTN_TCV (default 1): decode and verify passes on attn_tcv_k (not attn_k's bits; a row's bits still the same
+// whatever rows share its pass); 0: attn_mq_k / attn_k as before; 4 / 8 / 16: rows a block forced
 static int tcv_mode() {
     static const int n = [] {
         const char* v = getenv("NS_MG_ATTN_TCV");
-        const int w = v ? atoi(v) : 0;
+        const int w = v && *v ? atoi(v) : 1;
         return w == 1 || w == 4 || w == 8 || w == 16 ? w : 0;
     }();
     return n;

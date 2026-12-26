@@ -853,5 +853,6 @@ mq_k's splits giving the same bits.
   norms 0.4. Most of that is launch and latency (16 blocks a norm).
 - The small matrices' products (q/k/v/gate and attn_output, 11.3 ms of a 16-row pass) run at about 190 GB/s against
   290-370 for the large ones: about 5 ms a pass, in the tile products' scheduling (phase K).
-- NS_MG_ATTN_TCV=1 could become the default if its rounding is acceptable: KL 0.0012 to 0.0040, top-1 the same
-  96.1-99.6% (phase K). It takes a 4K step 75.9 -> 71.0 ms and a 16K step 86.2 -> 73.6.
+- NS_MG_ATTN_TCV=1 is the default since 2026-12-26 (the user accepted its rounding: KL 0.0012 to 0.0040, top-1 the
+  same 96.1-99.6%, phase K). It takes a 4K step 75.9 -> 71.0 ms and a 16K step 86.2 -> 73.6. NS_MG_ATTN_TCV=0 gives
+  the earlier bits (attn_mq_k / attn_k); the tables above it ran with them.
