@@ -159,7 +159,12 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
     if !rows_seq.is_empty() {
         log(format!("deepseek41 few-row products: decoders in turn {rows_seq:?} (1 off, 2 on)"));
     }
-    Ok(Box::new(Served { m: model, pol, work: Mutex::new(()), last: Mutex::new(Default::default()), echo, echo_seq, decoders: AtomicUsize::new(0), rows_seq }))
+    // NS_DS41_ROWS_GROUP_SEQ: a bench's NS_DS41_ROWS_GROUP for each decoder in turn (0 or 1, comma-separated)
+    let group_seq: Vec<u8> = std::env::var("NS_DS41_ROWS_GROUP_SEQ").ok().map(|v| v.split(',').filter_map(|x| match x.trim() { "0" => Some(1), "1" => Some(2), _ => None }).collect()).unwrap_or_default();
+    if !group_seq.is_empty() {
+        log(format!("deepseek41 few-row expert groups: decoders in turn {group_seq:?} (1 off, 2 on)"));
+    }
+    Ok(Box::new(Served { m: model, pol, work: Mutex::new(()), last: Mutex::new(Default::default()), echo, echo_seq, decoders: AtomicUsize::new(0), rows_seq, group_seq }))
 }
 
 /// A session's state in host memory (`Engine::save`)
@@ -192,6 +197,8 @@ pub struct Served<'g> {
     decoders: AtomicUsize,
     /// NS_DS41_ROWS_SEQ: forward::ROWS_FORCE for each decoder in turn (a bench's)
     rows_seq: Vec<u8>,
+    /// NS_DS41_ROWS_GROUP_SEQ: forward::GROUP_FORCE for each decoder in turn (a bench's)
+    group_seq: Vec<u8>,
 }
 
 /// When the conversation's own continuation is drafted: its match at least `min` tokens long with at least `share` of the
@@ -316,6 +323,9 @@ impl Served<'_> {
         let i = self.decoders.fetch_add(1, Ordering::Relaxed);
         if !self.rows_seq.is_empty() {
             crate::forward::ROWS_FORCE.store(self.rows_seq[i % self.rows_seq.len()], Ordering::Relaxed);
+        }
+        if !self.group_seq.is_empty() {
+            crate::forward::GROUP_FORCE.store(self.group_seq[i % self.group_seq.len()], Ordering::Relaxed);
         }
         if self.echo_seq.is_empty() {
             return self.echo;

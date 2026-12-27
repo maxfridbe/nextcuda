@@ -311,6 +311,20 @@ pub fn rows_silo() -> bool {
     }
 }
 
+/// NS_DS41_ROWS_GROUP=1: a pass of 2 to 8 rows (a draft's check) takes the card's experts in groups as a prompt pass
+/// does (NS_DS41_GROUP): those on the card already first, with no wait for the layer's uploads, then the copied ones
+/// after their copies' ticket (the same products, the same bits). GROUP_FORCE: a bench's setting for the passes from now
+/// on (0: the environment's, 1 off, 2 on; NS_DS41_ROWS_GROUP_SEQ)
+pub static GROUP_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+fn rows_group() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match GROUP_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => *ON.get_or_init(|| std::env::var("NS_DS41_ROWS_GROUP").as_deref() == Ok("1")),
+    }
+}
+
 /// NS_DS41_ROWS_HG4: with NS_DS41_ROWS_SILO and NS_DS41_ATT_ROPE, the fewest rows of a pass whose attention takes four
 /// heads a block (default 3; the same bits). 0 or past 15: never
 fn rows_hg4() -> usize {
@@ -1968,7 +1982,7 @@ impl<'g> Model<'g> {
         let (mut card, on_host): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| matches!(places[at[&ids[i]]], Where::Card(_)));
         // the card's entries of an expert together, in tiles of up to 8 that read its weights once (NS_DS41_GROUP: those
         // on the card already first, then the ones copied now, in their copies' order)
-        let gsize = if self.hx.q8 && t >= SCAN_ROWS { group_size() } else { 0 };
+        let gsize = if self.hx.q8 && (t >= SCAN_ROWS || (t > 1 && rows_group())) { group_size() } else { 0 };
         let copied = |i: usize| gsize > 0 && tks[at[&ids[i]]].is_some();
         card.sort_by_key(|&i| (copied(i), ids[i]));
         let mut tiles: Vec<[i32; 2]> = Vec::new();
