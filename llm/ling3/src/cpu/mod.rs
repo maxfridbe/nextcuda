@@ -14,6 +14,7 @@
 pub mod blocks;
 pub mod grids;
 mod pool;
+pub mod q4k;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 

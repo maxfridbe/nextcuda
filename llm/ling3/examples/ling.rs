@@ -7,6 +7,7 @@
 //! ling rows MODEL [FILE]       short passes against single rows, taken back, continued, saved and restored: the same bits (NS_LING3_VERIFY=1)
 //! ling kernels MODEL           `nextcuda kernels`: the kernels against host arithmetic
 //! ling bench MODEL LIST        LIST as above: a session each, prompt and decode speed, the report at the end; RUNS=N times over
+//! ling cost MODEL LIST         LIST as above: after half of each text the rest in passes of 1, 2 .. SMALL rows, all true tokens: what a row more costs
 //! ```
 
 use std::io::Write;
@@ -175,16 +176,31 @@ fn bench(m: &Model, tok: &Tokenizer, texts: &[Text]) -> Result<()> {
         for t in texts {
             m.reset(&mut s)?;
             let t0 = Instant::now();
-            let mut last = m.pass(&mut s, &t.toks, 1, &mut quiet)?.pop().unwrap_or_default();
+            let last = m.pass(&mut s, &t.toks, 1, &mut quiet)?.pop().unwrap_or_default();
             let p = t0.elapsed().as_secs_f64();
             let (t1, mut half, mut ids) = (Instant::now(), 0.0, Vec::new());
-            for i in 0..t.gen {
-                let a = best(&last).0;
-                ids.push(a);
-                if i == t.gen / 2 {
+            let mut next = best(&last).0;
+            while ids.len() < t.gen {
+                if half == 0.0 && ids.len() >= t.gen / 2 {
                     half = t1.elapsed().as_secs_f64();
                 }
-                last = m.pass(&mut s, &[a], 1, &mut quiet)?.pop().unwrap_or_default();
+                // greedy, the drafter's tokens (when there is one) in the same pass
+                let mut rows = vec![next];
+                rows.extend(m.drafts(&s, next, t.gen - ids.len() - 1)?);
+                let l = m.pass(&mut s, &rows, rows.len(), &mut quiet)?;
+                let mut kept = 0;
+                for (i, l) in l.iter().enumerate() {
+                    ids.push(rows[i]);
+                    kept += 1;
+                    next = best(l).0;
+                    if rows.get(i + 1) != Some(&next) {
+                        break;
+                    }
+                }
+                if kept < rows.len() {
+                    m.rollback(&mut s, kept)?;
+                }
+                m.times.lock().unwrap_or_else(|x| x.into_inner()).kept += kept as u64 - 1;
             }
             let g = t1.elapsed().as_secs_f64();
             let hash = ids.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, t| (h ^ *t as u64).wrapping_mul(0x0100_0000_01b3));
@@ -204,9 +220,42 @@ fn bench(m: &Model, tok: &Tokenizer, texts: &[Text]) -> Result<()> {
     Ok(())
 }
 
+/// The cost of short passes: the second half of each text, cut in stretches, one for each number of rows in turn (so that every number sees every text)
+fn cost(m: &Model, texts: &[Text]) -> Result<()> {
+    let most = texts.iter().map(|t| t.toks.len() + 1).max().unwrap_or(1);
+    let mut s = m.session(most)?;
+    let (mut secs, mut n) = ([0f64; 9], [0usize; 9]);
+    for (i, t) in texts.iter().enumerate() {
+        m.reset(&mut s)?;
+        let half = t.toks.len() / 2;
+        m.pass(&mut s, &t.toks[..half], 1, &mut quiet)?;
+        let (mut at, mut k) = (half, i % 8 + 1);
+        'text: loop {
+            // (the first pass of a stretch finds the ones before it of another width: not timed)
+            for j in 0..7 {
+                if at + k > t.toks.len() {
+                    break 'text;
+                }
+                let t0 = Instant::now();
+                m.pass(&mut s, &t.toks[at..at + k], k, &mut quiet)?;
+                if j > 0 {
+                    secs[k] += t0.elapsed().as_secs_f64();
+                    n[k] += 1;
+                }
+                at += k;
+            }
+            k = k % 8 + 1;
+        }
+    }
+    println!("rows  passes  ms a pass  over one row's  ms a row");
+    let ms = |k: usize| 1e3 * secs[k] / n[k].max(1) as f64;
+    (1..=8).for_each(|k| println!("{k:>4} {:>7} {:>10.1} {:>10.2} {:>13.1}", n[k], ms(k), ms(k) / ms(1), ms(k) / k as f64));
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let usage = || e("ling ref MODEL LIST OUT | rows MODEL [FILE] | bench MODEL LIST | kernels MODEL");
+    let usage = || e("ling ref MODEL LIST OUT | rows MODEL [FILE] | bench MODEL LIST | cost MODEL LIST | kernels MODEL");
     let (what, model) = (a.first().ok_or_else(usage)?, a.get(1).ok_or_else(usage)?);
     if what == "kernels" {
         let k = nextcuda_llm_ling3::engine::kind().kernels.ok_or_else(|| e("no kernel checks"))?;
@@ -216,7 +265,7 @@ fn main() -> Result<()> {
     let tok = Tokenizer::from_gguf(&f).map_err(e)?;
     let g = Gpu::open(0)?;
     let texts = match what.as_str() {
-        "ref" | "bench" => list(a.get(2).ok_or_else(usage)?, &tok)?,
+        "ref" | "bench" | "cost" => list(a.get(2).ok_or_else(usage)?, &tok)?,
         _ => Vec::new(),
     };
     let ctx = std::env::var("CTX").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| texts.iter().map(|t| t.toks.len() + t.gen + 16).max().unwrap_or(4096).max(4096));
@@ -229,6 +278,7 @@ fn main() -> Result<()> {
     let r = match what.as_str() {
         "ref" => reference(&m, &tok, &texts, Path::new(a.get(3).ok_or_else(usage)?)),
         "bench" => bench(&m, &tok, &texts),
+        "cost" => cost(&m, &texts),
         "rows" => {
             let t = match a.get(2) {
                 Some(p) => std::fs::read_to_string(p).map_err(e)?,

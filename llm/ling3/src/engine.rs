@@ -102,6 +102,7 @@ fn info(f: &Gguf) -> std::result::Result<String, String> {
 /// How the model is loaded: the environment's settings and the caller's
 pub fn options(o: &LoadOptions) -> Result<Options> {
     let echo = EchoPol::of_env();
+    let draft = std::env::var_os("NS_LING3_DRAFT").filter(|v| !v.is_empty() && v != "0").map(std::path::PathBuf::from);
     let sessions = o.kv.1.max(1);
     let ctx = if o.kv.0 == usize::MAX { 16384 * sessions } else { o.kv.0.max(256) };
     // (a mirror of 0 - `llm check` on one card - is no answer: the store needs RAM slots under the file's reads)
@@ -131,8 +132,11 @@ pub fn options(o: &LoadOptions) -> Result<Options> {
         follow: var::<u8>("NS_LING3_FOLLOW").unwrap_or(1) != 0,
         prefetch: var::<u8>("NS_LING3_PREFETCH").unwrap_or(1) != 0,
         cpu_share: var::<f32>("NS_LING3_CPU_SHARE").unwrap_or(1.0).max(0.0),
+        draft: draft.clone(),
+        draft_max: var("NS_LING3_DRAFT_MAX").unwrap_or(4usize).clamp(1, crate::draft::BLOCK),
+        draft_min: var("NS_LING3_DRAFT_MIN").unwrap_or(0.4),
         // (the checks' 2-row passes need it too: NS_LING3_VERIFY=1)
-        verify: echo.is_some() || var::<u8>("NS_LING3_VERIFY").unwrap_or(0) != 0,
+        verify: echo.is_some() || draft.is_some() || var::<u8>("NS_LING3_VERIFY").unwrap_or(0) != 0,
         force: std::env::var_os("NS_LING3_FORCE").map(Into::into),
         stages: var::<u8>("NS_LING3_STAGES").unwrap_or(0) != 0,
     })
@@ -219,11 +223,14 @@ struct LingDecoder {
     ix: crate::echo::Echo,
     /// echoes verified, accepted
     counts: (u64, u64),
+    /// the drafter asked where there is no echo; its drafts verified, accepted
+    draft: bool,
+    drafts: (u64, u64),
 }
 
 impl DecoderState for LingDecoder {
     fn drafts(&self) -> (u64, u64) {
-        (0, 0)
+        self.drafts
     }
     fn lookup_drafts(&self) -> (u64, u64) {
         self.counts
@@ -242,7 +249,7 @@ fn sess_mut(s: &mut Session) -> Result<&mut Sess> {
 
 impl Served<'_> {
     fn decode(&self, logits: Option<Vec<f32>>, next: Option<u32>, draft: bool) -> Decoder {
-        Decoder::new(LingDecoder { logits, next, echo: self.echo.filter(|_| draft), ix: Default::default(), counts: (0, 0) })
+        Decoder::new(LingDecoder { logits, next, echo: self.echo.filter(|_| draft), ix: Default::default(), counts: (0, 0), draft: draft && self.m.has_drafter(), drafts: (0, 0) })
     }
 }
 
@@ -257,7 +264,7 @@ impl Engine for Served<'_> {
         self.m.dense_bytes.0 as u64
     }
     fn has_draft(&self) -> bool {
-        self.echo.is_some()
+        self.echo.is_some() || self.m.has_drafter()
     }
     fn prefill_chunk(&self) -> usize {
         self.m.opt.group
@@ -335,6 +342,10 @@ impl Engine for Served<'_> {
                     d.ix.sync(&s.toks);
                     rows.extend(d.ix.chain(x, p.min, p.max.min(room), p.share));
                 }
+                let echoed = rows.len() > 1;
+                if d.draft && !echoed {
+                    rows.extend(self.m.drafts(s, x, VERIFY - 1)?);
+                }
                 let mut logits = self.m.pass(s, &rows, rows.len(), &mut *tap)?;
                 if rows.len() == 1 {
                     logits.pop().unwrap_or_default()
@@ -352,7 +363,12 @@ impl Engine for Served<'_> {
                         self.m.rollback(s, out.len())?;
                     }
                     debug_assert_eq!(s.pos, p0 + out.len());
-                    d.counts = (d.counts.0 + rows.len() as u64 - 1, d.counts.1 + out.len() as u64 - 1);
+                    let (tried, kept) = (rows.len() as u64 - 1, out.len() as u64 - 1);
+                    let n = if echoed { &mut d.counts } else { &mut d.drafts };
+                    *n = (n.0 + tried, n.1 + kept);
+                    if !echoed {
+                        self.m.times.lock().unwrap_or_else(|x| x.into_inner()).kept += kept;
+                    }
                     d.next = out.last().copied();
                     return Ok(out);
                 }
@@ -415,6 +431,10 @@ pub fn report(m: &Model) -> Vec<String> {
         if m.opt.stages {
             v.push(format!("ling3 stages, the card waited for after each: KDA {:.1} ms, sparse attention {:.1}, dense layers {:.1}, routed layers {:.1}", ms(t.stage_s[0]), ms(t.stage_s[1]), ms(t.stage_s[2]), ms(t.stage_s[3])));
         }
+    }
+    if t.drafts > 0 {
+        let n = t.drafts as f64;
+        v.push(format!("ling3 drafts: {} blocks, {:.1} ms each, {:.2} drafts a block; {:.0}% of them kept", t.drafts, t.draft_s * 1e3 / n, t.drafted as f64 / n, 100.0 * t.kept as f64 / t.drafted.max(1) as f64));
     }
     if t.prompts > 0 {
         v.push(format!("ling3 prompts: {} rows in {} passes, {:.1} s ({:.0} tok/s): card before the routing {:.1}, reads {:.1}, experts {:.1} (the host's part {:.1})", t.prompt_rows, t.prompts, t.prompt_s,

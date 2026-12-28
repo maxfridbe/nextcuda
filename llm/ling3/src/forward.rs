@@ -50,6 +50,10 @@ pub struct Options {
     pub cpu_share: f32,
     /// passes of 2 to VERIFY rows can be taken back
     pub verify: bool,
+    /// the drafter's file (DSpark), the most drafts a pass checks, and how likely all of them must be to be kept
+    pub draft: Option<PathBuf>,
+    pub draft_max: usize,
+    pub draft_min: f32,
     /// teacher forcing, for checks: a directory of the reference's l_out-N.f32
     pub force: Option<PathBuf>,
     /// the card waited for at each stage, for `Times`' stages
@@ -82,6 +86,8 @@ pub struct Sess {
     pub max_ctx: usize,
     pub toks: Vec<u32>,
     layers: Vec<State>,
+    /// what the drafter has of the text
+    draft: Option<crate::draft::Context>,
     /// the last pass: its first position, its rows, its number, when its rows can be taken back
     last: Option<(usize, usize, u64)>,
     /// a pass that failed half way left the state between two positions
@@ -163,6 +169,11 @@ pub struct Times {
     pub launch_s: f64,
     pub host_s: f64,
     pub head_s: f64,
+    /// the drafter's blocks, their drafts, seconds; the drafts the model kept
+    pub drafts: u64,
+    pub drafted: u64,
+    pub draft_s: f64,
+    pub kept: u64,
     /// prompt passes: passes, rows, seconds in all; waiting for the card before the routing, the store's reads, the experts' part, the
     /// host's share of it
     pub prompts: u64,
@@ -193,7 +204,8 @@ pub struct Model<'g> {
     pub(crate) types: Vec<(i32, i32)>,
     embd: Tensor,
     out_norm: DevBuf,
-    output: Mat,
+    pub(crate) output: Mat,
+    pub(crate) drafter: Option<crate::draft::Drafter>,
     /// 0, 1, 2 ...: the activation row of each (row, head)
     ident: DevBuf,
     pub store: Mutex<Store>,
@@ -252,6 +264,14 @@ impl<'g> Model<'g> {
         let mut raw = Vec::new();
         let output = card.single(f, "output.weight", &opt.dense, &mut raw)?;
         let out_norm = card.single(f, "output_norm.weight", &opt.dense, &mut raw)?.w;
+        let drafter = match &opt.draft {
+            Some(p) => {
+                let d = crate::draft::Drafter::load(&card, &Gguf::open(p).map_err(|x| e(format!("{}: {}", p.display(), x.0)))?, &hp)?;
+                log(format!("drafter: {} ({:.2} GiB of experts in RAM; up to {} drafts a pass while all are {:.0}% likely)", p.display(), gib(d.ram), opt.draft_max, 100.0 * opt.draft_min));
+                Some(d)
+            }
+            None => None,
+        };
         let undo: Vec<Option<DevBuf>> = hp.csa.iter().map(|&c| if c || !opt.verify { Ok(None) } else { DevBuf::f32(g, VERIFY * (7 * hp.kw() + hp.n_head)).map(Some) }).collect::<Result<_>>()?;
         let ident = DevBuf::new(g, SMALL * hp.n_head * 4)?;
         ident.write(0, card::bytes(&(0..(SMALL * hp.n_head) as i32).collect::<Vec<_>>()))?;
@@ -259,8 +279,8 @@ impl<'g> Model<'g> {
         // few experts at least. The layers that do not fit stay in RAM and are brought for each pass
         let sizes: Vec<usize> = (0..hp.n_layer).map(|il| card::layer_bytes(&hp, f, il, &opt.dense)).collect::<Result<_>>()?;
         let free = g.memory()?.1.ok_or_else(|| e("the card's free memory is not known"))?;
-        let sess = opt.sessions * session_bytes(&hp, opt.ctx / opt.sessions.max(1), opt.verify);
-        let work = work_bytes(&hp, opt.group);
+        let sess = opt.sessions * (session_bytes(&hp, opt.ctx / opt.sessions.max(1), opt.verify) + if drafter.is_some() { crate::draft::CONTEXT } else { 0 });
+        let work = work_bytes(&hp, opt.group) + if drafter.is_some() { opt.group * hp.n_embd * 4 } else { 0 };
         let least = 160 * 5_200_000;
         let room = (free as usize).saturating_sub(sess + opt.reserve as usize + work + least);
         let all: usize = sizes.iter().sum();
@@ -272,7 +292,7 @@ impl<'g> Model<'g> {
         }
         let stage: Vec<DevBuf> = if resident < hp.n_layer { (0..2).map(|_| DevBuf::new(g, largest)).collect::<Result<_>>()? } else { Vec::new() };
         // the experts' RAM is filled from the file while the dense weights are read and made (dense layers that stay in RAM are page-locked too)
-        let pin = opt.pin.saturating_sub(sizes[resident..].iter().sum::<usize>() as u64);
+        let pin = opt.pin.saturating_sub((sizes[resident..].iter().sum::<usize>() + drafter.as_ref().map_or(0, |d| d.ram)) as u64);
         let mut store = Store::open(f, g, hp.n_dense, hp.n_layer, pin, opt.ram_classes, opt.profile.clone())?;
         let (mut layers, mut bias, mut types) = (Vec::new(), Vec::new(), Vec::new());
         for il in 0..hp.n_layer {
@@ -307,7 +327,7 @@ impl<'g> Model<'g> {
         log(format!("loaded in {load_s:.1} s: dense {:.2} GiB on the card, {nv} expert slots in VRAM ({nm} while a prompt is read), {nh} in {:.1} GiB of page-locked RAM (the \
                      host's: {} threads, {})", gib(on_card), pin as f64 / (1u64 << 30) as f64, opt.threads, cpu::path()));
         let back = HostBuf::new(g, SMALL * (hp.n_embd + 2 * hp.n_expert) * 4)?;
-        Ok(Model { pool: cpu::Pool::new(opt.threads.max(1)), hp, f, card, silo, small, layers, _stage: stage, bias, types, embd, out_norm, output, ident, store: Mutex::new(store), back: Mutex::new(back),
+        Ok(Model { pool: cpu::Pool::new(opt.threads.max(1)), hp, f, card, silo, small, layers, _stage: stage, bias, types, embd, out_norm, output, drafter, ident, store: Mutex::new(store), back: Mutex::new(back),
                    undo, serial: Mutex::new((0, 0)), times: Mutex::new(Times::default()), listen: false.into(), load_s, dense_bytes: (on_card, sizes[resident..].iter().sum()), opt })
     }
 
@@ -334,7 +354,7 @@ impl<'g> Model<'g> {
             let conv = 3 * (hp.kda_conv - 1) * hp.kw() * 4;
             State::Kda(Kda { s: (0..1 + usize::from(self.opt.verify)).map(|_| zeros(hp.n_head * hp.kda_dim * hp.kda_dim * 4)).collect::<Result<_>>()?, conv: [zeros(conv)?, zeros(conv)?], si: 0, ci: 0 })
         })).collect::<Result<_>>()?;
-        Ok(Sess { pos: 0, max_ctx, toks: Vec::new(), layers, last: None, broken: false })
+        Ok(Sess { pos: 0, max_ctx, toks: Vec::new(), layers, draft: self.drafter.as_ref().map(|d| d.context(self)).transpose()?, last: None, broken: false })
     }
 
     pub fn reset(&self, s: &mut Sess) -> Result<()> {
@@ -347,6 +367,9 @@ impl<'g> Model<'g> {
                 }
                 State::Csa(c) => c.ring.fill(0)?,
             }
+        }
+        if let Some(d) = &mut s.draft {
+            d.reset(0);
         }
         (s.pos, s.last, s.broken) = (0, None, false);
         s.toks.clear();
@@ -392,6 +415,10 @@ impl<'g> Model<'g> {
                 d.write(0, b)?;
             }
         }
+        // (a checkpoint has nothing of the drafter's: its window fills again as the text goes on)
+        if let Some(d) = &mut s.draft {
+            d.reset(k.pos);
+        }
         (s.pos, s.last, s.broken) = (k.pos, None, false);
         s.toks.clone_from(&k.toks);
         Ok(())
@@ -406,6 +433,9 @@ impl<'g> Model<'g> {
             if n > 0 {
                 to.copy_within(0, from, 0, n)?;
             }
+        }
+        if let (Some(a), Some(b)) = (&mut d.draft, &src.draft) {
+            a.copy(b)?;
         }
         (d.pos, d.last, d.broken) = (src.pos, None, false);
         d.toks.clone_from(&src.toks);
@@ -437,6 +467,27 @@ impl<'g> Model<'g> {
         s.toks.truncate(pos + keep);
         (s.pos, s.last) = (pos + keep, None);
         Ok(())
+    }
+
+    pub fn has_drafter(&self) -> bool {
+        self.drafter.is_some()
+    }
+
+    /// What the drafter says follows `x`, the session's next token: at most `max` tokens (and the options' most)
+    pub fn drafts(&self, s: &Sess, x: u32, max: usize) -> Result<Vec<u32>> {
+        let max = max.min(self.opt.draft_max).min(s.max_ctx.saturating_sub(s.pos + 1));
+        let (Some(d), Some(k)) = (&self.drafter, &s.draft) else { return Ok(Vec::new()) };
+        if max == 0 || s.broken {
+            return Ok(Vec::new());
+        }
+        let t0 = Instant::now();
+        self.begin(crate::draft::BLOCK)?;
+        let v = d.draft(self, k, x, s.pos, max, self.opt.draft_min)?;
+        let mut tm = self.times.lock().unwrap_or_else(|x| x.into_inner());
+        tm.draft_s += t0.elapsed().as_secs_f64();
+        tm.drafts += 1;
+        tm.drafted += v.len() as u64;
+        Ok(v)
     }
 
     /// The session's next `toks`: the logits of the last `n_out`
@@ -490,7 +541,7 @@ impl<'g> Model<'g> {
         w.write_pinned(0, h, h.len)
     }
 
-    fn embed(&self, toks: &[u32]) -> Result<DevBuf> {
+    pub(crate) fn embed(&self, toks: &[u32]) -> Result<DevBuf> {
         let d = self.hp.n_embd;
         let rb = self.embd.bytes as usize / self.hp.n_vocab;
         let mut b = vec![0u8; toks.len() * rb];
@@ -536,6 +587,14 @@ impl<'g> Model<'g> {
         let x = self.embed(toks)?;
         // the routed half's rows and their scores (and what the next layer's router says of these rows) lie together: one copy brings them
         let fx = c.arena.f32(t * (d + hp.n_expert * if small { 2 } else { 1 }))?;
+        let feat = match &self.drafter {
+            Some(_) => {
+                let b = c.arena.f32(t * d)?;
+                b.fill(0)?;
+                Some(b)
+            }
+            None => None,
+        };
         let m0 = c.arena.mark();
         let mut stage = Instant::now();
         let mut lap = |i: usize| -> Result<()> {
@@ -589,9 +648,21 @@ impl<'g> Model<'g> {
             }
             tap(&format!("l_out-{l}"), &x)?;
             c.arena.rewind(m0);
+            if let (Some(f), Some(dr)) = (&feat, &self.drafter) {
+                if let Some(k) = dr.taps.iter().position(|&n| n == l + 1) {
+                    for r in (0..t).step_by(chunk) {
+                        let n = chunk.min(t - r);
+                        dr.take(c, k, &x.view(r * row, n * row)?, &f.view(r * row, n * row)?, n)?;
+                    }
+                }
+            }
             lap(if hp.moe(l) { 3 } else { 2 })?;
         }
         self.forced(hp.n_layer - 1, pos, t, &x)?;
+        if let (Some(f), Some(dr), Some(k)) = (&feat, &self.drafter, &mut s.draft) {
+            dr.put(self, k, f, pos, t)?;
+            c.arena.rewind(m0);
+        }
         let t1 = Instant::now();
         let mut out = Vec::with_capacity(n_out);
         for r in (t - n_out..t).step_by(SMALL) {
@@ -678,7 +749,7 @@ impl<'g> Model<'g> {
     }
 
     /// Per (row, head) y [t][H][n_out] = W[h] . x [t][H][n_in]
-    fn heads(&self, m: &Mat, table: &DevBuf, x: &DevBuf, t: usize) -> Result<DevBuf> {
+    pub(crate) fn heads(&self, m: &Mat, table: &DevBuf, x: &DevBuf, t: usize) -> Result<DevBuf> {
         let (c, h) = (&self.card, self.hp.n_head);
         let (n_in, n_out) = (m.cols, m.rows / h);
         let y = c.arena.f32(t * h * n_out)?;

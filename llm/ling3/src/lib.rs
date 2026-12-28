@@ -5,6 +5,7 @@
 pub mod card;
 pub mod cpu;
 pub mod dense;
+pub mod draft;
 pub mod echo;
 pub mod engine;
 mod ffi;
