@@ -1043,6 +1043,7 @@ dependencies = [
  "nextcuda-llm-ergo",
  "nextcuda-llm-glm5next",
  "nextcuda-llm-inkling2",
+ "nextcuda-llm-ling3",
  "nextcuda-llm-llama",
  "nextcuda-llm-museglimmer",
  "nextcuda-llm-nemochonk",
@@ -1664,6 +1665,16 @@ dependencies = [
 
 [[package]]
 name = "nextcuda-llm-inkling2"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-gguf",
+ "nextcuda-llm",
+ "nextcuda-tok",
+]
+
+[[package]]
+name = "nextcuda-llm-ling3"
 version = "0.0.0"
 dependencies = [
  "nextcuda-core",

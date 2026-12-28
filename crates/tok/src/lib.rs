@@ -54,6 +54,8 @@ const TEKKEN_SPLIT: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[
 const TEKKEN_NUM3_SPLIT: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 /// GPT-2's own split (tokenizers' ByteLevel pre-tokenizer with use_regex, no Split of its own: Whisper's tokenizer.json)
 const GPT2_SPLIT: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
+/// Ling's (llama.cpp's BAILINGMOE: the tokenizer's possessive quantifiers made greedy, as there; one newline a piece in `\s*[\r\n]`)
+const BAILING_SPLIT: &str = r"'(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+";
 /// SmolLM / SmolLM2 (llama.cpp's SMOLLM): every digit on its own (the tokenizer's Digits individual_digits), then GPT-2's
 const SMOLLM_SPLITS: [&str; 2] = [r"\p{N}", GPT2_SPLIT];
 const QWEN2_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -301,7 +303,9 @@ impl Tokenizer {
             "deepseek-v3" | "joyai-llm" => (DEEPSEEK3_SPLITS[2], &DEEPSEEK3_SPLITS[..2]),
             "deepseek-llm" => (DEEPSEEK_LLM_SPLITS[5], &DEEPSEEK_LLM_SPLITS[..5]),
             "smollm" => (SMOLLM_SPLITS[1], &SMOLLM_SPLITS[..1]),
-            _ => return Err(format!("pre-tokenizer {pre:?} is not one this tokenizer has (glm4, qwen2, qwen35, deepseek-v3, deepseek-llm, joyai-llm, llama4, tekken, tekken-num3, pixtral, smollm)")),
+            // Ling's (llama.cpp's LLAMA_VOCAB_PRE_TYPE_BAILINGMOE: bailingmoe, bailingmoe2, llada-moe)
+            "bailingmoe" | "bailingmoe2" | "llada-moe" => (BAILING_SPLIT, &[]),
+            _ => return Err(format!("pre-tokenizer {pre:?} is not one this tokenizer has (glm4, qwen2, qwen35, deepseek-v3, deepseek-llm, joyai-llm, llama4, tekken, tekken-num3, pixtral, smollm, bailingmoe2)")),
         };
         let tokens = strs(g.meta("tokenizer.ggml.tokens"));
         let types: Vec<u64> = g.meta("tokenizer.ggml.token_type").and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_u64().unwrap_or(1)).collect()).unwrap_or_default();
@@ -705,9 +709,9 @@ impl Effort {
 /// Where a user turn begins in each chat template's prompt (GLM; DeepSeek R1 and V4; ChatML: Qwen, Nemotron; Muse):
 /// the server checkpoints a prompt there, since a template rewrites what follows the last user turn's start for the
 /// next turn (CONTRIBUTING.md rule 1). A template whose user turns begin otherwise adds its marker here.
-pub const USER_TURNS: &[&str] = &["<|user|>", "<\u{ff5c}User\u{ff5c}>", "<|im_start|>user", "<|start|>user", "<|message_user|>", "<|User|>", "<ctrl100>\nUser<ctrl0>"];
+pub const USER_TURNS: &[&str] = &["<|user|>", "<\u{ff5c}User\u{ff5c}>", "<|im_start|>user", "<|start|>user", "<|message_user|>", "<|User|>", "<ctrl100>\nUser<ctrl0>", "<role>HUMAN</role>"];
 /// The same for the assistant's turns (where the reply a prompt asks for begins)
-pub const ASSISTANT_TURNS: &[&str] = &["<|assistant|>", "<\u{ff5c}Assistant\u{ff5c}>", "<|im_start|>assistant", "<|start|>assistant", "<|Assistant|>", "<ctrl100>\nAssistant<ctrl0>"];
+pub const ASSISTANT_TURNS: &[&str] = &["<|assistant|>", "<\u{ff5c}Assistant\u{ff5c}>", "<|im_start|>assistant", "<|start|>assistant", "<|Assistant|>", "<ctrl100>\nAssistant<ctrl0>", "<role>ASSISTANT</role>"];
 
 /// One message of a conversation.
 #[derive(Default)]
@@ -1176,6 +1180,98 @@ pub fn deepseek41_chat(messages: &[Message], effort: Effort, tools: &[String]) -
         }
     }
     deepseek4_chat(messages, effort, tools)
+}
+
+/// Ling-3.3's chat template (`tokenizer.chat_template`, "Bailing V3 unified"), text only: a `<role>SYSTEM</role>` turn always (the system
+/// message, the tools as JSON lines in `<tools>` and the call format, then `detailed thinking on|off` unless the message says so itself),
+/// `<role>HUMAN</role>` turns, assistant turns with their thinking kept (`\n<think>R</think>C`, `\n<think></think>C` without) and their
+/// calls (`<tool_call>NAME`, a line `<arg_key>K</arg_key>` and a line `<arg_value>V</arg_value>` an argument, `</tool_call>`), the `tool` messages
+/// between two turns as one `<role>OBSERVATION</role>` turn of `<tool_response>`s in the order of the calls they answer, each turn closed by
+/// `<|role_end|>`; then `<role>ASSISTANT</role>\n<think>` to generate - closed at once at the low effort (and off, and the default), the
+/// template's `enable_thinking: false`. (After nextsycl's `bailing_chat`, Ling-3.1's.)
+pub fn bailing_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    const END: &str = "<|role_end|>";
+    let thinking = effort.level() != Effort::Low;
+    let (sys, ms) = match messages.first() {
+        Some(m) if m.role == "system" => (m.content, &messages[1..]),
+        _ => ("", messages),
+    };
+    let own_line = sys.contains("detailed thinking on") || sys.contains("detailed thinking off");
+    let mut s = format!("<role>SYSTEM</role>{sys}");
+    if (!tools.is_empty() || !own_line) && !sys.is_empty() && !sys.ends_with('\n') {
+        s += "\n";
+    }
+    if !tools.is_empty() {
+        s += "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+        for t in tools {
+            s += "\n";
+            s += t;
+        }
+        s += "\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\n";
+    }
+    if !own_line {
+        s += if thinking { "detailed thinking on" } else { "detailed thinking off" };
+    }
+    s += END;
+    let mut k = 0;
+    while k < ms.len() {
+        let m = &ms[k];
+        k += 1;
+        match m.role {
+            "user" => s += &format!("<role>HUMAN</role>{}{END}", m.content),
+            "system" => s += &format!("<role>SYSTEM</role>{}{END}", m.content),
+            "assistant" => {
+                let (reasoning, content) = match m.reasoning.filter(|r| !r.is_empty()) {
+                    Some(r) => (r, m.content),
+                    None if m.content.contains("</think>") => {
+                        let before = m.content.split("</think>").next().unwrap_or("").trim_end_matches('\n');
+                        (before.rsplit("<think>").next().unwrap_or("").trim_start_matches('\n'), m.content.rsplit("</think>").next().unwrap_or("").trim_start_matches('\n'))
+                    }
+                    None => ("", m.content),
+                };
+                let content = if m.calls.is_empty() { content } else { content.trim_end_matches('\n') };
+                if reasoning.is_empty() {
+                    s += &format!("<role>ASSISTANT</role>\n<think></think>{content}");
+                } else {
+                    s += &format!("<role>ASSISTANT</role>\n<think>{}</think>{}", reasoning.trim_matches('\n'), content.trim_start_matches('\n'));
+                }
+                for (i, c) in m.calls.iter().enumerate() {
+                    if i > 0 || !content.is_empty() {
+                        s += "\n";
+                    }
+                    s += &format!("<tool_call>{}", c.name);
+                    for (key, v) in &c.args {
+                        s += &format!("\n<arg_key>{key}</arg_key>\n<arg_value>{v}</arg_value>");
+                    }
+                    s += "\n</tool_call>";
+                }
+                s += END;
+            }
+            "tool" => {
+                let from = k - 1;
+                while k < ms.len() && ms[k].role == "tool" {
+                    k += 1;
+                }
+                let mut batch: Vec<&Message> = ms[from..k].iter().collect();
+                // results that name their calls, one each, go in the calls' order
+                if let Some(a) = from.checked_sub(1).map(|i| &ms[i]).filter(|a| a.role == "assistant" && a.calls.len() == batch.len()) {
+                    let of = |id: &str| batch.iter().filter(|m| m.call_id == id).count();
+                    if a.calls.iter().all(|c| !c.id.is_empty() && of(&c.id) == 1 && a.calls.iter().filter(|o| o.id == c.id).count() == 1) {
+                        batch.sort_by_key(|m| a.calls.iter().position(|c| c.id == m.call_id));
+                    }
+                }
+                s += "<role>OBSERVATION</role>";
+                for m in batch {
+                    s += &format!("\n<tool_response>\n{}\n</tool_response>", m.content);
+                }
+                s += END;
+            }
+            r => s += &format!("<role>{r}</role>{}{END}", m.content),
+        }
+    }
+    s += "<role>ASSISTANT</role>";
+    s += if thinking { "\n<think>" } else { "\n<think></think>" };
+    s
 }
 
 /// An answer's tool calls in whichever form it has them: DeepSeek's DSML blocks, else Qwen's (and GLM's, JSON)
@@ -2332,6 +2428,30 @@ mod tests {
         assert_eq!(t.encode(" SVG:"), vec![7, 8, 9, 10, 11]);
         // the first Split alone (from_hf_json) finds no piece in " SVG:"
         assert!(Tokenizer::from_hf_json_text(&j).unwrap().encode(" SVG:").is_empty());
+    }
+
+    #[test]
+    fn lings_template() {
+        // (each expected text is what the file's own template renders for the conversation: reference/ling33/template.py)
+        let u = |c| Message { role: "user", content: c, ..Default::default() };
+        assert_eq!(bailing_chat(&[u("Hi")], Effort::Low, &[]), "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think></think>");
+        let sys = Message { role: "system", content: "Be brief.", ..Default::default() };
+        let past = Message { role: "assistant", content: "Hello.", reasoning: Some("\nA greeting.\n"), ..Default::default() };
+        assert_eq!(bailing_chat(&[sys, u("Hi"), past, u("Bye")], Effort::High, &[]),
+                   "<role>SYSTEM</role>Be brief.\ndetailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>A greeting.</think>Hello.<|role_end|>\
+                    <role>HUMAN</role>Bye<|role_end|><role>ASSISTANT</role>\n<think>");
+        // two calls, their results out of order
+        let calls = [ToolCall { name: "f".into(), args: vec![("a".into(), "1".into()), ("b".into(), "x y".into())], id: "c1".into(), raw: None }, ToolCall { name: "g".into(), id: "c2".into(), ..Default::default() }];
+        let ask = Message { role: "assistant", content: "Looking.\n", calls: &calls, ..Default::default() };
+        let (r2, r1) = (Message { role: "tool", content: "two", call_id: "c2", ..Default::default() }, Message { role: "tool", content: "one", call_id: "c1", ..Default::default() });
+        let p = bailing_chat(&[u("Go"), ask, r2, r1], Effort::Low, &["{\"name\": \"f\"}".into()]);
+        assert!(p.starts_with("<role>SYSTEM</role># Tools\n\nYou may call") && p.contains("<tools>\n{\"name\": \"f\"}\n</tools>") && p.contains("</tool_call>\ndetailed thinking off<|role_end|>"));
+        let turn = "\n<tool_call>f\n<arg_key>a</arg_key>\n<arg_value>1</arg_value>\n<arg_key>b</arg_key>\n<arg_value>x y</arg_value>\n</tool_call>\n<tool_call>g\n</tool_call>";
+        assert!(p.ends_with(&format!("<role>ASSISTANT</role>\n<think></think>Looking.{turn}<|role_end|><role>OBSERVATION</role>\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response>\
+                                      <|role_end|><role>ASSISTANT</role>\n<think></think>")));
+        let (text, back) = tool_calls(&format!("Looking.{turn}"));
+        assert_eq!(text, "Looking.");
+        assert_eq!(back.iter().map(|c| (c.name.clone(), c.args.clone())).collect::<Vec<_>>(), calls.iter().map(|c| (c.name.clone(), c.args.clone())).collect::<Vec<_>>());
     }
 
     #[test]
