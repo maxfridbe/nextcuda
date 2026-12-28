@@ -83,3 +83,44 @@ pub fn check(r: c_int, what: &str) -> nextcuda_core::Result<()> {
     let msg = nextcuda_core::api().map(|a| a.error()).unwrap_or_default();
     Err(nextcuda_core::Error(format!("{what}: {msg}")))
 }
+
+/// The silo's kernels (kernels/llm/ling3/silo/silo.h, dist/silo/libnextcuda-ling3.so), when it is there
+pub struct Silo {
+    pub path: std::path::PathBuf,
+    pub attend_supported: unsafe extern "C" fn(i64, i64) -> c_int,
+    pub attend: unsafe extern "C" fn(G, F, P, FM, i64, i64, i64, f32, I, I, i64) -> c_int,
+    pub mv_many_supported: unsafe extern "C" fn(c_int, i64, i64) -> c_int,
+    pub mv_many: unsafe extern "C" fn(G, c_int, c_int, *const P, P, *const FM, *const i64, i64, i64) -> c_int,
+}
+
+/// The silo's library (named after the engine's directory)
+pub const SILO: &str = "ling3";
+
+/// GPU `gpu`'s silo (None: NS_SILO=0, or not built - this engine's own kernels for everything)
+pub fn silo_on(gpu: usize) -> nextcuda_core::Result<Option<&'static Silo>> {
+    static BOUND: std::sync::Mutex<Vec<(usize, &'static Silo)>> = std::sync::Mutex::new(Vec::new());
+    let Some(lib) = nextcuda_core::silo_for(SILO, gpu)? else { return Ok(None) };
+    let key = lib as *const _ as usize;
+    let mut m = BOUND.lock().unwrap_or_else(|x| x.into_inner());
+    if let Some((_, s)) = m.iter().find(|(k, _)| *k == key) {
+        return Ok(Some(*s));
+    }
+    let sym = |name: &str| {
+        let p = lib.symbol(name);
+        if p.is_null() { Err(nextcuda_core::Error(format!("{}: no {name} (rebuild it: kernels/build.sh)", lib.path.display()))) } else { Ok(p) }
+    };
+    // SAFETY: each symbol is declared in silo.h with its field's signature.
+    #[allow(clippy::missing_transmute_annotations)]
+    let s = unsafe {
+        Silo {
+            path: lib.path.clone(),
+            attend_supported: std::mem::transmute::<*mut c_void, _>(sym("ns_lings_attend_supported")?),
+            attend: std::mem::transmute::<*mut c_void, _>(sym("ns_lings_attend")?),
+            mv_many_supported: std::mem::transmute::<*mut c_void, _>(sym("ns_lings_mv_many_supported")?),
+            mv_many: std::mem::transmute::<*mut c_void, _>(sym("ns_lings_mv_many")?),
+        }
+    };
+    let s: &'static Silo = Box::leak(Box::new(s));
+    m.push((key, s));
+    Ok(Some(s))
+}

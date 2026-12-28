@@ -93,8 +93,8 @@ fn info(f: &Gguf) -> std::result::Result<String, String> {
     Ok(s)
 }
 
-fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>> {
-    let g = gpus.first().ok_or_else(|| e("no GPU"))?;
+/// How the model is loaded: the environment's settings and the caller's
+pub fn options(o: &LoadOptions) -> Result<Options> {
     let echo = EchoPol::of_env();
     let sessions = o.kv.1.max(1);
     let ctx = if o.kv.0 == usize::MAX { 16384 * sessions } else { o.kv.0.max(256) };
@@ -103,7 +103,7 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
         (Some(b), c) => Some(c.map_or(b as u64, |c| c.min(b as u64))),
         (None, c) => c,
     };
-    let opt = Options {
+    Ok(Options {
         ctx,
         sessions,
         group: group(),
@@ -120,11 +120,16 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut
         verify: echo.is_some() || var::<u8>("NS_LING3_VERIFY").unwrap_or(0) != 0,
         force: std::env::var_os("NS_LING3_FORCE").map(Into::into),
         stages: var::<u8>("NS_LING3_STAGES").unwrap_or(0) != 0,
-    };
+    })
+}
+
+fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>> {
+    let g = gpus.first().ok_or_else(|| e("no GPU"))?;
+    let echo = EchoPol::of_env();
     if let Some(p) = echo {
         log(format!("ling3 echo: {p:?}"));
     }
-    let m = Model::load(f, g, opt, log)?;
+    let m = Model::load(f, g, options(o)?, log)?;
     Ok(Box::new(Served { m, work: Mutex::new(()), echo }))
 }
 
@@ -367,30 +372,35 @@ impl Engine for Served<'_> {
         ExpertStats { vram_hits: s.vram_hits, swapped_in: s.uploads, from_host: s.host, read_direct: s.demand_reads, prefetched: s.fetched, prefetch_used: s.fetch_used }
     }
     fn report(&self, _tokens: usize) -> Vec<String> {
-        let (s, slots) = {
-            let st = self.m.store.lock().unwrap_or_else(|x| x.into_inner());
-            (st.stats, st.slots())
-        };
-        let t = *self.m.times.lock().unwrap_or_else(|x| x.into_inner());
-        let mut v = Vec::new();
-        if t.steps > 0 {
-            let (n, ms) = (t.steps as f64, |x: f64| x * 1e3 / t.steps as f64);
-            v.push(format!("ling3 decode: {} steps of {:.2} rows, {:.1} ms a step: card before the routing {:.1}, routing {:.1}, store {:.1}, launches {:.1}, host's experts {:.1}, head {:.1}", t.steps,
-                           t.step_rows as f64 / n, ms(t.step_s), ms(t.wait_s), ms(t.route_s), ms(t.place_s), ms(t.launch_s), ms(t.host_s), ms(t.head_s)));
-            v.push(format!("ling3 experts a step: {:.1} in VRAM, {:.1} the host's, {:.1} copied to the card; {:.2} read on demand ({:.1} ms), {:.2} read ahead ({:.0}% of them used, {:.1} ms waited)", s.vram_hits as f64 / n,
-                           s.host as f64 / n, s.uploads as f64 / n, s.demand_reads as f64 / n, ms(s.demand_s), s.fetched as f64 / n, 100.0 * s.fetch_used as f64 / s.fetched.max(1) as f64, ms(s.fetch_wait_s)));
-            if self.m.opt.stages {
-                v.push(format!("ling3 stages, the card waited for after each: KDA {:.1} ms, sparse attention {:.1}, dense layers {:.1}, routed layers {:.1}", ms(t.stage_s[0]), ms(t.stage_s[1]), ms(t.stage_s[2]), ms(t.stage_s[3])));
-            }
-        }
-        if t.prompts > 0 {
-            v.push(format!("ling3 prompts: {} rows in {} passes, {:.1} s ({:.0} tok/s): card before the routing {:.1}, reads {:.1}, experts {:.1} (the host's part {:.1})", t.prompt_rows, t.prompts, t.prompt_s,
-                           t.prompt_rows as f64 / t.prompt_s, t.p_wait_s, t.p_scan_s, t.p_experts_s, t.p_host_s));
-            v.push(format!("ling3 prompts' experts: {} found in VRAM, {} copied there, {} the host's; {} read before their layer ({:.1} s), {} ahead of it ({:.1} s waited)", s.scan_hits, s.scan_uploads, s.scan_host,
-                           s.scan_reads, s.scan_read_s, s.ahead, s.ahead_wait_s));
-        }
-        v.push(format!("ling3 memory: {} expert slots in VRAM ({} while a prompt is read), {} of {} in RAM; {:.1} GB read ({} reads through the page cache); work memory {:.2} GiB used at most, {} buffers past it", slots.0,
-                       slots.1, slots.2, slots.3, s.read_bytes as f64 / 1e9, s.cached_reads, self.m.work_peak().0 as f64 / GIB, self.m.work_peak().1));
-        v
+        report(&self.m)
     }
+}
+
+/// Where the time went since the load, and what the store did
+pub fn report(m: &Model) -> Vec<String> {
+    let (s, slots) = {
+        let st = m.store.lock().unwrap_or_else(|x| x.into_inner());
+        (st.stats, st.slots())
+    };
+    let t = *m.times.lock().unwrap_or_else(|x| x.into_inner());
+    let mut v = Vec::new();
+    if t.steps > 0 {
+        let (n, ms) = (t.steps as f64, |x: f64| x * 1e3 / t.steps as f64);
+        v.push(format!("ling3 decode: {} steps of {:.2} rows, {:.1} ms a step: card before the routing {:.1}, routing {:.1}, store {:.1}, launches {:.1}, host's experts {:.1}, head {:.1}", t.steps,
+                       t.step_rows as f64 / n, ms(t.step_s), ms(t.wait_s), ms(t.route_s), ms(t.place_s), ms(t.launch_s), ms(t.host_s), ms(t.head_s)));
+        v.push(format!("ling3 experts a step: {:.1} in VRAM, {:.1} the host's, {:.1} copied to the card; {:.2} read on demand ({:.1} ms), {:.2} read ahead ({:.0}% of them used, {:.1} ms waited)", s.vram_hits as f64 / n,
+                       s.host as f64 / n, s.uploads as f64 / n, s.demand_reads as f64 / n, ms(s.demand_s), s.fetched as f64 / n, 100.0 * s.fetch_used as f64 / s.fetched.max(1) as f64, ms(s.fetch_wait_s)));
+        if m.opt.stages {
+            v.push(format!("ling3 stages, the card waited for after each: KDA {:.1} ms, sparse attention {:.1}, dense layers {:.1}, routed layers {:.1}", ms(t.stage_s[0]), ms(t.stage_s[1]), ms(t.stage_s[2]), ms(t.stage_s[3])));
+        }
+    }
+    if t.prompts > 0 {
+        v.push(format!("ling3 prompts: {} rows in {} passes, {:.1} s ({:.0} tok/s): card before the routing {:.1}, reads {:.1}, experts {:.1} (the host's part {:.1})", t.prompt_rows, t.prompts, t.prompt_s,
+                       t.prompt_rows as f64 / t.prompt_s, t.p_wait_s, t.p_scan_s, t.p_experts_s, t.p_host_s));
+        v.push(format!("ling3 prompts' experts: {} found in VRAM, {} copied there, {} the host's; {} read before their layer ({:.1} s), {} ahead of it ({:.1} s waited)", s.scan_hits, s.scan_uploads, s.scan_host,
+                       s.scan_reads, s.scan_read_s, s.ahead, s.ahead_wait_s));
+    }
+    v.push(format!("ling3 memory: {} expert slots in VRAM ({} while a prompt is read), {} of {} in RAM; {:.1} GB read ({} reads through the page cache); work memory {:.2} GiB used at most, {} buffers past it", slots.0,
+                   slots.1, slots.2, slots.3, s.read_bytes as f64 / 1e9, s.cached_reads, m.work_peak().0 as f64 / GIB, m.work_peak().1));
+    v
 }

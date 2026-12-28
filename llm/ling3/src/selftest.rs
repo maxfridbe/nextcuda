@@ -105,6 +105,13 @@ pub fn run(model: &Path, gpu: usize) -> std::result::Result<(), String> {
     for (tt, pos, picked) in [(5usize, 0usize, false), (3, 1021, false), (4, 6001, true), (2, 4099, true)] {
         attend(&mut t, tt, pos, picked).map_err(|x| x.0)?;
     }
+    if let Some(s) = ffi::silo_on(gpu).map_err(|x| x.0)? {
+        println!("silo: {}", s.path.display());
+        silo_many(&mut t, s, &f).map_err(|x| x.0)?;
+        for (tt, pos, picked) in [(9usize, 3usize, false), (12, 1500, false), (11, 6001, true)] {
+            silo_attend(&mut t, s, tt, pos, picked).map_err(|x| x.0)?;
+        }
+    }
     if t.bad > 0 {
         return Err(format!("{} checks failed", t.bad));
     }
@@ -342,6 +349,79 @@ fn attend(t: &mut T, tt: usize, pos: usize, picked: bool) -> Result<()> {
     call!(t, attend(qb.fp().wrapping_add(r * h * 576), cache.ptr(), one.fp(), 1, h as i64, (pos + r) as i64, scale as f32, sp, cp, k as i64))?;
     let same = one.to_f32()?.iter().zip(&got[r * h * 512..]).all(|(a, b)| a.to_bits() == b.to_bits());
     t.line("  its last row alone", if same { "the same bits".into() } else { "other bits".into() }, same);
+    Ok(())
+}
+
+/// The silo's several products in a launch against one each, bit for bit: the file's Q8_0 projections, and made Q5_K and Q4_K
+fn silo_many(t: &mut T, s: &ffi::Silo, f: &Gguf) -> Result<()> {
+    let (rows, cols) = (8192usize, 4096usize);
+    let q8: Vec<DevBuf> = ["attn_q", "ssm_f_a", "ssm_g_a"].iter().map(|n| {
+        let ten = f.tensor(&format!("blk.8.{n}.weight")).ok_or_else(|| e("a projection is missing"))?;
+        t.raw(&f.read(ten).map_err(|x| e(x.0))?)
+    }).collect::<Result<_>>()?;
+    for (ty, bytes) in [(8i32, 34 * 8), (13, 176), (12, 144)] {
+        let m: Vec<DevBuf> = q8.iter().map(|q| {
+            if ty == 8 {
+                return q.view(0, q.len);
+            }
+            let to = DevBuf::new(&t.g, rows * cols / 256 * bytes)?;
+            call!(t, requant(8, q.ptr(), std::ptr::null(), rows as i64, cols as i64, ty, to.ptr()))?;
+            Ok(to)
+        }).collect::<Result<_>>()?;
+        for nc in [1usize, 2, 5, 8] {
+            let x = t.up(&noise(nc * cols, 61 + nc as u64))?;
+            // SAFETY: a size, from two numbers.
+            let xq = DevBuf::new(&t.g, unsafe { (t.k.q8_1_bytes)(cols as i64, nc as i64) })?;
+            call!(t, quantize(x.fp(), nc as i64, cols as i64, xq.ptr()))?;
+            let (a, b) = (t.zeros(3 * nc * rows)?, t.zeros(3 * nc * rows)?);
+            for (i, m) in m.iter().enumerate() {
+                call!(t, mv(ty, m.ptr(), xq.ptr(), a.fp().wrapping_add(i * nc * rows), cols as i64, rows as i64, nc as i64, 1))?;
+            }
+            let w: Vec<*const std::ffi::c_void> = m.iter().map(|m| m.ptr().cast_const()).collect();
+            let y: Vec<*mut f32> = (0..3).map(|i| b.fp().wrapping_add(i * nc * rows)).collect();
+            // SAFETY: three matrices of the type, their outputs [nc][rows] each.
+            check(unsafe { (s.mv_many)(t.g.raw(), ty, 3, w.as_ptr(), xq.ptr().cast_const(), y.as_ptr(), [rows as i64; 3].as_ptr(), cols as i64, nc as i64) }, "silo mv_many")?;
+            let off = a.to_f32()?.iter().zip(&b.to_f32()?).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            // the clock: five of the layer's in turn, launched 40 times
+            let clock = |many: bool| -> Result<f64> {
+                t.g.sync()?;
+                let t0 = std::time::Instant::now();
+                for _ in 0..40 {
+                    if many {
+                        // SAFETY: as above.
+                        check(unsafe { (s.mv_many)(t.g.raw(), ty, 3, w.as_ptr(), xq.ptr().cast_const(), y.as_ptr(), [rows as i64; 3].as_ptr(), cols as i64, nc as i64) }, "silo mv_many")?;
+                    } else {
+                        for (i, m) in m.iter().enumerate() {
+                            call!(t, mv(ty, m.ptr(), xq.ptr(), a.fp().wrapping_add(i * nc * rows), cols as i64, rows as i64, nc as i64, 1))?;
+                        }
+                    }
+                }
+                t.g.sync()?;
+                Ok(t0.elapsed().as_secs_f64() / 40.0)
+            };
+            let (one, many) = (clock(false)?, clock(true)?);
+            let gb = 3.0 * (rows * cols / 256 * bytes) as f64 / 1e9;
+            t.line(&format!("silo: three products at once, type {ty}, {nc} columns"),
+                   format!("{} ({:.0} us at {:.0} GB/s, one by one {:.0} us at {:.0})", if off == 0 { "the same bits".into() } else { format!("{off} values differ") }, many * 1e6, gb / many, one * 1e6, gb / one), off == 0);
+        }
+    }
+    Ok(())
+}
+
+/// The silo's attention for many rows against the plain one, relative to its rounding of the queries to halves
+fn silo_attend(t: &mut T, s: &ffi::Silo, tt: usize, pos: usize, picked: bool) -> Result<()> {
+    let (h, n, scale, k) = (64usize, pos + tt, 1.0 / 192f32.sqrt(), 512usize);
+    let hb: Vec<u8> = noise(n * 576, 51).iter().flat_map(|v| to_half(half(*v as f64)).to_le_bytes()).collect();
+    let cache = t.raw(&hb)?;
+    let q: Vec<f32> = noise(tt * h * 576, 52).iter().map(|v| half(*v as f64 * 4.0) as f32).collect();
+    let sel: Vec<i32> = (0..tt).flat_map(|r| { let seen = (pos + r + 1) / 4; (0..k).map(move |i| (i * seen / k) as i32) }).collect();
+    let (qb, sb, cb, a, b) = (t.up(&q)?, t.raw(&sel)?, t.raw(&vec![k as i32; tt])?, t.zeros(tt * h * 512)?, t.zeros(tt * h * 512)?);
+    let (sp, cp): (*const i32, *const i32) = if picked { (sb.ptr().cast_const().cast(), cb.ptr().cast_const().cast()) } else { (std::ptr::null(), std::ptr::null()) };
+    call!(t, attend(qb.fp(), cache.ptr(), a.fp(), tt as i64, h as i64, pos as i64, scale, sp, cp, k as i64))?;
+    // SAFETY: as the plain kernel's.
+    check(unsafe { (s.attend)(t.g.raw(), qb.fp(), cache.ptr(), b.fp(), tt as i64, h as i64, pos as i64, scale, sp, cp, k as i64) }, "silo attend")?;
+    let want = d(&a.to_f32()?);
+    t.near(&format!("silo: attention of {tt} rows at {pos}, {}", if picked { "512 blocks and the rest" } else { "every position" }), &b.to_f32()?, &want, 2e-3);
     Ok(())
 }
 

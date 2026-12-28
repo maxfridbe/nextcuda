@@ -1,0 +1,241 @@
+//! The engine's checks and clocks on the model itself, one load a run (docs/ports/ling33.md):
+//!
+//! ```text
+//! ling ref MODEL LIST OUT      what reference/ling33/ling-ref does, in its files' form (compare.py reads both): LIST has a line a text - name, file (text, or
+//!                              ids as *.i32), tokens to generate, 1 for every row's logits (tabs between) - into OUT/<name>/: tokens.i32, gen.tsv,
+//!                              logits.f32; with LING_RE its tapped tensors whose name contains one of the words (commas between)
+//! ling rows MODEL [FILE]       short passes against single rows, taken back, continued, saved and restored: the same bits (NS_LING3_VERIFY=1)
+//! ling bench MODEL LIST        LIST as above: a session each, prompt and decode speed, the report at the end; RUNS=N times over
+//! ```
+
+use std::io::Write;
+use std::path::Path;
+use std::time::Instant;
+
+use nextcuda_core::{DevBuf, Error, Gpu, Result};
+use nextcuda_gguf::Gguf;
+use nextcuda_llm::LoadOptions;
+use nextcuda_llm_ling3::engine::{options, report};
+use nextcuda_llm_ling3::forward::{Model, Sess};
+use nextcuda_tok::Tokenizer;
+
+fn e(s: impl std::fmt::Display) -> Error {
+    Error(s.to_string())
+}
+
+fn quiet(_: &str, _: &DevBuf) -> Result<()> {
+    Ok(())
+}
+
+fn best(l: &[f32]) -> (u32, f32) {
+    let mut a = 0;
+    for i in 1..l.len() {
+        if l[i] > l[a] {
+            a = i;
+        }
+    }
+    let second = l.iter().enumerate().filter(|x| x.0 != a).fold(f32::NEG_INFINITY, |m, x| m.max(*x.1));
+    (a as u32, l[a] - second)
+}
+
+struct Text {
+    name: String,
+    toks: Vec<u32>,
+    gen: usize,
+    logits: bool,
+}
+
+fn list(p: &str, tok: &Tokenizer) -> Result<Vec<Text>> {
+    std::fs::read_to_string(p).map_err(e)?.lines().filter(|l| !l.is_empty()).map(|l| {
+        let c: Vec<&str> = l.split('\t').collect();
+        let [name, file, gen, ..] = c[..] else { return Err(e(format!("{l:?}: name, file, tokens to generate"))) };
+        let b = std::fs::read(file).map_err(|x| e(format!("{file}: {x}")))?;
+        let toks = if file.ends_with(".i32") { b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() } else { tok.encode(&String::from_utf8_lossy(&b)) };
+        Ok(Text { name: name.into(), toks, gen: gen.parse().map_err(e)?, logits: c.get(3) == Some(&"1") })
+    }).collect()
+}
+
+fn floats(p: &Path, v: &[f32], append: bool) -> Result<()> {
+    let b: Vec<u8> = v.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::OpenOptions::new().create(true).append(append).truncate(!append).write(true).open(p).and_then(|mut f| f.write_all(&b)).map_err(|x| e(format!("{}: {x}", p.display())))
+}
+
+fn reference(m: &Model, tok: &Tokenizer, texts: &[Text], out: &Path) -> Result<()> {
+    let words: Vec<String> = std::env::var("LING_RE").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default();
+    m.listen.store(!words.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    let most = texts.iter().map(|t| t.toks.len() + t.gen + 1).max().unwrap_or(1);
+    let mut s = m.session(most)?;
+    for t in texts {
+        let d = out.join(&t.name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).map_err(e)?;
+        m.reset(&mut s)?;
+        let t0 = Instant::now();
+        let mut tap = |n: &str, b: &DevBuf| -> Result<()> {
+            if words.iter().any(|w| n.contains(w.as_str())) { floats(&d.join(format!("{n}.f32")), &b.to_f32()?, true) } else { Ok(()) }
+        };
+        let mut last = Vec::new();
+        if t.logits {
+            let f = d.join("logits.f32");
+            let l = m.pass(&mut s, &t.toks, t.toks.len(), &mut tap)?;
+            for (i, l) in l.iter().enumerate() {
+                floats(&f, l, i > 0)?;
+            }
+            last = l.last().cloned().unwrap_or_default();
+        } else {
+            last = m.pass(&mut s, &t.toks, 1, &mut tap)?.pop().unwrap_or_default();
+        }
+        let (tt, t1) = (t0.elapsed().as_secs_f64(), Instant::now());
+        let (mut all, mut tsv) = (t.toks.clone(), String::new());
+        for i in 0..t.gen {
+            let (a, gap) = best(&last);
+            tsv += &format!("{a}\t{:.5}\t{gap:.5}\n", last[a as usize]);
+            all.push(a);
+            if tok.stop.contains(&a) || i + 1 == t.gen {
+                break;
+            }
+            last = m.pass(&mut s, &[a], 1, &mut quiet)?.pop().unwrap_or_default();
+        }
+        std::fs::write(d.join("gen.tsv"), tsv).map_err(e)?;
+        std::fs::write(d.join("tokens.i32"), all.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>()).map_err(e)?;
+        println!("== {}: {} tokens in {tt:.1} s, {} generated in {:.1} s\n{}", t.name, t.toks.len(), all.len() - t.toks.len(), t1.elapsed().as_secs_f64(), tok.decode(&all[t.toks.len()..]));
+    }
+    Ok(())
+}
+
+fn same(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+}
+
+/// At `at` tokens of the text: the next ones a row a pass, then in passes of 2 to 6 rows, some of them taken back and fed again; and from a state
+/// saved, restored and copied
+fn rows(m: &Model, toks: &[u32], at: usize) -> Result<usize> {
+    let n = 24usize;
+    let mut bad = 0;
+    let mut say = |what: String, ok: bool| {
+        println!("  at {at}: {what}: {}", if ok { "the same bits" } else { "OTHER BITS" });
+        bad += usize::from(!ok);
+    };
+    let ctx = at + n + 8;
+    let mut base: Sess = m.session(ctx)?;
+    m.pass(&mut base, &toks[..at], 0, &mut quiet)?;
+    let next = &toks[at..at + n];
+    let mut s = m.session(ctx)?;
+    m.copy_session(&mut s, &base)?;
+    let one: Vec<Vec<f32>> = next.iter().map(|t| Ok(m.pass(&mut s, &[*t], 1, &mut quiet)?.pop().unwrap_or_default())).collect::<Result<_>>()?;
+    if m.opt.verify {
+        for w in 2..=6usize {
+            m.copy_session(&mut s, &base)?;
+            let (mut i, mut ok) = (0, true);
+            while i + w <= n {
+                let l = m.pass(&mut s, &next[i..i + w], w, &mut quiet)?;
+                ok &= l.iter().zip(&one[i..]).all(|(a, b)| same(a, b));
+                i += w;
+            }
+            say(format!("passes of {w} rows"), ok);
+            // wrong drafts behind k right rows, taken back, for every k
+            m.copy_session(&mut s, &base)?;
+            let (mut i, mut ok, mut k) = (0, true, 1);
+            while i + w <= n {
+                let mut r = next[i..i + w].to_vec();
+                r[k..].iter_mut().for_each(|t| *t = (*t + 77) % 50_000);
+                let l = m.pass(&mut s, &r, w, &mut quiet)?;
+                ok &= l[..k].iter().zip(&one[i..]).all(|(a, b)| same(a, b));
+                m.rollback(&mut s, k)?;
+                i += k;
+                k = k % (w - 1) + 1;
+            }
+            say(format!("passes of {w} rows, some taken back"), ok);
+        }
+    }
+    let k = m.save(&base)?;
+    let mut b = Vec::new();
+    k.write_to(&mut b).map_err(e)?;
+    let k = nextcuda_llm_ling3::forward::Saved::read_from(&mut &b[..]).map_err(e)?;
+    let mut s = m.session(ctx)?;
+    m.pass(&mut s, &toks[5..50], 0, &mut quiet)?;
+    m.restore(&mut s, &k)?;
+    let l = m.pass(&mut s, &next[..1], 1, &mut quiet)?;
+    say(format!("a checkpoint of {:.0} MB restored", b.len() as f64 / 1e6), same(&l[0], &one[0]));
+    // the prompt read again, the experts elsewhere by now
+    m.reset(&mut s)?;
+    m.pass(&mut s, &toks[..at], 0, &mut quiet)?;
+    let l = m.pass(&mut s, &next[..1], 1, &mut quiet)?;
+    say("the prompt read again".into(), same(&l[0], &one[0]));
+    Ok(bad)
+}
+
+fn bench(m: &Model, tok: &Tokenizer, texts: &[Text]) -> Result<()> {
+    let runs: usize = std::env::var("RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let most = texts.iter().map(|t| t.toks.len() + t.gen + 1).max().unwrap_or(1);
+    let mut s = m.session(most)?;
+    println!("{:<12} {:>7} {:>9} {:>9} {:>6} {:>9} {:>9}  ids", "text", "tokens", "prompt s", "tok/s", "new", "tok/s", "2nd half");
+    for r in 0..runs {
+        for t in texts {
+            m.reset(&mut s)?;
+            let t0 = Instant::now();
+            let mut last = m.pass(&mut s, &t.toks, 1, &mut quiet)?.pop().unwrap_or_default();
+            let p = t0.elapsed().as_secs_f64();
+            let (t1, mut half, mut ids) = (Instant::now(), 0.0, Vec::new());
+            for i in 0..t.gen {
+                let a = best(&last).0;
+                ids.push(a);
+                if i == t.gen / 2 {
+                    half = t1.elapsed().as_secs_f64();
+                }
+                last = m.pass(&mut s, &[a], 1, &mut quiet)?.pop().unwrap_or_default();
+            }
+            let g = t1.elapsed().as_secs_f64();
+            let hash = ids.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, t| (h ^ *t as u64).wrapping_mul(0x0100_0000_01b3));
+            println!("{:<12} {:>7} {p:>9.2} {:>9.1} {:>6} {:>9.2} {:>9.2}  {hash:016x}", if runs > 1 { format!("{} {r}", t.name) } else { t.name.clone() }, t.toks.len(), t.toks.len() as f64 / p, t.gen,
+                     t.gen as f64 / g, (t.gen - t.gen / 2) as f64 / (g - half));
+            if std::env::var("SHOW").is_ok() {
+                println!("{}", tok.decode(&ids));
+            }
+            // (each text's own share of the times)
+            if std::env::var("EACH").is_ok() {
+                report(m).iter().for_each(|l| println!("    {l}"));
+                *m.times.lock().unwrap_or_else(|x| x.into_inner()) = Default::default();
+                m.store.lock().unwrap_or_else(|x| x.into_inner()).stats = Default::default();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let usage = || e("ling ref MODEL LIST OUT | rows MODEL [FILE] | bench MODEL LIST");
+    let (what, model) = (a.first().ok_or_else(usage)?, a.get(1).ok_or_else(usage)?);
+    let f = Gguf::open(Path::new(model)).map_err(|x| e(x.0))?;
+    let tok = Tokenizer::from_gguf(&f).map_err(e)?;
+    let g = Gpu::open(0)?;
+    let texts = match what.as_str() {
+        "ref" | "bench" => list(a.get(2).ok_or_else(usage)?, &tok)?,
+        _ => Vec::new(),
+    };
+    let ctx = std::env::var("CTX").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| texts.iter().map(|t| t.toks.len() + t.gen + 16).max().unwrap_or(4096).max(4096));
+    // (rows: a session of its own, the one it copies from and a third)
+    let opt = options(&LoadOptions { kv: if what == "rows" { (3 * ctx, 3) } else { (ctx, 1) }, ..Default::default() })?;
+    println!("{opt:?}");
+    let m = Model::load(&f, &g, opt, &mut |l| println!("{l}"))?;
+    let r = match what.as_str() {
+        "ref" => reference(&m, &tok, &texts, Path::new(a.get(3).ok_or_else(usage)?)),
+        "bench" => bench(&m, &tok, &texts),
+        "rows" => {
+            let t = match a.get(2) {
+                Some(p) => std::fs::read_to_string(p).map_err(e)?,
+                None => std::fs::read_to_string("docs/ports/ling33.md").map_err(e)?,
+            };
+            let toks = tok.encode(&t);
+            let mut bad = 0;
+            for at in [41usize, 2100] {
+                bad += rows(&m, &toks, at)?;
+            }
+            if bad > 0 { Err(e(format!("{bad} checks failed"))) } else { Ok(()) }
+        }
+        _ => Err(usage()),
+    };
+    report(&m).iter().for_each(|l| println!("{l}"));
+    r
+}

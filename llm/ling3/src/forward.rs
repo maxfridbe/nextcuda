@@ -13,7 +13,7 @@ use crate::card::{self, run, Card, Layer, Mat, SMALL};
 use crate::dense::Spec;
 use crate::model::Hp;
 use crate::store::Store;
-use crate::{cpu, e};
+use crate::{cpu, e, ffi};
 
 /// Rows of a prompt a layer's attention takes at a time
 pub const CHUNK: usize = 512;
@@ -179,6 +179,8 @@ pub struct Model<'g> {
     pub f: &'g Gguf,
     pub opt: Options,
     pub(crate) card: Card,
+    /// the tuned kernels, when they are there
+    pub(crate) silo: Option<&'static ffi::Silo>,
     /// the work memory of small passes (the arena takes the store's tail for others)
     small: DevBuf,
     pub(crate) layers: Vec<Layer>,
@@ -241,6 +243,10 @@ impl<'g> Model<'g> {
         }
         let small = DevBuf::new(g, SMALL_WORK)?;
         let card = Card::new(g, small.view(0, SMALL_WORK)?)?;
+        let silo = ffi::silo_on(g.index)?;
+        if let Some(s) = silo {
+            log(format!("silo: {}", s.path.display()));
+        }
         let mut raw = Vec::new();
         let output = card.single(f, "output.weight", &opt.dense, &mut raw)?;
         let out_norm = card.single(f, "output_norm.weight", &opt.dense, &mut raw)?.w;
@@ -289,14 +295,16 @@ impl<'g> Model<'g> {
         let free = g.memory()?.1.ok_or_else(|| e("the card's free memory is not known"))?;
         let left = free.saturating_sub(sess as u64 + opt.reserve + work as u64);
         let vram = opt.expert_vram.map_or(left, |v| v.min(left));
-        let store = Store::open(f, g, hp.n_dense, hp.n_layer, vram, work, opt.pin, opt.ram_classes)?;
+        // (the dense layers in RAM are page-locked too)
+        let pin = opt.pin.saturating_sub(sizes[resident..].iter().sum::<usize>() as u64);
+        let store = Store::open(f, g, hp.n_dense, hp.n_layer, vram, work, pin, opt.ram_classes)?;
         let (nv, nm, _, nh) = store.slots();
         let embd = f.tensor("token_embd.weight").ok_or_else(|| e("token_embd.weight is missing"))?.clone();
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("loaded in {load_s:.1} s: dense {:.2} GiB on the card, {nv} expert slots in VRAM ({nm} while a prompt is read), up to {nh} in {:.1} GiB of page-locked RAM as wanted (the \
-                     host's: {} threads, {})", gib(on_card), opt.pin as f64 / (1u64 << 30) as f64, opt.threads, cpu::path()));
+                     host's: {} threads, {})", gib(on_card), pin as f64 / (1u64 << 30) as f64, opt.threads, cpu::path()));
         let back = HostBuf::new(g, SMALL * (hp.n_embd + 2 * hp.n_expert) * 4)?;
-        Ok(Model { pool: cpu::Pool::new(opt.threads.max(1)), hp, f, card, small, layers, _stage: stage, bias, types, embd, out_norm, output, ident, store: Mutex::new(store), back: Mutex::new(back),
+        Ok(Model { pool: cpu::Pool::new(opt.threads.max(1)), hp, f, card, silo, small, layers, _stage: stage, bias, types, embd, out_norm, output, ident, store: Mutex::new(store), back: Mutex::new(back),
                    undo, serial: Mutex::new((0, 0)), times: Mutex::new(Times::default()), listen: false.into(), load_s, dense_bytes: (on_card, sizes[resident..].iter().sum()), opt })
     }
 
@@ -626,6 +634,22 @@ impl<'g> Model<'g> {
         c.mul(dm, &gt, None, y, t)
     }
 
+    /// Products of several matrices with the same rows x (`a`: through `Card::act`): for few rows in one launch of the silo's when it takes them, the same bits
+    fn mul_many(&self, m: &[(&Mat, &DevBuf)], x: &DevBuf, a: &DevBuf, t: usize) -> Result<()> {
+        let c = &self.card;
+        // SAFETY: arithmetic only.
+        let takes = |s: &ffi::Silo, o: &Mat| o.ty == m[0].0.ty && o.cols == m[0].0.cols && (o.w.ptr() as usize).is_multiple_of(16) && unsafe { (s.mv_many_supported)(o.ty, o.cols as i64, o.rows as i64) } != 0;
+        if let Some(s) = self.silo.filter(|s| t <= SMALL && m.len() <= 6 && m.iter().all(|m| takes(s, m.0))) {
+            m.iter().try_for_each(|(m, y)| y.bounds(0, t * m.rows * 4))?;
+            let w: Vec<*const std::ffi::c_void> = m.iter().map(|m| m.0.w.ptr().cast_const()).collect();
+            let y: Vec<*mut f32> = m.iter().map(|m| m.1.fp()).collect();
+            let rows: Vec<i64> = m.iter().map(|m| m.0.rows as i64).collect();
+            // SAFETY: each matrix rows x cols of the type; y [t][rows] each (checked).
+            return ffi::check(unsafe { (s.mv_many)(c.gpu.raw(), m[0].0.ty, m.len() as i32, w.as_ptr(), a.ptr().cast_const(), y.as_ptr(), rows.as_ptr(), m[0].0.cols as i64, t as i64) }, "silo mv_many");
+        }
+        m.iter().try_for_each(|(m, y)| c.mul(m, x, Some(a), y, t))
+    }
+
     /// The recurrent half-layer on x [t][C] at the state's position. `undo`: where a pass that may be taken back leaves its rows (the state after
     /// it goes beside the one before)
     fn kda(&self, l: usize, x: &DevBuf, t: usize, st: &mut Kda, undo: Option<&DevBuf>, tap: Tap) -> Result<DevBuf> {
@@ -645,10 +669,10 @@ impl<'g> Model<'g> {
         let beta = room.view(7 * t * kw * 4, t * hp.n_head * 4)?;
         // one form of the activations serves every product of the layer
         let a = c.act(x, t, hp.n_embd)?;
-        for (i, m) in ["attn_q.weight", "attn_k.weight", "attn_v.weight"].iter().enumerate() {
-            c.mul(b.mat(m)?, x, Some(&a), &pj.view(i * t * kw * 4, t * kw * 4)?, t)?;
-        }
-        c.mul(b.mat("ssm_f_a.weight")?, x, Some(&a), &gate, t)?;
+        let g2 = c.arena.f32(t * kw)?;
+        let one = |i: usize| pj.view(i * t * kw * 4, t * kw * 4);
+        self.mul_many(&[(b.mat("attn_q.weight")?, &one(0)?), (b.mat("attn_k.weight")?, &one(1)?), (b.mat("attn_v.weight")?, &one(2)?), (b.mat("ssm_f_a.weight")?, &gate),
+                        (b.mat("ssm_g_a.weight")?, &g2)], x, &a, t)?;
         c.mul(b.mat("ssm_beta.weight")?, x, None, &beta, t)?;
         // (the three convolutions' weights lie on end)
         run!(c, conv(pj.fp(), n, st.conv[st.ci].fp(), b.vec("ssm_conv1d_q.weight")?.fp(), qkv.fp(), st.conv[1 - st.ci].fp(), n, kw as i64, hp.kda_conv as i32))?;
@@ -659,7 +683,6 @@ impl<'g> Model<'g> {
         let at = |i: usize| qkv.fp().wrapping_add(i * t * kw);
         let (from, to) = (&st.s[st.si], if undo.is_some() { &st.s[1 - st.si] } else { &st.s[st.si] });
         run!(c, kda_scan(at(0), at(1), at(2), gate.fp(), beta.fp(), from.fp(), to.fp(), o.fp(), n, h))?;
-        let g2 = c.mm(b.mat("ssm_g_a.weight")?, x, Some(&a), t)?;
         run!(c, kda_out(o.fp(), g2.fp(), b.vec("ssm_norm.weight")?.fp(), o.fp(), n, h, d, hp.eps))?;
         c.mul(b.mat("attn_output.weight")?, &o, None, &out, t)?;
         tap(&format!("kda_out-{l}"), &out)?;
@@ -714,7 +737,13 @@ impl<'g> Model<'g> {
         let u = c.arena.f32(t * h * hp.kv_lora)?;
         let scale = 1.0 / ((hp.nope + hp.rot) as f32).sqrt();
         let (sp, cp) = sel.as_ref().map_or((std::ptr::null(), std::ptr::null()), |(s, c)| (s.ptr().cast_const().cast(), c.ptr().cast_const().cast()));
-        run!(c, attend(qt.fp(), st.rows.ptr(), u.fp(), n, h as i64, pos as i64, scale, sp, cp, (hp.idx_top / hp.idx_pool) as i64))?;
+        let k = (hp.idx_top / hp.idx_pool) as i64;
+        // SAFETY: arithmetic only.
+        match self.silo.filter(|s| t > SMALL && unsafe { (s.attend_supported)(n, h as i64) } != 0) {
+            // SAFETY: the buffers are the sizes the plain kernel takes, alive until the stream is done.
+            Some(s) => ffi::check(unsafe { (s.attend)(c.gpu.raw(), qt.fp(), st.rows.ptr(), u.fp(), n, h as i64, pos as i64, scale, sp, cp, k) }, "silo attend")?,
+            None => run!(c, attend(qt.fp(), st.rows.ptr(), u.fp(), n, h as i64, pos as i64, scale, sp, cp, k))?,
+        }
         let o = self.heads(b.mat("attn_v_b.weight")?, vt, &u, t)?;
         run!(c, head_gate(o.fp(), gate.fp(), n, h as i64, hp.v_dim as i64))?;
         c.mul(b.mat("attn_output.weight")?, &o, None, &out, t)?;
