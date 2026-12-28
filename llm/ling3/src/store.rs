@@ -95,6 +95,8 @@ pub struct Place {
     pub down: u64,
     /// the copy that brings it there (None: there already)
     pub ticket: Option<i64>,
+    /// its copy has just been started
+    pub fresh: bool,
 }
 
 /// Where a routed expert is multiplied: on the card, or by the host where it lies in page-locked RAM (its three matrices; valid until
@@ -583,9 +585,10 @@ impl Store {
             Some(&s) => s,
             None => {
                 let from = if ring && self.ring < RING { KEPT } else { 0 };
-                let busy = &self.busy;
+                // (a decode call's may still wait to be read until the next one is over: a unit's `fresh` experts are multiplied when it closes)
+                let (busy, free) = (&self.busy, if ring { now } else { now - 1 });
                 let o = &self.v.order[0];
-                o.range((from, 0)..).find(|x| busy[x.1] != now).or_else(|| o.iter().find(|x| busy[x.1] != now)).filter(|x| x.0 < below).map(|x| x.1)?
+                o.range((from, 0)..).find(|x| busy[x.1] < free).or_else(|| o.iter().find(|x| busy[x.1] < free)).filter(|x| x.0 < below).map(|x| x.1)?
             }
         };
         self.leave(s);
@@ -623,13 +626,16 @@ impl Store {
     }
 
     /// Slot `s` as the products of the caller, who has the stream wait for its ticket, read it
-    fn place_of(&mut self, layer: usize, s: usize) -> Place {
+    fn place_of(&mut self, layer: usize, s: usize, fresh: bool) -> Place {
         let ticket = self.live(self.landing[s]).filter(|&t| t > self.awaited);
-        self.awaited = self.awaited.max(ticket.unwrap_or(0));
+        // (a `fresh` one's copy is waited for later than what else this call or the next launches: those must wait for theirs themselves)
+        if !fresh {
+            self.awaited = self.awaited.max(ticket.unwrap_or(0));
+        }
         let moe = self.moe(layer);
         let base = self.vram.ptr() as u64 + (s * self.vslot) as u64;
         let g = moe.gate.stride.next_multiple_of(256) as u64;
-        Place { gate: base, up: base + g, down: base + g + moe.up.stride.next_multiple_of(256) as u64, ticket }
+        Place { gate: base, up: base + g, down: base + g + moe.up.stride.next_multiple_of(256) as u64, ticket, fresh }
     }
 
     fn host_of(&self, k: u32) -> Result<Where> {
@@ -640,8 +646,10 @@ impl Store {
 
     /// A decode step's experts `ids` of layer `layer`, in that order (a few rows' at most): each on the card, or where it lies in RAM. Those
     /// missing in both are read first. `follow`: of those not in VRAM the most wanted one is copied there when decode has wanted it more than what
-    /// it replaces
-    pub fn place(&mut self, layer: usize, ids: &[usize], follow: bool) -> Result<Vec<Where>> {
+    /// it replaces. `link`: this share of the others, the most wanted first, crosses too, into the slots least wanted: for a pass in which the card
+    /// waits for the host
+    #[allow(clippy::too_many_arguments)]
+    pub fn place(&mut self, layer: usize, ids: &[usize], follow: bool, link: f32) -> Result<Vec<Where>> {
         self.settle(layer, ids);
         self.note(0, layer, ids);
         self.staged = (usize::MAX, 0, HashMap::new());
@@ -668,7 +676,8 @@ impl Store {
             if self.h.at.contains_key(&k) {
                 continue;
             }
-            let slot = self.ram_slot(layer, now)?.ok_or_else(|| e("no RAM slot free for an expert"))?;
+            // (the host may still be at the products of the call before: two units of a pass, `Model::staggered`)
+            let slot = self.ram_slot(layer, now - 1)?.ok_or_else(|| e("no RAM slot free for an expert"))?;
             self.h.take(slot, k, now);
             self.stats.demand_reads += 1;
             self.begin(layer, k, slot, true);
@@ -694,13 +703,34 @@ impl Store {
                 come = Some((i, miss.len() > BESIDE));
             }
         }
+        let mut crossed: Vec<usize> = come.iter().filter(|c| c.1).map(|c| c.0).collect();
+        let more = ((miss.len() as f32 * link).round() as usize).saturating_sub(crossed.len());
+        if more > 0 {
+            let mut left: Vec<usize> = miss.iter().copied().filter(|&i| come.is_none_or(|c| c.0 != i) && !self.coming.contains_key(&self.key(layer, ids[i]))).collect();
+            left.sort_by_key(|&i| (std::cmp::Reverse(prio[i]), i));
+            for &i in left.iter().take(more) {
+                let k = self.key(layer, ids[i]);
+                let Some(s) = self.vram_slot(u64::MAX, now, false) else { break };
+                let after: Vec<i64> = self.gpu.ticket()?.into_iter().collect();
+                self.latest = self.latest.max(after.first().copied().unwrap_or(0));
+                self.v.take(s, k, prio[i]);
+                self.busy[s] = now;
+                self.stats.uploads += 1;
+                if let Err(x) = self.copy(layer, k, s, &after) {
+                    self.leave(s);
+                    return Err(x);
+                }
+                crossed.push(i);
+            }
+        }
         let mut out = Vec::with_capacity(ids.len());
         for (i, &x) in ids.iter().enumerate() {
             let k = self.key(layer, x);
             match self.v.at.get(&k).copied() {
                 Some(s) if come != Some((i, false)) => {
-                    self.stats.vram_hits += u64::from(come != Some((i, true)));
-                    out.push(Where::Card(self.place_of(layer, s)));
+                    let fresh = crossed.contains(&i);
+                    self.stats.vram_hits += u64::from(!fresh);
+                    out.push(Where::Card(self.place_of(layer, s, fresh)));
                 }
                 _ => {
                     self.stats.host += 1;
@@ -732,6 +762,11 @@ impl Store {
         let job = self.readers.start(&self.moe(layer), (layer - self.first) * self.experts, &[(k, self.bases[slot])], front);
         self.hoff.extend(job.offs.iter().copied());
         self.coming.insert(k, Coming { slot, job });
+    }
+
+    /// What to wait for before these experts' bytes are used, without the store (their reads are registered by a later call)
+    pub fn landings(&self, keys: &[u32]) -> Vec<Landing> {
+        keys.iter().filter_map(|k| self.coming.get(k)).map(|c| Landing(c.job.batch.clone())).collect()
     }
 
     /// Waits for these experts' reads
@@ -866,7 +901,7 @@ impl Store {
             let k = self.key(layer, x);
             if let Some(&s) = self.v.at.get(&k) {
                 self.stats.scan_hits += 1;
-                out.push(self.place_of(layer, s));
+                out.push(self.place_of(layer, s, false));
                 continue;
             }
             let s = self.vram_slot(u64::MAX, now, true).ok_or_else(|| e("no VRAM slot free for an expert"))?;
@@ -878,7 +913,7 @@ impl Store {
             self.busy[s] = now;
             self.stats.scan_uploads += 1;
             match self.copy(layer, k, s, &after) {
-                Ok(_) => out.push(self.place_of(layer, s)),
+                Ok(_) => out.push(self.place_of(layer, s, false)),
                 Err(x) => {
                     self.leave(s);
                     return Err(x);
@@ -982,6 +1017,19 @@ struct Batch {
     left: Mutex<(usize, Option<String>)>,
     done: Condvar,
     cached: AtomicU64,
+}
+
+/// A read someone beside the store waits for
+pub struct Landing(Arc<Batch>);
+
+impl Landing {
+    pub fn wait(&self) -> Result<()> {
+        let mut l = self.0.left.lock().unwrap_or_else(|x| x.into_inner());
+        while l.0 > 0 {
+            l = self.0.done.wait(l).unwrap_or_else(|x| x.into_inner());
+        }
+        l.1.as_ref().map_or(Ok(()), |x| Err(e(format!("reading an expert: {x}"))))
+    }
 }
 
 /// A batch under way: waited for with `wait`, and at the latest in its drop (the memory it writes stays until then)

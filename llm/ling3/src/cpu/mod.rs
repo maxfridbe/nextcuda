@@ -25,8 +25,12 @@ const ROWS: usize = 256;
 
 /// The same of a pass of up to MAX_ROWS rows: smaller parts, so that the workers end together when a call has one or two experts
 const TILE: usize = 64;
-/// How long (us) the workers spin after an expert call's last products before they sleep: the next call is a layer away
-const DOWN_SPIN: u64 = 30;
+/// NS_LING3_DOWN_SPIN=US: how long the workers spin after an expert call's last products before they sleep. The next call is a layer (~1 ms) away: with
+/// a thread a core they stay awake for it; with two they take the drive's readers and each other's core from the work, and sleep
+fn down_spin() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_LING3_DOWN_SPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1500).min(5000))
+}
 /// Activation rows one read of a matrix serves at most
 pub const MAX_ROWS: usize = 8;
 
@@ -380,7 +384,7 @@ pub unsafe fn expert_rows(pool: &Pool, jobs: &[Job], l: &Layout, x: &[f32], y: &
     let (yo, dc, hr) = (Out(y.as_mut_ptr()), d / tr, &h);
     let of_h = |j: usize| hr[j].as_ref().expect("made above") as *const Act;
     let down = |i: usize| product(l.down, 2, n_ff, i / dc, i % dc, &of_h, yo, d);
-    pool.run_spin(groups.len() * dc, &down, DOWN_SPIN);
+    pool.run_spin(groups.len() * dc, &down, down_spin());
 }
 
 #[cfg(test)]

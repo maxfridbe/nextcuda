@@ -12,6 +12,7 @@ use nextcuda_gguf::{Gguf, Tensor};
 use crate::card::{self, run, Card, Layer, Mat, SMALL};
 use crate::dense::Spec;
 use crate::model::Hp;
+use crate::moe::{HostWork, Opened, Unit};
 use crate::store::Store;
 use crate::{cpu, e, ffi};
 
@@ -50,6 +51,10 @@ pub struct Options {
     pub cpu_share: f32,
     /// passes of 2 to VERIFY rows can be taken back
     pub verify: bool,
+    /// such a pass goes through the layers as two units of rows, one layer apart (`Model::staggered`)
+    pub units: bool,
+    /// ... in which this share of the host's experts crosses to the card instead
+    pub link: f32,
     /// the drafter's file (DSpark), the most drafts a pass checks, and how likely all of them must be to be kept
     pub draft: Option<PathBuf>,
     pub draft_max: usize,
@@ -60,10 +65,11 @@ pub struct Options {
     pub stages: bool,
 }
 
-/// A recurrent layer's state: S (twice when rows can be taken back), the convolutions' last inputs twice (a pass reads one and writes the other)
+/// A recurrent layer's state: S (twice when rows can be taken back), the convolutions' last inputs in a ring of buffers (a unit of rows reads one and
+/// writes the next: two, or three when rows can be taken back)
 struct Kda {
     s: Vec<DevBuf>,
-    conv: [DevBuf; 2],
+    conv: Vec<DevBuf>,
     si: usize,
     ci: usize,
 }
@@ -88,10 +94,24 @@ pub struct Sess {
     layers: Vec<State>,
     /// what the drafter has of the text
     draft: Option<crate::draft::Context>,
-    /// the last pass: its first position, its rows, its number, when its rows can be taken back
-    last: Option<(usize, usize, u64)>,
+    /// the last pass, when its rows can be taken back
+    last: Option<Last>,
     /// a pass that failed half way left the state between two positions
     broken: bool,
+}
+
+/// A pass whose rows can be taken back: its first position, the rows of its units (the second may have none), its number
+#[derive(Clone, Copy)]
+struct Last {
+    pos: usize,
+    units: [usize; 2],
+    id: u64,
+}
+
+/// Where a pass that may be taken back leaves a unit's rows of a recurrent layer; `second`: the unit follows another of its pass
+struct Kept {
+    room: DevBuf,
+    second: bool,
 }
 
 /// A session's state in host memory
@@ -168,6 +188,10 @@ pub struct Times {
     pub place_s: f64,
     pub launch_s: f64,
     pub host_s: f64,
+    /// of the host's: waiting for the drive
+    pub late_s: f64,
+    /// what the host was busy with them (with two units mostly beside the card, `host_s` is what is left to wait for)
+    pub busy_s: f64,
     pub head_s: f64,
     /// the drafter's blocks, their drafts, seconds; the drafts the model kept
     pub drafts: u64,
@@ -226,7 +250,7 @@ pub struct Model<'g> {
 
 /// Bytes of VRAM a session of `ctx` tokens takes
 pub fn session_bytes(hp: &Hp, ctx: usize, verify: bool) -> usize {
-    let kda = hp.n_head * hp.kda_dim * hp.kda_dim * 4 * (1 + usize::from(verify)) + 2 * 3 * (hp.kda_conv - 1) * hp.kw() * 4;
+    let kda = hp.n_head * hp.kda_dim * hp.kda_dim * 4 * (1 + usize::from(verify)) + (2 + usize::from(verify)) * 3 * (hp.kda_conv - 1) * hp.kw() * 4;
     let csa = (ctx + 8) * 2 * (hp.kv_lora + hp.rot) + (ctx / 4 + 2) * hp.idx_dim * 4 + 16 * hp.idx_dim * 4;
     hp.csa.iter().map(|&c| if c { csa } else { kda } + 512).sum()
 }
@@ -352,7 +376,7 @@ impl<'g> Model<'g> {
             State::Csa(Csa { rows: zeros((max_ctx + 8) * self.row_bytes())?, keys: zeros((max_ctx / 4 + 2) * hp.idx_dim * 4)?, ring: zeros(16 * hp.idx_dim * 4)? })
         } else {
             let conv = 3 * (hp.kda_conv - 1) * hp.kw() * 4;
-            State::Kda(Kda { s: (0..1 + usize::from(self.opt.verify)).map(|_| zeros(hp.n_head * hp.kda_dim * hp.kda_dim * 4)).collect::<Result<_>>()?, conv: [zeros(conv)?, zeros(conv)?], si: 0, ci: 0 })
+            State::Kda(Kda { s: (0..1 + usize::from(self.opt.verify)).map(|_| zeros(hp.n_head * hp.kda_dim * hp.kda_dim * 4)).collect::<Result<_>>()?, conv: (0..2 + usize::from(self.opt.verify)).map(|_| zeros(conv)).collect::<Result<_>>()?, si: 0, ci: 0 })
         })).collect::<Result<_>>()?;
         Ok(Sess { pos: 0, max_ctx, toks: Vec::new(), layers, draft: self.drafter.as_ref().map(|d| d.context(self)).transpose()?, last: None, broken: false })
     }
@@ -444,7 +468,7 @@ impl<'g> Model<'g> {
 
     /// Keeps the first `keep` rows of the session's last pass (one of 2 to VERIFY rows)
     pub fn rollback(&self, s: &mut Sess, keep: usize) -> Result<()> {
-        let Some((pos, t, id)) = s.last.filter(|l| keep <= l.1) else { return Err(e(format!("no pass of which {keep} rows could be kept"))) };
+        let Some((Last { pos, units, id }, t)) = s.last.map(|l| (l, l.units[0] + l.units[1])).filter(|l| keep <= l.1) else { return Err(e(format!("no pass of which {keep} rows could be kept"))) };
         if keep == t {
             return Ok(());
         }
@@ -454,15 +478,27 @@ impl<'g> Model<'g> {
         let (c, kw, h) = (&self.card, self.hp.kw(), self.hp.n_head as i64);
         for (l, st) in s.layers.iter_mut().enumerate() {
             let State::Kda(k) = st else { continue };
+            // the convolutions' inputs before the pass, then again over the rows that stay, unit by unit
+            let n = k.conv.len();
+            k.ci = (k.ci + n - 1 - usize::from(units[1] > 0)) % n;
             if keep == 0 {
-                (k.si, k.ci) = (1 - k.si, 1 - k.ci);
+                k.si = 1 - k.si;
                 continue;
             }
             let u = self.undo[l].as_ref().ok_or_else(|| e("nothing kept of a recurrent layer"))?;
-            let at = |i: usize| u.fp().wrapping_add(i * t * kw);
             let w = self.layers[l].vec("ssm_conv1d_q.weight")?;
-            run!(c, conv(at(0), t as i64, k.conv[1 - k.ci].fp(), w.fp(), std::ptr::null_mut(), k.conv[k.ci].fp(), keep as i64, kw as i64, self.hp.kda_conv as i32))?;
-            run!(c, kda_scan(at(3), at(4), at(5), at(6), at(7), k.s[1 - k.si].fp(), k.s[k.si].fp(), std::ptr::null_mut(), keep as i64, h))?;
+            let mut first = 0;
+            for (i, &m) in units.iter().enumerate() {
+                let stay = keep.saturating_sub(first).min(m);
+                if stay == 0 {
+                    break;
+                }
+                let at = |i: usize| u.fp().wrapping_add(first * (7 * kw + self.hp.n_head) + i * m * kw);
+                run!(c, conv(at(0), m as i64, k.conv[k.ci].fp(), w.fp(), std::ptr::null_mut(), k.conv[(k.ci + 1) % n].fp(), stay as i64, kw as i64, self.hp.kda_conv as i32))?;
+                run!(c, kda_scan(at(3), at(4), at(5), at(6), at(7), k.s[if i == 0 { 1 - k.si } else { k.si }].fp(), k.s[k.si].fp(), std::ptr::null_mut(), stay as i64, h))?;
+                k.ci = (k.ci + 1) % n;
+                first += m;
+            }
         }
         s.toks.truncate(pos + keep);
         (s.pos, s.last) = (pos + keep, None);
@@ -575,6 +611,9 @@ impl<'g> Model<'g> {
         let small = t <= SMALL;
         let back = self.opt.verify && (2..=VERIFY).contains(&t);
         let row = d * 4;
+        if back && self.opt.units && self.opt.force.is_none() && self.layers.iter().all(|l| l.host.is_none()) {
+            return self.staggered(s, toks, n_out, tap);
+        }
         self.begin(t)?;
         let id = {
             let mut n = self.serial.lock().unwrap_or_else(|x| x.into_inner());
@@ -619,7 +658,7 @@ impl<'g> Model<'g> {
                 let xn = c.rms(&xr, w.vec("attn_norm.weight")?, n, d, eps)?;
                 tap(&format!("attn_norm-{l}"), &xn)?;
                 let y = match &mut s.layers[l] {
-                    State::Kda(k) => self.kda(l, &xn, n, k, if back { self.undo[l].as_ref() } else { None }, tap)?,
+                    State::Kda(k) => self.kda(l, &xn, n, k, self.kept(l, back, 0, n)?, tap)?,
                     State::Csa(k) => self.csa(l, &xn, n, k, pos + r, tap)?,
                 };
                 run!(c, add(xr.fp(), y.fp(), (n * d) as i64))?;
@@ -632,7 +671,7 @@ impl<'g> Model<'g> {
             if hp.moe(l) {
                 let y = c.arena.f32(t * d)?;
                 if small {
-                    self.moe_few(l, &x, &fx, t, &y, tap)?;
+                    self.moe_few(l, &Unit { first: 0, t, beside: false, x: x.view(0, t * row)?, fx: fx.view(0, fx.len)?, y: y.view(0, t * row)?, out: c.arena.f32(t * hp.n_used * d)? }, tap)?;
                 } else {
                     self.moe_many(l, &fx, t, &y, tap)?;
                 }
@@ -664,25 +703,13 @@ impl<'g> Model<'g> {
             c.arena.rewind(m0);
         }
         let t1 = Instant::now();
-        let mut out = Vec::with_capacity(n_out);
-        for r in (t - n_out..t).step_by(SMALL) {
-            let n = SMALL.min(t - r);
-            c.arena.rewind(m0);
-            let h = c.rms(&x.view(r * row, n * row)?, &self.out_norm, n, d, eps)?;
-            tap("result_norm", &h)?;
-            let y = c.mm(&self.output, &h, None, n)?;
-            tap("result_output", &y)?;
-            out.extend(y.to_f32()?.chunks_exact(hp.n_vocab).map(<[f32]>::to_vec));
-        }
-        if n_out == 0 {
-            c.gpu.sync()?;
-        }
+        let out = self.head(&x, t, n_out, tap)?;
         if back {
             s.layers.iter_mut().for_each(|l| if let State::Kda(k) = l { k.si = 1 - k.si; });
         }
         s.toks.extend_from_slice(toks);
         s.pos += t;
-        s.last = back.then_some((pos, t, id));
+        s.last = back.then_some(Last { pos, units: [t, 0], id });
         let mut tm = self.times.lock().unwrap_or_else(|x| x.into_inner());
         let all = t0.elapsed().as_secs_f64();
         if small {
@@ -698,6 +725,148 @@ impl<'g> Model<'g> {
         Ok(out)
     }
 
+    /// The logits of the last `n_out` of the rows x [t][C]; the card is done with the pass then
+    fn head(&self, x: &DevBuf, t: usize, n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        let (hp, c, row, m0) = (&self.hp, &self.card, self.hp.n_embd * 4, self.card.arena.mark());
+        let mut out = Vec::with_capacity(n_out);
+        for r in (t - n_out..t).step_by(SMALL) {
+            let n = SMALL.min(t - r);
+            c.arena.rewind(m0);
+            let h = c.rms(&x.view(r * row, n * row)?, &self.out_norm, n, hp.n_embd, hp.eps)?;
+            tap("result_norm", &h)?;
+            let y = c.mm(&self.output, &h, None, n)?;
+            tap("result_output", &y)?;
+            out.extend(y.to_f32()?.chunks_exact(hp.n_vocab).map(<[f32]>::to_vec));
+        }
+        if n_out == 0 {
+            c.gpu.sync()?;
+        }
+        Ok(out)
+    }
+
+    /// Where rows `first` .. `first + n` of a pass that may be taken back (`back`) leave what layer `l` needs to go over them again
+    fn kept(&self, l: usize, back: bool, first: usize, n: usize) -> Result<Option<Kept>> {
+        let each = (7 * self.hp.kw() + self.hp.n_head) * 4;
+        self.undo[l].as_ref().filter(|_| back).map(|u| Ok(Kept { room: u.view(first * each, n * each)?, second: first > 0 })).transpose()
+    }
+
+    /// A pass of 2 to VERIFY rows as two units of them, the second a layer behind the first: while the host multiplies one unit's experts the card is at the
+    /// other's attention, so that the shorter of the two costs (nearly) nothing. Each row has the bits it has alone, as in one unit. (The
+    /// idea is bloomery's verify, github.com/midagedev/bloomery 27da4ae2, crates/gpu-ling33/src/draft/pass.rs: two units one layer apart; the code
+    /// is this engine's.)
+    fn staggered(&self, s: &mut Sess, toks: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        use std::sync::mpsc::channel;
+        let (hp, c, t0) = (&self.hp, &self.card, Instant::now());
+        let (t, d, pos, eps) = (toks.len(), hp.n_embd, s.pos, hp.eps);
+        let row = d * 4;
+        self.begin(t)?;
+        let id = {
+            let mut n = self.serial.lock().unwrap_or_else(|x| x.into_inner());
+            n.0 += 1;
+            n.1 = n.0;
+            n.0
+        };
+        let x = self.embed(toks)?;
+        let feat = self.drafter.as_ref().map(|_| c.arena.f32(t * d)).transpose()?;
+        if let Some(f) = &feat {
+            f.fill(0)?;
+        }
+        // the second unit takes the odd row: the first's are the likelier to stay
+        let sizes = [t / 2, t - t / 2];
+        let units: Vec<Unit> = [0, 1].iter().map(|&i| {
+            let (first, n) = (i * sizes[0], sizes[i]);
+            Ok(Unit { first, t: n, beside: true, x: x.view(first * row, n * row)?, fx: c.arena.f32(n * (d + 2 * hp.n_expert))?, y: c.arena.f32(n * d)?, out: c.arena.f32(n * hp.n_used * d)? })
+        }).collect::<Result<_>>()?;
+        let m0 = c.arena.mark();
+        // a unit leaves layer l: the drafter's share of its rows
+        let leave = |l: usize, u: &Unit| -> Result<()> {
+            if let (Some(f), Some(dr)) = (&feat, &self.drafter) {
+                if let Some(k) = dr.taps.iter().position(|&n| n == l + 1) {
+                    c.arena.rewind(m0);
+                    dr.take(c, k, &u.x, &f.view(u.first * row, u.t * row)?, u.t)?;
+                }
+            }
+            Ok(())
+        };
+        let mut host_s = 0.0;
+        std::thread::scope(|sc| -> Result<()> {
+            let ((give, work), (done, got)) = (channel::<HostWork>(), channel::<Result<Vec<f32>>>());
+            // (it ends when `give` goes, at the latest with an error below)
+            sc.spawn(move || {
+                for w in work {
+                    if done.send(self.moe_host(&w)).is_err() {
+                        break;
+                    }
+                }
+            });
+            let give = give;
+            // each unit's routed half under way: its layer, what is left to do, whether the host has part of it
+            let mut open: [Option<(usize, Opened, bool)>; 2] = [None, None];
+            let mut close = |o: &mut Option<(usize, Opened, bool)>, u: &Unit| -> Result<()> {
+                let Some((l, w, host)) = o.take() else { return Ok(()) };
+                let t = Instant::now();
+                // (the host's answers come in the order of the work)
+                let h = if host { Some(got.recv().map_err(|_| e("the host's experts panicked"))??) } else { None };
+                host_s += t.elapsed().as_secs_f64();
+                c.arena.rewind(m0);
+                self.moe_close(u, &w, h.as_deref())?;
+                run!(c, add(u.x.fp(), u.y.fp(), (u.t * d) as i64))?;
+                leave(l, u)
+            };
+            for l in 0..hp.n_layer {
+                let w = &self.layers[l];
+                for (i, u) in units.iter().enumerate() {
+                    close(&mut open[i], u)?;
+                    c.arena.rewind(m0);
+                    let xn = c.rms(&u.x, w.vec("attn_norm.weight")?, u.t, d, eps)?;
+                    let y = match &mut s.layers[l] {
+                        State::Kda(k) => self.kda(l, &xn, u.t, k, self.kept(l, true, u.first, u.t)?, tap)?,
+                        State::Csa(k) => self.csa(l, &xn, u.t, k, pos + u.first, tap)?,
+                    };
+                    run!(c, add(u.x.fp(), y.fp(), (u.t * d) as i64))?;
+                    c.arena.rewind(m0);
+                    let fr = u.fx.view(0, u.t * row)?;
+                    c.rms_to(&u.x, w.vec("ffn_norm.weight")?, &fr, u.t, d, eps)?;
+                    if hp.moe(l) {
+                        let mut o = self.moe_open(l, u, tap)?;
+                        let work = o.host.take();
+                        let host = work.is_some();
+                        if let Some(k) = work {
+                            give.send(k).map_err(|_| e("the host's experts panicked"))?;
+                        }
+                        open[i] = Some((l, o, host));
+                    } else {
+                        self.gated(w, ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"], f32::INFINITY, &fr, &u.y, u.t)?;
+                        run!(c, add(u.x.fp(), u.y.fp(), (u.t * d) as i64))?;
+                        leave(l, u)?;
+                    }
+                }
+            }
+            for (o, u) in open.iter_mut().zip(&units) {
+                close(o, u)?;
+            }
+            Ok(())
+        })?;
+        c.arena.rewind(m0);
+        if let (Some(f), Some(dr), Some(k)) = (&feat, &self.drafter, &mut s.draft) {
+            dr.put(self, k, f, pos, t)?;
+            c.arena.rewind(m0);
+        }
+        let t1 = Instant::now();
+        let out = self.head(&x, t, n_out, tap)?;
+        s.layers.iter_mut().for_each(|l| if let State::Kda(k) = l { k.si = 1 - k.si; });
+        s.toks.extend_from_slice(toks);
+        s.pos += t;
+        s.last = Some(Last { pos, units: sizes, id });
+        let mut tm = self.times.lock().unwrap_or_else(|x| x.into_inner());
+        tm.steps += 1;
+        tm.step_rows += t as u64;
+        tm.step_s += t0.elapsed().as_secs_f64();
+        tm.host_s += host_s;
+        tm.head_s += t1.elapsed().as_secs_f64();
+        Ok(out)
+    }
+
     /// y = down . (min(silu(gate x), c) * clamp(up x, -c, c)): a dense layer's, or the shared expert's
     pub(crate) fn gated(&self, w: &Layer, n: [&str; 3], bound: f32, x: &DevBuf, y: &DevBuf, t: usize) -> Result<()> {
         let c = &self.card;
@@ -709,14 +878,14 @@ impl<'g> Model<'g> {
     }
 
     /// The recurrent half-layer on x [t][C] at the state's position. `undo`: where a pass that may be taken back leaves its rows (the state after
-    /// it goes beside the one before)
-    fn kda(&self, l: usize, x: &DevBuf, t: usize, st: &mut Kda, undo: Option<&DevBuf>, tap: Tap) -> Result<DevBuf> {
+    /// it goes beside the one before, which stays)
+    fn kda(&self, l: usize, x: &DevBuf, t: usize, st: &mut Kda, undo: Option<Kept>, tap: Tap) -> Result<DevBuf> {
         let (hp, c, b) = (&self.hp, &self.card, &self.layers[l]);
         let (h, d, kw, n) = (hp.n_head as i64, hp.kda_dim as i64, hp.kw(), t as i64);
         let out = c.arena.f32(t * hp.n_embd)?;
         let own;
-        let room = match undo {
-            Some(u) => u,
+        let room = match &undo {
+            Some(u) => &u.room,
             None => {
                 own = c.arena.f32(t * (7 * kw + hp.n_head))?;
                 &own
@@ -733,13 +902,16 @@ impl<'g> Model<'g> {
         c.mul(b.mat("ssm_f_a.weight")?, x, Some(&a), &gate, t)?;
         c.mul(b.mat("ssm_beta.weight")?, x, None, &beta, t)?;
         // (the three convolutions' weights lie on end)
-        run!(c, conv(pj.fp(), n, st.conv[st.ci].fp(), b.vec("ssm_conv1d_q.weight")?.fp(), qkv.fp(), st.conv[1 - st.ci].fp(), n, kw as i64, hp.kda_conv as i32))?;
-        st.ci = 1 - st.ci;
+        run!(c, conv(pj.fp(), n, st.conv[st.ci].fp(), b.vec("ssm_conv1d_q.weight")?.fp(), qkv.fp(), st.conv[(st.ci + 1) % st.conv.len()].fp(), n, kw as i64, hp.kda_conv as i32))?;
+        st.ci = (st.ci + 1) % st.conv.len();
         run!(c, l2_norm(qkv.fp(), 2 * n * h, d, hp.eps))?;
         run!(c, kda_gate(gate.fp(), b.vec("ssm_dt.bias")?.fp(), b.vec("ssm_a")?.fp(), beta.fp(), n, h, d, hp.kda_low))?;
         let o = c.arena.f32(t * kw)?;
         let at = |i: usize| qkv.fp().wrapping_add(i * t * kw);
-        let (from, to) = (&st.s[st.si], if undo.is_some() { &st.s[1 - st.si] } else { &st.s[st.si] });
+        let (from, to) = match &undo {
+            Some(u) => (&st.s[if u.second { 1 - st.si } else { st.si }], &st.s[1 - st.si]),
+            None => (&st.s[st.si], &st.s[st.si]),
+        };
         run!(c, kda_scan(at(0), at(1), at(2), gate.fp(), beta.fp(), from.fp(), to.fp(), o.fp(), n, h))?;
         let g2 = c.mm(b.mat("ssm_g_a.weight")?, x, Some(&a), t)?;
         run!(c, kda_out(o.fp(), g2.fp(), b.vec("ssm_norm.weight")?.fp(), o.fp(), n, h, d, hp.eps))?;

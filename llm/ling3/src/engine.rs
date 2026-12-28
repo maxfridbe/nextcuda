@@ -99,6 +99,21 @@ fn info(f: &Gguf) -> std::result::Result<String, String> {
     Ok(s)
 }
 
+/// The physical cores that are online
+fn physical_cores() -> usize {
+    let mut seen = std::collections::HashSet::new();
+    for c in 0..1024 {
+        let d = format!("/sys/devices/system/cpu/cpu{c}");
+        if !Path::new(&d).exists() {
+            break;
+        }
+        if let Ok(s) = std::fs::read_to_string(format!("{d}/topology/thread_siblings_list")) {
+            seen.insert(s.trim().to_string());
+        }
+    }
+    if seen.is_empty() { std::thread::available_parallelism().map_or(4, |n| n.get()) } else { seen.len() }
+}
+
 /// How the model is loaded: the environment's settings and the caller's
 pub fn options(o: &LoadOptions) -> Result<Options> {
     let echo = EchoPol::of_env();
@@ -128,7 +143,7 @@ pub fn options(o: &LoadOptions) -> Result<Options> {
                 None
             }
         }),
-        threads: var("NS_LING3_CPU_THREADS").unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
+        threads: var("NS_LING3_CPU_THREADS").unwrap_or_else(|| physical_cores().min(std::thread::available_parallelism().map_or(4, |n| n.get()))),
         follow: var::<u8>("NS_LING3_FOLLOW").unwrap_or(1) != 0,
         prefetch: var::<u8>("NS_LING3_PREFETCH").unwrap_or(1) != 0,
         cpu_share: var::<f32>("NS_LING3_CPU_SHARE").unwrap_or(1.0).max(0.0),
@@ -137,6 +152,8 @@ pub fn options(o: &LoadOptions) -> Result<Options> {
         draft_min: var("NS_LING3_DRAFT_MIN").unwrap_or(0.4),
         // (the checks' 2-row passes need it too: NS_LING3_VERIFY=1)
         verify: echo.is_some() || draft.is_some() || var::<u8>("NS_LING3_VERIFY").unwrap_or(0) != 0,
+        units: var::<u8>("NS_LING3_UNITS").unwrap_or(1) != 0,
+        link: var::<f32>("NS_LING3_LINK").unwrap_or(0.0).clamp(0.0, 1.0),
         force: std::env::var_os("NS_LING3_FORCE").map(Into::into),
         stages: var::<u8>("NS_LING3_STAGES").unwrap_or(0) != 0,
     })
@@ -424,10 +441,10 @@ pub fn report(m: &Model) -> Vec<String> {
     let mut v = Vec::new();
     if t.steps > 0 {
         let (n, ms) = (t.steps as f64, |x: f64| x * 1e3 / t.steps as f64);
-        v.push(format!("ling3 decode: {} steps of {:.2} rows, {:.1} ms a step: card before the routing {:.1}, routing {:.1}, store {:.1}, launches {:.1}, host's experts {:.1}, head {:.1}", t.steps,
-                       t.step_rows as f64 / n, ms(t.step_s), ms(t.wait_s), ms(t.route_s), ms(t.place_s), ms(t.launch_s), ms(t.host_s), ms(t.head_s)));
+        v.push(format!("ling3 decode: {} steps of {:.2} rows, {:.1} ms a step: card before the routing {:.1}, routing {:.1}, store {:.1}, launches {:.1}, host's experts {:.1} (busy {:.1}), head {:.1}", t.steps,
+                       t.step_rows as f64 / n, ms(t.step_s), ms(t.wait_s), ms(t.route_s), ms(t.place_s), ms(t.launch_s), ms(t.host_s), ms(t.busy_s), ms(t.head_s)));
         v.push(format!("ling3 experts a step: {:.1} in VRAM, {:.1} the host's, {:.1} copied to the card; {:.2} read on demand, {:.2} ahead ({:.0}% of them used); {:.1} ms waited for reads", s.vram_hits as f64 / n,
-                       s.host as f64 / n, s.uploads as f64 / n, s.demand_reads as f64 / n, s.fetched as f64 / n, 100.0 * s.fetch_used as f64 / s.fetched.max(1) as f64, ms(s.demand_s)));
+                       s.host as f64 / n, s.uploads as f64 / n, s.demand_reads as f64 / n, s.fetched as f64 / n, 100.0 * s.fetch_used as f64 / s.fetched.max(1) as f64, ms(s.demand_s + t.late_s)));
         if m.opt.stages {
             v.push(format!("ling3 stages, the card waited for after each: KDA {:.1} ms, sparse attention {:.1}, dense layers {:.1}, routed layers {:.1}", ms(t.stage_s[0]), ms(t.stage_s[1]), ms(t.stage_s[2]), ms(t.stage_s[3])));
         }

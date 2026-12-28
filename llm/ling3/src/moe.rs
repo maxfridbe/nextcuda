@@ -101,10 +101,41 @@ fn route_many(scores: &[f32], bias: &[f32], r: &Router, threads: usize) -> (Vec<
     })
 }
 
-fn floats(b: &[u8]) -> &[f32] {
-    // SAFETY: page-locked memory starts on a page; any bits are a float.
-    unsafe { std::slice::from_raw_parts(b.as_ptr().cast(), b.len() / 4) }
+/// Rows of a small pass that go through a layer together, and what they need until they leave it: the streams x [t][C], fx [t][C + 2 experts], the routed
+/// half's sum y [t][C] and single outputs out [t][used][C]; `first`: the first one's row in the pass
+pub(crate) struct Unit {
+    pub first: usize,
+    pub t: usize,
+    pub x: DevBuf,
+    pub fx: DevBuf,
+    /// the pass has another unit: what waits for a copy is left for the end, so that the card can go on with that one
+    pub beside: bool,
+    pub y: DevBuf,
+    pub out: DevBuf,
 }
+
+/// A unit's routed half under way
+pub(crate) struct Opened {
+    /// uses on the card, the host's rows of the outputs behind theirs; the last of them (experts, uses) wait for their copies
+    nc: usize,
+    l: usize,
+    fresh: (Vec<Place>, Vec<(usize, usize)>),
+    row_of: Vec<i32>,
+    wts: Vec<f32>,
+    pub host: Option<HostWork>,
+}
+
+/// What the host multiplies of it: `jobs`, from `late` on after `reads`; the rows x [n]
+pub(crate) struct HostWork {
+    l: usize,
+    jobs: Vec<cpu::Job>,
+    late: usize,
+    reads: Vec<crate::store::Landing>,
+    x: *const f32,
+    n: usize,
+}
+// SAFETY: the pointers are read only, and what they point to stays until the work is done (`moe_host`).
+unsafe impl Send for HostWork {}
 
 /// Uses on the card, those of an expert together: the matrices' addresses, each use's activation row
 struct Uses<'a> {
@@ -188,32 +219,49 @@ impl Model<'_> {
         cpu::Layout { d: self.hp.n_embd, n_ff: self.hp.ffn_expert, gu: self.types[l].0, down: self.types[l].1, clamp: self.hp.clamp[l] }
     }
 
-    /// A pass of up to SMALL rows: y [t][C] = the shared expert + the routed ones of fx's rows [t][C], behind which there is room for the scores
-    /// and for those that the next layer's router gives the streams x (its guess of that layer's experts, read while this one computes)
-    pub(crate) fn moe_few(&self, l: usize, x: &DevBuf, fx: &DevBuf, t: usize, y: &DevBuf, tap: Tap) -> Result<()> {
+    /// A pass of up to SMALL rows: u.y [t][C] = the shared expert + the routed ones of u.fx's rows [t][C], behind which there is room for the scores
+    /// and for those that the next layer's router gives the streams u.x (its guess of that layer's experts, read while this one computes)
+    pub(crate) fn moe_few(&self, l: usize, u: &Unit, tap: Tap) -> Result<()> {
+        let w = self.moe_open(l, u, tap)?;
+        let t = Instant::now();
+        let h = w.host.as_ref().map(|h| self.moe_host(h)).transpose()?;
+        self.times.lock().unwrap_or_else(|x| x.into_inner()).host_s += t.elapsed().as_secs_f64();
+        self.moe_close(u, &w, h.as_deref())
+    }
+
+    /// Its first part: the routing, the card's products launched, the host's work laid out
+    pub(crate) fn moe_open(&self, l: usize, u: &Unit, tap: Tap) -> Result<Opened> {
         let (hp, c, w) = (&self.hp, &self.card, &self.layers[l]);
-        let (d, ne, kx) = (hp.n_embd, hp.n_expert, hp.n_used);
+        let (d, ne, kx, t) = (hp.n_embd, hp.n_expert, hp.n_used, u.t);
         let t0 = Instant::now();
+        let fx = &u.fx;
         let rows = fx.view(0, t * d * 4)?;
         c.mul(w.mat("ffn_gate_inp.weight")?, &rows, None, &fx.view(t * d * 4, t * ne * 4)?, t)?;
         let ahead = self.opt.prefetch && l + 1 < hp.n_layer && self.layers[l + 1].host.is_none();
         if ahead {
             let nw = &self.layers[l + 1];
-            let gx = c.rms(x, nw.vec("ffn_norm.weight")?, t, d, hp.eps)?;
+            let gx = c.rms(&u.x, nw.vec("ffn_norm.weight")?, t, d, hp.eps)?;
             c.mul(nw.mat("ffn_gate_inp.weight")?, &gx, None, &fx.view(t * (d + ne) * 4, t * ne * 4)?, t)?;
         }
-        let mut back = self.back.lock().unwrap_or_else(|x| x.into_inner());
         let n = t * (d + ne * (1 + usize::from(ahead)));
-        c.fetch(&fx.view(0, n * 4)?, &mut back.as_mut_slice()[..n * 4])?;
+        // (each unit of a pass has its own part of the page-locked memory: the host reads the rows there while the other unit's come)
+        let at = u.first * (d + 2 * ne) * 4;
+        let back: *const f32 = {
+            let mut back = self.back.lock().unwrap_or_else(|x| x.into_inner());
+            let to = &mut back.as_mut_slice()[at..at + n * 4];
+            c.fetch(&fx.view(0, n * 4)?, to)?;
+            to.as_ptr().cast()
+        };
         let ready = c.gpu.ticket()?;
         // the card goes on with the shared expert while the host routes
-        self.shared(l, &rows, y, t)?;
+        self.shared(l, &rows, &u.y, t)?;
         if let Some(k) = ready {
             c.gpu.wait_ticket(k)?;
         }
         let t1 = Instant::now();
-        let all = &floats(back.as_slice())[..n];
-        let (hx, rest) = all.split_at(t * d);
+        // SAFETY: page-locked memory of the model's, aligned to a page and to whole rows; the copy into it has ended, the next is this unit's next layer.
+        let all: &[f32] = unsafe { std::slice::from_raw_parts(back, n) };
+        let rest = &all[t * d..];
         let (mut ids, mut wts) = (Vec::with_capacity(t * kx), Vec::with_capacity(t * kx));
         let r = self.router();
         route(&rest[..t * ne], &self.bias[l], &r, &mut ids, &mut wts);
@@ -230,70 +278,98 @@ impl Model<'_> {
         uniq.dedup();
         let at: HashMap<usize, usize> = uniq.iter().enumerate().map(|(i, &x)| (x, i)).collect();
         let t2 = Instant::now();
-        let places = {
+        // the card's uses first, those of an expert together, then the host's (those still coming from the file last): use i's row of the outputs
+        let n = t * kx;
+        let is_fresh = |p: &[Where], i: usize| u.beside && matches!(p[at[&ids[i]]], Where::Card(Place { fresh: true, .. }));
+        let is_late = |p: &[Where], i: usize| matches!(p[at[&ids[i]]], Where::Late(..));
+        let (places, on_card, on_host, reads) = {
             let mut st = self.store.lock().unwrap_or_else(|x| x.into_inner());
-            let p = st.place(l, &uniq, self.opt.follow)?;
+            let p = st.place(l, &uniq, self.opt.follow, if u.beside { self.opt.link } else { 0.0 })?;
+            let (mut on_card, mut on_host): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| matches!(p[at[&ids[i]]], Where::Card(_)));
+            on_card.sort_by_key(|&i| (is_fresh(&p, i), ids[i], i));
+            on_host.sort_by_key(|&i| (is_late(&p, i), ids[i], i));
+            let late: Vec<u32> = p.iter().filter_map(|w| if let Where::Late(_, k) = w { Some(*k) } else { None }).collect();
+            let reads = st.landings(&late);
             if let Some(g) = guess {
                 st.prefetch(l + 1, &g)?;
             }
-            p
+            (p, on_card, on_host, reads)
         };
         let t3 = Instant::now();
-        // the card's uses first, those of an expert together, then the host's: use i's row of the outputs
-        let n = t * kx;
-        let (mut on_card, mut on_host): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| matches!(places[at[&ids[i]]], Where::Card(_)));
-        on_card.sort_by_key(|&i| (ids[i], i));
-        let is_late = |i: &usize| matches!(places[at[&ids[*i]]], Where::Late(..));
-        on_host.sort_by_key(|&i| (is_late(&i), ids[i], i));
         let nc = on_card.len();
         let mut row_of = vec![0i32; n];
         on_card.iter().chain(&on_host).enumerate().for_each(|(r, &i)| row_of[i] = r as i32);
-        let out = c.arena.f32(n * d)?;
-        if nc > 0 {
-            let pl: Vec<Place> = places.iter().filter_map(|p| if let Where::Card(p) = p { Some(*p) } else { None }).collect();
-            let mut nth = HashMap::new();
-            for (i, p) in places.iter().enumerate() {
-                if matches!(p, Where::Card(_)) {
-                    nth.insert(uniq[i], nth.len());
+        let ready = on_card.iter().position(|&i| is_fresh(&places, i)).unwrap_or(nc);
+        // some uses' experts, and which of them each use takes
+        let group = |part: &[usize]| -> (Vec<Place>, Vec<(usize, usize)>) {
+            let (mut pl, mut of, mut last) = (Vec::new(), Vec::with_capacity(part.len()), usize::MAX);
+            for &i in part {
+                if let Where::Card(p) = places[at[&ids[i]]] {
+                    if ids[i] != last {
+                        last = ids[i];
+                        pl.push(p);
+                    }
+                    of.push((pl.len() - 1, i / kx));
                 }
             }
-            if let Some(k) = pl.iter().filter_map(|p| p.ticket).max() {
-                c.gpu.await_ticket(k)?;
-            }
-            let of: Vec<(usize, usize)> = on_card.iter().map(|&i| (nth[&ids[i]], i / kx)).collect();
-            let (q, dq) = self.int8(&rows, t)?;
-            self.products(l, &q, &dq, t, &Uses { at: &pl, of: &of }, &out)?;
-        }
-        let t4 = Instant::now();
-        // the host's: first those that lie in RAM, then those still coming from the file
-        let mut at_out = nc;
-        for (part, late) in on_host.chunk_by(|a, b| is_late(a) == is_late(b)).map(|p| (p, is_late(&p[0]))) {
-            let mut keys = Vec::new();
-            let jobs: Vec<cpu::Job> = part.iter().map(|&i| {
-                let (Where::Host([gate, up, down]) | Where::Late([gate, up, down], _)) = places[at[&ids[i]]] else { unreachable!() };
-                if let Where::Late(_, k) = places[at[&ids[i]]] {
-                    keys.push(k);
-                }
-                cpu::Job { gate, up, down, weight: 1.0, row: i / kx }
-            }).collect();
-            if late {
-                self.store.lock().unwrap_or_else(|x| x.into_inner()).land(&keys)?;
-            }
-            let mut h = vec![0f32; jobs.len() * d];
-            // SAFETY: whole experts of this layer's layout in page-locked RAM slots the store keeps until its next call but `land`.
-            unsafe { cpu::expert_rows(&self.pool, &jobs, &self.layout(l), hx, &mut h) };
-            c.send(&out.view(at_out * d * 4, h.len() * 4)?, crate::card::bytes(&h))?;
-            at_out += jobs.len();
-        }
-        let t5 = Instant::now();
-        run!(c, combine(out.fp(), c.up(&row_of)?.ptr().cast_const().cast(), c.up(&wts)?.fp(), y.fp(), t as i64, kx as i64, d as i64, 1))?;
+            (pl, of)
+        };
+        self.landed(l, u, &group(&on_card[..ready]), 0)?;
+        let fresh = group(&on_card[ready..]);
+        let jobs: Vec<cpu::Job> = on_host.iter().map(|&i| {
+            let (Where::Host([gate, up, down]) | Where::Late([gate, up, down], _)) = places[at[&ids[i]]] else { unreachable!() };
+            cpu::Job { gate, up, down, weight: 1.0, row: i / kx }
+        }).collect();
+        let late = on_host.iter().position(|&i| is_late(&places, i)).unwrap_or(jobs.len());
         let mut tm = self.times.lock().unwrap_or_else(|x| x.into_inner());
         tm.wait_s += (t1 - t0).as_secs_f64();
         tm.route_s += (t2 - t1).as_secs_f64();
         tm.place_s += (t3 - t2).as_secs_f64();
-        tm.launch_s += (t4 - t3).as_secs_f64();
-        tm.host_s += (t5 - t4).as_secs_f64();
-        Ok(())
+        tm.launch_s += t3.elapsed().as_secs_f64();
+        Ok(Opened { nc, l, fresh, row_of, wts, host: (!jobs.is_empty()).then_some(HostWork { l, jobs, late, reads, x: back, n: t * d }) })
+    }
+
+    /// Its host's part: first the experts that lie in RAM, then those still coming from the file
+    pub(crate) fn moe_host(&self, w: &HostWork) -> Result<Vec<f32>> {
+        let (t0, d, lay) = (Instant::now(), self.hp.n_embd, self.layout(w.l));
+        // SAFETY: the unit's rows in page-locked memory (`moe_open`), left alone until its `moe_close`.
+        let x = unsafe { std::slice::from_raw_parts(w.x, w.n) };
+        let mut h = vec![0f32; w.jobs.len() * d];
+        let (a, b) = h.split_at_mut(w.late * d);
+        // SAFETY: whole experts of this layer's layout in page-locked RAM slots, which the store keeps through its next call.
+        unsafe { cpu::expert_rows(&self.pool, &w.jobs[..w.late], &lay, x, a) };
+        if w.late < w.jobs.len() {
+            let t = Instant::now();
+            w.reads.iter().try_for_each(|r| r.wait())?;
+            self.times.lock().unwrap_or_else(|x| x.into_inner()).late_s += t.elapsed().as_secs_f64();
+            // SAFETY: as above, their reads done.
+            unsafe { cpu::expert_rows(&self.pool, &w.jobs[w.late..], &lay, x, b) };
+        }
+        self.times.lock().unwrap_or_else(|x| x.into_inner()).busy_s += t0.elapsed().as_secs_f64();
+        Ok(h)
+    }
+
+    /// The products of a unit's uses `of` with the experts `pl` on the card, once their copies are there, into its outputs from `at` on
+    fn landed(&self, l: usize, u: &Unit, (pl, of): &(Vec<Place>, Vec<(usize, usize)>), at: usize) -> Result<()> {
+        if of.is_empty() {
+            return Ok(());
+        }
+        let d = self.hp.n_embd;
+        if let Some(k) = pl.iter().filter_map(|p| p.ticket).max() {
+            self.card.gpu.await_ticket(k)?;
+        }
+        let (q, dq) = self.int8(&u.fx.view(0, u.t * d * 4)?, u.t)?;
+        self.products(l, &q, &dq, u.t, &Uses { at: pl, of }, &u.out.view(at * d * 4, of.len() * d * 4)?)
+    }
+
+    /// Its last part: the host's outputs to the card, all of them summed into u.y
+    pub(crate) fn moe_close(&self, u: &Unit, w: &Opened, h: Option<&[f32]>) -> Result<()> {
+        let (c, d, kx) = (&self.card, self.hp.n_embd, self.hp.n_used);
+        self.landed(w.l, u, &w.fresh, w.nc - w.fresh.1.len())?;
+        if let Some(h) = h {
+            c.send(&u.out.view(w.nc * d * 4, h.len() * 4)?, crate::card::bytes(h))?;
+        }
+        run!(c, combine(u.out.fp(), c.up(&w.row_of)?.ptr().cast_const().cast(), c.up(&w.wts)?.fp(), u.y.fp(), u.t as i64, kx as i64, d as i64, 1))
     }
 
     /// A prompt's rows: y [t][C] = the shared expert + the routed ones of fx's rows (their scores behind them). Each expert comes to the card
