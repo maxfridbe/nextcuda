@@ -20,16 +20,30 @@ mod x86;
 
 pub use pool::Pool;
 
+use std::sync::atomic::Ordering::Relaxed;
+
 /// Rows of a matrix a part of the work takes
 const ROWS: usize = 256;
 
 /// The same of a pass of up to MAX_ROWS rows: smaller parts, so that the workers end together when a call has one or two experts
 const TILE: usize = 64;
 /// NS_LING3_DOWN_SPIN=US: how long the workers spin after an expert call's last products before they sleep. The next call is a layer (~1 ms) away: with
-/// a thread a core they stay awake for it; with two they take the drive's readers and each other's core from the work, and sleep
+/// a thread a core, awake for it, a cold machine is 3% faster, a warm one 4% slower (docs/ports/ling33.md)
 fn down_spin() -> u64 {
-    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("NS_LING3_DOWN_SPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1500).min(5000))
+    match SPIN.load(Relaxed) {
+        u64::MAX => {
+            let n = std::env::var("NS_LING3_DOWN_SPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(30).min(5000);
+            SPIN.store(n, Relaxed);
+            n
+        }
+        n => n,
+    }
+}
+static SPIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// For A/B runs: another time to stay awake, from the next layer on
+pub fn set_down_spin(us: u64) {
+    SPIN.store(us.min(5000), Relaxed);
 }
 /// Activation rows one read of a matrix serves at most
 pub const MAX_ROWS: usize = 8;

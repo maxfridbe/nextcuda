@@ -32,6 +32,12 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "cpu-share", env: "NS_LING3_CPU_SHARE", value: "SHARE", help: "of a prompt's experts, the host's part: 1 (default) as many as take it as long as the others take to cross, 0 none", at: At::Load },
     EngineOption { name: "follow", env: "NS_LING3_FOLLOW", value: "0|1", help: "a decode step copies the experts it wants more than those in VRAM there (default 1; 0: VRAM stays as it is)", at: At::Load },
     EngineOption { name: "prefetch", env: "NS_LING3_PREFETCH", value: "0|1", help: "a decode step reads the experts it guesses the next layer takes (that layer's router on this one's input) while this one computes (default 1)", at: At::Load },
+    EngineOption { name: "draft", env: "NS_LING3_DRAFT", value: "FILE", help: "the DSpark drafter: up to 4 drafts a pass, checked by the model: the same text in fewer passes (default none; 3.3 GiB of RAM, ~0.9 of VRAM)", at: At::Load },
+    EngineOption { name: "draft-max", env: "NS_LING3_DRAFT_MAX", value: "N", help: "drafts a pass checks at most, 1 to 5 (default 4)", at: At::Load },
+    EngineOption { name: "draft-min", env: "NS_LING3_DRAFT_MIN", value: "P", help: "drafts are taken while all of them together are at least this likely (default 0.4)", at: At::Load },
+    EngineOption { name: "units", env: "NS_LING3_UNITS", value: "0|1", help: "a pass of drafts in two units of rows one layer apart, the host's and the card's work side by side: the same bits (default 0: more work for the CPU, slower once it is warm)", at: At::Load },
+    EngineOption { name: "skip-file", env: "NS_LING3_SKIP_FILE", value: "SHARE", help: "lossy: decode leaves out experts of less than this share of a row's weight that lie only in the file (default 0)", at: At::Load },
+    EngineOption { name: "skip-ram", env: "NS_LING3_SKIP_RAM", value: "SHARE", help: "lossy: the same for experts in RAM (default 0)", at: At::Load },
     EngineOption { name: "echo", env: "NS_LING3_ECHO", value: "0|1", help: "drafts taken from the conversation itself where its last tokens stood before (prompt lookup), verified a few rows a pass: the same text, fewer passes on copies; a second recurrent state (265 MB of VRAM a session) and 87 MB (default 0)", at: At::Load },
     EngineOption { name: "echo-min", env: "NS_LING3_ECHO_MIN", value: "N", help: "with echo: tokens the context's end must match there at least, 2 to 24 (default 12)", at: At::Load },
     EngineOption { name: "echo-max", env: "NS_LING3_ECHO_MAX", value: "N", help: "with echo: echoes a step drafts at most, 1 to 5 (default 5)", at: At::Load },
@@ -99,21 +105,6 @@ fn info(f: &Gguf) -> std::result::Result<String, String> {
     Ok(s)
 }
 
-/// The physical cores that are online
-fn physical_cores() -> usize {
-    let mut seen = std::collections::HashSet::new();
-    for c in 0..1024 {
-        let d = format!("/sys/devices/system/cpu/cpu{c}");
-        if !Path::new(&d).exists() {
-            break;
-        }
-        if let Ok(s) = std::fs::read_to_string(format!("{d}/topology/thread_siblings_list")) {
-            seen.insert(s.trim().to_string());
-        }
-    }
-    if seen.is_empty() { std::thread::available_parallelism().map_or(4, |n| n.get()) } else { seen.len() }
-}
-
 /// How the model is loaded: the environment's settings and the caller's
 pub fn options(o: &LoadOptions) -> Result<Options> {
     let echo = EchoPol::of_env();
@@ -143,7 +134,7 @@ pub fn options(o: &LoadOptions) -> Result<Options> {
                 None
             }
         }),
-        threads: var("NS_LING3_CPU_THREADS").unwrap_or_else(|| physical_cores().min(std::thread::available_parallelism().map_or(4, |n| n.get()))),
+        threads: var("NS_LING3_CPU_THREADS").unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
         follow: var::<u8>("NS_LING3_FOLLOW").unwrap_or(1) != 0,
         prefetch: var::<u8>("NS_LING3_PREFETCH").unwrap_or(1) != 0,
         cpu_share: var::<f32>("NS_LING3_CPU_SHARE").unwrap_or(1.0).max(0.0),
@@ -152,7 +143,7 @@ pub fn options(o: &LoadOptions) -> Result<Options> {
         draft_min: var("NS_LING3_DRAFT_MIN").unwrap_or(0.4),
         // (the checks' 2-row passes need it too: NS_LING3_VERIFY=1)
         verify: echo.is_some() || draft.is_some() || var::<u8>("NS_LING3_VERIFY").unwrap_or(0) != 0,
-        units: var::<u8>("NS_LING3_UNITS").unwrap_or(1) != 0,
+        units: var::<u8>("NS_LING3_UNITS").unwrap_or(0) != 0,
         link: var::<f32>("NS_LING3_LINK").unwrap_or(0.0).clamp(0.0, 1.0),
         skip: ["NS_LING3_SKIP_RAM", "NS_LING3_SKIP_FILE"].map(|k| var(k).unwrap_or(0.0)),
         force: std::env::var_os("NS_LING3_FORCE").map(Into::into),

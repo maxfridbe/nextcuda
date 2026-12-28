@@ -509,6 +509,14 @@ impl<'g> Model<'g> {
         Ok(())
     }
 
+    /// For A/B runs: another number of host workers, and how long they stay awake after a layer (us)
+    pub fn workers(&mut self, threads: usize, spin: u64) {
+        if threads != self.pool.threads() {
+            self.pool = cpu::Pool::new(threads.max(1));
+        }
+        cpu::set_down_spin(spin);
+    }
+
     pub fn has_drafter(&self) -> bool {
         self.drafter.is_some()
     }

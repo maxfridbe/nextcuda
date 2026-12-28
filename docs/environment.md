@@ -302,9 +302,13 @@ Ling-3.3-flash (`llm/ling3`, `kernels/llm/ling3`; docs/ports/ling33.md). `nextcu
 | `LING_STRINGS` | none | ling-ref: a JSON list of strings whose ids go to LING_OUT/tokenizer.json | reference/ling33 |
 | `NS_LING3_CPU` | the vector products where the CPU has them | `plain`: the CPU expert products one value at a time (their reference) | llm ling3 |
 | `NS_LING3_CPU_SHARE` | 1 | Of a prompt's experts, the host's part: 1 as many (those few rows want) as take it as long as the others take to cross PCIe, 0 none (--opt-cpu-share) | llm ling3 |
-| `NS_LING3_CPU_THREADS` | every CPU the process may use | Host threads of the experts the host multiplies (--opt-cpu-threads) | llm ling3 |
+| `NS_LING3_CPU_THREADS` | every CPU the process may use | Host threads of the experts the host multiplies, the drafter's too (--opt-cpu-threads) | llm ling3 |
 | `NS_LING3_CTX` | 16384 | The context `nextcuda info` plans for (--opt-ctx) | llm ling3 |
 | `NS_LING3_DENSE` | q5k | The dense matrices' types on the card: `q5k`, `q4k` or `file` (the file's Q8_0: 15.4 GiB, so the layers that do not fit a 16 GB card stay in page-locked RAM and cross for each pass: exact and slow), then exceptions by a word of the name, the last one counting (`q4k,attn_=q5k,output=file`) (--opt-dense) | llm ling3 |
+| `NS_LING3_DOWN_SPIN` | 30 | Microseconds the host's workers stay awake after a layer's experts, at most 5000: 1500 with a thread a core is 3% faster on a cold machine and 4% slower on a warm one | llm ling3 |
+| `NS_LING3_DRAFT` | none | The DSpark drafter's file (Xylolabs' dspark-Ling-3.3-flash-Q4_K_M.gguf): up to 4 drafts a pass, checked by the model, so the text is the same. Costs 3.3 GiB of RAM and ~0.9 GiB of VRAM (--opt-draft) | llm ling3 |
+| `NS_LING3_DRAFT_MAX` | 4 | Drafts a pass checks at most, 1 to 5 (--opt-draft-max) | llm ling3 |
+| `NS_LING3_DRAFT_MIN` | 0.4 | A block's drafts are taken while the drafter gives all of them together at least this chance (--opt-draft-min) | llm ling3 |
 | `NS_LING3_ECHO` | 0 | `1`: drafts taken from the conversation itself where its last tokens stood before (prompt lookup), verified up to 6 rows a pass: the same text, fewer passes on copies. Costs a second recurrent state (265 MB of VRAM a session) and 87 MB (--opt-echo) | llm ling3 |
 | `NS_LING3_ECHO_MAX` | 5 | With echo: echoes a step drafts at most, 1 to 5 (--opt-echo-max) | llm ling3 |
 | `NS_LING3_ECHO_MIN` | 12 | With echo: tokens the context's end must match there at least, 2 to 24 (--opt-echo-min) | llm ling3 |
@@ -313,14 +317,18 @@ Ling-3.3-flash (`llm/ling3`, `kernels/llm/ling3`; docs/ports/ling33.md). `nextcu
 | `NS_LING3_FORCE` | none | Checks: a directory of the reference's `l_out-N.f32`: each layer is fed the reference's own output of the one before (teacher forcing by layer) | llm ling3 |
 | `NS_LING3_GROUP` | 4096 | Rows of a prompt each layer goes over before the next, 512 to 8192: an expert comes to the card once a layer and a group; the work memory (lent to experts between prompts) grows with it (--opt-group) | llm ling3 |
 | `NS_LING3_KEEP_FREE_GIB` | 14 | RAM left to the machine beside the page-locked experts (--opt-keep-free-gib) | llm ling3 |
+| `NS_LING3_LINK` | 0 | Checks: in a two-unit pass this share of the host's experts crosses to the card instead: never faster (it reads the same RAM), but it stresses the copies | llm ling3 |
 | `NS_LING3_PIN_GIB` | what the machine can give | Page-locked RAM for experts at most, the two staging slabs (5 GiB) in it (--opt-pin-gib) | llm ling3 |
 | `NS_LING3_POOL_SPIN` | 200 | Microseconds the host's expert workers spin after a run before they sleep (at most 5000) | llm ling3 |
 | `NS_LING3_PREFETCH` | 1 | A decode step reads the experts it guesses the next layer takes (that layer's router on this one's input) while this one computes (--opt-prefetch) | llm ling3 |
 | `NS_LING3_PROFILE` | `NS_EXPERT_PROFILE` | How often earlier runs used each expert (`Engine::save_profile` writes it; one made on this model: reference/ling33/expert-profile.txt): what RAM and VRAM are filled by at the load; none: some of every layer (--opt-profile) | llm ling3 |
 | `NS_LING3_RAM_CLASSES` | 3 | Sizes of the RAM slots, 1 to 4: more waste less on layers of smaller experts (--opt-ram-classes) | llm ling3 |
 | `NS_LING3_RESERVE_MIB` | 300 | VRAM kept free beside the weights, the caches and the experts (--opt-reserve-mib) | llm ling3 |
+| `NS_LING3_SKIP_FILE` | 0 | Lossy: decode leaves out an expert with less than this share of a row's weight when it lies only in the file (docs/ports/ling33.md has what it costs) (--opt-skip-file) | llm ling3 |
+| `NS_LING3_SKIP_RAM` | 0 | Lossy: the same for experts in RAM (--opt-skip-ram) | llm ling3 |
 | `NS_LING3_STAGES` | 0 | `1`: decode steps wait for the card after each half-layer and the report splits their time by kind (slower) | llm ling3 |
 | `NS_LING3_TRACE` | none | A file for what each pass asks of the expert store (kind, layer, ids): offline replays of the caches | llm ling3 |
+| `NS_LING3_UNITS` | 0 | `1`: a pass of drafts goes through the layers as two units of rows one layer apart, so that the host's and the card's work overlap: the same bits; 5% faster on a cold machine, 8% slower on a warm one (--opt-units) | llm ling3 |
 | `NS_LING3_VERIFY` | 0 | Checks: `1`: passes of 2 to 6 rows can be taken back without echo on (`llm spec-check`) | llm ling3 |
 
 ### glm5next

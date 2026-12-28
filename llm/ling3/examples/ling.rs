@@ -8,6 +8,8 @@
 //! ling kernels MODEL           `nextcuda kernels`: the kernels against host arithmetic
 //! ling bench MODEL LIST        LIST as above: a session each, prompt and decode speed, the report at the end; RUNS=N times over
 //! ling cost MODEL LIST         LIST as above: after half of each text the rest in passes of 1, 2 .. SMALL rows, all true tokens: what a row more costs
+//! ling ab MODEL LIST           LIST as above, RUNS rounds: each text under each of ARMS' settings (drafts, units, host threads, spin) in turns (one load, so that a machine
+//!                              that warms up slows all alike); prints tokens per second of each arm and round
 //! ling follow MODEL LIST DIR   agreement: each text's greedy ids are written to DIR/<name>.i32 where they are not there yet; else they are fed token by
 //!                              token, and the rows whose best token is another are counted, with how far ahead the ids' own was there
 //! ```
@@ -222,6 +224,68 @@ fn bench(m: &Model, tok: &Tokenizer, texts: &[Text]) -> Result<()> {
     Ok(())
 }
 
+/// Greedy tokens of a fed session, drafts or not: the ids and the seconds
+fn write(m: &Model, s: &mut Sess, first: u32, n: usize, draft: bool) -> Result<(Vec<u32>, f64)> {
+    let (t, mut ids, mut next) = (Instant::now(), Vec::new(), first);
+    while ids.len() < n {
+        let mut rows = vec![next];
+        if draft {
+            rows.extend(m.drafts(s, next, n - ids.len() - 1)?);
+        }
+        let l = m.pass(s, &rows, rows.len(), &mut quiet)?;
+        let mut kept = 0;
+        for (i, l) in l.iter().enumerate() {
+            ids.push(rows[i]);
+            kept += 1;
+            next = best(l).0;
+            if rows.get(i + 1) != Some(&next) {
+                break;
+            }
+        }
+        if kept < rows.len() {
+            m.rollback(s, kept)?;
+        }
+        m.times.lock().unwrap_or_else(|x| x.into_inner()).kept += kept as u64 - 1;
+    }
+    Ok((ids, t.elapsed().as_secs_f64()))
+}
+
+fn ab(m: &mut Model, texts: &[Text]) -> Result<()> {
+    let runs: usize = std::env::var("RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let mut s = m.session(texts.iter().map(|t| t.toks.len() + t.gen + 1).max().unwrap_or(1))?;
+    // ARMS: settings in turns, each d (drafts) u (units) t (host threads) s (us awake) with their numbers: "d0u0t7s1500,d1u0t7s1500,d1u1t7s1500"
+    let spec = std::env::var("ARMS").unwrap_or_else(|_| "d0u0t7s1500,d1u0t7s1500,d1u1t7s1500".into());
+    let arms: Vec<(&str, [usize; 4])> = spec.split(',').map(|a| {
+        let at = |c: char| a.split(c).nth(1).map(|x| x.chars().take_while(char::is_ascii_digit).collect::<String>()).and_then(|x| x.parse().ok()).ok_or_else(|| e(format!("ARMS: {a:?} has no {c}")));
+        Ok((a, [at('d')?, at('u')?, at('t')?, at('s')?]))
+    }).collect::<Result<_>>()?;
+    let n = arms.len();
+    println!("{:<6} {:<8}{}  same ids", "round", "text", arms.iter().map(|a| format!("{:>14}", a.0)).collect::<String>());
+    let mut all = vec![0.0f64; n];
+    for r in 0..runs {
+        for (k, t) in texts.iter().enumerate() {
+            let (mut v, mut ids) = (vec![0.0; n], Vec::new());
+            for a in 0..n {
+                // (another arm first each time)
+                let a = (a + r + k) % n;
+                let [draft, units, threads, spin] = arms[a].1;
+                m.opt.units = units > 0;
+                m.workers(threads, spin as u64);
+                m.reset(&mut s)?;
+                let l = m.pass(&mut s, &t.toks, 1, &mut quiet)?.pop().unwrap_or_default();
+                let (i, sec) = write(m, &mut s, best(&l).0, t.gen, draft > 0)?;
+                v[a] = t.gen as f64 / sec;
+                all[a] += sec;
+                ids.push(i);
+            }
+            println!("{r:<6} {:<8}{}  {}", t.name, v.iter().map(|v| format!("{v:>14.2}")).collect::<String>(), ids.iter().all(|i| *i == ids[0]));
+        }
+    }
+    let toks = (runs * texts.iter().map(|t| t.gen).sum::<usize>()) as f64;
+    println!("all           {}", all.iter().map(|s| format!("{:>14.2}", toks / s)).collect::<String>());
+    Ok(())
+}
+
 fn follow(m: &Model, texts: &[Text], dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(e)?;
     let mut s = m.session(texts.iter().map(|t| t.toks.len() + t.gen + 1).max().unwrap_or(1))?;
@@ -299,7 +363,7 @@ fn main() -> Result<()> {
     let tok = Tokenizer::from_gguf(&f).map_err(e)?;
     let g = Gpu::open(0)?;
     let texts = match what.as_str() {
-        "ref" | "bench" | "cost" | "follow" => list(a.get(2).ok_or_else(usage)?, &tok)?,
+        "ref" | "bench" | "cost" | "follow" | "ab" => list(a.get(2).ok_or_else(usage)?, &tok)?,
         _ => Vec::new(),
     };
     let ctx = std::env::var("CTX").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| texts.iter().map(|t| t.toks.len() + t.gen + 16).max().unwrap_or(4096).max(4096));
@@ -308,11 +372,12 @@ fn main() -> Result<()> {
     let mut show = opt.clone();
     show.profile = None;
     println!("{show:?}");
-    let m = Model::load(&f, &g, opt, &mut |l| println!("{l}"))?;
+    let mut m = Model::load(&f, &g, opt, &mut |l| println!("{l}"))?;
     let r = match what.as_str() {
         "ref" => reference(&m, &tok, &texts, Path::new(a.get(3).ok_or_else(usage)?)),
         "bench" => bench(&m, &tok, &texts),
         "follow" => follow(&m, &texts, Path::new(a.get(3).ok_or_else(usage)?)),
+        "ab" => ab(&mut m, &texts),
         "cost" => cost(&m, &texts),
         "rows" => {
             let t = match a.get(2) {
