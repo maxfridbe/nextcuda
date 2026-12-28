@@ -309,17 +309,18 @@ Ling-3.3-flash (`llm/ling3`, `kernels/llm/ling3`; docs/ports/ling33.md). `nextcu
 | `NS_LING3_ECHO_MAX` | 5 | With echo: echoes a step drafts at most, 1 to 5 (--opt-echo-max) | llm ling3 |
 | `NS_LING3_ECHO_MIN` | 12 | With echo: tokens the context's end must match there at least, 2 to 24 (--opt-echo-min) | llm ling3 |
 | `NS_LING3_ECHO_SHARE` | 0.5 | With echo: the share of the earlier places' votes an echo needs (--opt-echo-share) | llm ling3 |
+| `NS_LING3_FOLLOW` | 1 | A decode step copies the most wanted of a layer's experts that are not in VRAM there when its score (uses, each worth half after 12 steps) beats the least wanted one's by 2^0.25; `0`: VRAM stays as it is (--opt-follow) | llm ling3 |
 | `NS_LING3_FORCE` | none | Checks: a directory of the reference's `l_out-N.f32`: each layer is fed the reference's own output of the one before (teacher forcing by layer) | llm ling3 |
 | `NS_LING3_GROUP` | 4096 | Rows of a prompt each layer goes over before the next, 512 to 8192: an expert comes to the card once a layer and a group; the work memory (lent to experts between prompts) grows with it (--opt-group) | llm ling3 |
 | `NS_LING3_KEEP_FREE_GIB` | 14 | RAM left to the machine beside the page-locked experts (--opt-keep-free-gib) | llm ling3 |
 | `NS_LING3_PIN_GIB` | what the machine can give | Page-locked RAM for experts at most, the two staging slabs (5 GiB) in it (--opt-pin-gib) | llm ling3 |
 | `NS_LING3_POOL_SPIN` | 200 | Microseconds the host's expert workers spin after a run before they sleep (at most 5000) | llm ling3 |
 | `NS_LING3_PREFETCH` | 1 | A decode step reads the experts it guesses the next layer takes (that layer's router on this one's input) while this one computes (--opt-prefetch) | llm ling3 |
+| `NS_LING3_PROFILE` | `NS_EXPERT_PROFILE` | How often earlier runs used each expert (`Engine::save_profile` writes it; one made on this model: reference/ling33/expert-profile.txt): what RAM and VRAM are filled by at the load; none: some of every layer (--opt-profile) | llm ling3 |
 | `NS_LING3_RAM_CLASSES` | 3 | Sizes of the RAM slots, 1 to 4: more waste less on layers of smaller experts (--opt-ram-classes) | llm ling3 |
 | `NS_LING3_RESERVE_MIB` | 300 | VRAM kept free beside the weights, the caches and the experts (--opt-reserve-mib) | llm ling3 |
 | `NS_LING3_STAGES` | 0 | `1`: decode steps wait for the card after each half-layer and the report splits their time by kind (slower) | llm ling3 |
 | `NS_LING3_TRACE` | none | A file for what each pass asks of the expert store (kind, layer, ids): offline replays of the caches | llm ling3 |
-| `NS_LING3_UPLOAD` | 0.15 | Of a decode step's experts not in VRAM, the share copied there all the same, so that VRAM follows what is used (--opt-upload) | llm ling3 |
 | `NS_LING3_VERIFY` | 0 | Checks: `1`: passes of 2 to 6 rows can be taken back without echo on (`llm spec-check`) | llm ling3 |
 
 ### glm5next

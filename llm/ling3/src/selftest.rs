@@ -98,16 +98,19 @@ pub fn run(model: &Path, gpu: usize) -> std::result::Result<(), String> {
     let g = Gpu::open(gpu).map_err(|x| x.0)?;
     println!("gpu: {}; host: {}", g.name, cpu::path());
     let mut t = T { g, k: ffi::api().map_err(|x| x.0)?, bad: 0 };
-    experts(&mut t, &f, &hp).map_err(|x| x.0)?;
+    let silo = ffi::silo_on(gpu).map_err(|x| x.0)?;
+    experts(&mut t, silo, &f, &hp).map_err(|x| x.0)?;
     fixed(&mut t).map_err(|x| x.0)?;
     rows(&mut t).map_err(|x| x.0)?;
     blocks(&mut t).map_err(|x| x.0)?;
     for (tt, pos, picked) in [(5usize, 0usize, false), (3, 1021, false), (4, 6001, true), (2, 4099, true)] {
         attend(&mut t, tt, pos, picked).map_err(|x| x.0)?;
     }
-    if let Some(s) = ffi::silo_on(gpu).map_err(|x| x.0)? {
+    if let Some(s) = silo {
         println!("silo: {}", s.path.display());
-        silo_many(&mut t, s, &f).map_err(|x| x.0)?;
+        for il in [4usize, 18, 20] {
+            clock(&mut t, s, &f, &hp, il).map_err(|x| x.0)?;
+        }
         for (tt, pos, picked) in [(9usize, 3usize, false), (12, 1500, false), (11, 6001, true)] {
             silo_attend(&mut t, s, tt, pos, picked).map_err(|x| x.0)?;
         }
@@ -119,8 +122,9 @@ pub fn run(model: &Path, gpu: usize) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// The file's experts of every pair of types: 3 rows through 5 experts on the card and on the host
-fn experts(t: &mut T, f: &Gguf, hp: &Hp) -> Result<()> {
+/// The file's experts of every pair of types: 27 rows through 5 experts on the card (its own kernel and, in tiles, the silo's) and on the host
+fn experts(t: &mut T, silo: Option<&ffi::Silo>, f: &Gguf, hp: &Hp) -> Result<()> {
+    const NR: usize = 27;
     let (c, ff) = (hp.n_embd, hp.ffn_expert);
     let mut seen = Vec::new();
     let pool = cpu::Pool::new(7);
@@ -140,21 +144,21 @@ fn experts(t: &mut T, f: &Gguf, hp: &Hp) -> Result<()> {
         let ids = [0usize, 77, 200, 300, hp.n_expert - 1];
         let ex: Vec<[Vec<u8>; 3]> = ids.iter().map(|&x| Ok([read("gate", x)?, read("up", x)?, read("down", x)?])).collect::<Result<_>>()?;
         // rows of sizes as the model's, one with a value far above the others
-        let mut x = noise(3 * c, 0x9E37_79B9 + il as u64);
+        let mut x = noise(NR * c, 0x9E37_79B9 + il as u64);
         x.iter_mut().for_each(|v| *v *= 2.0);
         x[c + 700] = 60.0;
-        let uses: Vec<(usize, usize)> = (0..5).flat_map(|k| (0..3).filter(move |r| (k + r) % 4 != 0).map(move |r| (k, r))).collect();
+        let uses: Vec<(usize, usize)> = (0..5).flat_map(|k| (0..NR).filter(move |r| (k + r) % 4 != 0).map(move |r| (k, r))).collect();
         let lay = cpu::Layout { d: c, n_ff: ff, gu: gu.code() as i32, down: dn.code() as i32, clamp: hp.clamp[il] };
         let jobs: Vec<cpu::Job> = uses.iter().map(|&(k, r)| cpu::Job { gate: ex[k][0].as_ptr(), up: ex[k][1].as_ptr(), down: ex[k][2].as_ptr(), weight: 1.0, row: r }).collect();
         let mut want = vec![0f32; uses.len() * c];
         // SAFETY: whole experts of this layout.
         unsafe { cpu::expert_rows(&pool, &jobs, &lay, &x, &mut want) };
         let dev: Vec<Vec<DevBuf>> = ex.iter().map(|m| m.iter().map(|b| t.raw(b)).collect::<Result<_>>()).collect::<Result<_>>()?;
-        for tiled in [false, true] {
+        for (tiled, silo) in [(false, None), (true, None)].into_iter().chain(silo.map(|s| (true, Some(s)))) {
             let mut tiles: Vec<i32> = Vec::new();
             let mut most = 1;
             for (j, u) in uses.iter().enumerate() {
-                if tiled && j > 0 && uses[j - 1].0 == u.0 {
+                if tiled && j > 0 && uses[j - 1].0 == u.0 && tiles.last() != Some(&if silo.is_some() { ffi::Q8_TILE } else { 8 }) {
                     if let Some(n) = tiles.last_mut() {
                         *n += 1;
                         most = most.max(*n);
@@ -167,18 +171,26 @@ fn experts(t: &mut T, f: &Gguf, hp: &Hp) -> Result<()> {
             let p: Vec<DevBuf> = (0..3).map(|m| t.raw(&uses.iter().map(|u| dev[u.0][m].ptr() as u64).collect::<Vec<_>>())).collect::<Result<_>>()?;
             let (rb, tb, xb) = (t.raw(&uses.iter().map(|u| u.1 as i32).collect::<Vec<_>>())?, t.raw(&tiles)?, t.up(&x)?);
             let (nq, nf) = (c.next_multiple_of(512), ff.next_multiple_of(512));
-            let (q, dd, qh, dh) = (t.zeros(2 * 3 * nq / 4)?, t.zeros(2 * 3 * nq / 256)?, t.zeros(2 * n * nf / 4)?, t.zeros(2 * n * nf / 256)?);
+            let (q, dd, qh, dh) = (t.zeros(2 * NR * nq / 4)?, t.zeros(2 * NR * nq / 256)?, t.zeros(2 * n * nf / 4)?, t.zeros(2 * n * nf / 256)?);
             let (gb, ub, out) = (t.zeros(n * ff)?, t.zeros(n * ff)?, t.zeros(n * c)?);
             let (tp, nt, rp) = (tb.ptr().cast_const().cast(), tiles.len() as i64 / 2, rb.ptr().cast_const().cast());
-            call!(t, q8_act(xb.fp(), c as i64, 3, c as i64, cpu::LOSS, q.ptr(), dd.fp()))?;
-            call!(t, q8_mv(lay.gu, p[0].ptr(), tp, nt, i64::from(most), rp, q.ptr(), dd.fp(), 3, gb.fp(), ff as i64, c as i64))?;
-            call!(t, q8_mv(lay.gu, p[1].ptr(), tp, nt, i64::from(most), rp, q.ptr(), dd.fp(), 3, ub.fp(), ff as i64, c as i64))?;
+            call!(t, q8_act(xb.fp(), c as i64, NR as i64, c as i64, cpu::LOSS, q.ptr(), dd.fp()))?;
+            #[allow(clippy::type_complexity)]
+            let mul = |ty: i32, p: &DevBuf, row: *const i32, q: &DevBuf, d: &DevBuf, rows: usize, y: &DevBuf, n_out: usize, n_in: usize| -> Result<()> {
+                match silo {
+                    // SAFETY: as the engine's own.
+                    Some(s) => check(unsafe { (s.q8_mm)(t.g.raw(), ty, p.ptr().cast_const(), tp, nt, row, q.ptr().cast_const().cast(), d.fp(), rows as i64, y.fp(), n_out as i64, n_in as i64) }, "silo q8_mm"),
+                    None => call!(t, q8_mv(ty, p.ptr(), tp, nt, i64::from(most), row, q.ptr(), d.fp(), rows as i64, y.fp(), n_out as i64, n_in as i64)),
+                }
+            };
+            mul(lay.gu, &p[0], rp, &q, &dd, NR, &gb, ff, c)?;
+            mul(lay.gu, &p[1], rp, &q, &dd, NR, &ub, ff, c)?;
             call!(t, q8_middle(gb.fp(), ub.fp(), gb.fp(), (n * ff) as i64, lay.clamp))?;
             call!(t, q8_act(gb.fp(), ff as i64, n as i64, ff as i64, cpu::LOSS_MIDDLE, qh.ptr(), dh.fp()))?;
-            call!(t, q8_mv(lay.down, p[2].ptr(), tp, nt, i64::from(most), std::ptr::null(), qh.ptr(), dh.fp(), n as i64, out.fp(), c as i64, ff as i64))?;
+            mul(lay.down, &p[2], std::ptr::null(), &qh, &dh, n, &out, c, ff)?;
             let got = out.to_f32()?;
             let off = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-            t.line(&format!("layer {il}'s experts {}/{}{}, {n} uses", gu.name(), dn.name(), if tiled { ", in tiles" } else { "" }),
+            t.line(&format!("layer {il}'s experts {}/{}{}, {n} uses", gu.name(), dn.name(), if silo.is_some() { ", the silo's" } else if tiled { ", in tiles" } else { "" }),
                    if off == 0 { "the host's bits".into() } else { format!("{off} of {} values differ from the host's", got.len()) }, off == 0);
         }
         // and the host's against the plain decoder in double
@@ -352,59 +364,38 @@ fn attend(t: &mut T, tt: usize, pos: usize, picked: bool) -> Result<()> {
     Ok(())
 }
 
-/// The silo's several products in a launch against one each, bit for bit: the file's Q8_0 projections, and made Q5_K and Q4_K
-fn silo_many(t: &mut T, s: &ffi::Silo, f: &Gguf) -> Result<()> {
-    let (rows, cols) = (8192usize, 4096usize);
-    let q8: Vec<DevBuf> = ["attn_q", "ssm_f_a", "ssm_g_a"].iter().map(|n| {
-        let ten = f.tensor(&format!("blk.8.{n}.weight")).ok_or_else(|| e("a projection is missing"))?;
-        t.raw(&f.read(ten).map_err(|x| e(x.0))?)
-    }).collect::<Result<_>>()?;
-    for (ty, bytes) in [(8i32, 34 * 8), (13, 176), (12, 144)] {
-        let m: Vec<DevBuf> = q8.iter().map(|q| {
-            if ty == 8 {
-                return q.view(0, q.len);
+/// The clock of the experts' product with a prompt's rows: 32 experts of layer `il` (a matrix of each) with 64 uses, the engine's and the silo's
+fn clock(t: &mut T, s: &ffi::Silo, f: &Gguf, hp: &Hp, il: usize) -> Result<()> {
+    let (c, ff, ne, each, nr) = (hp.n_embd, hp.ffn_expert, 32usize, 64usize, 512usize);
+    let ten = f.tensor(&format!("blk.{il}.ffn_up_exps.weight")).ok_or_else(|| e("an expert tensor is missing"))?;
+    let one = ten.bytes as usize / hp.n_expert;
+    let mut v = vec![0u8; ne * one];
+    f.read_into(ten, 0, &mut v).map_err(|x| e(x.0))?;
+    let (w, x, n) = (t.raw(&v)?, t.up(&noise(nr * c, 71))?, ne * each);
+    let (q, d, y) = (t.zeros(2 * nr * c / 4)?, t.zeros(2 * nr * c / 256)?, t.zeros(n * ff)?);
+    call!(t, q8_act(x.fp(), c as i64, nr as i64, c as i64, cpu::LOSS, q.ptr(), d.fp()))?;
+    let p = t.raw(&(0..n).map(|i| w.ptr() as u64 + (i / each * one) as u64).collect::<Vec<_>>())?;
+    let r = t.raw(&(0..n).map(|i| (i * 37 % nr) as i32).collect::<Vec<_>>())?;
+    let mut secs = Vec::new();
+    for wide in [8usize, ffi::Q8_TILE as usize] {
+        let tl: Vec<i32> = (0..n / wide).flat_map(|i| [(i * wide) as i32, wide as i32]).collect();
+        let tb = t.raw(&tl)?;
+        t.g.sync()?;
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            let (tp, rp, nt) = (tb.ptr().cast_const().cast(), r.ptr().cast_const().cast(), (tl.len() / 2) as i64);
+            if wide == 8 {
+                call!(t, q8_mv(ten.ty.code() as i32, p.ptr(), tp, nt, 8, rp, q.ptr(), d.fp(), nr as i64, y.fp(), ff as i64, c as i64))?;
+            } else {
+                // SAFETY: as the engine's own.
+                check(unsafe { (s.q8_mm)(t.g.raw(), ten.ty.code() as i32, p.ptr().cast_const(), tp, nt, rp, q.ptr().cast_const().cast(), d.fp(), nr as i64, y.fp(), ff as i64, c as i64) }, "silo q8_mm")?;
             }
-            let to = DevBuf::new(&t.g, rows * cols / 256 * bytes)?;
-            call!(t, requant(8, q.ptr(), std::ptr::null(), rows as i64, cols as i64, ty, to.ptr()))?;
-            Ok(to)
-        }).collect::<Result<_>>()?;
-        for nc in [1usize, 2, 5, 8] {
-            let x = t.up(&noise(nc * cols, 61 + nc as u64))?;
-            // SAFETY: a size, from two numbers.
-            let xq = DevBuf::new(&t.g, unsafe { (t.k.q8_1_bytes)(cols as i64, nc as i64) })?;
-            call!(t, quantize(x.fp(), nc as i64, cols as i64, xq.ptr()))?;
-            let (a, b) = (t.zeros(3 * nc * rows)?, t.zeros(3 * nc * rows)?);
-            for (i, m) in m.iter().enumerate() {
-                call!(t, mv(ty, m.ptr(), xq.ptr(), a.fp().wrapping_add(i * nc * rows), cols as i64, rows as i64, nc as i64, 1))?;
-            }
-            let w: Vec<*const std::ffi::c_void> = m.iter().map(|m| m.ptr().cast_const()).collect();
-            let y: Vec<*mut f32> = (0..3).map(|i| b.fp().wrapping_add(i * nc * rows)).collect();
-            // SAFETY: three matrices of the type, their outputs [nc][rows] each.
-            check(unsafe { (s.mv_many)(t.g.raw(), ty, 3, w.as_ptr(), xq.ptr().cast_const(), y.as_ptr(), [rows as i64; 3].as_ptr(), cols as i64, nc as i64) }, "silo mv_many")?;
-            let off = a.to_f32()?.iter().zip(&b.to_f32()?).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-            // the clock: five of the layer's in turn, launched 40 times
-            let clock = |many: bool| -> Result<f64> {
-                t.g.sync()?;
-                let t0 = std::time::Instant::now();
-                for _ in 0..40 {
-                    if many {
-                        // SAFETY: as above.
-                        check(unsafe { (s.mv_many)(t.g.raw(), ty, 3, w.as_ptr(), xq.ptr().cast_const(), y.as_ptr(), [rows as i64; 3].as_ptr(), cols as i64, nc as i64) }, "silo mv_many")?;
-                    } else {
-                        for (i, m) in m.iter().enumerate() {
-                            call!(t, mv(ty, m.ptr(), xq.ptr(), a.fp().wrapping_add(i * nc * rows), cols as i64, rows as i64, nc as i64, 1))?;
-                        }
-                    }
-                }
-                t.g.sync()?;
-                Ok(t0.elapsed().as_secs_f64() / 40.0)
-            };
-            let (one, many) = (clock(false)?, clock(true)?);
-            let gb = 3.0 * (rows * cols / 256 * bytes) as f64 / 1e9;
-            t.line(&format!("silo: three products at once, type {ty}, {nc} columns"),
-                   format!("{} ({:.0} us at {:.0} GB/s, one by one {:.0} us at {:.0})", if off == 0 { "the same bits".into() } else { format!("{off} values differ") }, many * 1e6, gb / many, one * 1e6, gb / one), off == 0);
         }
+        t.g.sync()?;
+        secs.push(t0.elapsed().as_secs_f64() / 10.0);
     }
+    let mac = (n * ff * c) as f64 / 1e12;
+    t.line(&format!("{} experts, {each} uses each: the engine's product", ten.ty.name()), format!("{:.2} TMAC/s, the silo's {:.2}", mac / secs[0], mac / secs[1]), true);
     Ok(())
 }
 

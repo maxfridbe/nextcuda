@@ -10,7 +10,7 @@ use nextcuda_core::{DevBuf, Result};
 use crate::card::run;
 use crate::forward::{Model, Tap, CHUNK};
 use crate::store::{Place, Where};
-use crate::{cpu, e};
+use crate::{cpu, e, ffi};
 
 /// Uses of experts the card multiplies in one go of a prompt's
 pub const BATCH: usize = 2048;
@@ -137,11 +137,16 @@ impl Model<'_> {
         let (cc, ff, n) = (hp.n_embd, hp.ffn_expert, u.of.len());
         let nf = ff.next_multiple_of(512);
         let (gu, dn) = self.types[l];
-        // the uses of an expert in tiles of up to 8 that read its weights once
+        // the uses of an expert in tiles that read its weights once: of up to 8, or 32 on the silo's tensor-core product (the same bits), which takes
+        // passes whose experts have three uses or more each
+        let experts = u.of.iter().zip(u.of.iter().skip(1)).filter(|(a, b)| a.0 != b.0).count() + 1;
+        // SAFETY: arithmetic only.
+        let silo = self.silo.filter(|s| n >= 3 * experts && unsafe { (s.q8_mm_supported)(gu, ff as i64, cc as i64) != 0 && (s.q8_mm_supported)(dn, cc as i64, ff as i64) != 0 });
+        let wide = if silo.is_some() { ffi::Q8_TILE } else { 8 };
         let mut tiles: Vec<[i32; 2]> = Vec::new();
         for (j, &(a, _)) in u.of.iter().enumerate() {
             match tiles.last_mut() {
-                Some(tl) if u.of[tl[0] as usize].0 == a && tl[1] < 8 => tl[1] += 1,
+                Some(tl) if u.of[tl[0] as usize].0 == a && tl[1] < wide => tl[1] += 1,
                 _ => tiles.push([j as i32, 1]),
             }
         }
@@ -157,11 +162,17 @@ impl Model<'_> {
         let (qh, dh) = (c.arena.bytes(2 * n * nf)?, c.arena.f32(2 * n * nf / 256)?);
         let nt = tiles.len() as i64;
         let (tp, rp) = (tb.ptr().cast_const().cast(), rb.ptr().cast_const().cast());
-        run!(c, q8_mv(gu, p(0), tp, nt, most, rp, q.ptr(), d.fp(), t as i64, g.fp(), ff as i64, cc as i64))?;
-        run!(c, q8_mv(gu, p(1), tp, nt, most, rp, q.ptr(), d.fp(), t as i64, up.fp(), ff as i64, cc as i64))?;
+        #[allow(clippy::type_complexity)]
+        let mul = |ty: i32, k: usize, row: *const i32, q: &DevBuf, d: &DevBuf, t: usize, y: &DevBuf, rows: usize, cols: usize| match silo {
+            // SAFETY: as the engine's own product below: n entries in the tiles, y [n][rows].
+            Some(s) => ffi::check(unsafe { (s.q8_mm)(c.gpu.raw(), ty, p(k), tp, nt, row, q.ptr().cast_const(), d.fp(), t as i64, y.fp(), rows as i64, cols as i64) }, "silo q8_mm"),
+            None => run!(c, q8_mv(ty, p(k), tp, nt, most, row, q.ptr(), d.fp(), t as i64, y.fp(), rows as i64, cols as i64)),
+        };
+        mul(gu, 0, rp, q, d, t, &g, ff, cc)?;
+        mul(gu, 1, rp, q, d, t, &up, ff, cc)?;
         run!(c, q8_middle(g.fp(), up.fp(), g.fp(), (n * ff) as i64, hp.clamp[l]))?;
         run!(c, q8_act(g.fp(), ff as i64, n as i64, ff as i64, cpu::LOSS_MIDDLE, qh.ptr(), dh.fp()))?;
-        run!(c, q8_mv(dn, p(2), tp, nt, most, std::ptr::null(), qh.ptr(), dh.fp(), n as i64, out.fp(), cc as i64, ff as i64))
+        mul(dn, 2, std::ptr::null(), &qh, &dh, n, out, cc, ff)
     }
 
     /// The rows x [t][C] as the experts' products take them
@@ -221,7 +232,7 @@ impl Model<'_> {
         let t2 = Instant::now();
         let places = {
             let mut st = self.store.lock().unwrap_or_else(|x| x.into_inner());
-            let p = st.place(l, &uniq, self.opt.upload, t == 1)?;
+            let p = st.place(l, &uniq, self.opt.follow)?;
             if let Some(g) = guess {
                 st.prefetch(l + 1, &g)?;
             }
@@ -357,6 +368,7 @@ impl Model<'_> {
                     c.arena.rewind(m0);
                     self.batch(l, (&q, &dq, t), &pl, part, &acc)?;
                 }
+                st.queued()?;
             }
             match host.map(|h| h.join()) {
                 Some(Ok(v)) => Ok(v),

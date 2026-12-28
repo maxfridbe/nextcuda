@@ -23,13 +23,14 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "ctx", env: "NS_LING3_CTX", value: "TOKENS", help: "the context `nextcuda info` plans for (default 16384)", at: At::Load },
     EngineOption { name: "dense", env: "NS_LING3_DENSE", value: "SPEC", help: "the dense matrices' types on the card: q5k (default), q4k or file (the file's Q8_0: 15.4 GiB, the layers that do not fit brought over PCIe for each pass), then exceptions by a word of the name (q4k,attn_=q5k,output=file)", at: At::Load },
     EngineOption { name: "group", env: "NS_LING3_GROUP", value: "ROWS", help: "rows of a prompt each layer goes over before the next, 512 to 8192 (default 4096)", at: At::Load },
+    EngineOption { name: "profile", env: "NS_LING3_PROFILE", value: "FILE", help: "how often earlier runs used each expert: what RAM and VRAM are filled by at the load (default: NS_EXPERT_PROFILE, which a server writes when it stops; none: some of every layer)", at: At::Load },
     EngineOption { name: "reserve-mib", env: "NS_LING3_RESERVE_MIB", value: "MIB", help: "VRAM kept free beside the weights, the caches and the experts (default 300)", at: At::Load },
     EngineOption { name: "keep-free-gib", env: "NS_LING3_KEEP_FREE_GIB", value: "GIB", help: "RAM left to the machine beside the page-locked experts (default 14)", at: At::Load },
     EngineOption { name: "pin-gib", env: "NS_LING3_PIN_GIB", value: "GIB", help: "page-locked RAM for experts at most (default: what the machine can give)", at: At::Load },
     EngineOption { name: "ram-classes", env: "NS_LING3_RAM_CLASSES", value: "N", help: "sizes of the RAM slots, 1 to 4: more waste less on layers of smaller experts (default 3)", at: At::Load },
     EngineOption { name: "cpu-threads", env: "NS_LING3_CPU_THREADS", value: "N", help: "host threads of the experts the host multiplies (default: every CPU the process may use)", at: At::Load },
     EngineOption { name: "cpu-share", env: "NS_LING3_CPU_SHARE", value: "SHARE", help: "of a prompt's experts, the host's part: 1 (default) as many as take it as long as the others take to cross, 0 none", at: At::Load },
-    EngineOption { name: "upload", env: "NS_LING3_UPLOAD", value: "SHARE", help: "of a decode step's experts not in VRAM, the share copied there all the same, so that VRAM follows what is used (default 0.15)", at: At::Load },
+    EngineOption { name: "follow", env: "NS_LING3_FOLLOW", value: "0|1", help: "a decode step copies the experts it wants more than those in VRAM there (default 1; 0: VRAM stays as it is)", at: At::Load },
     EngineOption { name: "prefetch", env: "NS_LING3_PREFETCH", value: "0|1", help: "a decode step reads the experts it guesses the next layer takes (that layer's router on this one's input) while this one computes (default 1)", at: At::Load },
     EngineOption { name: "echo", env: "NS_LING3_ECHO", value: "0|1", help: "drafts taken from the conversation itself where its last tokens stood before (prompt lookup), verified a few rows a pass: the same text, fewer passes on copies; a second recurrent state (265 MB of VRAM a session) and 87 MB (default 0)", at: At::Load },
     EngineOption { name: "echo-min", env: "NS_LING3_ECHO_MIN", value: "N", help: "with echo: tokens the context's end must match there at least, 2 to 24 (default 12)", at: At::Load },
@@ -56,6 +57,11 @@ fn host_memory() -> (u64, u64) {
 fn pinned(cap: Option<u64>) -> u64 {
     let keep = var::<u64>("NS_LING3_KEEP_FREE_GIB").unwrap_or(14) << 30;
     host_memory().0.saturating_sub(keep).min(cap.unwrap_or(u64::MAX))
+}
+
+/// The expert profile: this engine's own setting, else the one every engine with experts takes
+fn profile_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("NS_LING3_PROFILE").or_else(|| std::env::var_os("NS_EXPERT_PROFILE")).filter(|v| !v.is_empty()).map(Into::into)
 }
 
 fn spec() -> std::result::Result<Spec, String> {
@@ -112,8 +118,17 @@ pub fn options(o: &LoadOptions) -> Result<Options> {
         pin: pinned(cap),
         ram_classes: var("NS_LING3_RAM_CLASSES").unwrap_or(3usize).clamp(1, 4),
         dense: spec().map_err(e)?,
+        profile: profile_path().and_then(|p| match crate::store::Profile::read(&p) {
+            Ok(p) => Some(p),
+            Err(x) => {
+                if p.exists() {
+                    eprintln!("ling3: {x}");
+                }
+                None
+            }
+        }),
         threads: var("NS_LING3_CPU_THREADS").unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
-        upload: var::<f32>("NS_LING3_UPLOAD").unwrap_or(0.15).clamp(0.0, 1.0),
+        follow: var::<u8>("NS_LING3_FOLLOW").unwrap_or(1) != 0,
         prefetch: var::<u8>("NS_LING3_PREFETCH").unwrap_or(1) != 0,
         cpu_share: var::<f32>("NS_LING3_CPU_SHARE").unwrap_or(1.0).max(0.0),
         // (the checks' 2-row passes need it too: NS_LING3_VERIFY=1)
@@ -370,6 +385,13 @@ impl Engine for Served<'_> {
     fn expert_stats(&self) -> ExpertStats {
         let s = self.m.store.lock().unwrap_or_else(|x| x.into_inner()).stats;
         ExpertStats { vram_hits: s.vram_hits, swapped_in: s.uploads, from_host: s.host, read_direct: s.demand_reads, prefetched: s.fetched, prefetch_used: s.fetch_used }
+    }
+    fn save_profile(&self, path: &Path) -> std::io::Result<usize> {
+        let (p, n) = {
+            let st = self.m.store.lock().unwrap_or_else(|x| x.into_inner());
+            (st.profile(), st.experts)
+        };
+        p.write(path, n)
     }
     fn report(&self, _tokens: usize) -> Vec<String> {
         report(&self.m)

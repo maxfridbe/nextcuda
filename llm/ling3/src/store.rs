@@ -30,8 +30,16 @@ const O_DIRECT: i32 = 0o40000;
 const SLAB: usize = 1 << 30;
 /// Reads at once (the drive reaches its speed from 8 to 16)
 const READERS: usize = 16;
-/// An expert is copied to the card in a decode step only when one of the last so many used it
-const RECENT: u64 = 8;
+/// An expert's score is the count of its uses by decode steps, each worth half after so many steps
+const HALF: f64 = 12.0;
+/// A step's expert is copied to the card when its score beats the least wanted one's there by this factor (log 2)
+const MARGIN: f64 = 0.25;
+/// ... and multiplied there at once when the host has at least so many others of its layer meanwhile (else the copy is for later steps)
+const BESIDE: usize = 3;
+/// VRAM slots a prompt's experts take turns in
+const RING: usize = 96;
+/// VRAM priorities (`Lru::used` there): a prompt's copies in their order from 1, decode's experts by score from here on
+const KEPT: u64 = 1 << 40;
 
 /// One matrix of a layer's experts as the file has it
 #[derive(Clone, Copy, Debug)]
@@ -194,6 +202,42 @@ impl Lru {
     }
 }
 
+/// How often decode steps used each expert (layer by layer from the first routed one), over how many steps: what a load fills RAM and VRAM by
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub steps: f32,
+    pub uses: Vec<f32>,
+}
+
+impl Profile {
+    /// A line "ling3 profile STEPS EXPERTS", then a line of counts a layer
+    pub fn read(p: &std::path::Path) -> std::result::Result<Profile, String> {
+        let t = std::fs::read_to_string(p).map_err(|x| format!("{}: {x}", p.display()))?;
+        let mut l = t.lines().filter(|l| !l.starts_with('#'));
+        let bad = || format!("{}: not a ling3 expert profile", p.display());
+        let head: Vec<&str> = l.next().ok_or_else(bad)?.split_whitespace().collect();
+        let ["ling3", "profile", steps, _] = head[..] else { return Err(bad()) };
+        let uses = l.flat_map(str::split_whitespace).map(|v| v.parse().map_err(|_| bad())).collect::<std::result::Result<_, _>>()?;
+        Ok(Profile { steps: steps.parse().map_err(|_| bad())?, uses })
+    }
+    pub fn write(&self, p: &std::path::Path, experts: usize) -> std::io::Result<usize> {
+        let mut t = format!("ling3 profile {} {experts}\n", self.steps);
+        for l in self.uses.chunks(experts) {
+            t += &l.iter().map(|v| ((v * 10.0).round() / 10.0).to_string()).collect::<Vec<_>>().join(" ");
+            t += "\n";
+        }
+        let new = p.with_extension("new");
+        std::fs::write(&new, t)?;
+        std::fs::rename(&new, p)?;
+        Ok(self.uses.iter().filter(|u| **u > 0.0).count())
+    }
+}
+
+/// A score (log 2) as a priority in VRAM
+fn priority(v: f64) -> u64 {
+    KEPT + ((v + 64.0).max(0.0) * 1_048_576.0) as u64
+}
+
 /// A decode step's reads of the experts it guesses the next layer takes, into RAM slots (registered when they start: nothing looks
 /// before the store's next call, which joins this first)
 struct Fetch {
@@ -228,6 +272,16 @@ pub struct Store {
     tail: usize,
     ntail: usize,
     tail_on: bool,
+    /// a VRAM slot's last copy, and the card's last products known to read it (a prompt's), as tickets; the last call that used it
+    landing: Vec<Option<i64>>,
+    read: Vec<Option<i64>>,
+    busy: Vec<u64>,
+    /// the latest copy the card's stream has been told to wait for (it, and the lane's before it, need no more waiting there), the latest ticket seen
+    awaited: i64,
+    latest: i64,
+    /// the slots that hold a prompt's copies (their priorities below KEPT), the last such priority given
+    ring: usize,
+    turn: u64,
     /// the last copy to the card's ticket (one copy lane: it fences all before it)
     last_copy: Option<i64>,
     /// RAM: slabs of page-aligned slots, each slab's slots of one size class: `csz[c]` bytes, up to `ccap[c]` of them, for the layers
@@ -256,19 +310,23 @@ pub struct Store {
     /// where an expert's matrices start in its RAM or staging slot (the skew inside the first page)
     hoff: HashMap<u32, [usize; 3]>,
     tick: u64,
-    /// the share of host experts sent to the card instead, summed (`place`)
-    credit: f32,
-    /// each expert's last use by a decode step
-    recent: Vec<u64>,
+    /// decode steps so far; each expert's score at its last use, as log2 (score) + steps / HALF (falling with time by itself)
+    steps: u64,
+    score: Vec<f64>,
     pub stats: Stats,
+    /// the reads that fill RAM at the load: layer (from the first), experts and slots
+    filling: Vec<(usize, Vec<(u32, usize)>, Reading)>,
+    /// each expert's uses by decode steps since the load, and those of earlier runs
+    uses: Vec<u32>,
+    profile: Option<Profile>,
     /// NS_LING3_TRACE: what each pass asked for, for offline replays of the caches
     trace: Option<std::io::BufWriter<File>>,
 }
 
 impl Store {
-    /// Layers `first ..  n_layer`'s expert tensors; VRAM for `vram_bytes` of experts beside a tail of `tail` bytes, page-locked RAM for
-    /// `ram_bytes` at most
-    pub fn open(f: &Gguf, gpu: &Arc<Gpu>, first: usize, n_layer: usize, vram_bytes: u64, tail: usize, ram_bytes: u64, classes_n: usize) -> Result<Store> {
+    /// Layers `first ..  n_layer`'s expert tensors, page-locked RAM for `ram_bytes` of them at most, got now, and the reads that fill it begun: by
+    /// `profile`'s counts (`Profile::read`), the most used first. The card's part comes with `card`
+    pub fn open(f: &Gguf, gpu: &Arc<Gpu>, first: usize, n_layer: usize, ram_bytes: u64, classes_n: usize, profile: Option<Profile>) -> Result<Store> {
         let layers: Vec<Moe> = (first..n_layer).map(|il| {
             let m = |n: &str| Mat::of(f, &format!("blk.{il}.ffn_{n}_exps.weight"));
             Ok(Moe { gate: m("gate")?, up: m("up")?, down: m("down")? })
@@ -277,10 +335,6 @@ impl Store {
         let vslot = layers.iter().map(Moe::vram).max().unwrap_or(1);
         let rooms: Vec<usize> = layers.iter().map(|l| l.mats().iter().map(|m| m.room()).sum()).collect();
         let hslot = rooms.iter().copied().max().unwrap_or(1);
-        let nv = (vram_bytes / vslot as u64) as usize;
-        if nv < 64 {
-            return Err(e(format!("room for {nv} experts in VRAM: at least 64 (fewer dense layers on the card, a smaller context or fewer bits: NS_LING3_DENSE)")));
-        }
         // two layers' staging slots out of the same budget
         let staging = 2 * experts * hslot;
         let (lcls, csz) = classes(&rooms, classes_n);
@@ -289,18 +343,13 @@ impl Store {
         if ccap.iter().any(|&c| c < experts) {
             return Err(e(format!("room for {ccap:?} experts in {:.1} GiB of page-locked RAM: a layer's {experts} need to fit", ram_bytes as f64 / (1u64 << 30) as f64)));
         }
-        let tail = tail.next_multiple_of(256);
-        let ntail = tail / vslot;
-        let vram = DevBuf::new(gpu, nv * vslot + tail)?;
-        let mut v = Lru::new(1);
-        v.add_slots(nv + ntail, 0);
         let mut direct = Vec::new();
         let mut plain = Vec::new();
         for p in &f.paths {
             plain.push(File::open(p).map_err(|x| e(format!("{}: {x}", p.display())))?);
             direct.push(std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(p).ok());
         }
-        // the staging slabs now, before the RAM slots take what the driver will pin
+        // the staging slabs first, before the RAM slots take what the driver will pin
         let slab = || -> Result<(HostBuf, usize)> {
             let mut s = HostBuf::new(gpu, experts * hslot + PAGE)?;
             let start = s.as_mut_slice().as_mut_ptr() as usize;
@@ -308,10 +357,90 @@ impl Store {
         };
         let stage = Some([slab()?, slab()?]);
         let (n, csz_n) = (layers.len() * experts, csz.len());
-        Ok(Store { gpu: gpu.clone(), first, layers, experts, readers: Readers::new(direct, plain)?, vram, vslot, v, nmain: nv, tail, ntail, tail_on: true, last_copy: None,
-                   slabs: Vec::new(), chave: vec![0; csz.len()], lcls, csz, ccap, bases: Vec::new(), in_slab: Vec::new(), stage, staged: (usize::MAX, 0, HashMap::new()),
-                   ahead: None, fetch: None, guessed: (usize::MAX, Vec::new()), hslot, h: Lru::new(csz_n), hoff: HashMap::new(), tick: RECENT * 1000, credit: 0.0, recent: vec![0; n],
-                   stats: Stats::default(), trace: std::env::var_os("NS_LING3_TRACE").and_then(|p| File::create(p).ok()).map(std::io::BufWriter::new) })
+        let mut s = Store { gpu: gpu.clone(), first, layers, experts, readers: Readers::new(direct, plain)?, vram: DevBuf::new(gpu, 256)?, vslot, v: Lru::new(1), nmain: 0, tail: 0, ntail: 0, tail_on: true,
+                            last_copy: None, slabs: Vec::new(), chave: vec![0; csz.len()], lcls, csz, ccap, bases: Vec::new(), in_slab: Vec::new(), stage, staged: (usize::MAX, 0, HashMap::new()),
+                            ahead: None, fetch: None, guessed: (usize::MAX, Vec::new()), hslot, h: Lru::new(csz_n), hoff: HashMap::new(), tick: 8 + n as u64, steps: 0,
+                            score: vec![f64::NEG_INFINITY; n], landing: Vec::new(), read: Vec::new(), busy: Vec::new(), awaited: 0, latest: 0, ring: 0, turn: 0, stats: Stats::default(),
+                            filling: Vec::new(), uses: vec![0; n], profile: profile.filter(|p| p.uses.len() == n),
+                            trace: std::env::var_os("NS_LING3_TRACE").and_then(|p| File::create(p).ok()).map(std::io::BufWriter::new) };
+        for c in 0..csz_n {
+            while s.grow(c) {}
+        }
+        s.fill();
+        Ok(s)
+    }
+
+    /// The experts most used by the profile (none: some of every layer) on their way into RAM, the least used the first to go
+    fn fill(&mut self) {
+        let count = |k: usize| self.profile.as_ref().map_or(0.0, |p| p.uses[k]);
+        let mut order: Vec<usize> = (0..self.uses.len()).collect();
+        // (unused ones: every layer's in turn)
+        order.sort_by(|&a, &b| count(b).total_cmp(&count(a)).then((a % self.experts).cmp(&(b % self.experts))).then(a.cmp(&b)));
+        let mut by_layer: Vec<Vec<(u32, usize)>> = vec![Vec::new(); self.layers.len()];
+        for (rank, &k) in order.iter().enumerate() {
+            let l = k / self.experts;
+            let c = self.lcls[l] as usize;
+            if let Some(&s) = self.h.free[c].last() {
+                self.h.take(s, k as u32, (order.len() - rank) as u64);
+                by_layer[l].push((k as u32, s));
+            }
+        }
+        for (l, v) in by_layer.into_iter().enumerate().filter(|x| !x.1.is_empty()) {
+            let reads: Vec<(u32, usize)> = v.iter().map(|&(k, s)| (k, self.bases[s])).collect();
+            let r = self.readers.start(&self.layers[l], l * self.experts, &reads, false);
+            self.filling.push((l, v, r));
+        }
+    }
+
+    /// The card's part: VRAM for `vram_bytes` of experts beside a tail of `tail` bytes; the reads `open` began waited for, and the most used experts
+    /// copied there
+    pub fn card(&mut self, vram_bytes: u64, tail: usize) -> Result<()> {
+        let nv = (vram_bytes / self.vslot as u64) as usize;
+        if nv < 64 {
+            return Err(e(format!("room for {nv} experts in VRAM: at least 64 (fewer dense layers on the card, a smaller context or fewer bits: NS_LING3_DENSE)")));
+        }
+        self.tail = tail.next_multiple_of(256);
+        self.ntail = self.tail / self.vslot;
+        self.nmain = nv;
+        self.vram = DevBuf::new(&self.gpu, nv * self.vslot + self.tail)?;
+        let n = nv + self.ntail;
+        self.v.add_slots(n, 0);
+        (self.landing, self.read, self.busy) = (vec![None; n], vec![None; n], vec![0; n]);
+        for (l, slots, r) in std::mem::take(&mut self.filling) {
+            match r.wait() {
+                Ok(r) => {
+                    let m = self.layers[l];
+                    self.landed(&m, r);
+                }
+                Err(x) => {
+                    slots.iter().for_each(|&(_, s)| self.h.drop_slot(s));
+                    return Err(e(format!("reading layer {}'s experts: {x}", l + self.first)));
+                }
+            }
+        }
+        self.stats = Stats::default();
+        let Some(p) = &self.profile else { return Ok(()) };
+        // an expert's score as if it had been used at the profile's rate, at half weight: decode's own uses soon count more
+        let steady = 0.5 / (1.0 - (-1.0 / HALF).exp2());
+        let mut top: Vec<(f64, usize)> = p.uses.iter().enumerate().filter(|x| *x.1 > 0.0).map(|(k, &u)| ((u as f64 / p.steps.max(1.0) as f64 * steady).log2(), k)).collect();
+        top.iter().for_each(|&(v, k)| self.score[k] = v);
+        top.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (v, k) in top.into_iter().filter(|x| self.h.at.contains_key(&(x.1 as u32))).take(n).collect::<Vec<_>>() {
+            let Some(&s) = self.v.free[0].last() else { break };
+            self.v.take(s, k as u32, priority(v));
+            self.copy(k / self.experts + self.first, k as u32, s, &[])?;
+        }
+        if let Some(t) = self.last_copy {
+            self.gpu.wait_ticket(t)?;
+        }
+        self.landing.fill(None);
+        Ok(())
+    }
+
+    /// What decode steps used so far, with half of what the profile it was loaded with had: the next load's
+    pub fn profile(&self) -> Profile {
+        let old = self.profile.as_ref();
+        Profile { steps: self.steps as f32 + old.map_or(0.0, |p| p.steps / 2.0), uses: self.uses.iter().enumerate().map(|(k, &u)| u as f32 + old.map_or(0.0, |p| p.uses[k] / 2.0)).collect() }
     }
 
     /// VRAM slots now, those a prompt leaves, RAM slots so far and at most
@@ -323,6 +452,7 @@ impl Store {
     pub fn take_tail(&mut self) -> Result<DevBuf> {
         if self.tail_on {
             self.join_fetch()?;
+            self.ring -= (self.nmain..self.v.owner.len()).filter(|&s| self.v.owner[s].is_some() && self.v.used[s] < KEPT).count();
             self.v.truncate(self.nmain);
             self.tail_on = false;
             if let Some(t) = self.last_copy {
@@ -337,6 +467,10 @@ impl Store {
     pub fn lend_tail(&mut self) {
         if !self.tail_on {
             self.v.add_slots(self.ntail, 0);
+            for s in self.nmain..self.nmain + self.ntail {
+                // (the prompt's work there is queued: a copy into it comes after)
+                (self.landing[s], self.read[s], self.busy[s]) = (None, None, 0);
+            }
             self.tail_on = true;
         }
     }
@@ -440,14 +574,65 @@ impl Store {
             }
             at += m.stride.next_multiple_of(256);
         }
+        self.landing[s] = Some(last).filter(|&t| t != 0);
+        self.latest = self.latest.max(last);
         Ok(last)
     }
 
-    fn place_of(&self, layer: usize, s: usize, ticket: Option<i64>) -> Place {
+    /// A slot of VRAM for expert `k` with priority `p`: a free one, else one below `below` that no use of this call `now` is in - a prompt's (`ring`: once
+    /// it has its share of slots, else decode's least wanted)
+    fn vram_slot(&mut self, below: u64, now: u64, ring: bool) -> Option<usize> {
+        let s = match self.v.free[0].last() {
+            Some(&s) => s,
+            None => {
+                let from = if ring && self.ring < RING { KEPT } else { 0 };
+                let busy = &self.busy;
+                let o = &self.v.order[0];
+                o.range((from, 0)..).find(|x| busy[x.1] != now).or_else(|| o.iter().find(|x| busy[x.1] != now)).filter(|x| x.0 < below).map(|x| x.1)?
+            }
+        };
+        self.leave(s);
+        Some(s)
+    }
+
+    /// VRAM slot `s` emptied
+    fn leave(&mut self, s: usize) {
+        if self.v.owner[s].is_some() && self.v.used[s] < KEPT {
+            self.ring -= 1;
+        }
+        self.v.drop_slot(s);
+    }
+
+    /// VRAM slot `s`'s expert wanted by a decode step with score `p`
+    fn keep(&mut self, s: usize, p: u64) {
+        if self.v.used[s] < KEPT {
+            self.ring -= 1;
+        }
+        self.v.touch(s, p);
+    }
+
+    /// The use of expert `k` by the step under way: its priority in VRAM now
+    fn scored(&mut self, k: u32) -> u64 {
+        let t = self.steps as f64 / HALF;
+        self.uses[k as usize] += 1;
+        let v = &mut self.score[k as usize];
+        *v = t + (1.0 + (*v - t).exp2()).log2();
+        priority(*v)
+    }
+
+    /// A ticket still worth waiting for: tickets are events kept in a ring of 4,096, and one so far back is long done
+    fn live(&self, t: Option<i64>) -> Option<i64> {
+        t.filter(|&t| t != 0 && self.latest - t < 2000)
+    }
+
+    /// Slot `s` as the products of the caller, who has the stream wait for its ticket, read it
+    fn place_of(&mut self, layer: usize, s: usize) -> Place {
+        let ticket = self.live(self.landing[s]).filter(|&t| t > self.awaited);
+        self.awaited = self.awaited.max(ticket.unwrap_or(0));
         let moe = self.moe(layer);
         let base = self.vram.ptr() as u64 + (s * self.vslot) as u64;
         let g = moe.gate.stride.next_multiple_of(256) as u64;
-        Place { gate: base, up: base + g, down: base + g + moe.up.stride.next_multiple_of(256) as u64, ticket: ticket.filter(|&t| t != 0) }
+        Place { gate: base, up: base + g, down: base + g + moe.up.stride.next_multiple_of(256) as u64, ticket }
     }
 
     fn host_of(&self, k: u32) -> Result<Where> {
@@ -457,76 +642,80 @@ impl Store {
     }
 
     /// A decode step's experts `ids` of layer `layer`, in that order (a few rows' at most): each on the card, or where it lies in RAM. Those
-    /// missing in both are read first. Of those not in VRAM a share `upload` is copied to the card all the same, so that VRAM follows
-    /// what is used: when two or more miss (`one`: a pass of one row), one that a recent step used
-    pub fn place(&mut self, layer: usize, ids: &[usize], upload: f32, one: bool) -> Result<Vec<Where>> {
+    /// missing in both are read first. `follow`: of those not in VRAM the most wanted one is copied there when decode has wanted it more than what
+    /// it replaces
+    pub fn place(&mut self, layer: usize, ids: &[usize], follow: bool) -> Result<Vec<Where>> {
         self.settle(layer, ids)?;
         self.note(0, layer, ids);
         self.staged = (usize::MAX, 0, HashMap::new());
         self.tick += 1;
+        self.steps += u64::from(layer == self.first);
         let now = self.tick;
-        for &x in ids {
+        let prio: Vec<u64> = ids.iter().map(|&x| self.scored(self.key(layer, x))).collect();
+        let mut miss: Vec<usize> = Vec::new();
+        for (i, &x) in ids.iter().enumerate() {
             let k = self.key(layer, x);
+            // (an expert in VRAM is not a use of its bytes in RAM: those of one that stays there make room)
+            if let Some(&s) = self.v.at.get(&k) {
+                self.keep(s, prio[i]);
+                self.busy[s] = now;
+                continue;
+            }
+            miss.push(i);
             if let Some(&s) = self.h.at.get(&k) {
                 self.h.touch(s, now);
             }
-            if let Some(&s) = self.v.at.get(&k) {
-                self.v.touch(s, now);
-            }
         }
-        let missing: Vec<usize> = ids.iter().copied().filter(|&x| !self.v.at.contains_key(&self.key(layer, x)) && !self.h.at.contains_key(&self.key(layer, x))).collect();
-        if !missing.is_empty() {
-            let mut slots = Vec::new();
-            for x in missing {
-                let k = self.key(layer, x);
-                let c = self.lcls[layer - self.first] as usize;
-                let slot = match self.free_slot(layer) {
-                    Some(s) => s,
-                    None => self.h.victim(c, now).ok_or_else(|| e("no RAM slot free for an expert"))?,
-                };
-                self.h.take(slot, k, now);
-                slots.push((k, slot));
+        let mut slots = Vec::new();
+        for &i in &miss {
+            let k = self.key(layer, ids[i]);
+            if self.h.at.contains_key(&k) {
+                continue;
             }
+            let c = self.lcls[layer - self.first] as usize;
+            let slot = match self.free_slot(layer) {
+                Some(s) => s,
+                None => self.h.victim(c, now).ok_or_else(|| e("no RAM slot free for an expert"))?,
+            };
+            self.h.take(slot, k, now);
+            slots.push((k, slot));
+        }
+        if !slots.is_empty() {
             let t0 = Instant::now();
             self.stats.demand_reads += slots.len() as u64;
             let r = self.read_slots(layer, &slots);
             self.stats.demand_s += t0.elapsed().as_secs_f64();
             r?;
         }
-        let many = !one || ids.iter().filter(|&&x| !self.v.at.contains_key(&self.key(layer, x))).take(2).count() == 2;
-        let window = RECENT * self.layers.len() as u64;
-        let (mut out, mut after, mut admitted) = (Vec::with_capacity(ids.len()), None, false);
-        for &x in ids {
-            let k = self.key(layer, x);
-            let old = std::mem::replace(&mut self.recent[k as usize], now);
-            if let Some(&s) = self.v.at.get(&k) {
-                self.stats.vram_hits += 1;
-                out.push(Where::Card(self.place_of(layer, s, None)));
-                continue;
-            }
-            // (twice the credit in a one-row pass, where most of it goes unspent; what is left of it is capped)
-            self.credit = (self.credit + if one { (2.0 * upload).min(1.0) } else { upload }).min(2.0);
-            let fit = many && !(one && admitted) && old != 0 && now - old <= window;
-            let slot = if self.credit >= 1.0 && fit { self.v.victim(0, now) } else { None };
-            let Some(s) = slot else {
-                self.credit = self.credit.min(1.0);
-                self.stats.host += 1;
-                out.push(self.host_of(k)?);
-                continue;
-            };
-            self.credit -= 1.0;
-            admitted = true;
-            if after.is_none() {
-                // (the slots' last readers are queued before this: the copies wait for them)
-                after = Some(self.gpu.ticket()?.into_iter().collect::<Vec<i64>>());
-            }
-            self.v.take(s, k, now);
-            self.stats.uploads += 1;
-            match self.copy(layer, k, s, after.as_deref().unwrap_or(&[])) {
-                Ok(t) => out.push(Where::Card(self.place_of(layer, s, Some(t)))),
-                Err(x) => {
-                    self.v.drop_slot(s);
+        // the copy: on the way while the host has the others
+        let mut come = None;
+        if let Some(&i) = miss.iter().max_by_key(|&&i| prio[i]).filter(|_| follow) {
+            if let Some(s) = self.vram_slot(prio[i].saturating_sub((MARGIN * 1_048_576.0) as u64), now, false) {
+                let k = self.key(layer, ids[i]);
+                // (the slot's last readers are queued before this: the copy waits for them)
+                let after: Vec<i64> = self.gpu.ticket()?.into_iter().collect();
+                self.latest = self.latest.max(after.first().copied().unwrap_or(0));
+                self.v.take(s, k, prio[i]);
+                self.busy[s] = now;
+                self.stats.uploads += 1;
+                if let Err(x) = self.copy(layer, k, s, &after) {
+                    self.leave(s);
                     return Err(x);
+                }
+                come = Some((i, miss.len() > BESIDE));
+            }
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for (i, &x) in ids.iter().enumerate() {
+            let k = self.key(layer, x);
+            match self.v.at.get(&k).copied() {
+                Some(s) if come != Some((i, false)) => {
+                    self.stats.vram_hits += u64::from(come != Some((i, true)));
+                    out.push(Where::Card(self.place_of(layer, s)));
+                }
+                _ => {
+                    self.stats.host += 1;
+                    out.push(self.host_of(k)?);
                 }
             }
         }
@@ -635,47 +824,52 @@ impl Store {
 
     /// The most experts a round may bring
     pub fn round_max(&self) -> usize {
-        (self.nmain / 2).min(self.experts)
+        (self.nmain / 4).min(self.experts)
     }
 
-    /// After `scan`: these of the layer's experts on the card, the missing ones copied there (at most `round_max` a call; a call's places
-    /// hold until the next call's products are queued behind them). Copies made here are the first to go after it
+    /// After `scan`: these of the layer's experts on the card, the missing ones copied there (at most `round_max` a call) into the slots the prompts'
+    /// copies take turns in. Once the products that read them are queued, `queued` must be told
     pub fn round(&mut self, layer: usize, ids: &[usize]) -> Result<Vec<Place>> {
         self.tick += 1;
         let now = self.tick;
         for &x in ids {
-            let k = self.key(layer, x);
-            if let Some(&s) = self.v.at.get(&k) {
-                self.v.touch(s, now);
+            if let Some(&s) = self.v.at.get(&self.key(layer, x)) {
+                self.busy[s] = now;
             }
         }
-        let (mut out, mut after, mut cold) = (Vec::with_capacity(ids.len()), None, Vec::new());
+        let mut out = Vec::with_capacity(ids.len());
         for &x in ids {
             let k = self.key(layer, x);
             if let Some(&s) = self.v.at.get(&k) {
                 self.stats.scan_hits += 1;
-                out.push(self.place_of(layer, s, None));
+                out.push(self.place_of(layer, s));
                 continue;
             }
-            let s = self.v.victim(0, now).ok_or_else(|| e("no VRAM slot free for an expert"))?;
-            if after.is_none() {
-                after = Some(self.gpu.ticket()?.into_iter().collect::<Vec<i64>>());
-            }
-            self.v.take(s, k, now);
+            let s = self.vram_slot(u64::MAX, now, true).ok_or_else(|| e("no VRAM slot free for an expert"))?;
+            // (what may still read or write the slot: the products `queued` told of, a copy no product waited for)
+            let after: Vec<i64> = [self.live(self.read[s]), self.live(self.landing[s])].into_iter().flatten().collect();
+            self.turn += 1;
+            self.v.take(s, k, self.turn);
+            self.ring += 1;
+            self.busy[s] = now;
             self.stats.scan_uploads += 1;
-            match self.copy(layer, k, s, after.as_deref().unwrap_or(&[])) {
-                Ok(t) => out.push(self.place_of(layer, s, Some(t))),
+            match self.copy(layer, k, s, &after) {
+                Ok(_) => out.push(self.place_of(layer, s)),
                 Err(x) => {
-                    self.v.drop_slot(s);
+                    self.leave(s);
                     return Err(x);
                 }
             }
-            cold.push(s);
-        }
-        for s in cold {
-            self.v.touch(s, 0);
         }
         Ok(out)
+    }
+
+    /// The products of the last `round` are queued: its slots may be written after them
+    pub fn queued(&mut self) -> Result<()> {
+        let (t, now) = (self.gpu.ticket()?, self.tick);
+        self.latest = self.latest.max(t.unwrap_or(0));
+        self.busy.iter().zip(&mut self.read).filter(|x| *x.0 == now).for_each(|x| *x.1 = t);
+        Ok(())
     }
 
     /// After `scan`: where these experts lie in RAM, for the host (until the store's next call but `round`)
@@ -760,6 +954,7 @@ impl Drop for Store {
         // the reads under way write into slabs that go now (a batch's drop waits for it)
         self.ahead = None;
         self.fetch = None;
+        self.filling.clear();
     }
 }
 
@@ -959,6 +1154,17 @@ fn caps(lcls: &[u8], csz: &[usize], bytes: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profile_reads_back_as_written() {
+        let p = Profile { steps: 12.5, uses: vec![1.0, 0.0, 2.5, 7.0] };
+        let f = std::env::temp_dir().join(format!("ling3-profile-{}", std::process::id()));
+        assert_eq!(p.write(&f, 2).unwrap(), 3);
+        assert_eq!(Profile::read(&f).unwrap(), p);
+        std::fs::write(&f, "something else\n").unwrap();
+        assert!(Profile::read(&f).is_err());
+        let _ = std::fs::remove_file(&f);
+    }
 
     #[test]
     fn classes_waste_least() {

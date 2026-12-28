@@ -40,9 +40,11 @@ pub struct Options {
     pub pin: u64,
     pub ram_classes: usize,
     pub dense: Spec,
+    /// earlier runs' uses of the experts: what RAM and VRAM are filled by
+    pub profile: Option<crate::store::Profile>,
     pub threads: usize,
-    /// the share of a decode step's missing experts copied to the card
-    pub upload: f32,
+    /// a decode step's experts copied to the card when they are wanted more than what is there
+    pub follow: bool,
     pub prefetch: bool,
     /// a prompt's experts for the host: 1 as many as should take as long as the others' copies, 0 none
     pub cpu_share: f32,
@@ -269,6 +271,9 @@ impl<'g> Model<'g> {
             resident = sizes.iter().take_while(|s| { let ok = **s <= left; left = left.saturating_sub(**s); ok }).count();
         }
         let stage: Vec<DevBuf> = if resident < hp.n_layer { (0..2).map(|_| DevBuf::new(g, largest)).collect::<Result<_>>()? } else { Vec::new() };
+        // the experts' RAM is filled from the file while the dense weights are read and made (dense layers that stay in RAM are page-locked too)
+        let pin = opt.pin.saturating_sub(sizes[resident..].iter().sum::<usize>() as u64);
+        let mut store = Store::open(f, g, hp.n_dense, hp.n_layer, pin, opt.ram_classes, opt.profile.clone())?;
         let (mut layers, mut bias, mut types) = (Vec::new(), Vec::new(), Vec::new());
         for il in 0..hp.n_layer {
             let st = (il >= resident).then(|| &stage[il % 2]);
@@ -295,13 +300,11 @@ impl<'g> Model<'g> {
         let free = g.memory()?.1.ok_or_else(|| e("the card's free memory is not known"))?;
         let left = free.saturating_sub(sess as u64 + opt.reserve + work as u64);
         let vram = opt.expert_vram.map_or(left, |v| v.min(left));
-        // (the dense layers in RAM are page-locked too)
-        let pin = opt.pin.saturating_sub(sizes[resident..].iter().sum::<usize>() as u64);
-        let store = Store::open(f, g, hp.n_dense, hp.n_layer, vram, work, pin, opt.ram_classes)?;
+        store.card(vram, work)?;
         let (nv, nm, _, nh) = store.slots();
         let embd = f.tensor("token_embd.weight").ok_or_else(|| e("token_embd.weight is missing"))?.clone();
         let load_s = t0.elapsed().as_secs_f64();
-        log(format!("loaded in {load_s:.1} s: dense {:.2} GiB on the card, {nv} expert slots in VRAM ({nm} while a prompt is read), up to {nh} in {:.1} GiB of page-locked RAM as wanted (the \
+        log(format!("loaded in {load_s:.1} s: dense {:.2} GiB on the card, {nv} expert slots in VRAM ({nm} while a prompt is read), {nh} in {:.1} GiB of page-locked RAM (the \
                      host's: {} threads, {})", gib(on_card), pin as f64 / (1u64 << 30) as f64, opt.threads, cpu::path()));
         let back = HostBuf::new(g, SMALL * (hp.n_embd + 2 * hp.n_expert) * 4)?;
         Ok(Model { pool: cpu::Pool::new(opt.threads.max(1)), hp, f, card, silo, small, layers, _stage: stage, bias, types, embd, out_norm, output, ident, store: Mutex::new(store), back: Mutex::new(back),
@@ -634,22 +637,6 @@ impl<'g> Model<'g> {
         c.mul(dm, &gt, None, y, t)
     }
 
-    /// Products of several matrices with the same rows x (`a`: through `Card::act`): for few rows in one launch of the silo's when it takes them, the same bits
-    fn mul_many(&self, m: &[(&Mat, &DevBuf)], x: &DevBuf, a: &DevBuf, t: usize) -> Result<()> {
-        let c = &self.card;
-        // SAFETY: arithmetic only.
-        let takes = |s: &ffi::Silo, o: &Mat| o.ty == m[0].0.ty && o.cols == m[0].0.cols && (o.w.ptr() as usize).is_multiple_of(16) && unsafe { (s.mv_many_supported)(o.ty, o.cols as i64, o.rows as i64) } != 0;
-        if let Some(s) = self.silo.filter(|s| t <= SMALL && m.len() <= 6 && m.iter().all(|m| takes(s, m.0))) {
-            m.iter().try_for_each(|(m, y)| y.bounds(0, t * m.rows * 4))?;
-            let w: Vec<*const std::ffi::c_void> = m.iter().map(|m| m.0.w.ptr().cast_const()).collect();
-            let y: Vec<*mut f32> = m.iter().map(|m| m.1.fp()).collect();
-            let rows: Vec<i64> = m.iter().map(|m| m.0.rows as i64).collect();
-            // SAFETY: each matrix rows x cols of the type; y [t][rows] each (checked).
-            return ffi::check(unsafe { (s.mv_many)(c.gpu.raw(), m[0].0.ty, m.len() as i32, w.as_ptr(), a.ptr().cast_const(), y.as_ptr(), rows.as_ptr(), m[0].0.cols as i64, t as i64) }, "silo mv_many");
-        }
-        m.iter().try_for_each(|(m, y)| c.mul(m, x, Some(a), y, t))
-    }
-
     /// The recurrent half-layer on x [t][C] at the state's position. `undo`: where a pass that may be taken back leaves its rows (the state after
     /// it goes beside the one before)
     fn kda(&self, l: usize, x: &DevBuf, t: usize, st: &mut Kda, undo: Option<&DevBuf>, tap: Tap) -> Result<DevBuf> {
@@ -669,10 +656,10 @@ impl<'g> Model<'g> {
         let beta = room.view(7 * t * kw * 4, t * hp.n_head * 4)?;
         // one form of the activations serves every product of the layer
         let a = c.act(x, t, hp.n_embd)?;
-        let g2 = c.arena.f32(t * kw)?;
-        let one = |i: usize| pj.view(i * t * kw * 4, t * kw * 4);
-        self.mul_many(&[(b.mat("attn_q.weight")?, &one(0)?), (b.mat("attn_k.weight")?, &one(1)?), (b.mat("attn_v.weight")?, &one(2)?), (b.mat("ssm_f_a.weight")?, &gate),
-                        (b.mat("ssm_g_a.weight")?, &g2)], x, &a, t)?;
+        for (i, m) in ["attn_q.weight", "attn_k.weight", "attn_v.weight"].iter().enumerate() {
+            c.mul(b.mat(m)?, x, Some(&a), &pj.view(i * t * kw * 4, t * kw * 4)?, t)?;
+        }
+        c.mul(b.mat("ssm_f_a.weight")?, x, Some(&a), &gate, t)?;
         c.mul(b.mat("ssm_beta.weight")?, x, None, &beta, t)?;
         // (the three convolutions' weights lie on end)
         run!(c, conv(pj.fp(), n, st.conv[st.ci].fp(), b.vec("ssm_conv1d_q.weight")?.fp(), qkv.fp(), st.conv[1 - st.ci].fp(), n, kw as i64, hp.kda_conv as i32))?;
@@ -683,6 +670,7 @@ impl<'g> Model<'g> {
         let at = |i: usize| qkv.fp().wrapping_add(i * t * kw);
         let (from, to) = (&st.s[st.si], if undo.is_some() { &st.s[1 - st.si] } else { &st.s[st.si] });
         run!(c, kda_scan(at(0), at(1), at(2), gate.fp(), beta.fp(), from.fp(), to.fp(), o.fp(), n, h))?;
+        let g2 = c.mm(b.mat("ssm_g_a.weight")?, x, Some(&a), t)?;
         run!(c, kda_out(o.fp(), g2.fp(), b.vec("ssm_norm.weight")?.fp(), o.fp(), n, h, d, hp.eps))?;
         c.mul(b.mat("attn_output.weight")?, &o, None, &out, t)?;
         tap(&format!("kda_out-{l}"), &out)?;

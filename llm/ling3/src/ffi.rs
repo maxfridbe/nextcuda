@@ -89,9 +89,12 @@ pub struct Silo {
     pub path: std::path::PathBuf,
     pub attend_supported: unsafe extern "C" fn(i64, i64) -> c_int,
     pub attend: unsafe extern "C" fn(G, F, P, FM, i64, i64, i64, f32, I, I, i64) -> c_int,
-    pub mv_many_supported: unsafe extern "C" fn(c_int, i64, i64) -> c_int,
-    pub mv_many: unsafe extern "C" fn(G, c_int, c_int, *const P, P, *const FM, *const i64, i64, i64) -> c_int,
+    pub q8_mm_supported: unsafe extern "C" fn(c_int, i64, i64) -> c_int,
+    pub q8_mm: unsafe extern "C" fn(G, c_int, P, I, i64, I, P, F, i64, FM, i64, i64) -> c_int,
 }
+
+/// silo.h's NS_LINGS_Q8_TILE: uses of an expert `q8_mm` takes a tile
+pub const Q8_TILE: i32 = 32;
 
 /// The silo's library (named after the engine's directory)
 pub const SILO: &str = "ling3";
@@ -116,8 +119,8 @@ pub fn silo_on(gpu: usize) -> nextcuda_core::Result<Option<&'static Silo>> {
             path: lib.path.clone(),
             attend_supported: std::mem::transmute::<*mut c_void, _>(sym("ns_lings_attend_supported")?),
             attend: std::mem::transmute::<*mut c_void, _>(sym("ns_lings_attend")?),
-            mv_many_supported: std::mem::transmute::<*mut c_void, _>(sym("ns_lings_mv_many_supported")?),
-            mv_many: std::mem::transmute::<*mut c_void, _>(sym("ns_lings_mv_many")?),
+            q8_mm_supported: std::mem::transmute::<*mut c_void, _>(sym("ns_lings_q8_mm_supported")?),
+            q8_mm: std::mem::transmute::<*mut c_void, _>(sym("ns_lings_q8_mm")?),
         }
     };
     let s: &'static Silo = Box::leak(Box::new(s));

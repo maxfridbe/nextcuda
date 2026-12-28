@@ -17,12 +17,13 @@ int ns_lings_attend_supported(int64_t T, int64_t H);
 int ns_lings_attend(ns_gpu* g, const float* q, const void* cache, float* u, int64_t T, int64_t H, int64_t pos0, float scale, const int32_t* sel, const int32_t* cnt,
                     int64_t K);
 
-/* dec.cu: a decode step's (or a draft's check's: up to 8 columns) dense products of matrices that take the same activations - KDA's five projections -
- * in one launch: y[i] [ncols][rows[i]] = w[i] [rows[i]][n_in] . xq [ncols] (Q8_1), the bits of a product each of the engine's own. Types Q8_0 (8),
- * Q4_K (12) and Q5_K (13), no fewer rows than columns, each matrix 16-byte aligned */
-#define NS_LINGS_MANY 6
-int ns_lings_mv_many_supported(int type, int64_t n_in, int64_t rows);
-int ns_lings_mv_many(ns_gpu* g, int type, int n, const void* const* w, const void* xq, float* const* y, const int64_t* rows, int64_t n_in, int64_t ncols);
+/* q8mm.cu: ns_llm_ling3_q8_mv for tiles of uses on the tensor cores, the same bits: tiles [ntiles][2] (first entry, count up to NS_LINGS_Q8_TILE) of entries that share
+ * their matrix [rows][cols] at wptrs[first]; activation row arow[e] (null: row e) of q, d (T rows, as ns_llm_ling3_q8_act makes them); y [entries][rows].
+ * Types IQ2_XXS (16), IQ2_XS (17), IQ2_S (22), rows a multiple of 16 */
+#define NS_LINGS_Q8_TILE 32
+int ns_lings_q8_mm_supported(int type, int64_t rows, int64_t cols);
+int ns_lings_q8_mm(ns_gpu* g, int type, const void* wptrs, const int32_t* tiles, int64_t ntiles, const int32_t* arow, const int8_t* q, const float* d, int64_t T,
+                   float* y, int64_t rows, int64_t cols);
 
 #ifdef __cplusplus
 }

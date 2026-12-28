@@ -5,6 +5,7 @@
 //!                              ids as *.i32), tokens to generate, 1 for every row's logits (tabs between) - into OUT/<name>/: tokens.i32, gen.tsv,
 //!                              logits.f32; with LING_RE its tapped tensors whose name contains one of the words (commas between)
 //! ling rows MODEL [FILE]       short passes against single rows, taken back, continued, saved and restored: the same bits (NS_LING3_VERIFY=1)
+//! ling kernels MODEL           `nextcuda kernels`: the kernels against host arithmetic
 //! ling bench MODEL LIST        LIST as above: a session each, prompt and decode speed, the report at the end; RUNS=N times over
 //! ```
 
@@ -74,7 +75,7 @@ fn reference(m: &Model, tok: &Tokenizer, texts: &[Text], out: &Path) -> Result<(
         let mut tap = |n: &str, b: &DevBuf| -> Result<()> {
             if words.iter().any(|w| n.contains(w.as_str())) { floats(&d.join(format!("{n}.f32")), &b.to_f32()?, true) } else { Ok(()) }
         };
-        let mut last = Vec::new();
+        let mut last;
         if t.logits {
             let f = d.join("logits.f32");
             let l = m.pass(&mut s, &t.toks, t.toks.len(), &mut tap)?;
@@ -205,8 +206,12 @@ fn bench(m: &Model, tok: &Tokenizer, texts: &[Text]) -> Result<()> {
 
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let usage = || e("ling ref MODEL LIST OUT | rows MODEL [FILE] | bench MODEL LIST");
+    let usage = || e("ling ref MODEL LIST OUT | rows MODEL [FILE] | bench MODEL LIST | kernels MODEL");
     let (what, model) = (a.first().ok_or_else(usage)?, a.get(1).ok_or_else(usage)?);
+    if what == "kernels" {
+        let k = nextcuda_llm_ling3::engine::kind().kernels.ok_or_else(|| e("no kernel checks"))?;
+        return k(Path::new(model), 0).map_err(e);
+    }
     let f = Gguf::open(Path::new(model)).map_err(|x| e(x.0))?;
     let tok = Tokenizer::from_gguf(&f).map_err(e)?;
     let g = Gpu::open(0)?;
@@ -217,7 +222,9 @@ fn main() -> Result<()> {
     let ctx = std::env::var("CTX").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| texts.iter().map(|t| t.toks.len() + t.gen + 16).max().unwrap_or(4096).max(4096));
     // (rows: a session of its own, the one it copies from and a third)
     let opt = options(&LoadOptions { kv: if what == "rows" { (3 * ctx, 3) } else { (ctx, 1) }, ..Default::default() })?;
-    println!("{opt:?}");
+    let mut show = opt.clone();
+    show.profile = None;
+    println!("{show:?}");
     let m = Model::load(&f, &g, opt, &mut |l| println!("{l}"))?;
     let r = match what.as_str() {
         "ref" => reference(&m, &tok, &texts, Path::new(a.get(3).ok_or_else(usage)?)),
@@ -237,5 +244,10 @@ fn main() -> Result<()> {
         _ => Err(usage()),
     };
     report(&m).iter().for_each(|l| println!("{l}"));
+    // PROFILE_OUT: what this run used, for a later load (NS_LING3_PROFILE)
+    if let Some(p) = std::env::var_os("PROFILE_OUT") {
+        let st = m.store.lock().unwrap_or_else(|x| x.into_inner());
+        println!("{} experts in the profile", st.profile().write(Path::new(&p), st.experts).map_err(e)?);
+    }
     r
 }
