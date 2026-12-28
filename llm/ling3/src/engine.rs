@@ -410,8 +410,8 @@ pub fn report(m: &Model) -> Vec<String> {
         let (n, ms) = (t.steps as f64, |x: f64| x * 1e3 / t.steps as f64);
         v.push(format!("ling3 decode: {} steps of {:.2} rows, {:.1} ms a step: card before the routing {:.1}, routing {:.1}, store {:.1}, launches {:.1}, host's experts {:.1}, head {:.1}", t.steps,
                        t.step_rows as f64 / n, ms(t.step_s), ms(t.wait_s), ms(t.route_s), ms(t.place_s), ms(t.launch_s), ms(t.host_s), ms(t.head_s)));
-        v.push(format!("ling3 experts a step: {:.1} in VRAM, {:.1} the host's, {:.1} copied to the card; {:.2} read on demand ({:.1} ms), {:.2} read ahead ({:.0}% of them used, {:.1} ms waited)", s.vram_hits as f64 / n,
-                       s.host as f64 / n, s.uploads as f64 / n, s.demand_reads as f64 / n, ms(s.demand_s), s.fetched as f64 / n, 100.0 * s.fetch_used as f64 / s.fetched.max(1) as f64, ms(s.fetch_wait_s)));
+        v.push(format!("ling3 experts a step: {:.1} in VRAM, {:.1} the host's, {:.1} copied to the card; {:.2} read on demand, {:.2} ahead ({:.0}% of them used); {:.1} ms waited for reads", s.vram_hits as f64 / n,
+                       s.host as f64 / n, s.uploads as f64 / n, s.demand_reads as f64 / n, s.fetched as f64 / n, 100.0 * s.fetch_used as f64 / s.fetched.max(1) as f64, ms(s.demand_s)));
         if m.opt.stages {
             v.push(format!("ling3 stages, the card waited for after each: KDA {:.1} ms, sparse attention {:.1}, dense layers {:.1}, routed layers {:.1}", ms(t.stage_s[0]), ms(t.stage_s[1]), ms(t.stage_s[2]), ms(t.stage_s[3])));
         }

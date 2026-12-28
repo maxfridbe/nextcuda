@@ -243,7 +243,8 @@ impl Model<'_> {
         let n = t * kx;
         let (mut on_card, mut on_host): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| matches!(places[at[&ids[i]]], Where::Card(_)));
         on_card.sort_by_key(|&i| (ids[i], i));
-        on_host.sort_by_key(|&i| (ids[i], i));
+        let is_late = |i: &usize| matches!(places[at[&ids[*i]]], Where::Late(..));
+        on_host.sort_by_key(|&i| (is_late(&i), ids[i], i));
         let nc = on_card.len();
         let mut row_of = vec![0i32; n];
         on_card.iter().chain(&on_host).enumerate().for_each(|(r, &i)| row_of[i] = r as i32);
@@ -264,15 +265,25 @@ impl Model<'_> {
             self.products(l, &q, &dq, t, &Uses { at: &pl, of: &of }, &out)?;
         }
         let t4 = Instant::now();
-        if !on_host.is_empty() {
-            let jobs: Vec<cpu::Job> = on_host.iter().map(|&i| {
-                let Where::Host([gate, up, down]) = places[at[&ids[i]]] else { unreachable!() };
+        // the host's: first those that lie in RAM, then those still coming from the file
+        let mut at_out = nc;
+        for (part, late) in on_host.chunk_by(|a, b| is_late(a) == is_late(b)).map(|p| (p, is_late(&p[0]))) {
+            let mut keys = Vec::new();
+            let jobs: Vec<cpu::Job> = part.iter().map(|&i| {
+                let (Where::Host([gate, up, down]) | Where::Late([gate, up, down], _)) = places[at[&ids[i]]] else { unreachable!() };
+                if let Where::Late(_, k) = places[at[&ids[i]]] {
+                    keys.push(k);
+                }
                 cpu::Job { gate, up, down, weight: 1.0, row: i / kx }
             }).collect();
+            if late {
+                self.store.lock().unwrap_or_else(|x| x.into_inner()).land(&keys)?;
+            }
             let mut h = vec![0f32; jobs.len() * d];
-            // SAFETY: whole experts of this layer's layout in page-locked RAM slots the store keeps until its next call.
+            // SAFETY: whole experts of this layer's layout in page-locked RAM slots the store keeps until its next call but `land`.
             unsafe { cpu::expert_rows(&self.pool, &jobs, &self.layout(l), hx, &mut h) };
-            c.send(&out.view(nc * d * 4, h.len() * 4)?, crate::card::bytes(&h))?;
+            c.send(&out.view(at_out * d * 4, h.len() * 4)?, crate::card::bytes(&h))?;
+            at_out += jobs.len();
         }
         let t5 = Instant::now();
         run!(c, combine(out.fp(), c.up(&row_of)?.ptr().cast_const().cast(), c.up(&wts)?.fp(), y.fp(), t as i64, kx as i64, d as i64, 1))?;

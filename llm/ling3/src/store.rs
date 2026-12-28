@@ -103,6 +103,8 @@ pub struct Place {
 pub enum Where {
     Card(Place),
     Host([*const u8; 3]),
+    /// for the host, once `land` has waited for the key's read
+    Late([*const u8; 3], u32),
 }
 // SAFETY: the pointers are read only, by the call they are given to.
 unsafe impl Send for Where {}
@@ -113,14 +115,12 @@ pub struct Stats {
     pub vram_hits: u64,
     pub host: u64,
     pub uploads: u64,
-    /// decode steps' experts that had to be read first, and the seconds that took
+    /// decode steps' experts that had to be read when they were wanted, and the seconds waited for those and for guesses still on their way
     pub demand_reads: u64,
     pub demand_s: f64,
-    /// a decode step's guesses of the next layer's experts read while this one computed; of those, the ones that layer took; the
-    /// seconds waited for them after
+    /// a decode step's guesses of the next layer's experts read while this one computed; of those, the ones that layer took
     pub fetched: u64,
     pub fetch_used: u64,
-    pub fetch_wait_s: f64,
     /// prompts: experts found in VRAM, copied there, multiplied by the host; read before their layer, ahead of it; seconds waited for each
     pub scan_hits: u64,
     pub scan_uploads: u64,
@@ -238,11 +238,9 @@ fn priority(v: f64) -> u64 {
     KEPT + ((v + 64.0).max(0.0) * 1_048_576.0) as u64
 }
 
-/// A decode step's reads of the experts it guesses the next layer takes, into RAM slots (registered when they start: nothing looks
-/// before the store's next call, which joins this first)
-struct Fetch {
-    layer: usize,
-    slots: Vec<(u32, usize)>,
+/// A decode step's read of one expert into a RAM slot that is its already: what needs it waits for it (`land`)
+struct Coming {
+    slot: usize,
     job: Reading,
 }
 
@@ -301,7 +299,8 @@ pub struct Store {
     /// the slab the current layer's staged experts are in, their places there, its layer
     staged: (usize, usize, HashMap<u32, usize>),
     ahead: Option<Ahead>,
-    fetch: Option<Fetch>,
+    /// decode steps' reads under way, by expert
+    coming: HashMap<u32, Coming>,
     /// the last guesses read, until the layer they were for asks
     guessed: (usize, Vec<u32>),
     /// the largest slot (a staging slot's size)
@@ -359,7 +358,7 @@ impl Store {
         let (n, csz_n) = (layers.len() * experts, csz.len());
         let mut s = Store { gpu: gpu.clone(), first, layers, experts, readers: Readers::new(direct, plain)?, vram: DevBuf::new(gpu, 256)?, vslot, v: Lru::new(1), nmain: 0, tail: 0, ntail: 0, tail_on: true,
                             last_copy: None, slabs: Vec::new(), chave: vec![0; csz.len()], lcls, csz, ccap, bases: Vec::new(), in_slab: Vec::new(), stage, staged: (usize::MAX, 0, HashMap::new()),
-                            ahead: None, fetch: None, guessed: (usize::MAX, Vec::new()), hslot, h: Lru::new(csz_n), hoff: HashMap::new(), tick: 8 + n as u64, steps: 0,
+                            ahead: None, coming: HashMap::new(), guessed: (usize::MAX, Vec::new()), hslot, h: Lru::new(csz_n), hoff: HashMap::new(), tick: 8 + n as u64, steps: 0,
                             score: vec![f64::NEG_INFINITY; n], landing: Vec::new(), read: Vec::new(), busy: Vec::new(), awaited: 0, latest: 0, ring: 0, turn: 0, stats: Stats::default(),
                             filling: Vec::new(), uses: vec![0; n], profile: profile.filter(|p| p.uses.len() == n),
                             trace: std::env::var_os("NS_LING3_TRACE").and_then(|p| File::create(p).ok()).map(std::io::BufWriter::new) };
@@ -451,7 +450,7 @@ impl Store {
     /// The prompt's work memory: its experts out of the cache first, then the copies into it and the card's products reading it waited for
     pub fn take_tail(&mut self) -> Result<DevBuf> {
         if self.tail_on {
-            self.join_fetch()?;
+            self.join_all()?;
             self.ring -= (self.nmain..self.v.owner.len()).filter(|&s| self.v.owner[s].is_some() && self.v.used[s] < KEPT).count();
             self.v.truncate(self.nmain);
             self.tail_on = false;
@@ -524,14 +523,12 @@ impl Store {
         self.h.free[c].last().copied()
     }
 
-    /// Before anything is read, evicted or looked up: the guesses' reads done and registered
-    fn settle(&mut self, layer: usize, ids: &[usize]) -> Result<()> {
-        self.join_fetch()?;
+    /// How many of the last guesses this layer takes
+    fn settle(&mut self, layer: usize, ids: &[usize]) {
         if self.guessed.0 == layer {
             self.stats.fetch_used += ids.iter().filter(|&&x| self.guessed.1.contains(&self.key(layer, x))).count() as u64;
         }
         self.guessed.0 = usize::MAX;
-        Ok(())
     }
 
     /// A trace's record: what (0 a decode step's experts, 1 its guess of a layer's, 2 a prompt pass's), layer, how many, the ids (u16)
@@ -645,7 +642,7 @@ impl Store {
     /// missing in both are read first. `follow`: of those not in VRAM the most wanted one is copied there when decode has wanted it more than what
     /// it replaces
     pub fn place(&mut self, layer: usize, ids: &[usize], follow: bool) -> Result<Vec<Where>> {
-        self.settle(layer, ids)?;
+        self.settle(layer, ids);
         self.note(0, layer, ids);
         self.staged = (usize::MAX, 0, HashMap::new());
         self.tick += 1;
@@ -666,30 +663,22 @@ impl Store {
                 self.h.touch(s, now);
             }
         }
-        let mut slots = Vec::new();
         for &i in &miss {
             let k = self.key(layer, ids[i]);
             if self.h.at.contains_key(&k) {
                 continue;
             }
-            let c = self.lcls[layer - self.first] as usize;
-            let slot = match self.free_slot(layer) {
-                Some(s) => s,
-                None => self.h.victim(c, now).ok_or_else(|| e("no RAM slot free for an expert"))?,
-            };
+            let slot = self.ram_slot(layer, now)?.ok_or_else(|| e("no RAM slot free for an expert"))?;
             self.h.take(slot, k, now);
-            slots.push((k, slot));
+            self.stats.demand_reads += 1;
+            self.begin(layer, k, slot, true);
         }
-        if !slots.is_empty() {
-            let t0 = Instant::now();
-            self.stats.demand_reads += slots.len() as u64;
-            let r = self.read_slots(layer, &slots);
-            self.stats.demand_s += t0.elapsed().as_secs_f64();
-            r?;
-        }
+        // what has landed meanwhile (guesses of any layer) needs no waiting
+        let done: Vec<u32> = self.coming.iter().filter(|c| c.1.job.done()).map(|c| *c.0).collect();
+        self.land(&done)?;
         // the copy: on the way while the host has the others
         let mut come = None;
-        if let Some(&i) = miss.iter().max_by_key(|&&i| prio[i]).filter(|_| follow) {
+        if let Some(&i) = miss.iter().filter(|&&i| !self.coming.contains_key(&self.key(layer, ids[i]))).max_by_key(|&&i| prio[i]).filter(|_| follow) {
             if let Some(s) = self.vram_slot(prio[i].saturating_sub((MARGIN * 1_048_576.0) as u64), now, false) {
                 let k = self.key(layer, ids[i]);
                 // (the slot's last readers are queued before this: the copy waits for them)
@@ -715,34 +704,69 @@ impl Store {
                 }
                 _ => {
                     self.stats.host += 1;
-                    out.push(self.host_of(k)?);
+                    out.push(match self.host_of(k)? {
+                        Where::Host(p) if self.coming.contains_key(&k) => Where::Late(p, k),
+                        w => w,
+                    });
                 }
             }
         }
         Ok(out)
     }
 
-    /// Reads into RAM slots already taken; a failed read's slots are given back
-    fn read_slots(&mut self, layer: usize, slots: &[(u32, usize)]) -> Result<()> {
-        let reads: Vec<(u32, usize)> = slots.iter().map(|&(k, s)| (k, self.bases[s])).collect();
-        let moe = self.moe(layer);
-        match self.readers.start(&moe, (layer - self.first) * self.experts, &reads, true).wait() {
-            Ok(r) => {
-                self.landed(&moe, r);
-                Ok(())
-            }
-            Err(x) => {
-                slots.iter().for_each(|&(_, s)| self.h.drop_slot(s));
-                Err(e(format!("reading layer {layer}'s experts: {x}")))
+    /// A RAM slot for one of the layer's experts: a free one, or the least recently used before `before` (none: all are in use)
+    fn ram_slot(&mut self, layer: usize, before: u64) -> Result<Option<usize>> {
+        if let Some(s) = self.free_slot(layer) {
+            return Ok(Some(s));
+        }
+        let Some(s) = self.h.victim(self.lcls[layer - self.first] as usize, before) else { return Ok(None) };
+        // (a read still on its way there - one never asked for since - ends first)
+        if let Some(k) = self.h.owner[s].filter(|k| self.coming.contains_key(k)) {
+            self.land(&[k])?;
+        }
+        Ok(Some(s))
+    }
+
+    /// Starts reading expert `k` of the layer into RAM slot `slot`
+    fn begin(&mut self, layer: usize, k: u32, slot: usize, front: bool) {
+        let job = self.readers.start(&self.moe(layer), (layer - self.first) * self.experts, &[(k, self.bases[slot])], front);
+        self.hoff.extend(job.offs.iter().copied());
+        self.coming.insert(k, Coming { slot, job });
+    }
+
+    /// Waits for these experts' reads
+    pub fn land(&mut self, keys: &[u32]) -> Result<()> {
+        let t0 = Instant::now();
+        let mut bad = None;
+        for k in keys {
+            let Some(c) = self.coming.remove(k) else { continue };
+            let l = *k as usize / self.experts;
+            match c.job.wait() {
+                Ok(r) => {
+                    let m = self.layers[l];
+                    self.landed(&m, r);
+                }
+                Err(x) => {
+                    self.h.drop_slot(c.slot);
+                    bad = Some(e(format!("reading an expert of layer {}: {x}", l + self.first)));
+                }
             }
         }
+        self.stats.demand_s += t0.elapsed().as_secs_f64();
+        bad.map_or(Ok(()), Err)
+    }
+
+    fn join_all(&mut self) -> Result<()> {
+        let all: Vec<u32> = self.coming.keys().copied().collect();
+        self.land(&all)
     }
 
     /// A prompt pass comes to layer `layer`, all of whose experts `ids` it will multiply: those in neither cache read now (what was read ahead
     /// is waited for), into free RAM slots, or once RAM is full into a staging slab. With `ahead`, the next layer's uncached experts
     /// (all of them) start their way into the other slab. The previous layer's products are done with (its router was read)
     pub fn scan(&mut self, layer: usize, ids: &[usize], ahead: bool) -> Result<()> {
-        self.settle(layer, ids)?;
+        self.settle(layer, ids);
+        self.join_all()?;
         self.note(2, layer, ids);
         self.tick += 1;
         let now = self.tick;
@@ -877,56 +901,29 @@ impl Store {
         self.stats.scan_host += ids.len() as u64;
         ids.iter().map(|&x| match self.host_of(self.key(layer, x))? {
             Where::Host(p) => Ok(p),
-            Where::Card(_) => Err(e("an expert of the host's on the card")),
+            _ => Err(e("an expert of the host's elsewhere")),
         }).collect()
     }
 
-    /// A decode step's guess of layer `layer`'s experts (the next layer's router on this layer's input): those in neither cache read into
-    /// RAM slots on a thread while this layer computes. The slots taken are none a call since the last but one has used (this
-    /// layer's host products and copies read theirs; the ones before are done)
+    /// A decode step's guess of layer `layer`'s experts (the next layer's router on this layer's input): those in neither cache start their way into
+    /// RAM slots while this layer computes. The slots taken are none a call since the last but one has used (this layer's host products
+    /// and copies read theirs; the ones before are done)
     pub fn prefetch(&mut self, layer: usize, ids: &[usize]) -> Result<()> {
-        self.join_fetch()?;
         self.note(1, layer, ids);
         let now = self.tick;
-        let mut slots: Vec<(u32, usize)> = Vec::new();
-        let mut reads = Vec::new();
+        self.guessed = (layer, Vec::new());
         for &x in ids {
             let k = self.key(layer, x);
             if self.v.at.contains_key(&k) || self.h.at.contains_key(&k) {
                 continue;
             }
-            let c = self.lcls[layer - self.first] as usize;
-            let Some(slot) = self.free_slot(layer).or_else(|| self.h.victim(c, now - 1)) else { break };
-            self.h.take(slot, k, now.saturating_sub(1));
-            slots.push((k, slot));
-            reads.push((k, self.bases[slot]));
+            let Some(slot) = self.ram_slot(layer, now - 1)? else { break };
+            self.h.take(slot, k, now);
+            self.stats.fetched += 1;
+            self.guessed.1.push(k);
+            self.begin(layer, k, slot, false);
         }
-        self.guessed = (layer, slots.iter().map(|r| r.0).collect());
-        if reads.is_empty() {
-            return Ok(());
-        }
-        let job = self.readers.start(&self.moe(layer), (layer - self.first) * self.experts, &reads, false);
-        self.fetch = Some(Fetch { layer, slots, job });
         Ok(())
-    }
-
-    fn join_fetch(&mut self) -> Result<()> {
-        let Some(f) = self.fetch.take() else { return Ok(()) };
-        let t0 = Instant::now();
-        let r = f.job.wait();
-        self.stats.fetch_wait_s += t0.elapsed().as_secs_f64();
-        match r {
-            Ok(r) => {
-                self.stats.fetched += r.0.len() as u64;
-                let m = self.moe(f.layer);
-                self.landed(&m, r);
-                Ok(())
-            }
-            Err(x) => {
-                f.slots.iter().for_each(|&(_, s)| self.h.drop_slot(s));
-                Err(e(format!("reading layer {}'s experts ahead: {x}", f.layer)))
-            }
-        }
     }
 
     /// Whether layer `layer`'s RAM class has all its slots, none free
@@ -953,7 +950,7 @@ impl Drop for Store {
     fn drop(&mut self) {
         // the reads under way write into slabs that go now (a batch's drop waits for it)
         self.ahead = None;
-        self.fetch = None;
+        self.coming.clear();
         self.filling.clear();
     }
 }
@@ -1001,6 +998,9 @@ impl Reading {
             l = self.batch.done.wait(l).unwrap_or_else(|x| x.into_inner());
         }
         l.1.take().map_or(Ok(()), Err)
+    }
+    fn done(&self) -> bool {
+        self.batch.left.lock().unwrap_or_else(|x| x.into_inner()).0 == 0
     }
     /// Its experts' places and the reads that went through the page cache
     fn wait(mut self) -> std::result::Result<(Vec<(u32, [usize; 3])>, u64), String> {
