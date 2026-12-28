@@ -18,6 +18,8 @@ pub const BATCH: usize = 2048;
 const GROUP: usize = 24;
 /// A prompt pass of so many rows takes most of every layer's experts: the next layer's uncached ones are read ahead
 const AHEAD_ROWS: usize = 128;
+/// No expert: a use left out (`Options::skip`)
+const NONE: usize = usize::MAX;
 
 /// The time an expert takes over PCIe, and on the host with `rows` rows (measured shapes of glm5next's on this class of machine, scaled to Ling's
 /// smaller experts): only their ratio counts, `Options::cpu_share` scales it
@@ -273,7 +275,22 @@ impl Model<'_> {
             g
         });
         self.tell(l, &ids, tap)?;
-        let mut uniq = ids.clone();
+        // (off unless asked for: it changes answers) uses of little weight whose expert is far away are left out: NONE takes their place
+        if self.opt.skip != [0.0; 2] {
+            let st = self.store.lock().unwrap_or_else(|x| x.into_inner());
+            let mut n = [0u64; 2];
+            for (x, w) in ids.iter_mut().zip(&wts) {
+                let far = st.tier(l, *x) as usize;
+                if far > 0 && *w < self.opt.skip[far - 1] * r.scale {
+                    *x = NONE;
+                    n[far - 1] += 1;
+                }
+            }
+            drop(st);
+            let mut tm = self.times.lock().unwrap_or_else(|x| x.into_inner());
+            (tm.skipped[0], tm.skipped[1]) = (tm.skipped[0] + n[0], tm.skipped[1] + n[1]);
+        }
+        let mut uniq: Vec<usize> = ids.iter().copied().filter(|&x| x != NONE).collect();
         uniq.sort_unstable();
         uniq.dedup();
         let at: HashMap<usize, usize> = uniq.iter().enumerate().map(|(i, &x)| (x, i)).collect();
@@ -285,7 +302,7 @@ impl Model<'_> {
         let (places, on_card, on_host, reads) = {
             let mut st = self.store.lock().unwrap_or_else(|x| x.into_inner());
             let p = st.place(l, &uniq, self.opt.follow, if u.beside { self.opt.link } else { 0.0 })?;
-            let (mut on_card, mut on_host): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| matches!(p[at[&ids[i]]], Where::Card(_)));
+            let (mut on_card, mut on_host): (Vec<usize>, Vec<usize>) = (0..n).filter(|&i| ids[i] != NONE).partition(|&i| matches!(p[at[&ids[i]]], Where::Card(_)));
             on_card.sort_by_key(|&i| (is_fresh(&p, i), ids[i], i));
             on_host.sort_by_key(|&i| (is_late(&p, i), ids[i], i));
             let late: Vec<u32> = p.iter().filter_map(|w| if let Where::Late(_, k) = w { Some(*k) } else { None }).collect();
@@ -297,7 +314,7 @@ impl Model<'_> {
         };
         let t3 = Instant::now();
         let nc = on_card.len();
-        let mut row_of = vec![0i32; n];
+        let mut row_of = vec![-1i32; n];
         on_card.iter().chain(&on_host).enumerate().for_each(|(r, &i)| row_of[i] = r as i32);
         let ready = on_card.iter().position(|&i| is_fresh(&places, i)).unwrap_or(nc);
         // some uses' experts, and which of them each use takes

@@ -55,6 +55,8 @@ pub struct Options {
     pub units: bool,
     /// ... in which this share of the host's experts crosses to the card instead
     pub link: f32,
+    /// lossy, 0 by default: a decode step leaves out experts of less than this share of a row's weight that lie in RAM, or only in the file
+    pub skip: [f32; 2],
     /// the drafter's file (DSpark), the most drafts a pass checks, and how likely all of them must be to be kept
     pub draft: Option<PathBuf>,
     pub draft_max: usize,
@@ -192,6 +194,8 @@ pub struct Times {
     pub late_s: f64,
     /// what the host was busy with them (with two units mostly beside the card, `host_s` is what is left to wait for)
     pub busy_s: f64,
+    /// uses left out (`Options::skip`): of experts in RAM, in the file
+    pub skipped: [u64; 2],
     pub head_s: f64,
     /// the drafter's blocks, their drafts, seconds; the drafts the model kept
     pub drafts: u64,

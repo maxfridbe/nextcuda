@@ -154,6 +154,7 @@ pub fn options(o: &LoadOptions) -> Result<Options> {
         verify: echo.is_some() || draft.is_some() || var::<u8>("NS_LING3_VERIFY").unwrap_or(0) != 0,
         units: var::<u8>("NS_LING3_UNITS").unwrap_or(1) != 0,
         link: var::<f32>("NS_LING3_LINK").unwrap_or(0.0).clamp(0.0, 1.0),
+        skip: ["NS_LING3_SKIP_RAM", "NS_LING3_SKIP_FILE"].map(|k| var(k).unwrap_or(0.0)),
         force: std::env::var_os("NS_LING3_FORCE").map(Into::into),
         stages: var::<u8>("NS_LING3_STAGES").unwrap_or(0) != 0,
     })
@@ -445,6 +446,9 @@ pub fn report(m: &Model) -> Vec<String> {
                        t.step_rows as f64 / n, ms(t.step_s), ms(t.wait_s), ms(t.route_s), ms(t.place_s), ms(t.launch_s), ms(t.host_s), ms(t.busy_s), ms(t.head_s)));
         v.push(format!("ling3 experts a step: {:.1} in VRAM, {:.1} the host's, {:.1} copied to the card; {:.2} read on demand, {:.2} ahead ({:.0}% of them used); {:.1} ms waited for reads", s.vram_hits as f64 / n,
                        s.host as f64 / n, s.uploads as f64 / n, s.demand_reads as f64 / n, s.fetched as f64 / n, 100.0 * s.fetch_used as f64 / s.fetched.max(1) as f64, ms(s.demand_s + t.late_s)));
+        if m.opt.skip != [0.0; 2] {
+            v.push(format!("ling3 left out a step (lossy: NS_LING3_SKIP_*): {:.1} uses of experts in RAM, {:.1} of experts only in the file", t.skipped[0] as f64 / n, t.skipped[1] as f64 / n));
+        }
         if m.opt.stages {
             v.push(format!("ling3 stages, the card waited for after each: KDA {:.1} ms, sparse attention {:.1}, dense layers {:.1}, routed layers {:.1}", ms(t.stage_s[0]), ms(t.stage_s[1]), ms(t.stage_s[2]), ms(t.stage_s[3])));
         }

@@ -764,6 +764,12 @@ impl Store {
         self.coming.insert(k, Coming { slot, job });
     }
 
+    /// Where an expert lies: 0 the card, 1 RAM (or on its way there), 2 only the file
+    pub fn tier(&self, layer: usize, x: usize) -> u8 {
+        let k = self.key(layer, x);
+        if self.v.at.contains_key(&k) { 0 } else if self.h.at.contains_key(&k) { 1 } else { 2 }
+    }
+
     /// What to wait for before these experts' bytes are used, without the store (their reads are registered by a later call)
     pub fn landings(&self, keys: &[u32]) -> Vec<Landing> {
         keys.iter().filter_map(|k| self.coming.get(k)).map(|c| Landing(c.job.batch.clone())).collect()

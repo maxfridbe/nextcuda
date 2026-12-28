@@ -253,6 +253,68 @@ fn host_rate() {
     }
 }
 
+/// What the RAM gives to plain reads, and to the products of experts one after the other over the same memory: with small pages and huge ones
+/// (`-- --ignored --nocapture ram_rate`)
+#[test]
+#[ignore]
+#[cfg(target_arch = "x86_64")]
+fn ram_rate() {
+    use std::arch::x86_64::*;
+    extern "C" {
+        fn madvise(p: *mut core::ffi::c_void, n: usize, advice: i32) -> i32;
+    }
+    #[target_feature(enable = "avx512f")]
+    unsafe fn read(p: *const u8, n: usize) -> i64 {
+        let mut s = _mm512_setzero_si512();
+        for i in (0..n).step_by(64) {
+            s = _mm512_xor_si512(s, _mm512_load_si512(p.add(i).cast()));
+        }
+        _mm512_reduce_add_epi64(s)
+    }
+    let threads = std::env::var("NS_LING3_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let pool = Pool::new(threads);
+    let bytes = 3usize << 30;
+    for huge in [false, true] {
+        let l = std::alloc::Layout::from_size_align(bytes, 2 << 20).unwrap();
+        // SAFETY: a plain allocation, written before it is read, freed at the end.
+        unsafe {
+            let p = std::alloc::alloc(l);
+            // MADV_HUGEPAGE, MADV_NOHUGEPAGE
+            madvise(p.cast(), bytes, if huge { 14 } else { 15 });
+            // (whole IQ2_XXS blocks with small scales)
+            let mut next = rng(5);
+            let m = matrix(IQ2_XXS, 1280, 4096, &mut next);
+            for i in 0..bytes / m.len() {
+                std::ptr::copy_nonoverlapping(m.as_ptr(), p.add(i * m.len()), m.len());
+            }
+            let base = p as usize;
+            for part in [64 << 10, 1 << 20] {
+                let n = bytes / part;
+                let t = std::time::Instant::now();
+                let sum = std::sync::atomic::AtomicI64::new(0);
+                pool.run(n, &|i| { sum.fetch_add(read((base + i * part) as *const u8, part), std::sync::atomic::Ordering::Relaxed); });
+                println!("huge {huge}: reads of {} KB: {:.1} GB/s ({})", part >> 10, bytes as f64 / t.elapsed().as_secs_f64() / 1e9, sum.into_inner() & 1);
+            }
+            let lay = Layout { d: 4096, n_ff: 1280, gu: IQ2_XXS, down: IQ2_XXS, clamp: 10.0 };
+            let x = floats(4096, &mut next);
+            for each in [2usize, 4, 8] {
+                let mut y = vec![0f32; each * 4096];
+                let n = bytes / m.len() / 3 / each;
+                let t = std::time::Instant::now();
+                for k in 0..n {
+                    let jobs: Vec<Job> = (0..each).map(|j| {
+                        let e = (base + (k * each + j) * 3 * m.len()) as *const u8;
+                        Job { gate: e, up: e.add(m.len()), down: e.add(2 * m.len()), weight: 1.0, row: 0 }
+                    }).collect();
+                    expert_rows(&pool, &jobs, &lay, &x, &mut y);
+                }
+                println!("huge {huge}: {each} experts a call: {:.1} GB/s", (n * each * 3 * m.len()) as f64 / t.elapsed().as_secs_f64() / 1e9);
+            }
+            std::alloc::dealloc(p, l);
+        }
+    }
+}
+
 #[test]
 fn fixed_point_rounds_as_the_card_does() {
     let y = [1.5f32, -2.25e-11, 3.7e-12, 7.275_957_6e-12, -2.182_787_3e-11, 40000.0, 0.1];

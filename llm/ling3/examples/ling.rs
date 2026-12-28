@@ -8,6 +8,8 @@
 //! ling kernels MODEL           `nextcuda kernels`: the kernels against host arithmetic
 //! ling bench MODEL LIST        LIST as above: a session each, prompt and decode speed, the report at the end; RUNS=N times over
 //! ling cost MODEL LIST         LIST as above: after half of each text the rest in passes of 1, 2 .. SMALL rows, all true tokens: what a row more costs
+//! ling follow MODEL LIST DIR   agreement: each text's greedy ids are written to DIR/<name>.i32 where they are not there yet; else they are fed token by
+//!                              token, and the rows whose best token is another are counted, with how far ahead the ids' own was there
 //! ```
 
 use std::io::Write;
@@ -220,6 +222,38 @@ fn bench(m: &Model, tok: &Tokenizer, texts: &[Text]) -> Result<()> {
     Ok(())
 }
 
+fn follow(m: &Model, texts: &[Text], dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(e)?;
+    let mut s = m.session(texts.iter().map(|t| t.toks.len() + t.gen + 1).max().unwrap_or(1))?;
+    let (mut n, mut off, mut far, mut secs) = (0, 0, 0, 0.0);
+    for t in texts {
+        let p = dir.join(format!("{}.i32", t.name));
+        m.reset(&mut s)?;
+        let mut last = m.pass(&mut s, &t.toks, 1, &mut quiet)?.pop().unwrap_or_default();
+        let ids: Option<Vec<u32>> = std::fs::read(&p).ok().map(|b| b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+        let (mut out, mut mine) = (Vec::new(), 0);
+        let t0 = Instant::now();
+        for i in 0..t.gen {
+            let a = best(&last).0;
+            let x = ids.as_ref().map_or(a, |v| v[i]);
+            if x != a {
+                mine += 1;
+                far += usize::from(last[a as usize] - last[x as usize] > 0.5);
+            }
+            out.extend_from_slice(&x.to_le_bytes());
+            last = m.pass(&mut s, &[x], 1, &mut quiet)?.pop().unwrap_or_default();
+        }
+        secs += t0.elapsed().as_secs_f64();
+        match ids {
+            None => std::fs::write(&p, &out).map_err(e)?,
+            Some(_) => println!("{}: {mine} of {} differ", t.name, t.gen),
+        }
+        (n, off) = (n + t.gen, off + mine);
+    }
+    println!("followed: {n} tokens, {off} differ ({far} by more than 0.5 logits): {:.2}% agree; {:.2} tok/s", 100.0 * (n - off) as f64 / n as f64, n as f64 / secs);
+    Ok(())
+}
+
 /// The cost of short passes: the second half of each text, cut in stretches, one for each number of rows in turn (so that every number sees every text)
 fn cost(m: &Model, texts: &[Text]) -> Result<()> {
     let most = texts.iter().map(|t| t.toks.len() + 1).max().unwrap_or(1);
@@ -265,7 +299,7 @@ fn main() -> Result<()> {
     let tok = Tokenizer::from_gguf(&f).map_err(e)?;
     let g = Gpu::open(0)?;
     let texts = match what.as_str() {
-        "ref" | "bench" | "cost" => list(a.get(2).ok_or_else(usage)?, &tok)?,
+        "ref" | "bench" | "cost" | "follow" => list(a.get(2).ok_or_else(usage)?, &tok)?,
         _ => Vec::new(),
     };
     let ctx = std::env::var("CTX").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| texts.iter().map(|t| t.toks.len() + t.gen + 16).max().unwrap_or(4096).max(4096));
@@ -278,6 +312,7 @@ fn main() -> Result<()> {
     let r = match what.as_str() {
         "ref" => reference(&m, &tok, &texts, Path::new(a.get(3).ok_or_else(usage)?)),
         "bench" => bench(&m, &tok, &texts),
+        "follow" => follow(&m, &texts, Path::new(a.get(3).ok_or_else(usage)?)),
         "cost" => cost(&m, &texts),
         "rows" => {
             let t = match a.get(2) {
