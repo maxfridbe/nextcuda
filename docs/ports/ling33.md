@@ -51,3 +51,71 @@ expert of 1,280. Layers 64-71 clamp: `min(silu(g), 10) clamp(u, -10, 10)` (silu 
   fit from page-locked RAM each pass (parity); Q5_K (9.9 GiB) or Q4_K (8.1 GiB), made on the card at load, runs whole in VRAM.
 - Cache a token of context: 9 x (576 halves + 32 floats of pooled key) = 11.5 KB.
 - Experts: about 96 GiB page-locked (67%), a few GiB in VRAM, the rest in the file.
+
+## The engine (llm/ling3)
+
+- Dense part on the card, made at load: Q5_K by default (`NS_LING3_DENSE`), 10.4 GiB. ~800 expert slots of VRAM (about 630 with the drafter), filled by a decayed count of each expert's uses
+  (half-life 12 steps); the prompt's work memory is lent to them between prompts. RAM: page-locked slots in three sizes, least recently used out. The rest from the file with O_DIRECT, 16 readers.
+- The card's expert products are the host's bit for bit (int8 activations in two parts; sums in a fixed order for a few rows, in int64 fixed point for prompts), so where an expert is
+  multiplied never changes a token.
+- A decode step: the card's half-layer, the router's scores to the host, the experts in VRAM on the card and the others by the CPU (AVX-512 VNNI / VBMI) at once; the next layer's router on this
+  layer's input guesses what to read ahead (78% right); reads run beside the products.
+- Prompts: up to 4,096 rows a layer at a time; experts cross in groups and are multiplied on the tensor cores (`silo/q8mm.cu`, 3.3-4.4 TMAC/s against 1.55), light ones by the CPU meanwhile.
+- **DSpark** (`draft.rs`, `NS_LING3_DRAFT=FILE`): three MLA + MoE layers, context from the inputs of layers 56, 64, 72 through `fc`; a block of the last token and four masks, not causal inside, 2,048 positions of
+  window; a Markov term a token; `conf` cuts the block where all drafts together fall below 40%. Its Q4_K / Q6_K experts are the host's (3.3 GiB). The checked rows have the bits they have alone:
+  the text is plain decode's.
+- After a restored checkpoint the drafter's window starts empty and fills as the text goes on (fewer drafts kept at first; not measured).
+
+## Checks
+
+| what | result |
+|---|---|
+| experts: host, card, silo; five type pairs, 101 uses | the same bits |
+| `ling rows`: passes of 2-6 rows, some taken back, a checkpoint restored, the prompt read again, at 41 and 2,100 tokens, one unit and two | 24 of 24 the same bits |
+| teacher-forced layers against llama.cpp (817 tokens) | each layer 0.2-1.2% rms off, 7.95-7.99 of 8 experts the same |
+| logits against llama.cpp's on the same card, file's own Q8_0 (chat form 838 / prose 817 / code) | KL 0.188 / 0.048 / 0.047; llama.cpp's CPU against its GPU: 0.176 / 0.045 / - |
+| ... Q5_K dense (default) | 0.194 / 0.059 / 0.059; all 2,300 rows 0.108 against 0.098 for the file's bits |
+| ... Q4_K dense | 0.277 / 0.082 / 0.074; all 0.150 |
+| past 2,048 tokens (3,056) | KL 0.16, the same before and after |
+| ids over cache sizes, copy shares, drafts, threads, prompt CPU shares | the same |
+
+Which matrices mind Q4_K (the others Q5_K; KL against the file's bits, +-0.006; all Q5_K 0.110, all Q4_K 0.145): the head 0.112, shared and dense FFN 0.112, KDA gates 0.115, q/k/v 0.117, attn_output 0.126.
+
+## Tried and not kept
+
+| | |
+|---|---|
+| guessed experts copied to the card early | +6 to +37 ms a step |
+| a share of the host's experts over PCIe | no gain at 0.15, +32% time at 0.4: a copy reads the same RAM the CPU does |
+| two units of draft rows one layer apart (bloomery's scheme; `NS_LING3_UNITS=1`) | +5% cold, -8% warm |
+| a thread a core that stays awake | +3% cold, -4% warm |
+| no barrier between an expert's three products | 0 to -3% |
+| read-ahead only of heavy guesses | under 1% |
+| joined KDA products | half the VRAM rate |
+
+The CPU's products run at 95-98% of what this RAM gives plain reads (40-41 GB/s; `ram_rate`): only fewer bytes a token help. **Compare in turns** (`ling ab`): after five minutes the CPU falls from 4.4 to 1.2-3.2 GHz.
+
+## Speed (deepthought: RTX A5000 Laptop 16 GB, Xeon W-11955M, RAM read at 40 GB/s, 94 GiB page-locked)
+
+128 greedy tokens a prompt, a warm machine, rounds 2 and 3 of `ling bench` (they agree within 1%; round 1 up to 6% faster). llama.cpp: the XylolabsInc fork 978f60c at the best of ~25 settings.
+
+| prompt | plain | drafts | drafts, Q4_K dense | llama.cpp, best |
+|---|---:|---:|---:|---:|
+| chat, 39 tokens | 10.65 | 11.27 | 12.42 | 4.55 |
+| code, 49 | 9.32 | 10.43 | 12.43 | 4.92 |
+| list, 43 | 10.05 | 11.63 | 12.00 | 5.08 |
+| after 2,670 tokens | 9.39 | 11.26 | 12.39 | 1.87 (its prompt settings) |
+| after 10,946 tokens | 9.52 | 10.41 | 10.66 | 2.07 (its prompt settings) |
+| all five | 9.76 | **10.98** | 11.94 | |
+| 2,670 tokens read | 133 (cold 141) | 132 | 134 | 89 |
+| 10,946 tokens read | 154 (cold 164) | 154 | 155 | 128 |
+
+- `ling ab`, the same chats again and again in one load (their experts in RAM by then): drafts 12.92 against 10.45. A new text's experts come from the drive first.
+- A step of one row, 102 ms: the card before the routing 36, the host's experts 55 (1.27 GB), store 2, launches 1.5, head 1.2. A row more costs ~50 ms.
+- 101 GiB page-locked instead of 94: +2.5-3%.
+- Lossy, off by default (1,152 greedy tokens followed; Q5_K against the file's Q8_0 dense part agrees on 94.1%, Q4_K on 92.5%; the speeds are of runs one after the other, exact 10.4-10.7):
+  `NS_LING3_SKIP_FILE=0.1` 95.5%, 11.4 tok/s; `0.2` 94.4%, 11.6; with `SKIP_RAM` 0.05 95.5%, 11.1; 0.08 93.0%, 12.3; 0.1 (file 0.2) 90.1%, 13.9.
+
+## Not done
+
+Pictures (the projector), a gate baseline, `llm spec-check`, contexts past 11K tokens, the drafter after a restored checkpoint, sampling at a temperature with drafts.

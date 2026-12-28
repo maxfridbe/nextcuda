@@ -294,6 +294,13 @@ Ling-3.3-flash (`llm/ling3`, `kernels/llm/ling3`; docs/ports/ling33.md). `nextcu
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
+| `ARMS` | `d0u0t7s1500,d1u0t7s1500,d1u1t7s1500` | `ling ab`: the settings compared in turns: drafts, units of rows, host threads, microseconds awake | ling3's example `ling` |
+| `CTX` | the longest text, at least 4096 | Tokens of context planned for | ling3's example `ling`; reference/ling33 |
+| `EACH` | none | `ling bench`: set: the report after each text, for it alone | ling3's example `ling` |
+| `PROFILE_OUT` | none | `ling`: where the run's expert counts go, for `NS_LING3_PROFILE` | ling3's example `ling` |
+| `RUNS` | 1 (ab: 3) | `ling bench`, `ling ab`: rounds over the list | ling3's example `ling` |
+| `SHOW` | none | `ling bench`: set: the text written | ling3's example `ling` |
+| `THREADS` | 7 | ling-ref's CPU threads | reference/ling33 |
 | `LING_GEN_RE` | none | ling-ref: the graph tensors to write for the generated rows too | reference/ling33 |
 | `LING_LIST` | required | ling-ref: the texts, a line each: name, file, tokens to generate, 1 for every row's logits (tabs between) | reference/ling33 |
 | `LING_OUT` | required | ling-ref: where each text's directory goes | reference/ling33 |

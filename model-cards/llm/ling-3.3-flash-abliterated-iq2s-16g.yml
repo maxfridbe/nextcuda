@@ -10,8 +10,8 @@ license: mit
 commercial: true
 license_note: 'Ling-3.3-flash is MIT; the abliterated weights and this GGUF of them (mrfakename) and the drafter (inclusionAI, GGUF by Xylolabs) are MIT too.'
 title: Ling-3.3-flash abliterated IQ2_S (one 16 GB card, experts streamed)
-about: '@ABOUT@'
-summary: '@SUMMARY@'
+about: 'inclusionAI''s Ling-3.3-flash mixture of experts whole (560B, 25B active; 72 layers, 512 experts each) at about 2 bits (171 GB: IQ2_XXS / IQ2_XS / IQ2_S experts, Q8_0 dense, held as Q5_K), abliterated by mrfakename: the refusals are taken out. With its DSpark drafter, checked by the model, so the text is the same. Needs about 128 GB of RAM and a fast NVMe drive. On an RTX A5000 laptop card with 94 GiB page-locked and warm: 10 to 12 tokens a second written, prompts read at 130 to 160 tokens a second. Its makers call this IQ2_S the lossier of their two routes'
+summary: 'inclusionAI''s Ling-3.3-flash whole in a 2-bit quant (171 GB) of abliterated weights, on one 16 GB card with 128 GB of RAM and a fast NVMe drive. It writes 10 to 12 tokens a second and reads a long prompt at 130 to 160 tokens a second.'
 gpus: '0'
 vram_gib: 15.0
 ctx: '16384'
@@ -19,7 +19,7 @@ tools: true
 tasks: false
 env:
   NS_LING3_PIN_GIB: '94'         # page-locked RAM for experts, the drafter's 3.3 GiB in it: what was measured beside a desktop on 124 GiB
-  NS_LING3_DRAFT: '{drafter}'    # DSpark: the same text, chats +16-26%, code +25%
+  NS_LING3_DRAFT: '{drafter}'    # DSpark: the same text, +12% over five prompts (6 to 20%)
 silo:                            # its tuned kernels: kernels/llm/ling3/silo (dist/silo/libnextcuda-ling3.so)
   name: ling3
   required: false                # its own kernels run it too (prompts slower; NS_SILO=0)
