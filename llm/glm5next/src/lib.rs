@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nextcuda_core::{DevBuf, Gpu, HostBuf};
-use nextcuda_gguf::{GType, Gguf};
+use nextcuda_gguf::{GType, Gguf, Value};
 
 mod card;
 pub mod cpu;
@@ -213,6 +213,8 @@ pub struct Glm<'g> {
     serial: AtomicU64,
     pub opt: Options,
     pub has_mtp: bool,
+    /// the tokens that end a turn or a text (the file's eos, eot, eom): no draft goes past one
+    pub(crate) ends: Vec<u32>,
     pub load_s: f64,
     pub load_bytes: u64,
     pub times: Mutex<Times>,
@@ -332,6 +334,7 @@ impl<'g> Glm<'g> {
         let mut opt = opt.clone();
         opt.group = opt.group.clamp(CHUNK, 16384);
         let has_mtp = opt.draft && g.n_mtp > 0;
+        let ends = ["eos", "eot", "eom"].iter().filter_map(|k| file.meta(&format!("tokenizer.ggml.{k}_token_id")).and_then(Value::as_u64)).map(|v| v as u32).collect();
         let blocks = g.n_layer + has_mtp as u64;
         // the RAM first: it is what is refused most often
         let mut store = Store::load(&m, gpu, blocks, opt.keep_free, opt.pinned)?;
@@ -374,7 +377,7 @@ impl<'g> Glm<'g> {
         gpu.sync()?;
         let threads = if opt.threads > 0 { opt.threads } else { physical_cores() };
         let mut s = Glm { g, file, work: None, embd, card, blocks: bl, out_norm, output, ident, store, pool: cpu::Pool::new(threads), lead: cpu::Lead::new(), back: Mutex::new(back), undo: Mutex::new(Undo { of: 0, rows: undo }),
-                          stage: Mutex::new(stage), wide: Mutex::new(wide), serial: AtomicU64::new(1), opt, has_mtp, load_s: 0.0, load_bytes: 0, times: Mutex::new(Times::default()), listen: false.into() };
+                          stage: Mutex::new(stage), wide: Mutex::new(wide), serial: AtomicU64::new(1), opt, has_mtp, ends, load_s: 0.0, load_bytes: 0, times: Mutex::new(Times::default()), listen: false.into() };
         s.stage.get_mut().unwrap_or_else(|x| x.into_inner()).bias = biases;
         let free = gpu.memory()?.1.unwrap_or(0);
         let state = s.session_bytes(s.opt.ctx) * s.opt.sessions.max(1) as u64;

@@ -373,6 +373,10 @@ impl Glm<'_> {
         } else if said.is_empty() {
             toks.extend(self.draft(s, x, pol.max, pol.floor, pol.all)?.into_iter().map(|d| d.0));
         }
+        // (a server ends the reply there: a session that has read on is no start of the next turn's conversation)
+        if let Some(i) = toks.iter().position(|t| self.ends.contains(t)) {
+            toks.truncate(i + 1);
+        }
         let rows = self.pass(s, &toks, toks.len(), &mut |_, _| Ok(()))?;
         let mut out = Vec::with_capacity(toks.len());
         for (i, r) in rows.iter().enumerate() {
@@ -385,13 +389,13 @@ impl Glm<'_> {
         self.rollback(s, out.len())?;
         if let Some(e) = echo {
             if echoed {
-                e.tell(said.len(), out.len() - 1);
+                e.tell(toks.len() - 1, out.len() - 1);
             }
             e.push(&toks[..out.len()]);
         }
         if echoed {
             let mut t = self.times.lock().unwrap_or_else(|x| x.into_inner());
-            (t.echo_steps, t.echo_drafts, t.echo_right) = (t.echo_steps + 1, t.echo_drafts + said.len() as u64, t.echo_right + out.len() as u64 - 1);
+            (t.echo_steps, t.echo_drafts, t.echo_right) = (t.echo_steps + 1, t.echo_drafts + toks.len() as u64 - 1, t.echo_right + out.len() as u64 - 1);
         }
         Ok((out, toks.len() - 1))
     }

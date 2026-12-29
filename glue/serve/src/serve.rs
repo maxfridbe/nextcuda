@@ -444,6 +444,12 @@ fn usage_json(prompt: usize, completion: usize, cached: usize, wh: Option<f64>) 
            "prompt_tokens_details": {"cached_tokens": cached}, "energy_wh": wh})
 }
 
+/// Whether a session that has read `live` needs no warm prefill of `ids` (all but the last token of it, which may merge with
+/// what follows): it has read that, or the last token too (GLM's replies end with the token that begins a user's turn)
+fn holds(live: &[u32], ids: &[u32]) -> bool {
+    !live.is_empty() && live.len() + 1 >= ids.len() && ids.starts_with(live)
+}
+
 /// Where in `ids` one of `marks` begins
 pub fn turn_starts(ids: &[u32], marks: &[Vec<u32>]) -> Vec<usize> {
     (0..ids.len()).filter(|&i| marks.iter().any(|m| !m.is_empty() && ids[i..].starts_with(m))).collect()
@@ -1149,8 +1155,23 @@ impl Server {
 
     /// The warm prefill's read: into the session holding the longest prefix of it (its checkpoints saved as a prompt's,
     /// the end's included); nothing when the cache holds all of it; a request arriving stops it at a chunk's end
+    /// (`ids`: with the token more that both next turns begin with, which a session may have read already as the reply's end)
     fn warm_read(&self, slots: &mut [Slot], ids: &[u32], none: nextcuda_llm::Tap) {
         let t0 = Instant::now();
+        if let Some(sl) = slots.iter().find(|s| holds(&s.live, ids)) {
+            // nothing to read; its end is kept as a read's would be
+            let mut cache = self.cache.lock().unwrap();
+            let mut kept = 0;
+            if cache.enabled() && self.stops(&sl.live, 0).last() == Some(&sl.live.len()) && !cache.touch(&sl.live) {
+                match self.engine.save(&sl.sess) {
+                    Ok(ck) => kept = cache.put(sl.live.clone(), ck) as usize,
+                    Err(e) => eprintln!("[warm prefill: {}]", e.0),
+                }
+            }
+            eprintln!("[warm prefill: {} tokens, all held by the session, {kept} checkpoint(s) saved in {:.1} s]", sl.live.len(), t0.elapsed().as_secs_f64());
+            return;
+        }
+        let ids = &ids[..ids.len() - 1];
         if self.cache.lock().unwrap().best(ids).is_some_and(|(_, len)| len >= ids.len()) {
             return;
         }
@@ -1200,9 +1221,8 @@ impl Server {
                 }
             });
         }
-        let Some(mut p) = prefix else { return };
-        p.pop();
-        if p.len() < MIN_CHECKPOINT || p.len() + 16 > self.max_ctx {
+        let Some(p) = prefix else { return };
+        if p.len() <= MIN_CHECKPOINT || p.len() + 15 > self.max_ctx {
             return;
         }
         *self.warm.lock().unwrap() = Some(p);
@@ -1938,6 +1958,15 @@ mod tests {
         let typed: super::routes::ChatUsage = serde_json::from_value(u).unwrap();
         assert_eq!((typed.prompt_tokens, typed.completion_tokens, typed.total_tokens), (387_000, 120, 387_120));
         assert_eq!(typed.prompt_tokens_details.map(|d| d.cached_tokens), Some(386_900));
+    }
+
+    #[test]
+    fn a_session_at_the_replys_end_needs_no_warm_prefill() {
+        let ids = [1, 2, 3, 9];
+        assert!(super::holds(&[1, 2, 3], &ids) && super::holds(&[1, 2, 3, 9], &ids));
+        // part of it, past it, another conversation, nothing
+        assert!(!super::holds(&[1, 2], &ids) && !super::holds(&[1, 2, 3, 9, 4], &ids) && !super::holds(&[1, 2, 4], &ids));
+        assert!(!super::holds(&[], &[9]));
     }
 
     #[test]

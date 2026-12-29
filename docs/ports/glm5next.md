@@ -300,3 +300,15 @@ metadata, and the 34 KDA decay vectors as -exp(A_log). The same weights then run
 
 Then the speed work (alternating runs from equal temperatures; what wins by less than the spread is dropped), and the
 server: streaming, separate thinking, tools, cancel, a second request, unload, refusal when RAM is short.
+
+## The read after a reply (2026-12-29)
+
+A reply ends with `<|user|>`, which also begins the next turn, so after a reply without thinking the session holds all of what the
+warm prefill would read, or that and the one token more; the server took a live session only when it was shorter, and read the reply
+again (1.0-1.9 s in short chats). It now keeps such a session (`holds` in serve.rs), and no draft goes past a token that ends a turn.
+
+- 14 turns in 4 chats (effort low): 5 of 13 reads after a reply gone (<= 0.1 s instead of 1.0-1.8 s). The other 8 follow replies that
+  thought: the next turn leaves the thinking out, so the answer has to be read again, from the reply's start.
+- Greedy texts: each build repeats its own (3 runs each); 5 of 14 differ between the builds. The build before differs from itself in
+  9 of 14 when the same chats come in another order: a text depends on what the server read before it (likely which experts are in
+  VRAM and which are the CPU's; not traced).
