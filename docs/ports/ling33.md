@@ -81,11 +81,29 @@ expert of 1,280. Layers 64-71 clamp: `min(silu(g), 10) clamp(u, -10, 10)` (silu 
 
 Which matrices mind Q4_K (the others Q5_K; KL against the file's bits, +-0.006; all Q5_K 0.110, all Q4_K 0.145): the head 0.112, shared and dense FFN 0.112, KDA gates 0.115, q/k/v 0.117, attn_output 0.126.
 
+## Second profile (2026-12-28): what the first missed
+
+The first one timed long prompts and steady decode, not a chat's turns. Same bits in all of it (`ling rows` 24 of 24 with the copies on; ids the same in every `ling ab` cell).
+
+| what | before | after |
+|---|---:|---:|
+| after a reply: the drafter's guess past `<|role_end|>` was kept, so the session was no start of the next turn's conversation and all of it was read again (161 tokens); drafts now end at the file's eos / eot / eom | 11.4 s | 0.3 s |
+| a prompt of 160 tokens: from 128 rows on, every uncached expert of the next layer was read ahead (now from 1,536) | 15 tok/s | 39 |
+| ... of 300 | 26 | 46 |
+| ... of 600 / 1,200 / 2,000 (2,000 keeps reading ahead) | 47 / 75 / 114 | 53-68 / 76-82 / 114 |
+| drafted decode, three chats again and again: two guesses a layer copied to the card *after* the host's products and its outputs' copy (`NS_LING3_PUSH`) | 13.71 | 15.22 |
+| ... ten other texts, two rounds (1 / 2 / 3 / 4 copies tried on one set or the other: 2 is best) | 14.49 | 14.99 |
+
+The five prompts of "Speed" below again, rounds 2 and 3: 11.72 / 10.73 / 11.98 / 11.65 / 10.77 tok/s, all five 11.35 (10.98 before); prompts 140 and 163 tok/s; the ids of before.
+
+Copies ahead had been dropped (+6 to +37 ms): they were started while the host read RAM, and its outputs queued behind them on the link (PCIe 4 x8, 0.34 ms an expert).
+Not kept: a short prompt's experts left in RAM's cache (no gain below 600 rows, slower above). A step by kind, the card waited for: KDA 28.2 ms, sparse attention 2.4, dense layers 1.0, routed layers 66.6.
+
 ## Tried and not kept
 
 | | |
 |---|---|
-| guessed experts copied to the card early | +6 to +37 ms a step |
+| guessed experts copied to the card while the host multiplies | +6 to +37 ms a step (after it: kept, above) |
 | a share of the host's experts over PCIe | no gain at 0.15, +32% time at 0.4: a copy reads the same RAM the CPU does |
 | two units of draft rows one layer apart (bloomery's scheme; `NS_LING3_UNITS=1`) | +5% cold, -8% warm |
 | a thread a core that stays awake | +3% cold, -4% warm |

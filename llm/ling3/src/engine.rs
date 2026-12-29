@@ -116,6 +116,8 @@ pub fn options(o: &LoadOptions) -> Result<Options> {
         (Some(b), c) => Some(c.map_or(b as u64, |c| c.min(b as u64))),
         (None, c) => c,
     };
+    // (with a drafter: a pass of a few rows gains 5-8%, one row alone nothing)
+    let push = var::<usize>("NS_LING3_PUSH").unwrap_or(if std::env::var_os("NS_LING3_DRAFT").is_some_and(|v| !v.is_empty()) { 2 } else { 0 }).min(8);
     Ok(Options {
         ctx,
         sessions,
@@ -135,9 +137,10 @@ pub fn options(o: &LoadOptions) -> Result<Options> {
             }
         }),
         threads: var("NS_LING3_CPU_THREADS").unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
-        follow: var::<u8>("NS_LING3_FOLLOW").unwrap_or(1) != 0,
+        follow: var::<u32>("NS_LING3_FOLLOW").map_or(push == 0, |v| v != 0),
         prefetch: var::<u8>("NS_LING3_PREFETCH").unwrap_or(1) != 0,
         cpu_share: var::<f32>("NS_LING3_CPU_SHARE").unwrap_or(1.0).max(0.0),
+        ahead_rows: var::<usize>("NS_LING3_AHEAD_ROWS").unwrap_or(crate::moe::AHEAD_ROWS),
         draft: draft.clone(),
         draft_max: var("NS_LING3_DRAFT_MAX").unwrap_or(4usize).clamp(1, crate::draft::BLOCK),
         draft_min: var("NS_LING3_DRAFT_MIN").unwrap_or(0.4),
@@ -145,6 +148,7 @@ pub fn options(o: &LoadOptions) -> Result<Options> {
         verify: echo.is_some() || draft.is_some() || var::<u8>("NS_LING3_VERIFY").unwrap_or(0) != 0,
         units: var::<u8>("NS_LING3_UNITS").unwrap_or(0) != 0,
         link: var::<f32>("NS_LING3_LINK").unwrap_or(0.0).clamp(0.0, 1.0),
+        push,
         skip: ["NS_LING3_SKIP_RAM", "NS_LING3_SKIP_FILE"].map(|k| var(k).unwrap_or(0.0)),
         force: std::env::var_os("NS_LING3_FORCE").map(Into::into),
         stages: var::<u8>("NS_LING3_STAGES").unwrap_or(0) != 0,
@@ -355,6 +359,10 @@ impl Engine for Served<'_> {
                 if d.draft && !echoed {
                     rows.extend(self.m.drafts(s, x, VERIFY - 1)?);
                 }
+                // (a server ends the reply there: a session that has read on is no start of the next turn's conversation, which is then read anew)
+                if let Some(i) = rows.iter().position(|t| self.m.ends.contains(t)) {
+                    rows.truncate(i + 1);
+                }
                 let mut logits = self.m.pass(s, &rows, rows.len(), &mut *tap)?;
                 if rows.len() == 1 {
                     logits.pop().unwrap_or_default()
@@ -435,8 +443,8 @@ pub fn report(m: &Model) -> Vec<String> {
         let (n, ms) = (t.steps as f64, |x: f64| x * 1e3 / t.steps as f64);
         v.push(format!("ling3 decode: {} steps of {:.2} rows, {:.1} ms a step: card before the routing {:.1}, routing {:.1}, store {:.1}, launches {:.1}, host's experts {:.1} (busy {:.1}), head {:.1}", t.steps,
                        t.step_rows as f64 / n, ms(t.step_s), ms(t.wait_s), ms(t.route_s), ms(t.place_s), ms(t.launch_s), ms(t.host_s), ms(t.busy_s), ms(t.head_s)));
-        v.push(format!("ling3 experts a step: {:.1} in VRAM, {:.1} the host's, {:.1} copied to the card; {:.2} read on demand, {:.2} ahead ({:.0}% of them used); {:.1} ms waited for reads", s.vram_hits as f64 / n,
-                       s.host as f64 / n, s.uploads as f64 / n, s.demand_reads as f64 / n, s.fetched as f64 / n, 100.0 * s.fetch_used as f64 / s.fetched.max(1) as f64, ms(s.demand_s + t.late_s)));
+        v.push(format!("ling3 experts a step: {:.1} in VRAM, {:.1} the host's, {:.1} copied to the card; {:.2} read on demand, {:.2} ahead ({:.0}% of them used); {:.1} ms waited for reads; {:.1} copied to the card ahead ({:.0}% of them used)", s.vram_hits as f64 / n,
+                       s.host as f64 / n, s.uploads as f64 / n, s.demand_reads as f64 / n, s.fetched as f64 / n, 100.0 * s.fetch_used as f64 / s.fetched.max(1) as f64, ms(s.demand_s + t.late_s), s.pushed as f64 / n, 100.0 * s.push_used as f64 / s.pushed.max(1) as f64));
         if m.opt.skip != [0.0; 2] {
             v.push(format!("ling3 left out a step (lossy: NS_LING3_SKIP_*): {:.1} uses of experts in RAM, {:.1} of experts only in the file", t.skipped[0] as f64 / n, t.skipped[1] as f64 / n));
         }

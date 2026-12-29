@@ -307,6 +307,7 @@ Ling-3.3-flash (`llm/ling3`, `kernels/llm/ling3`; docs/ports/ling33.md). `nextcu
 | `LING_RE` | none | ling-ref: a pattern of graph tensor names to write for the text's rows (l_out-3: [rows][4096]) | reference/ling33 |
 | `LING_REF` | ~/models/nextcuda/ling33-iq2s/work/ref | Where ling-ref is built (beside the llama.cpp fork's libraries) | reference/ling33 |
 | `LING_STRINGS` | none | ling-ref: a JSON list of strings whose ids go to LING_OUT/tokenizer.json | reference/ling33 |
+| `NS_LING3_AHEAD_ROWS` | 1536 | A prompt pass of this many rows on reads all of the next layer's uncached experts ahead; shorter ones read only what they use | llm ling3 |
 | `NS_LING3_CPU` | the vector products where the CPU has them | `plain`: the CPU expert products one value at a time (their reference) | llm ling3 |
 | `NS_LING3_CPU_SHARE` | 1 | Of a prompt's experts, the host's part: 1 as many (those few rows want) as take it as long as the others take to cross PCIe, 0 none (--opt-cpu-share) | llm ling3 |
 | `NS_LING3_CPU_THREADS` | every CPU the process may use | Host threads of the experts the host multiplies, the drafter's too (--opt-cpu-threads) | llm ling3 |
@@ -320,7 +321,7 @@ Ling-3.3-flash (`llm/ling3`, `kernels/llm/ling3`; docs/ports/ling33.md). `nextcu
 | `NS_LING3_ECHO_MAX` | 5 | With echo: echoes a step drafts at most, 1 to 5 (--opt-echo-max) | llm ling3 |
 | `NS_LING3_ECHO_MIN` | 12 | With echo: tokens the context's end must match there at least, 2 to 24 (--opt-echo-min) | llm ling3 |
 | `NS_LING3_ECHO_SHARE` | 0.5 | With echo: the share of the earlier places' votes an echo needs (--opt-echo-share) | llm ling3 |
-| `NS_LING3_FOLLOW` | 1 | A decode step copies the most wanted of a layer's experts that are not in VRAM there when its score (uses, each worth half after 12 steps) beats the least wanted one's by 2^0.25; `0`: VRAM stays as it is (--opt-follow) | llm ling3 |
+| `NS_LING3_FOLLOW` | 1, 0 with `NS_LING3_PUSH` | A decode step copies the most wanted of a layer's experts that are not in VRAM there when its score (uses, each worth half after 12 steps) beats the least wanted one's by 2^0.25; `0`: VRAM stays as it is (--opt-follow) | llm ling3 |
 | `NS_LING3_FORCE` | none | Checks: a directory of the reference's `l_out-N.f32`: each layer is fed the reference's own output of the one before (teacher forcing by layer) | llm ling3 |
 | `NS_LING3_GROUP` | 4096 | Rows of a prompt each layer goes over before the next, 512 to 8192: an expert comes to the card once a layer and a group; the work memory (lent to experts between prompts) grows with it (--opt-group) | llm ling3 |
 | `NS_LING3_KEEP_FREE_GIB` | 14 | RAM left to the machine beside the page-locked experts (--opt-keep-free-gib) | llm ling3 |
@@ -329,6 +330,7 @@ Ling-3.3-flash (`llm/ling3`, `kernels/llm/ling3`; docs/ports/ling33.md). `nextcu
 | `NS_LING3_POOL_SPIN` | 200 | Microseconds the host's expert workers spin after a run before they sleep (at most 5000) | llm ling3 |
 | `NS_LING3_PREFETCH` | 1 | A decode step reads the experts it guesses the next layer takes (that layer's router on this one's input) while this one computes (--opt-prefetch) | llm ling3 |
 | `NS_LING3_PROFILE` | `NS_EXPERT_PROFILE` | How often earlier runs used each expert (`Engine::save_profile` writes it; one made on this model: reference/ling33/expert-profile.txt): what RAM and VRAM are filled by at the load; none: some of every layer (--opt-profile) | llm ling3 |
+| `NS_LING3_PUSH` | 2 with a drafter, else 0 | A decode step copies this many of the next layer's likeliest experts from RAM to the card once the host is through with this layer's, when RAM and the link are idle: the same bits | llm ling3 |
 | `NS_LING3_RAM_CLASSES` | 3 | Sizes of the RAM slots, 1 to 4: more waste less on layers of smaller experts (--opt-ram-classes) | llm ling3 |
 | `NS_LING3_RESERVE_MIB` | 300 | VRAM kept free beside the weights, the caches and the experts (--opt-reserve-mib) | llm ling3 |
 | `NS_LING3_SKIP_FILE` | 0 | Lossy: decode leaves out an expert with less than this share of a row's weight when it lies only in the file (docs/ports/ling33.md has what it costs) (--opt-skip-file) | llm ling3 |

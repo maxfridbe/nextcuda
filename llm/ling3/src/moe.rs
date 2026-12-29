@@ -17,7 +17,7 @@ pub const BATCH: usize = 2048;
 /// Experts a prompt brings to the card at a time: each such group's products start once its own copies have landed
 const GROUP: usize = 24;
 /// A prompt pass of so many rows takes most of every layer's experts: the next layer's uncached ones are read ahead
-const AHEAD_ROWS: usize = 128;
+pub(crate) const AHEAD_ROWS: usize = 1536;
 /// No expert: a use left out (`Options::skip`)
 const NONE: usize = usize::MAX;
 
@@ -125,6 +125,8 @@ pub(crate) struct Opened {
     row_of: Vec<i32>,
     wts: Vec<f32>,
     pub host: Option<HostWork>,
+    /// the next layer's experts as guessed, the heaviest first (`Options::push`)
+    next: Vec<usize>,
 }
 
 /// What the host multiplies of it: `jobs`, from `late` on after `reads`; the rows x [n]
@@ -228,7 +230,12 @@ impl Model<'_> {
         let t = Instant::now();
         let h = w.host.as_ref().map(|h| self.moe_host(h)).transpose()?;
         self.times.lock().unwrap_or_else(|x| x.into_inner()).host_s += t.elapsed().as_secs_f64();
-        self.moe_close(u, &w, h.as_deref())
+        self.moe_close(u, &w, h.as_deref())?;
+        // now, not with the guesses' reads: RAM is the host's while it multiplies, and its outputs would queue behind whole experts on the link
+        if !w.next.is_empty() {
+            self.store.lock().unwrap_or_else(|x| x.into_inner()).push(l + 1, &w.next, self.opt.push)?;
+        }
+        Ok(())
     }
 
     /// Its first part: the routing, the card's products launched, the host's work laid out
@@ -267,9 +274,17 @@ impl Model<'_> {
         let (mut ids, mut wts) = (Vec::with_capacity(t * kx), Vec::with_capacity(t * kx));
         let r = self.router();
         route(&rest[..t * ne], &self.bias[l], &r, &mut ids, &mut wts);
+        let mut next = Vec::new();
         let guess = ahead.then(|| {
             let (mut g, mut gw) = (Vec::new(), Vec::new());
             route(&rest[t * ne..], &self.bias[l + 1], &r, &mut g, &mut gw);
+            if self.opt.push > 0 {
+                let mut by: HashMap<usize, f32> = HashMap::new();
+                g.iter().zip(&gw).for_each(|(&x, w)| *by.entry(x).or_default() += w);
+                let mut by: Vec<(usize, f32)> = by.into_iter().collect();
+                by.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                next = by.into_iter().map(|x| x.0).collect();
+            }
             g.sort_unstable();
             g.dedup();
             g
@@ -343,7 +358,7 @@ impl Model<'_> {
         tm.route_s += (t2 - t1).as_secs_f64();
         tm.place_s += (t3 - t2).as_secs_f64();
         tm.launch_s += t3.elapsed().as_secs_f64();
-        Ok(Opened { nc, l, fresh, row_of, wts, host: (!jobs.is_empty()).then_some(HostWork { l, jobs, late, reads, x: back, n: t * d }) })
+        Ok(Opened { next, nc, l, fresh, row_of, wts, host: (!jobs.is_empty()).then_some(HostWork { l, jobs, late, reads, x: back, n: t * d }) })
     }
 
     /// Its host's part: first the experts that lie in RAM, then those still coming from the file
@@ -413,7 +428,7 @@ impl Model<'_> {
         ids.iter().zip(&wts).enumerate().for_each(|(i, (&x, &w))| by[x].push((i / kx, w)));
         let used: Vec<usize> = (0..ne).filter(|&x| !by[x].is_empty()).collect();
         let mut st = self.store.lock().unwrap_or_else(|x| x.into_inner());
-        st.scan(l, &used, t >= AHEAD_ROWS)?;
+        st.scan(l, &used, t >= self.opt.ahead_rows)?;
         let t2 = Instant::now();
         // of those not in VRAM the ones few rows want go to the host while the others cross: as many as it does in that time
         let mut miss: Vec<usize> = used.iter().copied().filter(|&x| !st.in_vram(l, x)).collect();

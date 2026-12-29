@@ -255,9 +255,10 @@ fn ab(m: &mut Model, texts: &[Text]) -> Result<()> {
     let mut s = m.session(texts.iter().map(|t| t.toks.len() + t.gen + 1).max().unwrap_or(1))?;
     // ARMS: settings in turns, each d (drafts) u (units) t (host threads) s (us awake) with their numbers: "d0u0t7s1500,d1u0t7s1500,d1u1t7s1500"
     let spec = std::env::var("ARMS").unwrap_or_else(|_| "d0u0t7s1500,d1u0t7s1500,d1u1t7s1500".into());
-    let arms: Vec<(&str, [usize; 4])> = spec.split(',').map(|a| {
+    // (and, where given, p (experts copied ahead a layer) and f (0: VRAM does not follow))
+    let arms: Vec<(&str, [usize; 6])> = spec.split(',').map(|a| {
         let at = |c: char| a.split(c).nth(1).map(|x| x.chars().take_while(char::is_ascii_digit).collect::<String>()).and_then(|x| x.parse().ok()).ok_or_else(|| e(format!("ARMS: {a:?} has no {c}")));
-        Ok((a, [at('d')?, at('u')?, at('t')?, at('s')?]))
+        Ok((a, [at('d')?, at('u')?, at('t')?, at('s')?, at('p').unwrap_or(0), at('f').unwrap_or(1)]))
     }).collect::<Result<_>>()?;
     let n = arms.len();
     println!("{:<6} {:<8}{}  same ids", "round", "text", arms.iter().map(|a| format!("{:>14}", a.0)).collect::<String>());
@@ -268,7 +269,8 @@ fn ab(m: &mut Model, texts: &[Text]) -> Result<()> {
             for a in 0..n {
                 // (another arm first each time)
                 let a = (a + r + k) % n;
-                let [draft, units, threads, spin] = arms[a].1;
+                let [draft, units, threads, spin, push, follow] = arms[a].1;
+                (m.opt.push, m.opt.follow) = (push, follow > 0);
                 m.opt.units = units > 0;
                 m.workers(threads, spin as u64);
                 m.reset(&mut s)?;
@@ -283,6 +285,36 @@ fn ab(m: &mut Model, texts: &[Text]) -> Result<()> {
     }
     let toks = (runs * texts.iter().map(|t| t.gen).sum::<usize>()) as f64;
     println!("all           {}", all.iter().map(|s| format!("{:>14.2}", toks / s)).collect::<String>());
+    Ok(())
+}
+
+/// Prompts of 40 to 2,000 tokens, other text each time, under settings in turns: ARMS "128,1536" (rows from which the next layer is
+/// read ahead whole)
+fn prompts(m: &mut Model, toks: &[u32]) -> Result<()> {
+    let runs: usize = std::env::var("RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let spec = std::env::var("ARMS").unwrap_or_else(|_| "128,1536".into());
+    let arms: Vec<(&str, usize)> = spec.split(',').map(|a| a.parse().map(|n| (a, n)).map_err(|_| e(format!("ARMS: {a:?}")))).collect::<Result<_>>()?;
+    let mut s = m.session(4096)?;
+    println!("{:<8}{}   tok/s", "tokens", arms.iter().map(|a| format!("{:>14}", a.0)).collect::<String>());
+    let mut at = 0;
+    for n in [40usize, 100, 160, 300, 600, 1200, 2000] {
+        let mut secs = vec![0.0f64; arms.len()];
+        for r in 0..runs {
+            for i in 0..arms.len() {
+                let i = (i + r) % arms.len();
+                m.opt.ahead_rows = arms[i].1;
+                if at + n > toks.len() {
+                    at = 7;
+                }
+                m.reset(&mut s)?;
+                let t = Instant::now();
+                m.pass(&mut s, &toks[at..at + n], 1, &mut quiet)?;
+                secs[i] += t.elapsed().as_secs_f64();
+                at += n;
+            }
+        }
+        println!("{n:<8}{}", secs.iter().map(|x| format!("{:>14.1}", (n * runs) as f64 / x)).collect::<String>());
+    }
     Ok(())
 }
 
@@ -363,7 +395,7 @@ fn main() -> Result<()> {
     let tok = Tokenizer::from_gguf(&f).map_err(e)?;
     let g = Gpu::open(0)?;
     let texts = match what.as_str() {
-        "ref" | "bench" | "cost" | "follow" | "ab" => list(a.get(2).ok_or_else(usage)?, &tok)?,
+        "ref" | "bench" | "cost" | "follow" | "ab" | "prompts" => list(a.get(2).ok_or_else(usage)?, &tok)?,
         _ => Vec::new(),
     };
     let ctx = std::env::var("CTX").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| texts.iter().map(|t| t.toks.len() + t.gen + 16).max().unwrap_or(4096).max(4096));
@@ -378,6 +410,7 @@ fn main() -> Result<()> {
         "bench" => bench(&m, &tok, &texts),
         "follow" => follow(&m, &texts, Path::new(a.get(3).ok_or_else(usage)?)),
         "ab" => ab(&mut m, &texts),
+        "prompts" => prompts(&mut m, &texts.iter().max_by_key(|t| t.toks.len()).ok_or_else(usage)?.toks),
         "cost" => cost(&m, &texts),
         "rows" => {
             let t = match a.get(2) {

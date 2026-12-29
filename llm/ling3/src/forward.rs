@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nextcuda_core::{DevBuf, Gpu, HostBuf, Result};
-use nextcuda_gguf::{Gguf, Tensor};
+use nextcuda_gguf::{Gguf, Tensor, Value};
 
 use crate::card::{self, run, Card, Layer, Mat, SMALL};
 use crate::dense::Spec;
@@ -49,12 +49,16 @@ pub struct Options {
     pub prefetch: bool,
     /// a prompt's experts for the host: 1 as many as should take as long as the others' copies, 0 none
     pub cpu_share: f32,
+    /// a prompt's pass of this many rows on reads all of the next layer's uncached experts ahead (fewer rows want too few of them)
+    pub ahead_rows: usize,
     /// passes of 2 to VERIFY rows can be taken back
     pub verify: bool,
     /// such a pass goes through the layers as two units of rows, one layer apart (`Model::staggered`)
     pub units: bool,
     /// ... in which this share of the host's experts crosses to the card instead
     pub link: f32,
+    /// a decode step copies this many of the next layer's likeliest experts to the card once the host is through with this one's
+    pub push: usize,
     /// lossy, 0 by default: a decode step leaves out experts of less than this share of a row's weight that lie in RAM, or only in the file
     pub skip: [f32; 2],
     /// the drafter's file (DSpark), the most drafts a pass checks, and how likely all of them must be to be kept
@@ -234,6 +238,8 @@ pub struct Model<'g> {
     out_norm: DevBuf,
     pub(crate) output: Mat,
     pub(crate) drafter: Option<crate::draft::Drafter>,
+    /// the tokens that end a turn or a text (the file's eos, eot, eom): no draft goes past one
+    pub(crate) ends: Vec<u32>,
     /// 0, 1, 2 ...: the activation row of each (row, head)
     ident: DevBuf,
     pub store: Mutex<Store>,
@@ -351,11 +357,12 @@ impl<'g> Model<'g> {
         store.card(vram, work)?;
         let (nv, nm, _, nh) = store.slots();
         let embd = f.tensor("token_embd.weight").ok_or_else(|| e("token_embd.weight is missing"))?.clone();
+        let ends = ["eos", "eot", "eom"].iter().filter_map(|k| f.meta(&format!("tokenizer.ggml.{k}_token_id")).and_then(Value::as_u64)).map(|v| v as u32).collect();
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("loaded in {load_s:.1} s: dense {:.2} GiB on the card, {nv} expert slots in VRAM ({nm} while a prompt is read), {nh} in {:.1} GiB of page-locked RAM (the \
                      host's: {} threads, {})", gib(on_card), pin as f64 / (1u64 << 30) as f64, opt.threads, cpu::path()));
         let back = HostBuf::new(g, SMALL * (hp.n_embd + 2 * hp.n_expert) * 4)?;
-        Ok(Model { pool: cpu::Pool::new(opt.threads.max(1)), hp, f, card, silo, small, layers, _stage: stage, bias, types, embd, out_norm, output, drafter, ident, store: Mutex::new(store), back: Mutex::new(back),
+        Ok(Model { pool: cpu::Pool::new(opt.threads.max(1)), hp, f, card, silo, small, layers, _stage: stage, bias, types, embd, out_norm, output, drafter, ends, ident, store: Mutex::new(store), back: Mutex::new(back),
                    undo, serial: Mutex::new((0, 0)), times: Mutex::new(Times::default()), listen: false.into(), load_s, dense_bytes: (on_card, sizes[resident..].iter().sum()), opt })
     }
 

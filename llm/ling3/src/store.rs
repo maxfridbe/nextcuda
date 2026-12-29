@@ -123,6 +123,9 @@ pub struct Stats {
     /// a decode step's guesses of the next layer's experts read while this one computed; of those, the ones that layer took
     pub fetched: u64,
     pub fetch_used: u64,
+    /// guesses copied from RAM to the card before their layer asked; of those, the ones it took
+    pub pushed: u64,
+    pub push_used: u64,
     /// prompts: experts found in VRAM, copied there, multiplied by the host; read before their layer, ahead of it; seconds waited for each
     pub scan_hits: u64,
     pub scan_uploads: u64,
@@ -305,6 +308,8 @@ pub struct Store {
     coming: HashMap<u32, Coming>,
     /// the last guesses read, until the layer they were for asks
     guessed: (usize, Vec<u32>),
+    /// those copied to the card for the next call
+    pushed: std::collections::HashSet<u32>,
     /// the largest slot (a staging slot's size)
     hslot: usize,
     h: Lru,
@@ -360,7 +365,7 @@ impl Store {
         let (n, csz_n) = (layers.len() * experts, csz.len());
         let mut s = Store { gpu: gpu.clone(), first, layers, experts, readers: Readers::new(direct, plain)?, vram: DevBuf::new(gpu, 256)?, vslot, v: Lru::new(1), nmain: 0, tail: 0, ntail: 0, tail_on: true,
                             last_copy: None, slabs: Vec::new(), chave: vec![0; csz.len()], lcls, csz, ccap, bases: Vec::new(), in_slab: Vec::new(), stage, staged: (usize::MAX, 0, HashMap::new()),
-                            ahead: None, coming: HashMap::new(), guessed: (usize::MAX, Vec::new()), hslot, h: Lru::new(csz_n), hoff: HashMap::new(), tick: 8 + n as u64, steps: 0,
+                            ahead: None, coming: HashMap::new(), guessed: (usize::MAX, Vec::new()), pushed: Default::default(), hslot, h: Lru::new(csz_n), hoff: HashMap::new(), tick: 8 + n as u64, steps: 0,
                             score: vec![f64::NEG_INFINITY; n], landing: Vec::new(), read: Vec::new(), busy: Vec::new(), awaited: 0, latest: 0, ring: 0, turn: 0, stats: Stats::default(),
                             filling: Vec::new(), uses: vec![0; n], profile: profile.filter(|p| p.uses.len() == n),
                             trace: std::env::var_os("NS_LING3_TRACE").and_then(|p| File::create(p).ok()).map(std::io::BufWriter::new) };
@@ -662,6 +667,7 @@ impl Store {
             let k = self.key(layer, x);
             // (an expert in VRAM is not a use of its bytes in RAM: those of one that stays there make room)
             if let Some(&s) = self.v.at.get(&k) {
+                self.stats.push_used += u64::from(self.pushed.contains(&k));
                 self.keep(s, prio[i]);
                 self.busy[s] = now;
                 continue;
@@ -671,6 +677,7 @@ impl Store {
                 self.h.touch(s, now);
             }
         }
+        self.pushed.clear();
         for &i in &miss {
             let k = self.key(layer, ids[i]);
             if self.h.at.contains_key(&k) {
@@ -742,6 +749,31 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// The first `n` of the guesses `ids` (the likeliest first) of layer `layer` that lie in RAM and not on the card start their way there, into the
+    /// slots least wanted. For the time between a layer's host products and the next one's, when nothing else reads RAM: the next `place` finds them
+    pub fn push(&mut self, layer: usize, ids: &[usize], n: usize) -> Result<()> {
+        let now = self.tick;
+        let go: Vec<u32> = ids.iter().map(|&x| self.key(layer, x)).filter(|k| !self.v.at.contains_key(k) && !self.coming.contains_key(k)).filter(|k| self.h.at.contains_key(k)).take(n).collect();
+        for k in go {
+            let Some(s) = self.vram_slot(u64::MAX, now, false) else { break };
+            // (its RAM slot is the copy's source: not one the next call may give away)
+            let hs = self.h.at[&k];
+            self.h.touch(hs, now + 1);
+            let after: Vec<i64> = self.gpu.ticket()?.into_iter().collect();
+            self.latest = self.latest.max(after.first().copied().unwrap_or(0));
+            // (its score as it stands: this is no use of it yet)
+            self.v.take(s, k, priority(self.score[k as usize]).max(KEPT));
+            self.busy[s] = now + 1;
+            if let Err(x) = self.copy(layer, k, s, &after) {
+                self.leave(s);
+                return Err(x);
+            }
+            self.stats.pushed += 1;
+            self.pushed.insert(k);
+        }
+        Ok(())
     }
 
     /// A RAM slot for one of the layer's experts: a free one, or the least recently used before `before` (none: all are in use)
