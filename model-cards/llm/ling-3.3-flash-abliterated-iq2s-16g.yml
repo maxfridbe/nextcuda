@@ -29,29 +29,29 @@ files:
     url: https://huggingface.co/mrfakename/Ling-3.3-flash-abliterated-GGUF/resolve/32119a426f02702bdd11be077e90a3caa6f080e6/Ling-3.3-flash-abliterated-IQ2_S/Ling-3.3-flash-abliterated-IQ2_S-00001-of-00004.gguf
     size: 44900574400
     sha256: d629cd9f85067fd4231c165d0258fe7949feef0714a166c933a574b23b95129d
-    path: ling3/Ling-3.3-flash-abliterated-IQ2_S-00001-of-00004.gguf
+    path: ling33-iq2s/Ling-3.3-flash-abliterated-IQ2_S-00001-of-00004.gguf
   shard-2:
     key: ling33-abl-iq2s-2
     url: https://huggingface.co/mrfakename/Ling-3.3-flash-abliterated-GGUF/resolve/32119a426f02702bdd11be077e90a3caa6f080e6/Ling-3.3-flash-abliterated-IQ2_S/Ling-3.3-flash-abliterated-IQ2_S-00002-of-00004.gguf
     size: 44988990080
     sha256: eef07677c4e8a3a9ff8146c6fa09faf7ff30f85de40c56cd3220b395b5b0e59f
-    path: ling3/Ling-3.3-flash-abliterated-IQ2_S-00002-of-00004.gguf
+    path: ling33-iq2s/Ling-3.3-flash-abliterated-IQ2_S-00002-of-00004.gguf
   shard-3:
     key: ling33-abl-iq2s-3
     url: https://huggingface.co/mrfakename/Ling-3.3-flash-abliterated-GGUF/resolve/32119a426f02702bdd11be077e90a3caa6f080e6/Ling-3.3-flash-abliterated-IQ2_S/Ling-3.3-flash-abliterated-IQ2_S-00003-of-00004.gguf
     size: 44600819008
     sha256: 77630056dee341ff4190102a34b31c387d833422fa61397cbb1ef0c8532ea2d9
-    path: ling3/Ling-3.3-flash-abliterated-IQ2_S-00003-of-00004.gguf
+    path: ling33-iq2s/Ling-3.3-flash-abliterated-IQ2_S-00003-of-00004.gguf
   shard-4:
     key: ling33-abl-iq2s-4
     url: https://huggingface.co/mrfakename/Ling-3.3-flash-abliterated-GGUF/resolve/32119a426f02702bdd11be077e90a3caa6f080e6/Ling-3.3-flash-abliterated-IQ2_S/Ling-3.3-flash-abliterated-IQ2_S-00004-of-00004.gguf
     size: 36480921408
     sha256: 292d12773b61c6e32d54cfce0ca09c7e99c3fce015af6d67d5b22bfef9e5a2d8
-    path: ling3/Ling-3.3-flash-abliterated-IQ2_S-00004-of-00004.gguf
+    path: ling33-iq2s/Ling-3.3-flash-abliterated-IQ2_S-00004-of-00004.gguf
   drafter:
     key: ling33-dspark-q4km
-    url: https://huggingface.co/mrfakename/Ling-3.3-flash-abliterated-GGUF/resolve/32119a426f02702bdd11be077e90a3caa6f080e6/
+    url: https://huggingface.co/mrfakename/Ling-3.3-flash-abliterated-GGUF/resolve/32119a426f02702bdd11be077e90a3caa6f080e6/dspark-Ling-3.3-flash-Q4_K_M.gguf
     size: 3997056896
     sha256: 23c6c6ad0a4f45543cf41786c32722ed8a56ebb72b6934e9634f39370192b342
-    path: ling3/dspark-Ling-3.3-flash-Q4_K_M.gguf
+    path: ling33-iq2s/dspark-Ling-3.3-flash-Q4_K_M.gguf
 guide: guides/chat.md
