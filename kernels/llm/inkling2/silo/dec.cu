@@ -449,7 +449,7 @@ __global__ void router_choice_k(const float* logits, const float* bias, int32_t*
     const int e2 = threadIdx.x;
     float pe = 0.0f, ve = -INFINITY;
     if (e2 < E) {
-        pe = 1.0f / (1.0f + __expf(-logits[t * E + e2]));
+        pe = 1.0f / (1.0f + expf(-logits[t * E + e2]));
         ve = bias ? pe + bias[e2] : pe;
     }
     vv[e2] = ve;

@@ -60,8 +60,8 @@ __device__ float block_sum(float v) {
     return t;
 }
 
-__device__ inline float silu(float x) { return x / (1.0f + __expf(-x)); }
-__device__ inline float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ inline float silu(float x) { return x / (1.0f + expf(-x)); }
+__device__ inline float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 // ---- the activation the host computes the same: relu(16 tanh(u / 16))^2, every step rounded on its own ----
 
@@ -302,12 +302,12 @@ __global__ void attn_k(const float* q, const __half* kc, const __half* vc, const
         }
         const float tmax = block_max(sc);
         const float mn = fmaxf(m, tmax);
-        const float p = key >= 0 ? __expf(sc - mn) : 0.0f;
+        const float p = key >= 0 ? expf(sc - mn) : 0.0f;
         __syncthreads();
         ps[i] = p;
         ks_[i] = (int) key;
         const float psum = block_sum(p);
-        const float corr = m == -INFINITY ? 0.0f : __expf(m - mn);
+        const float corr = m == -INFINITY ? 0.0f : expf(m - mn);
         l = l * corr + psum;
         acc *= corr;
         const int cnt = (int) min((int64_t) 256, n - base);
@@ -403,14 +403,14 @@ __global__ void __launch_bounds__(256) attn_sparse_k(const float* q, const int32
             t1 = fmaxf(t1, __shfl_xor_sync(0xffffffffu, t1, o));
         }
         const float n0 = fmaxf(m0, t0), n1 = fmaxf(m1, t1);
-        const float p0v = ok && n0 != -INFINITY ? __expf(s0 - n0) : 0.0f;
-        const float p1v = ok && n1 != -INFINITY ? __expf(s1 - n1) : 0.0f;
+        const float p0v = ok && n0 != -INFINITY ? expf(s0 - n0) : 0.0f;
+        const float p1v = ok && n1 != -INFINITY ? expf(s1 - n1) : 0.0f;
         float u0 = p0v, u1 = p1v;
         for (int o = 16; o > 0; o >>= 1) {
             u0 += __shfl_xor_sync(0xffffffffu, u0, o);
             u1 += __shfl_xor_sync(0xffffffffu, u1, o);
         }
-        const float c0 = m0 == -INFINITY ? 0.0f : __expf(m0 - n0), c1 = m1 == -INFINITY ? 0.0f : __expf(m1 - n1);
+        const float c0 = m0 == -INFINITY ? 0.0f : expf(m0 - n0), c1 = m1 == -INFINITY ? 0.0f : expf(m1 - n1);
         l0 = l0 * c0 + u0;
         l1 = l1 * c1 + u1;
         m0 = n0;
@@ -679,10 +679,10 @@ __global__ void att_soft_k(const float* S, __half* P, int64_t H, int64_t n, int6
     m = block_max(m);
     float sum = 0.0f;
     for (int64_t j = i; j < ld; j += nt)
-        if (ok(j)) sum += __expf(srow[j] * scale - m);
+        if (ok(j)) sum += expf(srow[j] * scale - m);
     sum = block_sum(sum);
     const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
-    for (int64_t j = i; j < ld; j += nt) prow[j] = __float2half_rn(ok(j) ? __expf(srow[j] * scale - m) * inv : 0.0f);
+    for (int64_t j = i; j < ld; j += nt) prow[j] = __float2half_rn(ok(j) ? expf(srow[j] * scale - m) * inv : 0.0f);
 }
 
 // dst [D][ld] = src [n][D]^T (half), zeros at columns n..ld

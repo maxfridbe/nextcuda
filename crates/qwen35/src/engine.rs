@@ -295,6 +295,50 @@ struct Layer {
     down: Mat,
 }
 
+/// Cached static CUDA graph exec for one GPU's contiguous layer segment during decode / verify.
+struct DevGraph {
+    gpu: Arc<Gpu>,
+    exec: *mut std::ffi::c_void,
+    x_ptr: usize,
+    arena_mark: usize,
+    kvb: usize,
+}
+
+// SAFETY: CUDA graph exec handle owned by the driver; Session is not Sync and only mutated under Qwen35::work.
+unsafe impl Send for DevGraph {}
+
+impl Drop for DevGraph {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            if let Ok(api) = ffi::api() {
+                // SAFETY: `self.gpu` is live and `self.exec` is owned exclusively by this DevGraph.
+                unsafe { (api.capture_drop)(self.gpu.raw(), self.exec) };
+            }
+            self.exec = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Device-side position pointers and bucketed KV bound for static decode/verify CUDA graph capture.
+#[derive(Clone, Copy)]
+struct DpCtx {
+    p0_dev: *const i64,
+    rope_dev: *const i64,
+    kvb: usize,
+}
+
+/// Bucketed KV length for static decode/verify attention splits: avoids recapturing on every token.
+fn kv_bucket(kv: usize, max_ctx: usize) -> usize {
+    let step = if kv <= 4096 { 512 } else { 2048 };
+    kv.div_ceil(step).saturating_mul(step).min(max_ctx).max(kv)
+}
+
+/// Whether CUDA graphs are enabled (NS_Q35_GRAPHS != "0"), cached once per process.
+fn graphs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NS_Q35_GRAPHS").is_ok_and(|v| v == "0"))
+}
+
 /// A conversation: per full-attention layer its key / value cache ([kv heads][max_ctx][256] half), per DeltaNet layer
 /// its recurrent state ([48][128][128] float32) and the conv's last inputs ([3][channels]) - one a layer's application
 /// (a looped model's loop has its own for each pass)
@@ -313,6 +357,10 @@ pub struct Session {
     mtp: Option<MtpState>,
     /// the DSpine draft's context cache (DSpine loaded)
     dsp: Option<DspState>,
+    /// cached static decode/verify CUDA graphs keyed by `(dev_idx, t, snapping)` (bounded, replaced in place on bucket change)
+    dev_graphs: HashMap<(usize, usize, bool), DevGraph>,
+    /// set to false if static decode graph capture fails on this session (e.g. active per-layer tap)
+    graphs_ok: bool,
 }
 
 /// A session's DSpine state: its context cache, [layers][kv heads][slots][128] half for keys and values alike, a ring of
@@ -497,6 +545,8 @@ struct Dev {
     /// pinned rows for the passes' token embeddings, used in turn (each slot's ticket: its last reader), so an upload
     /// never waits for the GPU's queue - the host queues the next chunk while the GPUs are on this one
     uploads: Mutex<Uploads>,
+    /// 16-byte device buffer holding `[p0: i64, rope_from: i64]` for static decode/verify CUDA graph replay
+    pos_dev: DevBuf,
 }
 
 /// Slots of pinned host memory a kernel reads in place, with the ticket of the work that last read each
@@ -1132,7 +1182,8 @@ impl<'g> Qwen35<'g> {
             let own = layer_x16[lb..le].iter().copied().max().unwrap_or(0).max(if i == head { tail_x16 } else { 0 }).max(1 << 20);
             let (ab, ae) = app_bounds[i];
             devs.push(Dev { gpu: gpu.clone(), w16: DevBuf::new(gpu, own)?, arena: Arena::new(gpu, arena_of(chunk))?, lb, le, ab, ae,
-                                uploads: Mutex::new(Uploads { slots: (0..UPLOAD_SLOTS).map(|_| (None, None)).collect(), next: 0 }) });
+                                uploads: Mutex::new(Uploads { slots: (0..UPLOAD_SLOTS).map(|_| (None, None)).collect(), next: 0 }),
+                                pos_dev: DevBuf::new(gpu, 16)? });
         }
         // the prompt products' split room on each GPU now (a captured stage cannot allocate it)
         if mmq_on {
@@ -1593,7 +1644,7 @@ impl<'g> Qwen35<'g> {
     /// `lo`: the layer's LoRAs (q, k, v, o), when it has any
     #[allow(clippy::too_many_arguments)]
     fn full(&self, a: &Full, kc: &DevBuf, vc: &DevBuf, cap: usize, h: &DevBuf, hq8: Option<&Q8>, t: usize, p0: usize, rope: &Rope,
-            lo: Option<&LayerLora>, hook: Option<Hook>) -> Result<DevBuf> {
+            lo: Option<&LayerLora>, hook: Option<Hook>, dp: Option<DpCtx>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let (hq, hk, d) = (g.heads, g.heads_kv, g.head);
         let qf = self.arena().f32(t * hq * 2 * d)?;
@@ -1630,11 +1681,13 @@ impl<'g> Qwen35<'g> {
         // SAFETY: the rows and caches as named in q35.h.
         unsafe {
             for (src, ss, hs, dst, heads, w, name) in [(&qf, hq * 2 * d, 2 * d, &q, hq, &a.q_norm, "q norm rope"), (&kr, hk * d, d, &kn, hk, &a.k_norm, "k norm rope")] {
-                self.op(name, none, 8 * t * heads * d, 10 * t * heads * d, || match &pos3 {
-                    Some(p) => (k.qk_norm_mrope)(self.raw(), src.fp(), ss as i64, hs as i64, dst.fp(), (heads * d) as i64, t as i64, heads as i64, d as i64,
-                                                 w.fp(), g.eps, g.n_rot as i64, g.theta, p.ptr().cast()),
-                    None => (k.qk_norm_rope)(self.raw(), src.fp(), ss as i64, hs as i64, dst.fp(), (heads * d) as i64, t as i64, heads as i64, d as i64,
-                                             w.fp(), g.eps, g.n_rot as i64, g.theta, from),
+                self.op(name, none, 8 * t * heads * d, 10 * t * heads * d, || match (&pos3, dp) {
+                    (Some(p), _) => (k.qk_norm_mrope)(self.raw(), src.fp(), ss as i64, hs as i64, dst.fp(), (heads * d) as i64, t as i64, heads as i64, d as i64,
+                                                      w.fp(), g.eps, g.n_rot as i64, g.theta, p.ptr().cast()),
+                    (None, Some(dc)) => (k.qk_norm_rope_dp)(self.raw(), src.fp(), ss as i64, hs as i64, dst.fp(), (heads * d) as i64, t as i64, heads as i64, d as i64,
+                                                            w.fp(), g.eps, g.n_rot as i64, g.theta, 0, dc.rope_dev),
+                    (None, None) => (k.qk_norm_rope)(self.raw(), src.fp(), ss as i64, hs as i64, dst.fp(), (heads * d) as i64, t as i64, heads as i64, d as i64,
+                                                     w.fp(), g.eps, g.n_rot as i64, g.theta, from),
                 })?;
             }
             // the cache's type: its row (half's 512 bytes, q8_0's 272, q4_0's 144)
@@ -1644,6 +1697,11 @@ impl<'g> Qwen35<'g> {
                 KvTy::Q8 => (k.kv_store_q8, k.attn_q8),
                 KvTy::Q4 => (k.kv_store_q4, k.attn_q4),
             };
+            let (store_dp, attn_dp) = match ty {
+                KvTy::F16 => (k.kv_store_dp, k.attn_dp),
+                KvTy::Q8 => (k.kv_store_q8_dp, k.attn_q8_dp),
+                KvTy::Q4 => (k.kv_store_q4_dp, k.attn_q4_dp),
+            };
             // a rotated quantized cache: the keys, values and queries turned by the 32-block Hadamard transform (the
             // products kept), the output turned back after
             let rot = self.kv_rot && ty != KvTy::F16;
@@ -1652,19 +1710,26 @@ impl<'g> Qwen35<'g> {
                     self.op("rotate", none, 8 * rows * d, 5 * rows * d, || (k.fwht32)(self.raw(), x.fp(), rows as i64, d as i64, d as i64))?;
                 }
             }
-            self.op("kv store", none, 12 * t * hk * d, 0,
-                    || store(self.raw(), kn.fp(), (hk * d) as i64, vr.fp(), (hk * d) as i64, t as i64, hk as i64, d as i64, cap as i64, p0 as i64,
-                                    kc.ptr(), vc.ptr()))?;
+            self.op("kv store", none, 12 * t * hk * d, 0, || match dp {
+                Some(dc) => store_dp(self.raw(), kn.fp(), (hk * d) as i64, vr.fp(), (hk * d) as i64, t as i64, hk as i64, d as i64, cap as i64, dc.p0_dev,
+                                     kc.ptr(), vc.ptr()),
+                None => store(self.raw(), kn.fp(), (hk * d) as i64, vr.fp(), (hk * d) as i64, t as i64, hk as i64, d as i64, cap as i64, p0 as i64,
+                              kc.ptr(), vc.ptr()),
+            })?;
             // `forward_tail`'s last rows see every row of the pass (each a one-row query at the pass's last position);
             // the rows before them stay causal
             let bidir = self.bidir.load(std::sync::atomic::Ordering::Relaxed).min(t);
             let tc = t - bidir;
             if tc > 0 {
-                let sc = (k.attn_scratch)(tc as i64, hq as i64, hk as i64, d as i64, p0 as i64) as usize;
+                let sc_p0 = dp.map_or(p0, |dc| dc.kvb - tc);
+                let sc = (k.attn_scratch)(tc as i64, hq as i64, hk as i64, d as i64, sc_p0 as i64) as usize;
                 let part = if sc > 0 { Some(self.arena().f32(sc)?) } else { None };
-                self.op("attention", none, keys * hk * d * 4 + 8 * tc * hq * d, 4 * keys * hq * d,
-                        || attn(self.raw(), q.fp(), (hq * d) as i64, kc.ptr(), vc.ptr(), tc as i64, hq as i64, hk as i64, d as i64, cap as i64, p0 as i64,
-                                    att.fp(), part.as_ref().map_or(std::ptr::null_mut(), |p| p.fp())))?;
+                self.op("attention", none, keys * hk * d * 4 + 8 * tc * hq * d, 4 * keys * hq * d, || match dp {
+                    Some(dc) => attn_dp(self.raw(), q.fp(), (hq * d) as i64, kc.ptr(), vc.ptr(), tc as i64, hq as i64, hk as i64, d as i64, cap as i64,
+                                        dc.kvb as i64, dc.p0_dev, att.fp(), part.as_ref().map_or(std::ptr::null_mut(), |p| p.fp())),
+                    None => attn(self.raw(), q.fp(), (hq * d) as i64, kc.ptr(), vc.ptr(), tc as i64, hq as i64, hk as i64, d as i64, cap as i64, p0 as i64,
+                                 att.fp(), part.as_ref().map_or(std::ptr::null_mut(), |p| p.fp())),
+                })?;
             }
             if bidir > 0 {
                 let last = (p0 + t - 1) as i64;
@@ -1805,7 +1870,22 @@ impl<'g> Qwen35<'g> {
         }
         tap(TAP_EMBD, &x)?;
         let mut part = None;
-        let x = self.run_layers(s, 0..self.apps.len(), x, tokens, p0, &rope, snapping.then_some(&*snaps), &mut *tap, &mut part)?;
+        let can_static = t <= 8
+            && add.is_none()
+            && self.prof.is_none()
+            && self.bidir.load(std::sync::atomic::Ordering::Relaxed) == 0
+            && self.dspine.is_none()
+            && self.lora.read().unwrap().is_empty()
+            && self.adapter.read().unwrap().is_none()
+            && graphs_enabled()
+            && s.graphs_ok
+            && matches!(rope, Rope::From(_));
+        let x = if can_static {
+            let Rope::From(rope_from) = rope else { unreachable!() };
+            self.run_layers_static(s, x, tokens, p0, rope_from, &rope, snapping.then_some(&*snaps), &mut *tap)?
+        } else {
+            self.run_layers(s, 0..self.apps.len(), x, tokens, p0, &rope, snapping.then_some(&*snaps), &mut *tap, &mut part, None)?
+        };
         if snapping {
             snaps.of = Some((s.id, p0, t));
         }
@@ -1814,6 +1894,106 @@ impl<'g> Qwen35<'g> {
         s.shift = shift_after;
         s.last_rows = t;
         self.finish(s, x, tokens, p0, &rope, n_out, tap, part)
+    }
+
+    /// Runs all layers of a decode/verify pass (`t <= 8`) using one cached static CUDA graph per GPU segment,
+    /// feeding `[p0, rope_from]` via device memory so the graph replays across steps with zero kernel launch overhead.
+    #[allow(clippy::too_many_arguments)]
+    fn run_layers_static(&self, s: &mut Session, mut x: DevBuf, tokens: &[u32], p0: usize, rope_from: i64, rope: &Rope, snaps: Option<&Snaps>,
+                         tap: Tap) -> Result<DevBuf> {
+        let t = tokens.len();
+        let snapping = snaps.is_some();
+        let kvb = kv_bucket(p0 + t, s.max_ctx);
+        for di in 0..self.devs.len() {
+            let (ab, ae) = (self.devs[di].ab, self.devs[di].ae);
+            if ab >= ae {
+                continue;
+            }
+            if di != self.cur.load(std::sync::atomic::Ordering::Relaxed) {
+                self.phase("GPU to GPU");
+                x = self.hop(&x, di)?;
+            }
+            // Upload [p0, rope_from] asynchronously into this GPU's fixed 16-byte device slot.
+            let (pb, slot) = self.upload_with(16, &mut |raw| {
+                raw[..8].copy_from_slice(&(p0 as i64).to_le_bytes());
+                raw[8..16].copy_from_slice(&rope_from.to_le_bytes());
+                Ok(())
+            })?;
+            self.devs[di].pos_dev.copy_within(0, &pb, 0, 16)?;
+            self.release(slot)?;
+
+            let x_ptr = x.ptr() as usize;
+            let mark = self.arena().mark();
+            let key = (di, t, snapping);
+            if let Some(dg) = s.dev_graphs.get(&key) {
+                if dg.x_ptr == x_ptr && dg.arena_mark == mark && dg.kvb == kvb {
+                    // SAFETY: `dg.exec` is a live graph captured for this exact GPU, session buffers, `x_ptr`,
+                    // `arena_mark`, and KV split bucket; `pos_dev` was updated on this stream right above.
+                    ffi::check(unsafe { (self.k.graph_launch)(self.raw(), dg.exec) }, "ns_graph_launch (qwen35 decode)")?;
+                    self.xq.lock().unwrap().clear();
+                    continue;
+                }
+            }
+
+            // Cache miss or KV bucket grew: evict any previous exec for this key and capture a fresh static graph.
+            let mut old_exec = std::ptr::null_mut();
+            if let Some(mut old) = s.dev_graphs.remove(&key) {
+                old_exec = old.exec;
+                old.exec = std::ptr::null_mut();
+            }
+            let p0_ptr = self.devs[di].pos_dev.ptr() as *const i64;
+            // SAFETY: `pos_dev` is 16 bytes (two contiguous i64 values).
+            let rope_ptr = unsafe { p0_ptr.add(1) };
+            let dp = DpCtx { p0_dev: p0_ptr, rope_dev: rope_ptr, kvb };
+            let mut part = None;
+            let xv = x.view(0, x.len)?;
+
+            // SAFETY: `self.raw()` is a live GPU handle on device `di`.
+            let begin_rc = unsafe { (self.k.capture_begin)(self.raw()) };
+            if begin_rc != 0 {
+                if !old_exec.is_null() {
+                    // SAFETY: `old_exec` is exclusively owned here and was not passed to `capture_launch_keep_drop`.
+                    unsafe { (self.k.capture_drop)(self.raw(), old_exec) };
+                }
+                s.graphs_ok = false;
+                x = self.run_layers(s, ab..ae, x, tokens, p0, rope, snaps, &mut *tap, &mut part, None)?;
+                continue;
+            }
+            let body = self.run_layers(s, ab..ae, xv, tokens, p0, rope, snaps, &mut *tap, &mut part, Some(dp));
+            match body {
+                Ok(_) => {
+                    let mut exec = std::ptr::null_mut();
+                    // SAFETY: capture is active on `self.raw()`; `old_exec` (if non-null) is destroyed before instantiation.
+                    let rc = unsafe { (self.k.capture_launch_keep_drop)(self.raw(), &mut exec, old_exec) };
+                    if rc == 0 && !exec.is_null() {
+                        self.arena().rewind(mark);
+                        self.xq.lock().unwrap().clear();
+                        s.dev_graphs.insert(key, DevGraph { gpu: Arc::clone(&self.devs[di].gpu), exec, x_ptr, arena_mark: mark, kvb });
+                        continue;
+                    }
+                    // `capture_launch_keep_drop` already ended capture and destroyed `old_exec`.
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| eprintln!("[qwen35: static decode graph instantiation failed; falling back to kernel launches]"));
+                    self.arena().rewind(mark);
+                    self.xq.lock().unwrap().clear();
+                    s.graphs_ok = false;
+                    x = self.run_layers(s, ab..ae, x, tokens, p0, rope, snaps, &mut *tap, &mut part, None)?;
+                }
+                Err(_) => {
+                    // SAFETY: capture is active on `self.raw()`; abort before falling back.
+                    unsafe { (self.k.capture_abort)(self.raw()) };
+                    if !old_exec.is_null() {
+                        // SAFETY: `old_exec` was not yet destroyed.
+                        unsafe { (self.k.capture_drop)(self.raw(), old_exec) };
+                    }
+                    self.arena().rewind(mark);
+                    self.xq.lock().unwrap().clear();
+                    s.graphs_ok = false;
+                    x = self.run_layers(s, ab..ae, x, tokens, p0, rope, snaps, &mut *tap, &mut part, None)?;
+                }
+            }
+        }
+        Ok(x)
     }
 
     /// A pass of t rows at p0 fits the chunk and the context
@@ -1837,7 +2017,7 @@ impl<'g> Qwen35<'g> {
     /// in; it crosses with the rows)
     #[allow(clippy::too_many_arguments)]
     fn run_layers(&self, s: &Session, range: std::ops::Range<usize>, mut x: DevBuf, tokens: &[u32], p0: usize, rope: &Rope, snaps: Option<&Snaps>,
-                  tap: Tap, part: &mut Option<DspPart>) -> Result<DevBuf> {
+                  tap: Tap, part: &mut Option<DspPart>, dp: Option<DpCtx>) -> Result<DevBuf> {
         let t = tokens.len();
         let g = &self.g;
         self.xq.lock().unwrap().clear();
@@ -1910,7 +2090,7 @@ impl<'g> Qwen35<'g> {
             let hq8 = self.norm(&x, &ly.attn_norm, &h, t, g.n_embd)?;
             let hook = adapter.as_deref().map(|ad| (ad, a, tokens, p0));
             let out = match (st, &ly.full, &ly.linear) {
-                (LState::Full { k, v }, Some(w), _) => self.full(w, k, v, s.max_ctx, &h, hq8.as_ref(), t, p0, rope, lo, hook)?,
+                (LState::Full { k, v }, Some(w), _) => self.full(w, k, v, s.max_ctx, &h, hq8.as_ref(), t, p0, rope, lo, hook, dp)?,
                 (LState::Linear { s: rs, conv }, _, Some(w)) => {
                     let sn = snaps.map(|sn| (&sn.layers[li].0, &sn.layers[li].1));
                     li += 1;
@@ -2131,7 +2311,7 @@ impl<'g> Qwen35<'g> {
     fn stage(&self, s: &Session, range: std::ops::Range<usize>, x: DevBuf, tokens: &[u32], p0: usize, rope: &Rope, graph: bool, tap: Tap,
              part: &mut Option<DspPart>) -> Result<DevBuf> {
         // (DSpine's debug dump reads rows back mid-stage: no graph)
-        let graph = graph && self.prof.is_none() && !std::env::var("NS_Q35_GRAPHS").is_ok_and(|v| v == "0")
+        let graph = graph && self.prof.is_none() && graphs_enabled()
             && !(self.dspine.is_some() && std::env::var("NS_Q35_DSPINE_DUMP").is_ok());
         if graph {
             let mark = self.arena().mark();
@@ -2140,7 +2320,7 @@ impl<'g> Qwen35<'g> {
                 Some(p) => Some((p.buf.view(0, p.buf.len)?, p.filled)),
                 None => None,
             };
-            match self.dev().gpu.graph(|| self.run_layers(s, range.clone(), xv, tokens, p0, rope, None, &mut *tap, part))? {
+            match self.dev().gpu.graph(|| self.run_layers(s, range.clone(), xv, tokens, p0, rope, None, &mut *tap, part, None))? {
                 Ok(y) => return Ok(y),
                 Err(why) => {
                     static SAID: std::sync::Once = std::sync::Once::new();
@@ -2151,7 +2331,7 @@ impl<'g> Qwen35<'g> {
                 }
             }
         }
-        self.run_layers(s, range, x, tokens, p0, rope, None, tap, part)
+        self.run_layers(s, range, x, tokens, p0, rope, None, tap, part, None)
     }
 
     /// The last GPU's part of a pipelined chunk (rows x there, at p0 = the session's position): its layers, the
@@ -2199,7 +2379,7 @@ impl<'g> Qwen35<'g> {
         self.add(&cur, &tmp, t * ne)?;
         let h = self.arena().f32(t * ne)?;
         let hq8 = self.norm(&cur, &m.attn_norm, &h, t, ne)?;
-        let att = self.full(&m.attn, &ms.k, &ms.v, cap, &h, hq8.as_ref(), t, p0, rope, None, None)?;
+        let att = self.full(&m.attn, &ms.k, &ms.v, cap, &h, hq8.as_ref(), t, p0, rope, None, None, None)?;
         self.add(&cur, &att, t * ne)?;
         let hq8 = self.norm(&cur, &m.post_norm, &h, t, ne)?;
         let fg = self.arena().f32(t * g.n_ff)?;
@@ -2589,7 +2769,7 @@ impl<'g> Qwen35<'g> {
             None => None,
         };
         let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Session { pos: 0, max_ctx, shift: 0, layers, last_rows: 0, id, mtp, dsp })
+        Ok(Session { pos: 0, max_ctx, shift: 0, layers, last_rows: 0, id, mtp, dsp, dev_graphs: HashMap::new(), graphs_ok: true })
     }
 
     /// A session's DSpine ring (keys and values) for a context of max_ctx (0 without DSpine)

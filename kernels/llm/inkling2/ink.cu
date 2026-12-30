@@ -346,7 +346,7 @@ __global__ void route_k(const float* logits, const float* bias, int32_t* ids, fl
 #pragma unroll
     for (int i = 0; i < PER; ++i) {
         const int e = lane + i * WS;
-        p[i] = e < E ? 1.0f / (1.0f + __expf(-l[e])) : 0.0f;
+        p[i] = e < E ? 1.0f / (1.0f + expf(-l[e])) : 0.0f;
         v[i] = e < E ? (bias ? p[i] + bias[e] : p[i]) : -INFINITY;
     }
     float sum = 0.0f;

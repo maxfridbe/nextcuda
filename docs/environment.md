@@ -647,7 +647,7 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_Q35_KV` | auto | the attention cache's format a card: auto - q8_0 (272 bytes a head's row) on the card the plan fills first, half (512) on the others where it fits; auto-q4 - q4_0 (144) there instead; q8, q4, f16 - that on every card | llm qwen35 |
 | `NS_Q35_KV_ROT` | 0 | 1: a quantized cache rotated (a 32-value Hadamard transform a block on keys, values and queries, the output turned back: q4_0's error a third smaller) | llm qwen35 |
 | `NS_Q35_PLAN_LOG` | 0 | Debug: 1 - the plan's room and need a GPU, and each GPU's free memory after each step of the load | llm qwen35 |
-| `NS_Q35_GRAPHS` | 1 | 0: a pipelined prompt's stages launched kernel by kernel instead of as one CUDA graph each | llm qwen35 |
+| `NS_Q35_GRAPHS` | 1 | 0: pipelined prompt stages and static decode/verify per-GPU stages launched kernel by kernel instead of as CUDA graphs | llm qwen35 |
 | `NS_Q35_PIPE` | 1 | 0: a prompt over two GPUs a pass a chunk instead of pipelined (the first GPU on chunk k+1 beside the last on k) | llm qwen35 |
 | `NS_Q35_VQ8` | 9 (never) | the rows (2..8) from which a decode / verify pass's products are q35_vq8's (each weight block decoded once, the rows on the int8 tensor cores) for IQ3_S / IQ3_XXS / IQ4_XS matrices: one number, or one a card in the engine's order | llm qwen35 |
 | `NS_Q35_VQ8_CHECK` | 0 | Debug: 1 - each q35_vq8 product compared with the decode products' (the largest difference printed) | llm qwen35 |

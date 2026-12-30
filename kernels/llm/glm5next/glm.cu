@@ -34,7 +34,7 @@ __device__ float block_sum(float v) {
     return t;
 }
 
-__device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
+__device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float silu(float x) { return x / (1.f + __expf(-x)); }
 __device__ __forceinline__ int64_t tid() { return (int64_t) blockIdx.x * blockDim.x + threadIdx.x; }
 
@@ -240,7 +240,7 @@ __global__ void kda_gate_k(float* gate, const float* dt_bias, const float* A, in
     const int64_t i = tid();
     if (i >= n) return;
     const int64_t c = i % HD;
-    gate[i] = __expf(low / (1.f + __expf((gate[i] + dt_bias[c]) * A[c / D])));
+    gate[i] = expf(low / (1.f + expf((gate[i] + dt_bias[c]) * A[c / D])));
 }
 __global__ void sigmoid_k(float* x, int64_t n) {
     const int64_t i = tid();
