@@ -1448,8 +1448,9 @@ impl Engine for Muse {
     fn max_ctx(&self) -> Option<usize> {
         Some(if self.long.is_some() { self.long_max } else { self.fit.min(self.g.ctx) })
     }
+    /// (nsmuse-2: a checkpoint keeps the drafter's window too; a process of the other form drops the other's files)
     fn cache_fingerprint(&self) -> String {
-        format!("museglimmer f16-kv nsmuse-1 chunk={}{}", self.chunk, if self.drafts > 0 { " dflash" } else { "" })
+        format!("museglimmer f16-kv nsmuse-2 chunk={}{}", self.chunk, if self.drafts > 0 { " dflash" } else { "" })
     }
     fn session(&self, max_ctx: usize) -> Result<Session> {
         Ok(Session::new(self.new_session(max_ctx)?))
@@ -1503,8 +1504,15 @@ impl Engine for Muse {
         dst.echo.clear();
         dst.echo.push(&src.echo.toks);
         if let Some(d) = dst.df.as_mut() {
-            // (the drafter's rows are not copied: its drafts only worse until the window fills again)
-            d.skip_to(src.pos);
+            let kept = match src.df.as_ref() {
+                Some(sd) => self.df_copy(d, sd, src.pos),
+                None => Ok(false),
+            };
+            if !matches!(kept, Ok(true)) {
+                // (the drafter's rows not copied: its drafts only worse until the window fills again)
+                d.skip_to(src.pos);
+            }
+            kept?;
         }
         Ok(())
     }
@@ -1624,9 +1632,20 @@ impl Engine for Muse {
                 bufs.push(b);
             }
         }
-        // then the cache's tokens (the echoes' index after a restore), when the session knows them all
+        // then the cache's tokens (the echoes' index after a restore), when the session knows them all (else none, or
+        // an empty one before the drafter's)
+        let dfb = match s.df.as_ref() {
+            Some(d) => self.df_save(d, s.pos)?,
+            None => None,
+        };
         if s.echo.toks.len() == s.pos {
             bufs.push(s.echo.toks.iter().flat_map(|t| t.to_le_bytes()).collect());
+        } else if dfb.is_some() {
+            bufs.push(Vec::new());
+        }
+        // then the drafter's rows (its window), so a restored conversation drafts as the one saved did
+        if let Some(b) = dfb {
+            bufs.push(b);
         }
         let bytes = bufs.iter().map(|b| b.len()).sum();
         Ok(Checkpoint::new(MCheckpoint { pos: s.pos, bufs, bytes }))
@@ -1637,7 +1656,7 @@ impl Engine for Muse {
         if ck.pos > s.max_ctx {
             return Err(e(format!("a checkpoint of {} tokens into a session of {}", ck.pos, s.max_ctx)));
         }
-        if ck.bufs.len() != 2 * s.kv.len() && ck.bufs.len() != 2 * s.kv.len() + 1 {
+        if !(2 * s.kv.len()..=2 * s.kv.len() + 2).contains(&ck.bufs.len()) {
             return Err(e("a checkpoint of another shape"));
         }
         let row = self.g.head * 2;
@@ -1670,8 +1689,17 @@ impl Engine for Muse {
         if let Some(t) = ck.bufs.get(2 * s.kv.len()).filter(|t| t.len() == 4 * ck.pos) {
             s.echo.push(&t.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<u32>>());
         }
-        if let Some(d) = s.df.as_mut() {
-            d.skip_to(ck.pos);
+        if let Some(mut d) = s.df.take() {
+            let kept = match ck.bufs.get(2 * s.kv.len() + 1) {
+                Some(b) => self.df_restore(&mut d, b, ck.pos),
+                None => Ok(false),
+            };
+            if !matches!(kept, Ok(true)) {
+                // (no drafter rows kept: its drafts only worse until the window fills again)
+                d.skip_to(ck.pos);
+            }
+            s.df = Some(d);
+            kept?;
         }
         Ok(())
     }

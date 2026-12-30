@@ -12,6 +12,9 @@ use super::*;
 const MASK_KEY: &str = "tokenizer.ggml.mask_token_id";
 /// rows a session's drafter keeps waiting: a decode step's kept rows and a verify pass's (a tree's every node)
 const LAG: usize = 48;
+/// a checkpoint's drafter rows: this, then done, lag, positions kept, layers, a row's width, fc's width (u64 each)
+const DF_MAGIC: &[u8; 8] = b"NSMDF001";
+const DF_HEAD: usize = 8 + 6 * 8;
 
 pub(crate) struct DLayer {
     attn_norm: DevBuf,
@@ -324,6 +327,99 @@ impl Muse {
         }
         ds.lag = lag0 + keep.len();
         Ok(())
+    }
+
+    /// A session's drafter rows for a checkpoint at `pos`: each layer's keys and values over the window's last
+    /// positions and the rows still waiting, so a restored conversation drafts as the one it came from did (None: a
+    /// drafter without a window, or rows that do not end at `pos`)
+    pub(crate) fn df_save(&self, ds: &DfSess, pos: usize) -> Result<Option<Vec<u8>>> {
+        let Some(df) = self.df.as_ref() else { return Ok(None) };
+        if df.window == 0 || ds.done + ds.lag != pos {
+            return Ok(None);
+        }
+        let (kd, ne, nl) = (df.kvh * 128, self.g.n_embd, df.layers.len());
+        let row = kd * 2;
+        // (a draft at p reads p - window + 1 ..; later drafts read only later rows)
+        let n = ds.done.min(df.window).min(ds.cap);
+        let lo = ds.done - n;
+        let mut b = Vec::with_capacity(DF_HEAD + 2 * nl * n * row + ds.lag * ne * 4);
+        b.extend_from_slice(DF_MAGIC);
+        for v in [ds.done, ds.lag, n, nl, kd, ne] {
+            b.extend_from_slice(&(v as u64).to_le_bytes());
+        }
+        for l in 0..nl {
+            for c in [&ds.kc[l], &ds.vc[l]] {
+                let at = b.len();
+                b.resize(at + n * row, 0);
+                for (p, m) in runs(lo, ds.done, ds.cap, usize::MAX) {
+                    let o = at + (p - lo) * row;
+                    c.read((p % ds.cap) * row, &mut b[o..o + m * row])?;
+                }
+            }
+        }
+        if ds.lag > 0 {
+            let at = b.len();
+            b.resize(at + ds.lag * ne * 4, 0);
+            ds.lag_acc.read(0, &mut b[at..])?;
+        }
+        Ok(Some(b))
+    }
+
+    /// `df_save`'s rows back into a session at `pos`; false (nothing written) for rows of another drafter, shape or
+    /// position
+    pub(crate) fn df_restore(&self, ds: &mut DfSess, b: &[u8], pos: usize) -> Result<bool> {
+        let Some(df) = self.df.as_ref() else { return Ok(false) };
+        if b.len() < DF_HEAD || &b[..8] != DF_MAGIC {
+            return Ok(false);
+        }
+        let h: Vec<usize> = b[8..DF_HEAD].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()) as usize).collect();
+        let (done, lag, n, nl, kd, ne) = (h[0], h[1], h[2], h[3], h[4], h[5]);
+        let row = kd * 2;
+        if done.checked_add(lag) != Some(pos) || nl != df.layers.len() || kd != df.kvh * 128 || ne != self.g.n_embd || n > done || n > ds.cap
+            || lag > LAG || Some(b.len()) != (2 * nl * n).checked_mul(row).and_then(|x| x.checked_add(DF_HEAD + lag * ne * 4)) {
+            return Ok(false);
+        }
+        let lo = done - n;
+        let mut at = DF_HEAD;
+        for l in 0..nl {
+            for c in [&ds.kc[l], &ds.vc[l]] {
+                for (p, m) in runs(lo, done, ds.cap, usize::MAX) {
+                    let o = at + (p - lo) * row;
+                    c.write((p % ds.cap) * row, &b[o..o + m * row])?;
+                }
+                at += n * row;
+            }
+        }
+        if lag > 0 {
+            ds.lag_acc.write(0, &b[at..])?;
+        }
+        ds.done = done;
+        ds.lag = lag;
+        Ok(true)
+    }
+
+    /// A session's drafter rows into another's at `pos` (a copied session), on the card; false: not copied
+    pub(crate) fn df_copy(&self, dst: &mut DfSess, src: &DfSess, pos: usize) -> Result<bool> {
+        let Some(df) = self.df.as_ref() else { return Ok(false) };
+        if df.window == 0 || src.done + src.lag != pos {
+            return Ok(false);
+        }
+        let row = df.kvh * 128 * 2;
+        let n = src.done.min(df.window).min(src.cap).min(dst.cap);
+        let lo = src.done - n;
+        for l in 0..df.layers.len() {
+            for (d, s) in [(&dst.kc[l], &src.kc[l]), (&dst.vc[l], &src.vc[l])] {
+                for (p, m) in runs(lo, src.done, dst.cap, src.cap) {
+                    d.copy_within((p % dst.cap) * row, s, (p % src.cap) * row, m * row)?;
+                }
+            }
+        }
+        if src.lag > 0 {
+            dst.lag_acc.copy_within(0, &src.lag_acc, 0, src.lag * self.g.n_embd * 4)?;
+        }
+        dst.done = src.done;
+        dst.lag = src.lag;
+        Ok(true)
     }
 
     /// The drafter's chain after the committed token x (position s.pos): its picks at positions 1.. of the block

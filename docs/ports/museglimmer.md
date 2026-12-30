@@ -158,7 +158,8 @@ Oscar Santana. odds.rs carries the notice.
     children but uses other random numbers, so the text matches plain only in distribution.
 - After the pass, the kept path's keys and values move to p0.. (`ns_mg_kv_keep`), and so do the drafter's waiting
   rows (`df_keep`; up to 48 rows wait).
-- Checkpoints keep the cache's tokens, so the echo index survives a prompt-cache restore.
+- Checkpoints keep the cache's tokens, so the echo index survives a prompt-cache restore, and the drafter's window
+  (below, 2026-12-30).
 
 Pass cost by rows (tile products; `--rows-bench`, NS_ROWS_BENCH; includes copying every row's logits to the host):
 
@@ -921,6 +922,29 @@ it saves a follow-up turn the 40 minutes.
 
 The 696K run (the repo's Rust sources, a codename planted after the third file, 0.3% in): 41.3 minutes end to end, and
 the answer gave the codename and what the last file does, both right. The 133K run did as well.
+
+## The drafter's rows in checkpoints (2026-12-30)
+
+A prompt-cache restore (and a copied session) used to give the DFlash2 drafter only its position: its keys and values
+for the last 2,048 positions stayed whatever the session's buffers held, so its drafts were poor until the window
+filled again. A checkpoint now also keeps the drafter's window (each of its 5 layers' keys and values for the last
+2,048 positions, 20 KiB a position: 40 MiB a checkpoint) and the rows still waiting to go in; a restore writes them
+back and a copied session copies them on the card. The fingerprint is `nsmuse-2`, so a process of the other form drops
+the other's disk folder once and reads those prompts anew. Drafts never change the output: the same text either way.
+
+Measured with test servers (`llm serve`, temperature 0, effort low): a 1.4K-token Python file and an edit request, 700
+tokens written; then a short new chat, the same request again, a follow-up, another short chat and the follow-up again;
+two rounds per program. Every reply was the same text on both programs.
+
+| the edit's reply | before | after |
+|---|---|---|
+| prompt read fresh | 231-233 tok/s, drafts 684/975 | 231-232 tok/s, 684/975 |
+| restored from the memory cache | 214-215 tok/s, 681/1060 | 230-233 tok/s, 684/975 |
+| restored from the disk cache (a new server) | 157.5 tok/s, 644/1353 | 234.1 tok/s, 684/975 |
+
+A restore now drafts exactly as the fresh read did. From memory the old program lost less because the session's
+buffers still held the same conversation's rows past the short chat's few. Follow-ups (230 tokens, 92-93 tok/s) are the
+same: the answer and the new turn they read fill the window anyway.
 
 ## Open
 
