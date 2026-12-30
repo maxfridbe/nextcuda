@@ -835,6 +835,30 @@ fixed cost a launch, wave quantization and each block's re-read of x leave about
 the tile products (`mq_blocks`, `mr_go`), now moving to museglimmer's silo; a change must keep v1_k's, mr_k's and
 mq_k's splits giving the same bits.
 
+## On a 12 GB card (2026-12-30)
+
+ISTA-DASLab's GSQ-RCO files on the RTX 5070 alone (11,772 MiB; `6be9126`'s kernels, the build `7cfc4cf`), the token table (bfloat16,
+2.7 GB) in host memory. Greedy unless noted, 256 tokens, `--ignore-eos`, effort low; every figure the same within 1% in
+two runs. Cards: `muse-glimmer-1.5-30b-gsq-iq2s-5070`, `muse-glimmer-1.5-30b-gsq-iq3xxs-5070`.
+
+| | IQ2_S + DFlash2 | IQ3_XXS, no drafter |
+|---|---|---|
+| weights on the card | 8.48 GiB + 1.45 | 9.24 GiB |
+| room for context | 14,249 tokens | 86,813 tokens |
+| code, t=0 / t=1 | 102 / 84 tok/s | 45 |
+| prose, t=0 / t=1 | 62 / 57 | 45 |
+| JSON, t=0 / t=1 | 170 / 168 | 45 |
+| after a 4,114-token prompt | 110 (read at 826) | |
+| after a 12,067-token prompt | 79 (read at 812) | 43 (read at 747) |
+| after a 43,149-token prompt | | 40 (read at 711) |
+| peak VRAM | 11,569 MiB (14,000 context) | 11,261 MiB (65,536 context) |
+
+- IQ2_S without the drafter writes 48 tok/s and has room for 148,568 tokens.
+- Drafted greedy text equals the undrafted text of the same products (NS_MG_TILES_FROM=1) on the code and prose prompts.
+- IQ3_XXS with the drafter does not load: at 512- and 256-row passes the arena does not fit, at 128, 64 and 32 it does and
+  leaves no context (NS_MG_RESERVE_MIB=64).
+- No comparison with llama.cpp's logits was made for these two files.
+
 ## Open
 
 - Tool calls in Muse 1.5's `<atem:function_calls>` form are not parsed from the answer yet. The card says

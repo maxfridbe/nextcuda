@@ -18,6 +18,8 @@ with its Download off (`system.models.pull` still fetches it, for bigger cards).
 | chat | `nemotron-labs-cascade-3-nvfp4-5070` | the same model in Xylolabs' calibrated NVFP4 (converted on the box), the RTX 5070 alone with its experts in host memory; ~35 tok/s | 17.6 GiB | one card (the 5070) |
 | chat | `nemotron-3.5-super-iq1m` | NVIDIA Nemotron 3.5 Super 120B-A12B, unsloth's UD-IQ1_M (text) | 43.0 GiB | served (one card, experts streamed; off by default) |
 | chat | `ergo-iq2xxs` | Amazon Ergo 1.1T, whole (256 experts a layer), IQ1_M / IQ2_XXS experts, with its DSpark drafter; 8K context ([ports/ergo.md](ports/ergo.md)) | 265 GiB | runs on one 16 GB card with 128 GB of RAM, experts streamed (a few tokens a second) |
+| chat | `muse-glimmer-1.5-30b-gsq-iq2s-5070` | Meta's Muse Glimmer 1.5 (a dense 30B), ISTA-DASLab's GSQ-RCO IQ2_S with its DFlash2 drafter: ~102 tok/s on code, ~62 on prose, prompts ~820; ~14K context, no tool calls yet ([ports/museglimmer.md](ports/museglimmer.md)) | 11.0 GiB + 1.8 GiB | served, one card (the 5070) |
+| chat | `muse-glimmer-1.5-30b-gsq-iq3xxs-5070` | the same model in GSQ-RCO IQ3_XXS without the drafter (it does not fit): ~45 tok/s, prompts ~710-750; 64K context | 11.8 GiB | served, one card (the 5070) |
 | chat | `janus-pro-7b-q4km` | DeepSeek Janus-Pro-7B's language model, mradermacher's Q4_K_M (text only; the `llama` engine), 8K context, ~95 tok/s ([ports/janus-pro.md](ports/janus-pro.md)) | 3.9 GiB | served, one card |
 | image | `qwen-image-2.1-q8` | Qwen-Image 2.1 Q8_0 with Qwen3-VL 8B: text to image, RGBA, edits from up to 8 pictures | 13.6 GiB | served |
 | image | `qwen-image-2.1-rrq4` | Qwen-Image 2.1, [realrebelai's Q4](https://huggingface.co/realrebelai/Qwen-Image-2.1_GGUFs) | 5.5 GiB | served |
