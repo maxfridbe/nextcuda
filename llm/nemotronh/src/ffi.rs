@@ -48,6 +48,8 @@ pub struct Api {
     pub capture_begin: unsafe extern "C" fn(G) -> c_int,
     pub capture_launch_keep: unsafe extern "C" fn(G, *mut *mut c_void) -> c_int,
     pub capture_abort: unsafe extern "C" fn(G) -> c_int,
+    pub graph_launch: unsafe extern "C" fn(G, *mut c_void) -> c_int,
+    pub capture_drop: unsafe extern "C" fn(G, *mut c_void) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -106,6 +108,8 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             capture_begin: sym!("ns_capture_begin"),
             capture_launch_keep: sym!("ns_capture_launch_keep"),
             capture_abort: sym!("ns_capture_abort"),
+            graph_launch: sym!("ns_graph_launch"),
+            capture_drop: sym!("ns_capture_drop"),
         })
     })
     .as_ref()
@@ -130,6 +134,14 @@ pub struct Silo {
     /// (gpu, q, qs, kc, vc, T, Hq, Hkv, D, cap, p0, out, scratch, splits): attention of any length
     #[allow(clippy::type_complexity)]
     pub attn: unsafe extern "C" fn(G, F, i64, P, P, i64, i64, i64, i64, i64, i64, FM, M, i64) -> c_int,
+    /// (gpu, q, k, v, kc, vc, Hq, Hkv, D, cap, p0_dev, out, scratch, splits): single-token decode KV store + attention reading *p0_dev
+    #[allow(clippy::type_complexity)]
+    pub attn_dec_pos: Option<unsafe extern "C" fn(G, F, F, F, M, M, i64, i64, i64, i64, *const i64, FM, M, i64) -> c_int>,
+    /// (type, N, K): non-zero if grouped prompt MoE GEMM supports this type and shape
+    pub moe_prompt_supported: Option<unsafe extern "C" fn(c_int, i64, i64) -> c_int>,
+    /// (gpu, type, wptrs, N, K, x_f16, y_f32, tiles, ntiles): grouped tensor-core prompt MoE GEMM
+    #[allow(clippy::type_complexity)]
+    pub moe_prompt: Option<unsafe extern "C" fn(G, c_int, *const u64, i64, i64, P, FM, *const i32, i64) -> c_int>,
 }
 
 pub const SILO: &str = "nemotronh";
@@ -156,7 +168,26 @@ pub fn silo_on(gpu: &nextcuda_core::Gpu) -> nextcuda_core::Result<Option<&'stati
             }
         }};
     }
-    let s: &'static Silo = Box::leak(Box::new(Silo { attn_splits: sym!("ns_nhs_attn_splits"), attn_scratch: sym!("ns_nhs_attn_scratch"), attn: sym!("ns_nhs_attn") }));
+    macro_rules! opt_sym {
+        ($name:literal) => {{
+            let p = lib.symbol($name);
+            if p.is_null() {
+                None
+            } else {
+                // SAFETY: the symbol is declared in silo.h with the field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                Some(unsafe { std::mem::transmute::<*mut c_void, _>(p) })
+            }
+        }};
+    }
+    let s: &'static Silo = Box::leak(Box::new(Silo {
+        attn_splits: sym!("ns_nhs_attn_splits"),
+        attn_scratch: sym!("ns_nhs_attn_scratch"),
+        attn: sym!("ns_nhs_attn"),
+        attn_dec_pos: opt_sym!("ns_nhs_attn_dec_pos"),
+        moe_prompt_supported: opt_sym!("ns_nhs_moe_prompt_supported"),
+        moe_prompt: opt_sym!("ns_nhs_moe_prompt"),
+    }));
     m.push((key, s));
     Ok(Some(s))
 }

@@ -236,6 +236,17 @@ struct GraphExec(Vec<*mut c_void>);
 // SAFETY: a handle the driver owns, used under its mutex from one thread at a time.
 unsafe impl Send for GraphExec {}
 
+/// Single static CUDA graph covering all of this card's layers for single-token decode.
+/// Replayed with `ns_graph_launch` while `(x_ptr, state_key, splits)` stay unchanged.
+struct StaticGraph {
+    exec: *mut c_void,
+    x_ptr: usize,
+    state_key: u64,
+    splits: i64,
+}
+// SAFETY: CUDA graph exec handle owned by the driver, only accessed under its mutex.
+unsafe impl Send for StaticGraph {}
+
 struct RouteDev {
     bias: DevBuf,
     fold: Option<DevBuf>,
@@ -400,6 +411,10 @@ pub struct NemotronH {
     /// a decode pass's layers on this card replayed as one CUDA graph (the exec kept, its arguments updated each token):
     /// the ~350 small kernels a token back to back with no launch gaps between them (NS_NH_GRAPH=0: launched one by one)
     graph: std::sync::Mutex<GraphExec>,
+    /// static single-token decode graph replayed via `ns_graph_launch` with device-side `pos_dev`
+    static_graph: std::sync::Mutex<StaticGraph>,
+    /// 8-byte device buffer holding the current decode token position `p0` for `attn_dec_pos`
+    pos_dev: DevBuf,
     graph_off: std::sync::atomic::AtomicBool,
     /// the head part: the next pass's token picked here (argmax on the GPU, 4 bytes read back, not the logits)
     pick: std::sync::atomic::AtomicBool,
@@ -918,6 +933,21 @@ impl NemotronH {
 impl Drop for NemotronH {
     /// reads still filling the pools finish before the pools go
     fn drop(&mut self) {
+        if let Ok(mut sg) = self.static_graph.lock() {
+            if !sg.exec.is_null() {
+                // SAFETY: live GPU handle; sg.exec is owned by this NemotronH and destroyed once.
+                unsafe { (self.k.capture_drop)(self.raw(), sg.exec) };
+                sg.exec = std::ptr::null_mut();
+            }
+        }
+        if let Ok(mut ex) = self.graph.lock() {
+            for p in ex.0.drain(..) {
+                if !p.is_null() {
+                    // SAFETY: live GPU handle; each graph exec is owned by this NemotronH and destroyed once.
+                    unsafe { (self.k.capture_drop)(self.raw(), p) };
+                }
+            }
+        }
         for (_, v) in self.inflight.lock().unwrap().drain() {
             for (_, p) in v {
                 let _ = p.wait();
@@ -1325,7 +1355,9 @@ impl NemotronH {
         if silo.is_some() {
             log(format!("nemotronh: the silo's attention on {} (any length)", gpu.name));
         }
-        Ok(NemotronH { g, file: f, gpu, k, silo, layers, embd, output_norm, output, lo, hi, next: None, arena, cache, io, inflight: Default::default(), chunk, resident_rows, borrow_bytes, arena_home, lent: Default::default(), predict: std::env::var("NS_NH_PREDICT").map_or(true, |v| v != "0"), pred: Default::default(), pred_ahead: std::env::var("NS_NH_PRED_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1), pred_k: std::env::var("NS_NH_PRED_K").ok().and_then(|v| v.parse().ok()).unwrap_or(22), w16, dense_gemm_min: std::env::var("NS_NH_DENSE_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16), times: Default::default(), load_s, cpu, cpu_frac, dyn_vram: std::env::var("NS_NH_DYN_VRAM").is_ok_and(|v| v == "1"), overlap: std::env::var("NS_NH_OVERLAP").map_or(true, |v| v != "0"), dev_route: std::env::var("NS_NH_DEV_ROUTE").map_or(true, |v| v != "0"), hand_stage: std::sync::Mutex::new(None), graph: std::sync::Mutex::new(GraphExec(Vec::new())), graph_off: Default::default(), pick: Default::default(), picked: Default::default(), pre_k: std::env::var("NS_NH_PRE_K").ok().and_then(|v| v.parse().ok()).unwrap_or(8), tail_skip: std::env::var("NS_NH_TAIL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(8), tail_vram: std::env::var("NS_NH_TAIL_TIER").is_ok_and(|v| v == "vram"), copy_lane: std::env::var("NS_NH_COPY_LANE").map_or(true, |v| v != "0"), copy_batch, ring })
+        let pos_dev = DevBuf::new(&gpu, 8)?;
+        let static_graph = std::sync::Mutex::new(StaticGraph { exec: std::ptr::null_mut(), x_ptr: 0, state_key: 0, splits: -1 });
+        Ok(NemotronH { g, file: f, gpu, k, silo, layers, embd, output_norm, output, lo, hi, next: None, arena, cache, io, inflight: Default::default(), chunk, resident_rows, borrow_bytes, arena_home, lent: Default::default(), predict: std::env::var("NS_NH_PREDICT").map_or(true, |v| v != "0"), pred: Default::default(), pred_ahead: std::env::var("NS_NH_PRED_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1), pred_k: std::env::var("NS_NH_PRED_K").ok().and_then(|v| v.parse().ok()).unwrap_or(22), w16, dense_gemm_min: std::env::var("NS_NH_DENSE_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16), times: Default::default(), load_s, cpu, cpu_frac, dyn_vram: std::env::var("NS_NH_DYN_VRAM").is_ok_and(|v| v == "1"), overlap: std::env::var("NS_NH_OVERLAP").map_or(true, |v| v != "0"), dev_route: std::env::var("NS_NH_DEV_ROUTE").map_or(true, |v| v != "0"), hand_stage: std::sync::Mutex::new(None), graph: std::sync::Mutex::new(GraphExec(Vec::new())), static_graph, pos_dev, graph_off: Default::default(), pick: Default::default(), picked: Default::default(), pre_k: std::env::var("NS_NH_PRE_K").ok().and_then(|v| v.parse().ok()).unwrap_or(8), tail_skip: std::env::var("NS_NH_TAIL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(8), tail_vram: std::env::var("NS_NH_TAIL_TIER").is_ok_and(|v| v == "vram"), copy_lane: std::env::var("NS_NH_COPY_LANE").map_or(true, |v| v != "0"), copy_batch, ring })
     }
 
     /// A new conversation of up to `max_ctx` tokens
@@ -1515,8 +1547,10 @@ impl NemotronH {
     /// `src` into the front of `dst`, queued on the GPU's stream from the pinned ring (no wait)
     fn up(&self, dst: &DevBuf, src: &[u8]) -> Result<()> {
         dst.bounds(0, src.len())?;
+        static RING_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ring_off = *RING_OFF.get_or_init(|| std::env::var("NS_NH_RING").is_ok_and(|v| v == "0"));
         let mut r = self.ring.lock().unwrap();
-        if src.len() > r.0.len / 4 || std::env::var("NS_NH_RING").is_ok_and(|v| v == "0") {
+        if src.len() > r.0.len / 4 || ring_off {
             return dst.write(0, src);
         }
         if r.1 + src.len() > r.0.len {
@@ -1586,7 +1620,8 @@ impl NemotronH {
     }
 
     /// An attention layer on h [t, n_embd] (no positions): its output [t, n_embd]
-    fn attention(&self, a: &Attn, kc: &DevBuf, vc: &DevBuf, cap: usize, h: &DevBuf, t: usize, p0: usize) -> Result<DevBuf> {
+    #[allow(clippy::too_many_arguments)]
+    fn attention(&self, a: &Attn, kc: &DevBuf, vc: &DevBuf, cap: usize, h: &DevBuf, t: usize, p0: usize, dev_pos: Option<(&DevBuf, i64)>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let (hq, hk, d) = (g.heads, g.heads_kv, g.head);
         let hq8 = self.quantize(h.fp(), g.n_embd, t)?;
@@ -1598,6 +1633,21 @@ impl NemotronH {
         self.matmul(&a.v, h, Some(&hq8), t, &vr)?;
         let att = self.arena.f32(t * hq * d)?;
         let (ti, hqi, hki, di, ci, pi) = (t as i64, hq as i64, hk as i64, d as i64, cap as i64, p0 as i64);
+        if t == 1 {
+            if let (Some((pbuf, splits)), Some(sl)) = (dev_pos, self.silo) {
+                if let Some(dec_pos) = sl.attn_dec_pos {
+                    // SAFETY: pbuf holds an i64 token index updated on stream before graph replay;
+                    // q, kr, vr, kc, vc, att, scratch match ns_nhs_attn_dec_pos's contract in silo.h.
+                    let scratch = self.arena.bytes(unsafe { (sl.attn_scratch)(1, hqi, di, splits) })?;
+                    self.op("attention dec pos", || unsafe {
+                        dec_pos(self.raw(), q.fp(), kr.fp(), vr.fp(), kc.ptr(), vc.ptr(), hqi, hki, di, ci, pbuf.ptr().cast(), att.fp(), scratch.ptr(), splits)
+                    })?;
+                    let out = self.arena.f32(t * g.n_embd)?;
+                    self.matmul(&a.o, &att, None, t, &out)?;
+                    return Ok(out);
+                }
+            }
+        }
         // SAFETY: the rows and caches as named in nh.h.
         unsafe {
             self.op("kv store", || (k.kv_store)(self.raw(), kr.fp(), hki * di, vr.fp(), hki * di, ti, hki, di, ci, pi, kc.ptr(), vc.ptr()))?;
@@ -2045,6 +2095,68 @@ impl NemotronH {
             self.up(&tb, &bytes(&tp))?;
             self.up(&ib, &bytes(&ids))?;
             self.up(&wb, &ws.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+            let pgemm_on = std::env::var("NS_NHS_PGEMM").map_or(true, |v| v != "0");
+            let grouped_silo = if pgemm_on && !matches!(m.up.home, Home::Cached) && !matches!(m.down.home, Home::Cached) {
+                self.silo.and_then(|s| match (s.moe_prompt_supported, s.moe_prompt) {
+                    // SAFETY: pure arithmetic check on GGUF type and matrix dimensions.
+                    (Some(sup), Some(run))
+                        if unsafe { sup(m.up.ty.code() as i32, g.n_ff_exp as i64, ew as i64) } != 0
+                            && unsafe { sup(m.down.ty.code() as i32, ew as i64, g.n_ff_exp as i64) } != 0 =>
+                    {
+                        Some(run)
+                    }
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            let mo = if let Some(moe_prompt) = grouped_silo {
+                // Grouped tensor-core MoE prompt GEMM: all experts' up and down projections in two launches total
+                // (zero w16 expansion buffer, zero per-expert cuBLAS launch overhead).
+                const TILE_BM: usize = 64; // Matches BM=64 in kernels/llm/nemotronh/silo/pgemm.cu.
+                let mut tiles: Vec<i32> = Vec::with_capacity(groups.len() * 6);
+                let mut up_ptrs: Vec<u8> = Vec::with_capacity(groups.len() * 8);
+                let mut dn_ptrs: Vec<u8> = Vec::with_capacity(groups.len() * 8);
+                for (gi, &(x, first, n)) in groups.iter().enumerate() {
+                    up_ptrs.extend_from_slice(&(self.expert_at(&m.up, m.layer, false, x) as u64).to_le_bytes());
+                    dn_ptrs.extend_from_slice(&(self.expert_at(&m.down, m.layer, true, x) as u64).to_le_bytes());
+                    let mut off = 0;
+                    while off < n {
+                        tiles.extend_from_slice(&[gi as i32, (first + off) as i32, (n - off).min(TILE_BM) as i32]);
+                        off += TILE_BM;
+                    }
+                }
+                let ntiles = (tiles.len() / 3) as i64;
+                let (tlb, upb, dnb) = (self.arena.bytes(tiles.len() * 4)?, self.arena.bytes(up_ptrs.len())?, self.arena.bytes(dn_ptrs.len())?);
+                self.up(&tlb, &bytes(&tiles))?;
+                self.up(&upb, &up_ptrs)?;
+                self.up(&dnb, &dn_ptrs)?;
+                let xh = self.arena.bytes(n_e * ew * 2)?;
+                // SAFETY: n_e rows of the latent, half, in expert order.
+                self.op("gather", || unsafe { (k.gather_half)(self.raw(), lat.fp(), rb.ptr().cast(), xh.ptr(), ew as i64, n_e as i64) })?;
+                let u = self.arena.f32(n_e * g.n_ff_exp)?;
+                // SAFETY: up_ptrs holds valid device pointers for each group, tiles indexes groups/rows within bounds.
+                self.op("moe prompt up", || unsafe {
+                    moe_prompt(self.raw(), m.up.ty.code() as i32, upb.ptr().cast(), g.n_ff_exp as i64, ew as i64, xh.ptr(), u.fp(), tlb.ptr().cast(), ntiles)
+                })?;
+                if let Some(su) = &m.up_scale {
+                    self.scale_rows(u.fp(), &order.iter().map(|&j| su[ent[j].1]).collect::<Vec<f32>>(), g.n_ff_exp)?;
+                }
+                lap("expert up");
+                let uh = self.arena.bytes(n_e * g.n_ff_exp * 2)?;
+                // SAFETY: n_e * n_ff_exp floats -> half(relu^2).
+                self.op("relu2 half", || unsafe { (k.relu2_half)(self.raw(), u.fp(), uh.ptr(), (n_e * g.n_ff_exp) as i64) })?;
+                let dn = self.arena.f32(n_e * ew)?;
+                // SAFETY: dn_ptrs holds valid device pointers for each group, tiles indexes groups/rows within bounds.
+                self.op("moe prompt down", || unsafe {
+                    moe_prompt(self.raw(), m.down.ty.code() as i32, dnb.ptr().cast(), ew as i64, g.n_ff_exp as i64, uh.ptr(), dn.fp(), tlb.ptr().cast(), ntiles)
+                })?;
+                lap("expert down");
+                let mo = self.arena.f32(t * ew)?;
+                // SAFETY: mo [t, latent], dn [entries, latent], the token pointers, places and weights as named in nh.h.
+                self.op("moe combine", || unsafe { (k.moe_combine_ids)(self.raw(), mo.fp(), dn.fp(), tb.ptr().cast(), ib.ptr().cast(), wb.fp(), t as i64, ew as i64) })?;
+                mo
+            } else {
             // SAFETY: arithmetic only.
             let (lq, uq) = unsafe { ((k.q8_1_bytes)(ew as i64, 1), (k.q8_1_bytes)(g.n_ff_exp as i64, 1)) };
             let xg = self.arena.bytes(n_e * lq)?;
@@ -2111,6 +2223,8 @@ impl NemotronH {
             let mo = self.arena.f32(t * ew)?;
             // SAFETY: mo [t, latent], dn [entries, latent], the token pointers, places and weights as named in nh.h.
             self.op("moe combine", || unsafe { (k.moe_combine_ids)(self.raw(), mo.fp(), dn.fp(), tb.ptr().cast(), ib.ptr().cast(), wb.fp(), t as i64, ew as i64) })?;
+            mo
+            };
             mo
         };
         // the CPU's experts, multiplied while the GPU runs its own, then added to theirs
@@ -2262,7 +2376,9 @@ impl NemotronH {
         self.run_layers(s, &x, t, p0)?;
         // the next card's part: the rows through host memory
         if let Some(nx) = &self.next {
-            if t <= SMALL && std::env::var("NS_NH_PEER_HAND").map_or(true, |v| v != "0") {
+            static PEER_HAND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let peer_hand = *PEER_HAND.get_or_init(|| std::env::var("NS_NH_PEER_HAND").map_or(true, |v| v != "0"));
+            if t <= SMALL && peer_hand {
                 // the next card waits for the copy on its stream; nothing here waits (the staging is free again before the
                 // next decode pass: that pass starts after this one's logits were read)
                 let bytes = t * g.n_embd * 4;
@@ -2307,9 +2423,99 @@ impl NemotronH {
         Ok(all.chunks_exact(g.vocab).map(|c| c.to_vec()).collect())
     }
 
-    /// This part's layers on x [t, n_embd] in place (at positions from p0): a decode pass captured as one graph when
-    /// every layer's work stays on the device (the experts resident, routed there)
+    /// Fingerprint of the session's device buffers in `self.lo..self.hi` so static graph replay invalidates if sessions switch.
+    fn session_state_key(&self, s: &Session) -> u64 {
+        // FNV-1a 64-bit hash over layer state buffer pointers and max_ctx.
+        let mut h: u64 = 0xcbf29ce484222325 ^ (s.max_ctx as u64);
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        for st in &s.layers[self.lo..self.hi] {
+            match st {
+                LState::Mamba { conv, s: ss } => {
+                    mix(conv.ptr() as usize as u64);
+                    mix(ss.ptr() as usize as u64);
+                }
+                LState::Attn { k, v } => {
+                    mix(k.ptr() as usize as u64);
+                    mix(v.ptr() as usize as u64);
+                }
+                LState::None => {}
+            }
+        }
+        h
+    }
+
+    /// This part's layers on x [t, n_embd] in place (at positions from p0): a decode pass replayed as one static CUDA
+    /// graph when every layer's work stays on the device (and `attn_dec_pos` reads `p0` from device memory)
     fn run_layers(&self, s: &Session, x: &DevBuf, t: usize, p0: usize) -> Result<()> {
+        static STATIC_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let static_on = *STATIC_ON.get_or_init(|| std::env::var("NS_NH_STATIC_GRAPH").map_or(true, |v| v != "0"));
+        if t == 1 && self.graphable() && static_on {
+            if let Some(sl) = self.silo.filter(|sl| sl.attn_dec_pos.is_some()) {
+                let k = self.k;
+                let has_attn = (self.lo..self.hi).any(|l| self.g.kinds[l] == Kind::Attn);
+                // SAFETY: pure arithmetic + cached SM query on a live GPU handle.
+                let splits = if has_attn { unsafe { (sl.attn_splits)(self.raw(), 1, self.g.heads_kv as i64, (p0 + 1) as i64) } } else { 0 };
+                let x_ptr = x.ptr() as usize;
+                let state_key = self.session_state_key(s);
+                if has_attn {
+                    self.up(&self.pos_dev, &(p0 as i64).to_le_bytes())?;
+                }
+                let mut sg = self.static_graph.lock().unwrap();
+                if !sg.exec.is_null() && sg.x_ptr == x_ptr && sg.state_key == state_key && sg.splits == splits {
+                    // SAFETY: sg.exec was captured with identical x, session state, arena mark, and split count; pos_dev was updated above.
+                    ffi::check(unsafe { (k.graph_launch)(self.raw(), sg.exec) }, "launching static decode graph")?;
+                    self.times.lock().unwrap().passes += 1;
+                    return Ok(());
+                }
+                let mark = self.arena.mark();
+                let before_spills = self.arena.spills.load(std::sync::atomic::Ordering::Relaxed);
+                let h = self.arena.f32(t * self.g.n_embd)?;
+                if !sg.exec.is_null() {
+                    // SAFETY: must destroy superseded graph exec before capture_begin; cudaGraphExecDestroy during capture invalidates it.
+                    unsafe { (k.capture_drop)(self.raw(), sg.exec) };
+                    sg.exec = std::ptr::null_mut();
+                }
+                // SAFETY: a live GPU handle.
+                ffi::check(unsafe { (k.capture_begin)(self.raw()) }, "starting static graph capture")?;
+                let r = self.layer_range(s, x, &h, t, p0, self.lo, self.hi, Some((&self.pos_dev, splits)));
+                let r = match r {
+                    Ok(()) => {
+                        // SAFETY: stream is actively capturing; sg.exec receives the instantiated graph exec.
+                        ffi::check(unsafe { (k.capture_launch_keep)(self.raw(), &mut sg.exec) }, "instantiating static decode graph")
+                    }
+                    Err(err) => {
+                        // SAFETY: stream is actively capturing.
+                        unsafe { (k.capture_abort)(self.raw()) };
+                        Err(err)
+                    }
+                };
+                self.arena.rewind(mark);
+                let after_spills = self.arena.spills.load(std::sync::atomic::Ordering::Relaxed);
+                match r {
+                    Ok(()) => {
+                        if after_spills == before_spills {
+                            sg.x_ptr = x_ptr;
+                            sg.state_key = state_key;
+                            sg.splits = splits;
+                        } else if !sg.exec.is_null() {
+                            // SAFETY: a temporary buffer spilled outside the arena and was dropped; do not replay.
+                            unsafe { (k.capture_drop)(self.raw(), sg.exec) };
+                            sg.exec = std::ptr::null_mut();
+                        }
+                        self.times.lock().unwrap().passes += 1;
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        eprintln!("nemotronh: static decode graph failed ({}): launching kernel by kernel from now on", err.0);
+                        self.graph_off.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return self.run_layers_plain(s, x, t, p0);
+                    }
+                }
+            }
+        }
         if t == 1 && self.graphable() {
             // a graph every few layers (NS_NH_GRAPH_LAYERS, 4): the card starts on the first while the host captures the
             // next (one graph of the card's ~28 layers kept the card idle for the whole capture, ~0.9 ms a token)
@@ -2327,7 +2533,7 @@ impl NemotronH {
                 }
                 // SAFETY: a live handle.
                 ffi::check(unsafe { (k.capture_begin)(self.raw()) }, "starting a graph capture")?;
-                let r = self.layer_range(s, x, &h, t, p0, lo, hi);
+                let r = self.layer_range(s, x, &h, t, p0, lo, hi, None);
                 let r = match r {
                     // SAFETY: a live handle, capturing; the slot holds this chunk's exec or null.
                     Ok(()) => ffi::check(unsafe { (k.capture_launch_keep)(self.raw(), &mut ex.0[ci]) }, "launching the decode graph"),
@@ -2341,7 +2547,7 @@ impl NemotronH {
                     // the chunks launched so far ran; this one did not: the rest uncaptured, and no graphs from now on
                     eprintln!("nemotronh: the decode graph failed ({}): launching kernel by kernel from now on", err.0);
                     self.graph_off.store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.layer_range(s, x, &h, t, p0, lo, self.hi)?;
+                    self.layer_range(s, x, &h, t, p0, lo, self.hi, None)?;
                     break;
                 }
                 lo = hi;
@@ -2371,19 +2577,21 @@ impl NemotronH {
 
     fn run_layers_plain(&self, s: &Session, x: &DevBuf, t: usize, p0: usize) -> Result<()> {
         let h = self.arena.f32(t * self.g.n_embd)?;
-        self.layer_range(s, x, &h, t, p0, self.lo, self.hi)?;
+        self.layer_range(s, x, &h, t, p0, self.lo, self.hi, None)?;
         self.times.lock().unwrap().passes += 1;
         Ok(())
     }
 
     /// Layers lo..hi on x in place, h their pre-norm's rows
     #[allow(clippy::too_many_arguments)]
-    fn layer_range(&self, s: &Session, x: &DevBuf, h: &DevBuf, t: usize, p0: usize, lo: usize, hi: usize) -> Result<()> {
+    fn layer_range(&self, s: &Session, x: &DevBuf, h: &DevBuf, t: usize, p0: usize, lo: usize, hi: usize, dev_pos: Option<(&DevBuf, i64)>) -> Result<()> {
         let g = &self.g;
         let h = h.view(0, h.len)?;
-        let prof = std::env::var("NS_NH_PROFILE").is_ok_and(|v| v == "1");
+        static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static ADD_RMS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof = *PROF.get_or_init(|| std::env::var("NS_NH_PROFILE").is_ok_and(|v| v == "1"));
         // decode: a layer's residual add and the next one's norm in one kernel (NS_NH_ADD_RMS=0: two)
-        let fuse = t <= SMALL && !prof && std::env::var("NS_NH_ADD_RMS").map_or(true, |v| v != "0");
+        let fuse = t <= SMALL && !prof && *ADD_RMS.get_or_init(|| std::env::var("NS_NH_ADD_RMS").map_or(true, |v| v != "0"));
         let mut normed = false;
         for l in lo..hi {
             let (ly, st) = (&self.layers[l], &s.layers[l]);
@@ -2396,7 +2604,7 @@ impl NemotronH {
             let guess_x = (t == 1 && g.kinds[l] == Kind::Moe && self.predict).then_some(x);
             let out = match (&ly.mix, st) {
                 (Mix::Mamba(m), LState::Mamba { conv, s: ss }) => self.mamba(m, conv, ss, &h, t)?,
-                (Mix::Attn(a), LState::Attn { k, v }) => self.attention(a, k, v, s.max_ctx, &h, t, p0)?,
+                (Mix::Attn(a), LState::Attn { k, v }) => self.attention(a, k, v, s.max_ctx, &h, t, p0, dev_pos)?,
                 (Mix::Moe(m), LState::None) => self.moe(m, &h, t, guess_x)?,
                 _ => return Err(e(format!("layer {l}: its state and its weights disagree"))),
             };
