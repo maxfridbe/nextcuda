@@ -409,6 +409,25 @@ template<> __device__ __forceinline__ void iscale<nsq::Q2_K>(const uint8_t* b, i
     s0 = a & 15; s1 = c & 15; m0 = a >> 4; m1 = c >> 4;
     d = nsq::half_at(b + 80); dm = nsq::half_at(b + 82);
 }
+template<> __device__ __forceinline__ void iscale<nsq::Q3_K>(const uint8_t* b, int s, int& s0, int& s1, int& m0, int& m1, float& d, float& dm) {
+    const uint8_t* sc = b + 96;
+    auto sc_at = [&](int k) {
+        const int lo = k < 8 ? (sc[k] & 15) : (sc[k - 8] >> 4);
+        const int hi = (sc[8 + (k & 3)] >> (2 * (k >> 2))) & 3;
+        return (lo | (hi << 4)) - 32;
+    };
+    s0 = sc_at(2 * s); s1 = sc_at(2 * s + 1); m0 = m1 = 0;
+    d = nsq::half_at(b + 108); dm = 0.f;
+}
+template<> __device__ __forceinline__ void iscale<nsq::IQ1_M>(const uint8_t* b, int s, int& s0, int& s1, int& m0, int& m1, float& d, float& dm) {
+    const uint32_t sc0 = nsq::u16_at(b + 48), sc1 = nsq::u16_at(b + 50), sc2 = nsq::u16_at(b + 52), sc3 = nsq::u16_at(b + 54);
+    const __half_raw hr = {(unsigned short) ((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000))};
+    const uint32_t sc = nsq::u16_at(b + 48 + 2 * (s / 2));
+    s0 = 2 * (int) ((sc >> (6 * (s & 1))) & 7) + 1;
+    s1 = 2 * (int) ((sc >> (6 * (s & 1) + 3)) & 7) + 1;
+    m0 = m1 = 0;
+    d = 0.125f * __half2float(__half(hr)); dm = 0.f;
+}
 template<> __device__ __forceinline__ void iscale<nsq::Q4_K>(const uint8_t* b, int s, int& s0, int& s1, int& m0, int& m1, float& d, float& dm) {
     int sc, m;
     nsq::scale_min_k4(b + 4, s, sc, m);
@@ -812,19 +831,27 @@ inline Ws& wspace(int dev) {
     static Ws w[64];
     return w[dev & 63];
 }
+inline void dev_props(int dev, int& nsm, int& major) {
+    static int s_nsm[64] = {}, s_maj[64] = {};
+    const int idx = dev & 63;
+    if (!s_nsm[idx]) {
+        cudaDeviceGetAttribute(&s_nsm[idx], cudaDevAttrMultiProcessorCount, dev);
+        cudaDeviceGetAttribute(&s_maj[idx], cudaDevAttrComputeCapabilityMajor, dev);
+    }
+    nsm = s_nsm[idx];
+    major = s_maj[idx];
+}
 constexpr size_t WS_FLOATS = (size_t) 8 << 20;   // 32 MiB
 
 template<int T, int NT, int WN, int PW, int G, int NR>
-void kmm_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
+void kmm_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, int dev, cudaStream_t s) {
     constexpr int BN = 8 * NT * WN;
     constexpr size_t sm = smem<T, BN, NR>();
     static bool set[64] = {};
-    static int nsm[64] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int nsm = 0, major = 0;
+    dev_props(dev, nsm, major);
     if (!set[dev & 63]) {
         cudaFuncSetAttribute(kmm_k<T, NT, WN, PW, G, NR>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
-        cudaDeviceGetAttribute(&nsm[dev & 63], cudaDevAttrMultiProcessorCount, dev);
         set[dev & 63] = true;
     }
     // too few tiles for the GPU (short prompts, narrow matrices): K split until about two a multiprocessor, each
@@ -834,7 +861,7 @@ void kmm_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t
     int parts = 1;
     const Ws& w = wspace(dev);
     const size_t out = (size_t) ntok * n_out;
-    while ((size_t) gx * gy * parts < (size_t) 2 * nsm[dev & 63] && nall / (parts + 1) >= 2 && (size_t) (parts + 1) * out <= w.floats) ++parts;
+    while ((size_t) gx * gy * parts < (size_t) 2 * nsm && nall / (parts + 1) >= 2 && (size_t) (parts + 1) * out <= w.floats) ++parts;
     float* dst = parts > 1 ? w.p : y;
     kmm_k<T, NT, WN, PW, G, NR><<<dim3(gx, gy, (unsigned) parts), 128 * WN + 32 * PW, sm, s>>>(W, rb, x, dst, (int) K, (int) n_out, (int) ntok,
                                                                                           (int) tpad(ntok), out);
@@ -897,7 +924,7 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
     constexpr int MW = Q8 && J >= 64 ? 2 : 1, NTW = NT / MW;
     const int RB = (warp / MW) * 16 * MW, NB = (warp % MW) * NTW;
     uint32_t i4t[4];
-    nsq::iq4nl_table(i4t);
+    if constexpr (T == nsq::IQ4_XS) nsq::iq4nl_table(i4t);
     const int nch = K / CH, ntx = (ntok + J - 1) / J, nty = (n_out + MI - 1) / MI;
     const int total = h2 ? (int) gridDim.x * nch : ntx * nty * nch;   // (h2: a tile a block)
     int kbc = (int) ((int64_t) blockIdx.x * total / gridDim.x);
@@ -917,7 +944,6 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
     const int row0 = h2 && tile >= full ? full * MI + (tile - full) * h2 : (tile / ntx) * MI, tok0 = (tile % ntx) * J;
     const int hr = h2 && tile >= full ? min(h2, n_out - row0) : MI;
     float acc[NT][4];
-    int ai[NT][4];
 #pragma unroll
     for (int i = 0; i < NT; ++i)
 #pragma unroll
@@ -1056,7 +1082,7 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
             if (hh == 0) xload(c, 1);
             else if (c + 1 < c1) xload(c + 1, 0);
             if constexpr (Q8) {
-                // 4 pieces: the warp's MW m-tiles' A fragments, its NTW n-tiles' B, each piece's sums scaled on their own
+                // 4 pieces: stream 2 n-tiles at a time (matching ldsm4) to avoid spilling registers on sm_120/sm_86
 #pragma unroll (J <= 32 || J > 64 ? 4 : Q8U)
                 for (int pl = 0; pl < 4; ++pl) {
                     const int p = 4 * hh + pl;
@@ -1064,100 +1090,111 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
 #pragma unroll
                     for (int m = 0; m < MW; ++m)
                         ldsm4(sm + S::W + swz2(RB + m * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, 2 * p + (lane >> 4)), a[m][0], a[m][1], a[m][2], a[m][3]);
-                    int bf[NTW][2];
 #pragma unroll
-                    for (int n2 = 0; n2 + 1 < NTW; n2 += 2)
-                        ldsm4(sm + S::X + swz((NB + n2) * 8 + (lane & 7) + (lane >> 4) * 8, 2 * pl + ((lane >> 3) & 1)), bf[n2][0], bf[n2][1], bf[n2 + 1][0],
-                              bf[n2 + 1][1]);
-                    if (NTW & 1)
+                    for (int n2 = 0; n2 + 1 < NTW; n2 += 2) {
+                        int b0, b1, b2, b3;
+                        ldsm4(sm + S::X + swz((NB + n2) * 8 + (lane & 7) + (lane >> 4) * 8, 2 * pl + ((lane >> 3) & 1)), b0, b1, b2, b3);
+                        const float2 dx0 = *(const float2*) (sm + S::XD + (pl * J + (NB + n2) * 8 + 2 * q) * 4);
+                        const float2 dx1 = *(const float2*) (sm + S::XD + (pl * J + (NB + n2 + 1) * 8 + 2 * q) * 4);
+#pragma unroll
+                        for (int m = 0; m < MW; ++m) {
+                            const float wa = ((const float*) (sm + S::WS))[(RB + m * 16 + g) * 8 + p], wb = ((const float*) (sm + S::WS))[(RB + m * 16 + g + 8) * 8 + p];
+                            int c0[4], c1[4];
+                            imma32(c0, a[m][0], a[m][1], a[m][2], a[m][3], b0, b1);
+                            imma32(c1, a[m][0], a[m][1], a[m][2], a[m][3], b2, b3);
+                            float* A0 = acc[m * NTW + n2];
+                            A0[0] += (dx0.x * wa) * (float) c0[0];
+                            A0[1] += (dx0.y * wa) * (float) c0[1];
+                            A0[2] += (dx0.x * wb) * (float) c0[2];
+                            A0[3] += (dx0.y * wb) * (float) c0[3];
+                            float* A1 = acc[m * NTW + n2 + 1];
+                            A1[0] += (dx1.x * wa) * (float) c1[0];
+                            A1[1] += (dx1.y * wa) * (float) c1[1];
+                            A1[2] += (dx1.x * wb) * (float) c1[2];
+                            A1[3] += (dx1.y * wb) * (float) c1[3];
+                        }
+                    }
+                    if constexpr ((NTW & 1) != 0) {
+                        int b0, b1;
                         asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
-                                     : "=r"(bf[NTW - 1][0]), "=r"(bf[NTW - 1][1])
+                                     : "=r"(b0), "=r"(b1)
                                      : "r"((unsigned) __cvta_generic_to_shared(sm + S::X + swz((NB + NTW - 1) * 8 + (lane & 7), 2 * pl + ((lane >> 3) & 1)))));
-                    float2 dx[NTW];
+                        const float2 dx0 = *(const float2*) (sm + S::XD + (pl * J + (NB + NTW - 1) * 8 + 2 * q) * 4);
 #pragma unroll
-                    for (int j = 0; j < NTW; ++j) dx[j] = *(const float2*) (sm + S::XD + (pl * J + (NB + j) * 8 + 2 * q) * 4);
-#pragma unroll
-                    for (int m = 0; m < MW; ++m) {
-                        const float wa = ((const float*) (sm + S::WS))[(RB + m * 16 + g) * 8 + p], wb = ((const float*) (sm + S::WS))[(RB + m * 16 + g + 8) * 8 + p];
-                        int cc[NTW][4];
-#pragma unroll
-                        for (int j = 0; j < NTW; ++j) imma32(cc[j], a[m][0], a[m][1], a[m][2], a[m][3], bf[j][0], bf[j][1]);
-#pragma unroll
-                        for (int j = 0; j < NTW; ++j) {
-                            float* A = acc[m * NTW + j];
-                            A[0] += (dx[j].x * wa) * (float) cc[j][0];
-                            A[1] += (dx[j].y * wa) * (float) cc[j][1];
-                            A[2] += (dx[j].x * wb) * (float) cc[j][2];
-                            A[3] += (dx[j].y * wb) * (float) cc[j][3];
+                        for (int m = 0; m < MW; ++m) {
+                            const float wa = ((const float*) (sm + S::WS))[(RB + m * 16 + g) * 8 + p], wb = ((const float*) (sm + S::WS))[(RB + m * 16 + g + 8) * 8 + p];
+                            int c0[4];
+                            imma32(c0, a[m][0], a[m][1], a[m][2], a[m][3], b0, b1);
+                            float* A0 = acc[m * NTW + NTW - 1];
+                            A0[0] += (dx0.x * wa) * (float) c0[0];
+                            A0[1] += (dx0.y * wa) * (float) c0[1];
+                            A0[2] += (dx0.x * wb) * (float) c0[2];
+                            A0[3] += (dx0.y * wb) * (float) c0[3];
                         }
                     }
                 }
             } else if (R0 < hr) {
-            // vec_dot: 4 pieces, the warp's 16 rows' A fragments by ldmatrix against the NT n-tiles
+            // vec_dot: 4 pieces, the warp's 16 rows' A fragments by ldmatrix against the NT n-tiles, streamed in ldsm4
+            // groups (2 for !HV, 4 for HV) to eliminate register spills while keeping identical sums
+            int ai[NT][4];
 #pragma unroll
             for (int i = 0; i < NT; ++i)
 #pragma unroll
                 for (int k = 0; k < 4; ++k) ai[i][k] = 0;
-#pragma unroll (Q8 && J <= 32 ? 4 : 1)
+#pragma unroll 1
             for (int pl = 0; pl < 4; ++pl) {
                 const int p = 4 * hh + pl;
                 int a[4];
                 ldsm4(sm + S::W + swz2(R0 + (lane & 7) + ((lane >> 3) & 1) * 8, 2 * p + (lane >> 4)), a[0], a[1], a[2], a[3]);
-                char2 sA = make_char2(1, 1), sB = make_char2(1, 1);
-                if constexpr (!Q8) {
-                    sA = *(const char2*) (sm + S::WS + (R0 + g) * 16 + 2 * p);
-                    sB = *(const char2*) (sm + S::WS + (R0 + g + 8) * 16 + 2 * p);
-                }
+                const char2 sA = *(const char2*) (sm + S::WS + (R0 + g) * 16 + 2 * p);
+                const char2 sB = *(const char2*) (sm + S::WS + (R0 + g + 8) * 16 + 2 * p);
 #pragma unroll
                 for (int h = 0; h < (HV ? 2 : 1); ++h) {
                     const int sg = (int8_t) (h ? sA.y : sA.x), s8 = (int8_t) (h ? sB.y : sB.x);
-                    // all the n-tiles' B fragments first (ldmatrix x4: two n-tiles' 16-byte halves, or for k16 four
-                    // n-tiles' half h), then their mma, then the scaling - no load-to-mma-to-add chain an n-tile
-                    int bf[NT][2];
-                    if (!HV) {
+                    if constexpr (!HV) {
 #pragma unroll
-                        for (int n2 = 0; n2 + 1 < NT; n2 += 2)
-                            ldsm4(sm + S::X + o + swz(n2 * 8 + (lane & 7) + (lane >> 4) * 8, 2 * pl + ((lane >> 3) & 1)), bf[n2][0], bf[n2][1], bf[n2 + 1][0],
-                                  bf[n2 + 1][1]);
-                        if (NT & 1)
+                        for (int n2 = 0; n2 + 1 < NT; n2 += 2) {
+                            int b0, b1, b2, b3;
+                            ldsm4(sm + S::X + o + swz(n2 * 8 + (lane & 7) + (lane >> 4) * 8, 2 * pl + ((lane >> 3) & 1)), b0, b1, b2, b3);
+                            int c0[4], c1[4];
+                            imma32(c0, a[0], a[1], a[2], a[3], b0, b1);
+                            imma32(c1, a[0], a[1], a[2], a[3], b2, b3);
+                            ai[n2][0] += c0[0] * sg; ai[n2][1] += c0[1] * sg; ai[n2][2] += c0[2] * s8; ai[n2][3] += c0[3] * s8;
+                            ai[n2 + 1][0] += c1[0] * sg; ai[n2 + 1][1] += c1[1] * sg; ai[n2 + 1][2] += c1[2] * s8; ai[n2 + 1][3] += c1[3] * s8;
+                        }
+                        if constexpr ((NT & 1) != 0) {
+                            int b0, b1;
                             asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
-                                         : "=r"(bf[NT - 1][0]), "=r"(bf[NT - 1][1])
+                                         : "=r"(b0), "=r"(b1)
                                          : "r"((unsigned) __cvta_generic_to_shared(sm + S::X + o + swz((NT - 1) * 8 + (lane & 7), 2 * pl + ((lane >> 3) & 1)))));
-                    } else {
-#pragma unroll
-                        for (int n4 = 0; n4 + 3 < NT; n4 += 4)
-                            ldsm4(sm + S::X + o + swz(n4 * 8 + (lane & 7) + (lane >> 3) * 8, 2 * pl + h), bf[n4][0], bf[n4 + 1][0], bf[n4 + 2][0], bf[n4 + 3][0]);
-#pragma unroll
-                        for (int nt = NT & ~3; nt < NT; ++nt)
-                            asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];"
-                                         : "=r"(bf[nt][0])
-                                         : "r"((unsigned) __cvta_generic_to_shared(sm + S::X + o + swz(nt * 8 + (lane & 7), 2 * pl + h))));
-                    }
-                    int cc[NT][4];
-#pragma unroll
-                    for (int nt = 0; nt < NT; ++nt) {
-                        if (!HV) imma32(cc[nt], a[0], a[1], a[2], a[3], bf[nt][0], bf[nt][1]);
-                        else imma16(cc[nt], a[2 * h], a[2 * h + 1], bf[nt][0]);
-                    }
-                    if constexpr (Q8) {
-                        // a piece's sums scaled on their own (x's scale and the block's, both a 32's): as MMQ's Q8_0
-                        (void) sg; (void) s8;
-                        const float wa = ((const float*) (sm + S::WS))[(R0 + g) * 8 + p], wb = ((const float*) (sm + S::WS))[(R0 + g + 8) * 8 + p];
-#pragma unroll
-                        for (int nt = 0; nt < NT; ++nt) {
-                            const float2 dx = *(const float2*) (sm + S::XD + (pl * J + nt * 8 + 2 * q) * 4);
-                            acc[nt][0] += (dx.x * wa) * (float) cc[nt][0];
-                            acc[nt][1] += (dx.y * wa) * (float) cc[nt][1];
-                            acc[nt][2] += (dx.x * wb) * (float) cc[nt][2];
-                            acc[nt][3] += (dx.y * wb) * (float) cc[nt][3];
+                            int c0[4];
+                            imma32(c0, a[0], a[1], a[2], a[3], b0, b1);
+                            ai[NT - 1][0] += c0[0] * sg; ai[NT - 1][1] += c0[1] * sg; ai[NT - 1][2] += c0[2] * s8; ai[NT - 1][3] += c0[3] * s8;
                         }
                     } else {
 #pragma unroll
-                        for (int nt = 0; nt < NT; ++nt) {
-                            ai[nt][0] += cc[nt][0] * sg;
-                            ai[nt][1] += cc[nt][1] * sg;
-                            ai[nt][2] += cc[nt][2] * s8;
-                            ai[nt][3] += cc[nt][3] * s8;
+                        for (int n4 = 0; n4 + 3 < NT; n4 += 4) {
+                            int b0, b1, b2, b3;
+                            ldsm4(sm + S::X + o + swz(n4 * 8 + (lane & 7) + (lane >> 3) * 8, 2 * pl + h), b0, b1, b2, b3);
+                            int c0[4], c1[4], c2[4], c3[4];
+                            imma16(c0, a[2 * h], a[2 * h + 1], b0);
+                            imma16(c1, a[2 * h], a[2 * h + 1], b1);
+                            imma16(c2, a[2 * h], a[2 * h + 1], b2);
+                            imma16(c3, a[2 * h], a[2 * h + 1], b3);
+                            ai[n4][0] += c0[0] * sg; ai[n4][1] += c0[1] * sg; ai[n4][2] += c0[2] * s8; ai[n4][3] += c0[3] * s8;
+                            ai[n4 + 1][0] += c1[0] * sg; ai[n4 + 1][1] += c1[1] * sg; ai[n4 + 1][2] += c1[2] * s8; ai[n4 + 1][3] += c1[3] * s8;
+                            ai[n4 + 2][0] += c2[0] * sg; ai[n4 + 2][1] += c2[1] * sg; ai[n4 + 2][2] += c2[2] * s8; ai[n4 + 2][3] += c2[3] * s8;
+                            ai[n4 + 3][0] += c3[0] * sg; ai[n4 + 3][1] += c3[1] * sg; ai[n4 + 3][2] += c3[2] * s8; ai[n4 + 3][3] += c3[3] * s8;
+                        }
+#pragma unroll
+                        for (int nt = NT & ~3; nt < NT; ++nt) {
+                            int b0;
+                            asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];"
+                                         : "=r"(b0)
+                                         : "r"((unsigned) __cvta_generic_to_shared(sm + S::X + o + swz(nt * 8 + (lane & 7), 2 * pl + h))));
+                            int c0[4];
+                            imma16(c0, a[2 * h], a[2 * h + 1], b0);
+                            ai[nt][0] += c0[0] * sg; ai[nt][1] += c0[1] * sg; ai[nt][2] += c0[2] * s8; ai[nt][3] += c0[3] * s8;
                         }
                     }
                 }
@@ -1246,42 +1283,33 @@ __global__ void mq_fixup_k(float* __restrict__ y, const float* __restrict__ fixu
 
 // mq_go's thread blocks for a launch (stream-k when fewer than the tiles): the one-row products (v1_k) split a row's sums
 // where these blocks do
-inline int mq_blocks(bool q8, int J, int64_t n_out, int64_t K, int64_t ntok, int nsm, int major) {
+inline int mq_blocks(bool q8, int J, int64_t n_out, int64_t K, int64_t ntok, int dev, int nsm, int major) {
     const int ntiles = (int) (((ntok + J - 1) / J) * ((n_out + MI - 1) / MI)), slots = (J <= 64 ? 2 : 1) * nsm;
     const int waves = (ntiles + slots - 1) / slots;
     const int total = ntiles * (int) (K / CH);
     const bool spread = q8 && major < 9;
     const int minch = q8 ? 2 : 8;
     int nb = 100 * ntiles / (slots * waves) >= 90 ? ntiles : spread && ntiles >= slots ? slots : std::max(ntiles, std::min(slots, total / minch));
-    int dev = 0;
-    cudaGetDevice(&dev);
     if ((size_t) nb * MI * J > wspace(dev).floats) nb = ntiles;   // (no room reserved: plain tiling)
     return nb;
 }
 
 template<int T, int J>
-void mq_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
+void mq_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, int dev, cudaStream_t s) {
     constexpr size_t sm = msmem<T, J>();
     static bool set[64] = {};
-    static int nsm[64] = {}, major[64] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int nsm = 0, major = 0;
+    dev_props(dev, nsm, major);
     if (!set[dev & 63]) {
         cudaFuncSetAttribute(mq_k<T, J>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
-        cudaDeviceGetAttribute(&nsm[dev & 63], cudaDevAttrMultiProcessorCount, dev);
-        cudaDeviceGetAttribute(&major[dev & 63], cudaDevAttrComputeCapabilityMajor, dev);
         set[dev & 63] = true;
     }
     // two thread blocks an SM over all the (tile, chunk) iterations; tiling alone where it already fills the waves
     // to 90 % (as MMQ: no fixup then)
-    const int ntiles = (int) (((ntok + J - 1) / J) * ((n_out + MI - 1) / MI)), slots = (J <= 64 ? 2 : 1) * nsm[dev & 63];
+    const int ntiles = (int) (((ntok + J - 1) / J) * ((n_out + MI - 1) / MI)), slots = (J <= 64 ? 2 : 1) * nsm;
     const int waves = (ntiles + slots - 1) / slots;
     const Ws& wsp = wspace(dev);
-    // (fewer tiles than slots: a block for each slot, 8 chunks a block at least. More, for Q8_0 on the 3060: a block a
-    // slot, each its share of the iterations across the tiles - MMQ's stream-k - not a last wave of few tiles; measured
-    // slower on the 5070, and for the other types the plain tiles kept as they were measured. Q8_0's blocks at least 2
-    // chunks: the narrow k / v matrices' short prompts on every slot, as MMQ - 3-5% there): mq_blocks
-    int nb = mq_blocks(T == nsq::Q8_0, J, n_out, K, ntok, nsm[dev & 63], major[dev & 63]);
+    int nb = mq_blocks(T == nsq::Q8_0, J, n_out, K, ntok, dev, nsm, major);
     // (option bit 0, plain tiling of one column tile in two waves or more, the last under 90 % full: the waves before the last of MI-row tiles, the
     // rest's rows spread over every slot in tiles of h2 - a multiple of 16 - so the last wave is as long as it needs)
     int full = 0, h2 = 0;
@@ -1480,8 +1508,12 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                 hg[2] = nsq::u32_at(bg + 70); h8[2] = nsq::u32_at(b8 + 70);
             } else if constexpr (T == nsq::IQ3_XXS) {
                 da = make_float2(0.25f * nsq::half_at(bg), 0.f); db = make_float2(0.25f * nsq::half_at(b8), 0.f);
-            } else if constexpr (T == nsq::IQ2_S) {
+            } else if constexpr (T == nsq::IQ2_S || T == nsq::IQ2_XS || T == nsq::IQ2_XXS) {
                 da = make_float2(0.125f * nsq::half_at(bg), 0.f); db = make_float2(0.125f * nsq::half_at(b8), 0.f);
+            } else if constexpr (T == nsq::Q2_K) {
+                da = make_float2(nsq::half_at(bg + 80), nsq::half_at(bg + 82)); db = make_float2(nsq::half_at(b8 + 80), nsq::half_at(b8 + 82));
+            } else if constexpr (T == nsq::Q3_K) {
+                da = make_float2(nsq::half_at(bg + 108), 0.f); db = make_float2(nsq::half_at(b8 + 108), 0.f);
             } else {
                 da = make_float2(nsq::half_at(bg), nsq::half_at(bg + 2)); db = make_float2(nsq::half_at(b8), nsq::half_at(b8 + 2));
 #pragma unroll
@@ -1512,44 +1544,86 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                 v1 = sgnodd(grid[i2], sb >> 4);
                 sc = (int) __byte_perm(s2[p & 1], 0u, 0x4440u | (uint32_t) (p >> 1));
             };
-            // piece p of a row: lane q's two 4-value groups (2q, 2q + 1) and the piece's integer scale (and min)
-            auto dec = [&](const uint8_t* b, const uint32_t (&h)[3], int p, uint32_t& v0, uint32_t& v1, int& sc, int& mn) {
+            // piece p of a row: lane q's two 4-value groups (2q, 2q + 1 for !HV; 4q..4q+3 of each 16 for HV)
+            // and the piece's integer scales (s0, s1) and mins (m0, m1)
+            auto dec = [&](const uint8_t* b, const uint32_t (&h)[3], int p, uint32_t& v0, uint32_t& v1, int& sc0, int& sc1, int& mn0, int& mn1) {
                 if constexpr (T == nsq::IQ3_S) {
                     const uint32_t qs = nsq::u16_at(b + 2 + 8 * p + 2 * q), qh = (h[1 + (p >> 2)] >> (8 * (p & 3))) & 255, sg = b[74 + 4 * p + q];
                     const int i1 = (int) ((qs & 255) | (((qh >> (2 * q)) & 1) << 8)), i2 = (int) ((qs >> 8) | (((qh >> (2 * q + 1)) & 1) << 8));
                     v0 = sgn4nz(grid[i1], sg);
                     v1 = sgn4nz(grid[i2], sg >> 4);
-                    sc = 1 + 2 * (int) ((h[0] >> (4 * p)) & 15);
-                    mn = 0;
+                    sc0 = sc1 = 1 + 2 * (int) ((h[0] >> (4 * p)) & 15);
+                    mn0 = mn1 = 0;
                 } else if constexpr (T == nsq::IQ2_S) {
-                    // (a scale a 16: v0 lane q's 4 values 4q..4q+3 of the piece's first 16 - mma k16's order, nothing
-                    // permuted - v1 of its second 16; sc and mn the two 16s' scales)
                     const uint32_t* g32 = (const uint32_t*) grid;
                     const int l = q >> 1, hf = q & 1, qh = b[66 + p];
                     const int i1 = b[2 + 4 * p + l] | ((qh << (8 - 2 * l)) & 0x300), i2 = b[4 + 4 * p + l] | ((qh << (4 - 2 * l)) & 0x300);
                     v0 = sgn4nz(g32[2 * i1 + hf], (uint32_t) b[34 + 4 * p + l] >> (4 * hf));
                     v1 = sgn4nz(g32[2 * i2 + hf], (uint32_t) b[36 + 4 * p + l] >> (4 * hf));
                     const int s2 = b[74 + p];
-                    sc = 2 * (s2 & 15) + 1;
-                    mn = 2 * (s2 >> 4) + 1;
+                    sc0 = 2 * (s2 & 15) + 1;
+                    sc1 = 2 * (s2 >> 4) + 1;
+                    mn0 = mn1 = 0;
+                } else if constexpr (T == nsq::IQ2_XS) {
+                    const uint32_t* g32 = (const uint32_t*) grid;
+                    const int l = q >> 1, hf = q & 1;
+                    const uint32_t q1 = nsq::u16_at(b + 2 + 8 * p + 2 * l);
+                    const uint32_t q2 = nsq::u16_at(b + 2 + 8 * p + 4 + 2 * l);
+                    v0 = (uint32_t) nsq::signed4(g32[2 * (q1 & 511) + hf], nsq::signs7(q1 >> 9) >> (4 * hf));
+                    v1 = (uint32_t) nsq::signed4(g32[2 * (q2 & 511) + hf], nsq::signs7(q2 >> 9) >> (4 * hf));
+                    const int s2 = b[66 + p];
+                    sc0 = 2 * (s2 & 15) + 1;
+                    sc1 = 2 * (s2 >> 4) + 1;
+                    mn0 = mn1 = 0;
+                } else if constexpr (T == nsq::IQ2_XXS) {
+                    const uint32_t idx = nsq::u32_at(b + 2 + 8 * p), aux = nsq::u32_at(b + 6 + 8 * p);
+                    const uint64_t g64 = grid[(idx >> (8 * q)) & 255];
+                    const uint32_t sg = nsq::signs7(aux >> (7 * q));
+                    v0 = (uint32_t) nsq::signed4((uint32_t) g64, sg);
+                    v1 = (uint32_t) nsq::signed4((uint32_t) (g64 >> 32), sg >> 4);
+                    sc0 = sc1 = 2 * (int) (aux >> 28) + 1;
+                    mn0 = mn1 = 0;
+                } else if constexpr (T == nsq::Q2_K) {
+                    const int n = p >> 2, j = p & 3;
+                    v0 = (nsq::u32_at(b + 16 + 32 * n + 4 * q) >> (2 * j)) & 0x03030303u;
+                    v1 = (nsq::u32_at(b + 16 + 32 * n + 16 + 4 * q) >> (2 * j)) & 0x03030303u;
+                    const int a = b[2 * p], c = b[2 * p + 1];
+                    sc0 = a & 15; sc1 = c & 15;
+                    mn0 = a >> 4; mn1 = c >> 4;
+                } else if constexpr (T == nsq::Q3_K) {
+                    const int n = p >> 2, j = p & 3;
+                    const uint32_t ql0 = (nsq::u32_at(b + 32 + 32 * n + 4 * q) >> (2 * j)) & 0x03030303u;
+                    const uint32_t qh0 = (nsq::u32_at(b + 4 * q) >> (4 * n + j)) & 0x01010101u;
+                    v0 = __vsub4(ql0 | (qh0 << 2), 0x04040404u);
+                    const uint32_t ql1 = (nsq::u32_at(b + 32 + 32 * n + 16 + 4 * q) >> (2 * j)) & 0x03030303u;
+                    const uint32_t qh1 = (nsq::u32_at(b + 16 + 4 * q) >> (4 * n + j)) & 0x01010101u;
+                    v1 = __vsub4(ql1 | (qh1 << 2), 0x04040404u);
+                    const uint8_t* sc = b + 96;
+                    auto sc_at = [&](int k) {
+                        const int lo = k < 8 ? (sc[k] & 15) : (sc[k - 8] >> 4);
+                        const int hi = (sc[8 + (k & 3)] >> (2 * (k >> 2))) & 3;
+                        return (lo | (hi << 4)) - 32;
+                    };
+                    sc0 = sc_at(2 * p); sc1 = sc_at(2 * p + 1);
+                    mn0 = mn1 = 0;
                 } else if constexpr (T == nsq::IQ3_XXS) {
                     const uint32_t aux = nsq::u32_at(b + 66 + 4 * p), qs = nsq::u16_at(b + 2 + 8 * p + 2 * q);
                     const uint32_t sg = nsq::signs7(aux >> (7 * q));
                     v0 = sgn4nz(grid[qs & 255], sg);
                     v1 = sgn4nz(grid[qs >> 8], sg >> 4);
-                    sc = 2 * (int) (aux >> 28) + 1;
-                    mn = 0;
+                    sc0 = sc1 = 2 * (int) (aux >> 28) + 1;
+                    mn0 = mn1 = 0;
                 } else {
                     const uint2 qw = *(const uint2*) (b + 16 + 32 * (p >> 1) + 8 * q);
                     v0 = (qw.x >> (4 * (p & 1))) & 0x0f0f0f0fu;
                     v1 = (qw.y >> (4 * (p & 1))) & 0x0f0f0f0fu;
                     const int k = (p & 3) * 8;
                     if (p < 4) {
-                        sc = (int) ((h[0] >> k) & 63);
-                        mn = (int) ((h[1] >> k) & 63);
+                        sc0 = sc1 = (int) ((h[0] >> k) & 63);
+                        mn0 = mn1 = (int) ((h[1] >> k) & 63);
                     } else {
-                        sc = (int) (((h[2] >> k) & 15) | (((h[0] >> k) >> 6 & 3) << 4));
-                        mn = (int) (((h[2] >> k) >> 4 & 15) | (((h[1] >> k) >> 6 & 3) << 4));
+                        sc0 = sc1 = (int) (((h[2] >> k) & 15) | (((h[0] >> k) >> 6 & 3) << 4));
+                        mn0 = mn1 = (int) (((h[2] >> k) >> 4 & 15) | (((h[1] >> k) >> 6 & 3) << 4));
                     }
                 }
             };
@@ -1565,20 +1639,21 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                 for (int pl = 0; pl < 4; ++pl) {
                     const int p = 4 * hh + pl;
                     uint32_t a0, a1, a2, a3;
-                    int sg, s8, mg, m8;
+                    int sg, s8, sg1, s81, mg0, mg1, m80, m81;
                     if constexpr (F && T == nsq::IQ3_S) {
                         decF(bg, xg, sg2, p, a0, a2, sg);
                         decF(b8, x8, s82, p, a1, a3, s8);
-                        mg = m8 = 0;
+                        sg1 = sg; s81 = s8;
+                        mg0 = mg1 = m80 = m81 = 0;
                     } else {
-                        dec(bg, hg, p, a0, a2, sg, mg);
-                        dec(b8, h8, p, a1, a3, s8, m8);
+                        dec(bg, hg, p, a0, a2, sg, sg1, mg0, mg1);
+                        dec(b8, h8, p, a1, a3, s8, s81, m80, m81);
                     }
                     if (MN != 0) {
-                        ug[pl >> 1] |= (uint32_t) (mg | (mg << 8)) << (16 * (pl & 1));
-                        u8[pl >> 1] |= (uint32_t) (m8 | (m8 << 8)) << (16 * (pl & 1));
+                        ug[pl >> 1] |= (uint32_t) ((mg0 & 0xff) | ((mg1 & 0xff) << 8)) << (16 * (pl & 1));
+                        u8[pl >> 1] |= (uint32_t) ((m80 & 0xff) | ((m81 & 0xff) << 8)) << (16 * (pl & 1));
                     }
-                    if constexpr (T == nsq::IQ2_S) {
+                    if constexpr (nsq::Halves<T>::v) {
                         // each 16 its own product (x's same 4 values, the halves' units 2p and 2p + 1) and scale
 #pragma unroll
                         for (int nt = 0; nt < NT; ++nt) {
@@ -1592,10 +1667,10 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                             ai[nt][1] += cc[1] * sg;
                             ai[nt][2] += cc[2] * s8;
                             ai[nt][3] += cc[3] * s8;
-                            ai[nt][0] += ce[0] * mg;
-                            ai[nt][1] += ce[1] * mg;
-                            ai[nt][2] += ce[2] * m8;
-                            ai[nt][3] += ce[3] * m8;
+                            ai[nt][0] += ce[0] * sg1;
+                            ai[nt][1] += ce[1] * sg1;
+                            ai[nt][2] += ce[2] * s81;
+                            ai[nt][3] += ce[3] * s81;
                         }
                         continue;
                     }
@@ -1718,24 +1793,21 @@ __global__ void mrf_fix_k(const MrSegs sg, int ntok, int nch) {
 }
 // mr_k for a launch mq_go would make: the same thread blocks, stream-k shares, last-wave spread and fixup
 template<int T, int J>
-void mr_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
+void mr_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, int dev, cudaStream_t s) {
     constexpr size_t sm = rsmem<T, J>();
     const bool F = (opts() & 32) != 0;
     static bool set[64] = {};
-    static int nsm[64] = {}, major[64] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int nsm = 0, major = 0;
+    dev_props(dev, nsm, major);
     if (!set[dev & 63]) {
         cudaFuncSetAttribute(mr_k<T, J, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
         cudaFuncSetAttribute(mr_k<T, J, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
-        cudaDeviceGetAttribute(&nsm[dev & 63], cudaDevAttrMultiProcessorCount, dev);
-        cudaDeviceGetAttribute(&major[dev & 63], cudaDevAttrComputeCapabilityMajor, dev);
         set[dev & 63] = true;
     }
-    const int ntiles = (int) (((ntok + J - 1) / J) * ((n_out + MI - 1) / MI)), slots = 2 * nsm[dev & 63];
+    const int ntiles = (int) (((ntok + J - 1) / J) * ((n_out + MI - 1) / MI)), slots = 2 * nsm;
     const int waves = (ntiles + slots - 1) / slots;
     const Ws& wsp = wspace(dev);
-    int nb = mq_blocks(false, J, n_out, K, ntok, nsm[dev & 63], major[dev & 63]);
+    int nb = mq_blocks(false, J, n_out, K, ntok, dev, nsm, major);
     int full = 0, h2 = 0;
     if ((opts() & 1) && nb == ntiles && ntok <= J && waves >= 2 && 100 * ntiles / (slots * waves) < 90) {
         full = (waves - 1) * slots;
@@ -1751,21 +1823,18 @@ void mr_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t*
 // a launch each: false (nothing launched) otherwise
 template<int T> bool mr_ok(const uint8_t* W, size_t rb);
 template<int T1, int T2, int J>
-bool mr4_go(int n, const uint8_t* const* W, const int64_t* n_outs, int64_t K, const uint8_t* x, int64_t ntok, float* const* ys, cudaStream_t s) {
+bool mr4_go(int n, const uint8_t* const* W, const int64_t* n_outs, int64_t K, const uint8_t* x, int64_t ntok, float* const* ys, int dev, cudaStream_t s) {
     constexpr size_t sm = rsmem<T1, J>() > rsmem<T2, J>() ? rsmem<T1, J>() : rsmem<T2, J>();
     static bool set[64] = {};
-    static int nsm[64] = {}, major[64] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int NSM = 0, major = 0;
+    dev_props(dev, NSM, major);
     if (!set[dev & 63]) {
         cudaFuncSetAttribute(mrf_k<T1, T2, J, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
         cudaFuncSetAttribute(mrf_k<T1, T2, J, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
-        cudaDeviceGetAttribute(&nsm[dev & 63], cudaDevAttrMultiProcessorCount, dev);
-        cudaDeviceGetAttribute(&major[dev & 63], cudaDevAttrComputeCapabilityMajor, dev);
         set[dev & 63] = true;
     }
     const Ws& wsp = wspace(dev);
-    const int nall = (int) (K / CH), NSM = nsm[dev & 63];
+    const int nall = (int) (K / CH);
     MrSegs sg = {};
     sg.n = n;
     size_t used = 0;
@@ -1792,7 +1861,7 @@ bool mr4_go(int n, const uint8_t* const* W, const int64_t* n_outs, int64_t K, co
             m.e0 = e0; e0 += parts > 1 ? (int) ((out + 255) / 256) : 0;
         } else {
             if (ty == nsq::Q4_K && !mr_ok<T1>(W[i], rb)) return false;
-            const int nb = mq_blocks(false, J, n_outs[i], K, ntok, NSM, major[dev & 63]);
+            const int nb = mq_blocks(false, J, n_outs[i], K, ntok, dev, NSM, major);
             m.P = 0;
             m.nb = nb;
             m.ntiles = ntiles;
@@ -1809,56 +1878,56 @@ bool mr4_go(int n, const uint8_t* const* W, const int64_t* n_outs, int64_t K, co
     return true;
 }
 template<int T1, int T2>
-bool mr4_launch(int n, const uint8_t* const* W, const int64_t* n_outs, int64_t K, const uint8_t* x, int64_t ntok, float* const* ys, cudaStream_t s) {
+bool mr4_launch(int n, const uint8_t* const* W, const int64_t* n_outs, int64_t K, const uint8_t* x, int64_t ntok, float* const* ys, int dev, cudaStream_t s) {
     if (!(opts() & 16) || ntok < 2 || ntok > 32 || n < 2 || n > 4) return false;
-    if (ntok <= 8) return mr4_go<T1, T2, 8>(n, W, n_outs, K, x, ntok, ys, s);
-    if (ntok <= 16) return mr4_go<T1, T2, 16>(n, W, n_outs, K, x, ntok, ys, s);
-    if (ntok <= 24) return mr4_go<T1, T2, 24>(n, W, n_outs, K, x, ntok, ys, s);
-    return mr4_go<T1, T2, 32>(n, W, n_outs, K, x, ntok, ys, s);
+    if (ntok <= 8) return mr4_go<T1, T2, 8>(n, W, n_outs, K, x, ntok, ys, dev, s);
+    if (ntok <= 16) return mr4_go<T1, T2, 16>(n, W, n_outs, K, x, ntok, ys, dev, s);
+    if (ntok <= 24) return mr4_go<T1, T2, 24>(n, W, n_outs, K, x, ntok, ys, dev, s);
+    return mr4_go<T1, T2, 32>(n, W, n_outs, K, x, ntok, ys, dev, s);
 }
 template<int T> bool mr_ok(const uint8_t* W, size_t rb) {
     if constexpr (T == nsq::Q4_K) return ((uintptr_t) W & 15) == 0 && rb % 16 == 0;
-    else if constexpr (T == nsq::IQ2_S) return (opts() & 64) != 0;
+    else if constexpr (T == nsq::IQ2_S || T == nsq::IQ2_XS || T == nsq::IQ2_XXS || T == nsq::Q2_K || T == nsq::Q3_K) return (opts() & 64) != 0;
     else return T == nsq::IQ3_S || T == nsq::IQ3_XXS;
 }
 // mmq_x the way MMQ picks it (mul_mat_q_switch_J): the fewest column tiles, then the narrowest; 8 .. 64 here
 template<int T>
-void mq_launch(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
+void mq_launch(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, int dev, cudaStream_t s) {
     // (Q8_0 past 64 rows in tiles of 64: two blocks an SM, one's loads beside the other's products - measured faster
     // than MMQ's 96 / 128 here, on both cards)
     if (T == nsq::Q8_0 && ntok > 64) {
-        mq_go<T, 64>(W, rb, n_out, K, x, ntok, y, s);
+        mq_go<T, 64>(W, rb, n_out, K, x, ntok, y, dev, s);
         return;
     }
-    // (option bit 4: 2..32 input rows of Q4_K, IQ3_XXS and IQ3_S on mr_k - the same sums; in the engine, under the
-    // card's power cap, faster on every shape of Muse Glimmer's matrices)
-    if constexpr (T == nsq::IQ3_S || T == nsq::IQ3_XXS || T == nsq::Q4_K || T == nsq::IQ2_S) {
+    // (option bit 4: 2..32 input rows on mr_k - direct fragment decode, same bits as mq_k)
+    if constexpr (T == nsq::IQ3_S || T == nsq::IQ3_XXS || T == nsq::Q4_K || T == nsq::IQ2_S || T == nsq::IQ2_XS || T == nsq::IQ2_XXS || T == nsq::Q2_K ||
+                  T == nsq::Q3_K) {
         if ((opts() & 16) && ntok >= 2 && ntok <= 32 && mr_ok<T>(W, rb)) {
-            if (ntok <= 8) mr_go<T, 8>(W, rb, n_out, K, x, ntok, y, s);
-            else if (ntok <= 16) mr_go<T, 16>(W, rb, n_out, K, x, ntok, y, s);
-            else if (ntok <= 24) mr_go<T, 24>(W, rb, n_out, K, x, ntok, y, s);
-            else mr_go<T, 32>(W, rb, n_out, K, x, ntok, y, s);
+            if (ntok <= 8) mr_go<T, 8>(W, rb, n_out, K, x, ntok, y, dev, s);
+            else if (ntok <= 16) mr_go<T, 16>(W, rb, n_out, K, x, ntok, y, dev, s);
+            else if (ntok <= 24) mr_go<T, 24>(W, rb, n_out, K, x, ntok, y, dev, s);
+            else mr_go<T, 32>(W, rb, n_out, K, x, ntok, y, dev, s);
             return;
         }
     }
-    if (ntok <= 8) mq_go<T, 8>(W, rb, n_out, K, x, ntok, y, s);
-    else if (ntok <= 16) mq_go<T, 16>(W, rb, n_out, K, x, ntok, y, s);
-    else if (ntok <= 24) mq_go<T, 24>(W, rb, n_out, K, x, ntok, y, s);
-    else if (ntok <= 32) mq_go<T, 32>(W, rb, n_out, K, x, ntok, y, s);
-    else if (ntok <= 40) mq_go<T, 40>(W, rb, n_out, K, x, ntok, y, s);
-    else if (ntok <= 48) mq_go<T, 48>(W, rb, n_out, K, x, ntok, y, s);
-    else if (ntok <= 56) mq_go<T, 56>(W, rb, n_out, K, x, ntok, y, s);
-    else if (ntok <= 64) mq_go<T, 64>(W, rb, n_out, K, x, ntok, y, s);
-    else if (ntok <= 96) mq_go<T, 96>(W, rb, n_out, K, x, ntok, y, s);
-    else mq_go<T, 128>(W, rb, n_out, K, x, ntok, y, s);
+    if (ntok <= 8) mq_go<T, 8>(W, rb, n_out, K, x, ntok, y, dev, s);
+    else if (ntok <= 16) mq_go<T, 16>(W, rb, n_out, K, x, ntok, y, dev, s);
+    else if (ntok <= 24) mq_go<T, 24>(W, rb, n_out, K, x, ntok, y, dev, s);
+    else if (ntok <= 32) mq_go<T, 32>(W, rb, n_out, K, x, ntok, y, dev, s);
+    else if (ntok <= 40) mq_go<T, 40>(W, rb, n_out, K, x, ntok, y, dev, s);
+    else if (ntok <= 48) mq_go<T, 48>(W, rb, n_out, K, x, ntok, y, dev, s);
+    else if (ntok <= 56) mq_go<T, 56>(W, rb, n_out, K, x, ntok, y, dev, s);
+    else if (ntok <= 64) mq_go<T, 64>(W, rb, n_out, K, x, ntok, y, dev, s);
+    else if (ntok <= 96) mq_go<T, 96>(W, rb, n_out, K, x, ntok, y, dev, s);
+    else mq_go<T, 128>(W, rb, n_out, K, x, ntok, y, dev, s);
 }
 
 // the input tile: 32 or 64 rows for short prompts (4 multiplying warps, 8 decoding: the decode the larger share), 128
 template<int T, int G>
-void kmm_g(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
-    if (ntok <= 32) kmm_go<T, 4, 1, 8, G, 3>(W, rb, n_out, K, x, ntok, y, s);
-    else if (ntok <= 64) kmm_go<T, 8, 1, 8, G, 3>(W, rb, n_out, K, x, ntok, y, s);
-    else kmm_go<T, 8, 2, 8, G, 2>(W, rb, n_out, K, x, ntok, y, s);
+void kmm_g(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, int dev, cudaStream_t s) {
+    if (ntok <= 32) kmm_go<T, 4, 1, 8, G, 3>(W, rb, n_out, K, x, ntok, y, dev, s);
+    else if (ntok <= 64) kmm_go<T, 8, 1, 8, G, 3>(W, rb, n_out, K, x, ntok, y, dev, s);
+    else kmm_go<T, 8, 2, 8, G, 2>(W, rb, n_out, K, x, ntok, y, dev, s);
 }
 // ---- one input row with mq_k's arithmetic (ns_q35_tiles_options bit 2: a decode pass at the one-column products' speed
 // with the tile products' bits). A warp a matrix row, a lane a piece (32 values) of it at a time: the piece's integer
@@ -1981,50 +2050,43 @@ __global__ void __launch_bounds__(128) v1_k(const uint8_t* __restrict__ w, size_
     y[r] = bl > 0 && bs(bl) > s0 ? last + v : last;
 }
 template<int T>
-void v1_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, float* y, cudaStream_t s) {
-    static int nsm[64] = {}, major[64] = {};
+void v1_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, float* y, int dev, cudaStream_t s) {
     static bool set[64] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int nsm = 0, major = 0;
+    dev_props(dev, nsm, major);
     const int nch = (int) (K / CH);
     const size_t sm = (size_t) (Grid<T>::N * (int) sizeof(typename Grid<T>::E) + 15) / 16 * 16 + (size_t) 4 * 24 * nch;
     if (!set[dev & 63]) {
         cudaFuncSetAttribute(v1_k<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024);
-        cudaDeviceGetAttribute(&nsm[dev & 63], cudaDevAttrMultiProcessorCount, dev);
-        cudaDeviceGetAttribute(&major[dev & 63], cudaDevAttrComputeCapabilityMajor, dev);
         set[dev & 63] = true;
     }
     const int ntiles = (int) ((n_out + MI - 1) / MI);
-    const int nb = mq_blocks(false, 8, n_out, K, 1, nsm[dev & 63], major[dev & 63]);
+    const int nb = mq_blocks(false, 8, n_out, K, 1, dev, nsm, major);
     v1_k<T><<<(unsigned) ((n_out + 3) / 4), 128, sm, s>>>(W, rb, x, y, (int) K, (int) n_out, (int) tpad(1), nb == ntiles ? 0 : nb);
 }
 template<int T>
-void kmm_launch(const void* w, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
+void kmm_launch(const void* w, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, int dev, cudaStream_t s) {
     const size_t rb = (size_t) (K / Fmt<T>::qk) * Fmt<T>::bytes;
     // (option bit 2: one input row of a matrix mq_k takes, on v1_k - the same bits)
-    if constexpr (T == nsq::IQ3_S || T == nsq::IQ3_XXS || T == nsq::IQ2_S || T == nsq::Q4_K) {
+    if constexpr (T == nsq::IQ3_S || T == nsq::IQ3_XXS || T == nsq::IQ2_S || T == nsq::IQ2_XS || T == nsq::IQ2_XXS || T == nsq::Q2_K || T == nsq::Q3_K ||
+                  T == nsq::Q4_K) {
         if ((opts() & 4) && ntok == 1 && n_out > 2048 && K <= 65536) {
-            v1_go<T>((const uint8_t*) w, rb, n_out, K, x, y, s);
+            v1_go<T>((const uint8_t*) w, rb, n_out, K, x, y, dev, s);
             return;
         }
     }
-    // which of the two kernels, by timing both on Qwen3.8-27B's matrices (16 / 47 / 128 / 512 input rows, the 5070 and
-    // the 3060): MMQ's structure (mq_k) for short prompts and, past them, for the grid i-quants (their decode the larger
-    // share, every warp at it); the producer / multiplier pipeline (kmm_k) for the rest and for narrow matrices
-    // (2048 rows or fewer)
-    int dev = 0, major = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    int nsm = 0, major = 0;
+    dev_props(dev, nsm, major);
     bool mq = n_out > 2048;
     if (mq && ntok > 64) {
         const bool grid = T == nsq::IQ2_XXS || T == nsq::IQ3_XXS || T == nsq::IQ3_S;
         mq = grid || (T == nsq::IQ4_XS && (major >= 9 ? ntok <= 128 : ntok > 128));
     }
     if (mq) {
-        mq_launch<T>((const uint8_t*) w, rb, n_out, K, x, ntok, y, s);
+        mq_launch<T>((const uint8_t*) w, rb, n_out, K, x, ntok, y, dev, s);
         return;
     }
-    kmm_g<T, SV>((const uint8_t*) w, rb, n_out, K, x, ntok, y, s);
+    kmm_g<T, SV>((const uint8_t*) w, rb, n_out, K, x, ntok, y, dev, s);
 }
 }  // namespace k2
 
@@ -2134,25 +2196,29 @@ void vq_launch(const void* w, int64_t n_out, int64_t K, const Q8_1* x, int64_t n
 }
 
 template<int T, int BN>
-void xmm_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
+void xmm_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, int dev, cudaStream_t s) {
     constexpr size_t smem = xmm_smem<T, BN>();
-    cudaFuncSetAttribute(xmm_k<T, BN>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    static bool set[64] = {};
+    if (!set[dev & 63]) {
+        cudaFuncSetAttribute(xmm_k<T, BN>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        set[dev & 63] = true;
+    }
     xmm_k<T, BN><<<dim3((unsigned) ((n_out + BM - 1) / BM), (unsigned) ((ntok + BN - 1) / BN)), 32 * NW, smem, s>>>(W, rb, x, y, (int) K, (int) n_out, (int) ntok);
 }
 
 template<int T>
-void xmm_launch(const void* w, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, cudaStream_t s) {
+void xmm_launch(const void* w, int64_t n_out, int64_t K, const uint8_t* x, int64_t ntok, float* y, int dev, cudaStream_t s) {
     const size_t rb = (size_t) (K / Fmt<T>::qk) * Fmt<T>::bytes;
-    if (ntok <= 64) xmm_go<T, 64>((const uint8_t*) w, rb, n_out, K, x, ntok, y, s);
-    else xmm_go<T, 128>((const uint8_t*) w, rb, n_out, K, x, ntok, y, s);
+    if (ntok <= 64) xmm_go<T, 64>((const uint8_t*) w, rb, n_out, K, x, ntok, y, dev, s);
+    else xmm_go<T, 128>((const uint8_t*) w, rb, n_out, K, x, ntok, y, dev, s);
 }
 
-// the types the tile products are built for (Qwen3.8-27B GSQ-RCO's file holds them; the rest go through the decode
-// products or are expanded to half by the engine)
+// the types the tile products are built for (Qwen3.8-27B and Muse Glimmer GSQ-RCO files hold them; the rest go through
+// the decode products or are expanded to half by the engine)
 bool xmm_type(int t) {
     switch (t) {
-        case nsq::Q2_K: case nsq::Q4_K: case nsq::Q6_K: case nsq::IQ2_XXS: case nsq::IQ2_XS: case nsq::IQ2_S: case nsq::IQ3_XXS:
-        case nsq::IQ3_S: case nsq::IQ4_XS: case nsq::Q8_0:
+        case nsq::Q2_K: case nsq::Q3_K: case nsq::Q4_K: case nsq::Q6_K: case nsq::IQ1_M: case nsq::IQ2_XXS: case nsq::IQ2_XS: case nsq::IQ2_S:
+        case nsq::IQ3_XXS: case nsq::IQ3_S: case nsq::IQ4_XS: case nsq::Q8_0:
             return true;
         default:
             return false;
@@ -2173,9 +2239,9 @@ int xmm(ns_gpu* g, int type, const void* w, int64_t n_out, int64_t K, const void
         return ns_fail(std::string(who) + ": K not whole chunks of the products");
     if (ntok <= 0 || n_out <= 0) return 0;
     switch (type) {
-#define Q35_XMM(T) case T: if (rows) vq_launch<T>(w, n_out, K, (const Q8_1*) xq, ntok, y, g->q); else xmm_launch<T>(w, n_out, K, (const uint8_t*) xq, ntok, y, g->q); break;
-        Q35_XMM(nsq::Q2_K) Q35_XMM(nsq::Q4_K) Q35_XMM(nsq::Q6_K) Q35_XMM(nsq::IQ2_XXS) Q35_XMM(nsq::IQ2_XS) Q35_XMM(nsq::IQ2_S)
-        Q35_XMM(nsq::IQ3_XXS) Q35_XMM(nsq::IQ3_S) Q35_XMM(nsq::IQ4_XS) Q35_XMM(nsq::Q8_0)
+#define Q35_XMM(T) case T: if (rows) vq_launch<T>(w, n_out, K, (const Q8_1*) xq, ntok, y, g->q); else xmm_launch<T>(w, n_out, K, (const uint8_t*) xq, ntok, y, g->dev, g->q); break;
+        Q35_XMM(nsq::Q2_K) Q35_XMM(nsq::Q3_K) Q35_XMM(nsq::Q4_K) Q35_XMM(nsq::Q6_K) Q35_XMM(nsq::IQ1_M) Q35_XMM(nsq::IQ2_XXS) Q35_XMM(nsq::IQ2_XS)
+        Q35_XMM(nsq::IQ2_S) Q35_XMM(nsq::IQ3_XXS) Q35_XMM(nsq::IQ3_S) Q35_XMM(nsq::IQ4_XS) Q35_XMM(nsq::Q8_0)
 #undef Q35_XMM
     }
     return 0;
@@ -2238,7 +2304,7 @@ int ns_q35_tiles_mmq_q5k(ns_gpu* g, const void* w, int64_t n_out, int64_t K, con
     NS_CU(cudaSetDevice(g->dev));
     if (K % 256 != 0 || K > 65536) return ns_fail("ns_q35_tiles_mmq_q5k: K not a multiple of 256, or past 65536");
     if (T <= 0 || n_out <= 0) return 0;
-    k2::kmm_launch<nsq::Q5_K>(w, n_out, K, (const uint8_t*) xq, T, y, g->q);
+    k2::kmm_launch<nsq::Q5_K>(w, n_out, K, (const uint8_t*) xq, T, y, g->dev, g->q);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
@@ -2251,15 +2317,15 @@ int ns_q35_tiles_mmq(ns_gpu* g, int type, const void* w, int64_t n_out, int64_t 
         if (K % 256 != 0 || K > 65536) return ns_fail("ns_q35_tiles_mmq: K not a multiple of 256, or past 65536");
         if (T <= 0 || n_out <= 0) return 0;
         switch (type) {
-#define Q35_KMM(TY) case TY: k2::kmm_launch<TY>(w, n_out, K, (const uint8_t*) xq, T, y, g->q); break;
-            Q35_KMM(nsq::Q2_K) Q35_KMM(nsq::Q4_K) Q35_KMM(nsq::Q6_K) Q35_KMM(nsq::IQ2_XXS) Q35_KMM(nsq::IQ2_XS) Q35_KMM(nsq::IQ2_S)
-            Q35_KMM(nsq::IQ3_XXS) Q35_KMM(nsq::IQ3_S) Q35_KMM(nsq::IQ4_XS)
+#define Q35_KMM(TY) case TY: k2::kmm_launch<TY>(w, n_out, K, (const uint8_t*) xq, T, y, g->dev, g->q); break;
+            Q35_KMM(nsq::Q2_K) Q35_KMM(nsq::Q3_K) Q35_KMM(nsq::Q4_K) Q35_KMM(nsq::Q6_K) Q35_KMM(nsq::IQ1_M) Q35_KMM(nsq::IQ2_XXS) Q35_KMM(nsq::IQ2_XS)
+            Q35_KMM(nsq::IQ2_S) Q35_KMM(nsq::IQ3_XXS) Q35_KMM(nsq::IQ3_S) Q35_KMM(nsq::IQ4_XS)
 #undef Q35_KMM
         }
     } else if (q8_chunks(type, K)) {
         if (K > 65536) return ns_fail("ns_q35_tiles_mmq: K past 65536");
         if (T <= 0 || n_out <= 0) return 0;
-        k2::mq_launch<nsq::Q8_0>((const uint8_t*) w, (size_t) (K / 32) * 34, n_out, K, (const uint8_t*) xq, T, y, g->q);
+        k2::mq_launch<nsq::Q8_0>((const uint8_t*) w, (size_t) (K / 32) * 34, n_out, K, (const uint8_t*) xq, T, y, g->dev, g->q);
     } else if (xmm(g, type, w, n_out, K, xq, T, y, false, "ns_q35_tiles_mmq") != 0) {
         return -1;
     }
@@ -2280,8 +2346,8 @@ int ns_q35_tiles_mmq4(ns_gpu* g, int n, const int* types, const void* const* w, 
         if (types[i] != nsq::Q4_K) return 0;
     const uint8_t* const* W = (const uint8_t* const*) w;
     bool ok = false;
-    if (types[n - 1] == nsq::IQ3_XXS) ok = k2::mr4_launch<nsq::Q4_K, nsq::IQ3_XXS>(n, W, n_outs, K, (const uint8_t*) xq, T, ys, g->q);
-    else if (types[n - 1] == nsq::IQ3_S) ok = k2::mr4_launch<nsq::Q4_K, nsq::IQ3_S>(n, W, n_outs, K, (const uint8_t*) xq, T, ys, g->q);
+    if (types[n - 1] == nsq::IQ3_XXS) ok = k2::mr4_launch<nsq::Q4_K, nsq::IQ3_XXS>(n, W, n_outs, K, (const uint8_t*) xq, T, ys, g->dev, g->q);
+    else if (types[n - 1] == nsq::IQ3_S) ok = k2::mr4_launch<nsq::Q4_K, nsq::IQ3_S>(n, W, n_outs, K, (const uint8_t*) xq, T, ys, g->dev, g->q);
     if (ok) {
         NS_LAUNCH_CHECK();
         *done = 1;

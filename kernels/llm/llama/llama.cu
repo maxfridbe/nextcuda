@@ -11,13 +11,37 @@
 
 namespace {
 
-// a block a row t, a thread a pair i of every head of q and k
+// a block a row t, a thread a pair i of every head of q and k (precompute sin/cos once per pair i in shared memory
+// instead of redundant FP64 exp+sincos across all Hq + Hk heads: bit-exact and 40-64x fewer FP64 ops)
 __global__ void rope_k(float* q, int64_t qs, int Hq, float* k, int64_t ks, int Hk, int D, int n_rot, double log_theta, int64_t p0) {
+    __shared__ float sc_cos[256];
+    __shared__ float sc_sin[256];
     const int64_t t = blockIdx.x;
     const int half = n_rot / 2;
+    const double pos = (double) (p0 + t);
+    const double step = -2.0 / (double) n_rot * log_theta;
+    if (half <= 256) {
+        for (int i = threadIdx.x; i < half; i += blockDim.x) {
+            const double a = pos * exp((double) i * step);
+            double sd, cd;
+            sincos(a, &sd, &cd);
+            sc_cos[i] = (float) cd;
+            sc_sin[i] = (float) sd;
+        }
+        __syncthreads();
+        for (int j = threadIdx.x; j < half * (Hq + Hk); j += blockDim.x) {
+            const int i = j % half, h = j / half;
+            const float c = sc_cos[i], s = sc_sin[i];
+            float* x = h < Hq ? q + t * qs + (int64_t) h * D : k + t * ks + (int64_t) (h - Hq) * D;
+            const float x0 = x[2 * i], x1 = x[2 * i + 1];
+            x[2 * i] = x0 * c - x1 * s;
+            x[2 * i + 1] = x0 * s + x1 * c;
+        }
+        return;
+    }
     for (int j = threadIdx.x; j < half * (Hq + Hk); j += blockDim.x) {
         const int i = j % half, h = j / half;
-        const double a = (double) (p0 + t) * exp(-2.0 * (double) i / (double) n_rot * log_theta);
+        const double a = pos * exp((double) i * step);
         double sd, cd;
         sincos(a, &sd, &cd);
         const float s = (float) sd, c = (float) cd;
@@ -59,7 +83,7 @@ __global__ void __launch_bounds__(128) attn_dec_k(const float* q, int64_t qs, co
         }
         for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
         d *= scale;
-        const float mn = fmaxf(m, d), c = expf(m - mn), e = expf(d - mn);
+        const float mn = fmaxf(m, d), c = __expf(m - mn), e = __expf(d - mn);
         const __half2* vr = reinterpret_cast<const __half2*>(vc + base + j * AD);
         s = s * c + e;
 #pragma unroll
@@ -86,7 +110,7 @@ __global__ void __launch_bounds__(128) attn_dec_k(const float* q, int64_t qs, co
     float acc = 0.f, S = 0.f;
     for (int i = 0; i < WARPS; ++i) {
         if (ss[i] <= 0.f) continue;
-        const float c = expf(sm[i] - M);
+        const float c = __expf(sm[i] - M);
         S += c * ss[i];
         acc += c * sa[i][d];
     }
@@ -107,7 +131,7 @@ __global__ void attn_dec_merge_k(const float* part, int runs, float* out) {
     for (int r = 0; r < runs; ++r) {
         const float* o = p + r * (AD + 2);
         if (o[1] <= 0.f) continue;
-        const float c = expf(o[0] - M);
+        const float c = __expf(o[0] - M);
         S += c * o[1];
         acc += c * o[2 + threadIdx.x];
     }

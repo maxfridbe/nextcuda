@@ -125,10 +125,14 @@ void ns_gpu_close(ns_gpu* g) {
     cudaStreamSynchronize(g->q);
     cudaStreamSynchronize(g->cq);
     cudaStreamSynchronize(g->cq2);
+    cudaStreamSynchronize(g->aux);
     for (auto e : g->ev) cudaEventDestroy(e);
+    cudaEventDestroy(g->aux_fork);
+    cudaEventDestroy(g->aux_join);
     cudaStreamDestroy(g->q);
     cudaStreamDestroy(g->cq);
     cudaStreamDestroy(g->cq2);
+    cudaStreamDestroy(g->aux);
     delete g;
 }
 

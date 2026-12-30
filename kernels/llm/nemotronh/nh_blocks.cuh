@@ -221,21 +221,32 @@ template<> __device__ __forceinline__ void sub<IQ4_NL>(const uint8_t* b, int, Su
 // its first 8 values, the high ones its last 8; an E2M1 code read as twice its value (MXFP4's table), the scale with
 // ggml's 0.5 (ggml_ue4m3_to_fp32). The model's per-tensor scale (`.scale`) is the engine's to apply
 __device__ __forceinline__ float ue4m3(uint32_t x) {
-    x &= 0xff;
-    if (x == 0 || x == 0x7f) return 0.f;
-    const int e = (x >> 3) & 15, m = x & 7;
-    return 0.5f * (e == 0 ? ldexpf((float) m, -9) : ldexpf(1.f + (float) m / 8.f, e - 7));
+    x &= 0xffu;
+    if (x == 0 || x == 0x7fu) return 0.f;
+    const uint32_t e = (x >> 3) & 15u, m = x & 7u;
+    return e == 0 ? (float) m * (1.f / 1024.f) : __uint_as_float(((e + 119u) << 23) | (m << 20));
+}
+// 8 E2M1 nibbles -> 8 signed int8 values twice their E2M1 magnitude (same layout as levels8(q, nsq_mxfp4_values), zero memory loads)
+__device__ __forceinline__ int2 mxfp4_levels8(uint32_t q) {
+    const uint32_t pick = 0x32103210u | ((q & 0x88888888u) >> 1);
+    uint32_t r[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t sel = q >> (16 * i);
+        r[i] = __byte_perm(__byte_perm(0x03020100u, 0x0C080604u, sel),
+                           __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel),
+                           pick >> (16 * i));
+    }
+    return make_int2((int) __byte_perm(r[0], r[1], 0x6420), (int) __byte_perm(r[0], r[1], 0x7531));
 }
 template<> __device__ __forceinline__ void sub<NVFP4>(const uint8_t* b, int s, Sub& o) {
-    const uint32_t* w = (const uint32_t*) nsq_mxfp4_values;
-    const uint32_t t[4] = {w[0], w[1], w[2], w[3]};
     o.s0 = ue4m3(b[2 * s]);
     o.s1 = ue4m3(b[2 * s + 1]);
     o.m0 = o.m1 = 0.f;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
         const uint8_t* q = b + 4 + 16 * s + 8 * h;
-        const int2 a = levels8(u32_at(q), t), c = levels8(u32_at(q + 4), t);
+        const int2 a = mxfp4_levels8(u32_at(q)), c = mxfp4_levels8(u32_at(q + 4));
         o.v[4 * h + 0] = a.x;   // values 0-3
         o.v[4 * h + 1] = c.x;   // 4-7
         o.v[4 * h + 2] = a.y;   // 8-11

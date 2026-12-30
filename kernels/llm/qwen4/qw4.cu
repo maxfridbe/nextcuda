@@ -204,11 +204,12 @@ __device__ __forceinline__ float e2m1_calc(uint32_t c) {
     const float v = m < 4u ? 0.5f * (float) m : m == 4u ? 2.0f : m == 5u ? 3.0f : m == 6u ? 4.0f : 6.0f;
     return (c & 8u) ? -v : v;
 }
-// UE4M3: (8 + m) 2^(e - 10), subnormal m 2^-9; 0x7F (NaN) as 0
+// UE4M3: (8 + m) 2^(e - 10), subnormal m 2^-9; 0x7F (NaN) as 0 (bit-exact IEEE-754 float construction)
 __device__ __forceinline__ float ue4m3_calc(uint32_t x) {
+    x &= 0xffu;
     if (x == 0u || x == 0x7Fu) return 0.0f;
-    const int e = (int) ((x >> 3) & 0xFu), m = (int) (x & 7u);
-    return e == 0 ? ldexpf((float) m, -9) : ldexpf((float) (8 + m), e - 10);
+    const uint32_t e = (x >> 3) & 0xFu, m = x & 7u;
+    return e == 0u ? (float) m * (1.0f / 512.0f) : __uint_as_float(((e + 120u) << 23) | (m << 20));
 }
 // both as a block's table in shared memory (16 E2M1 values, then the 256 scale bytes): the same numbers, a load each instead of
 // branches and ldexpf per value (the expert products were bound by that arithmetic, not by their reads)
@@ -526,13 +527,15 @@ __global__ void idx_compress_k(const float* raw, __half* ck, const float* w, int
     __syncthreads();
     const float pos = (float) (gi * gsz);
     const int64_t half = n_rot / 2;
+    const float log_step = -2.0f * logf(theta) / (float) n_rot;
     for (int64_t i = threadIdx.x; i < d; i += blockDim.x) {
         float v = m[i];
         if (i < n_rot) {
             const int64_t p = i < half ? i : i - half;
             const float at = ppos ? (float) ppos[(p % 3) * ng + blockIdx.x] : pos;
-            const float ang = at * powf(theta, -2.0f * (float) p / (float) n_rot);
-            const float cs = cosf(ang), sn = sinf(ang);
+            const float ang = at * expf((float) p * log_step);
+            float sn, cs;
+            sincosf(ang, &sn, &cs);
             v = i < half ? m[i] * cs - m[i + half] * sn : m[i] * cs + m[i - half] * sn;
         }
         ck[gi * d + i] = __float2half(v);
@@ -3198,7 +3201,15 @@ int ns_qw4_idx_select_dp(ns_gpu* g, const float* s, int32_t* idx, int32_t* n, in
     static const bool no_split = getenv("NS_QW4_SELECT_SPLIT") && atoi(getenv("NS_QW4_SELECT_SPLIT")) == 0;
     int64_t nsplit = 0;
     if (!old_sel && !no_split && ng >= 16 * k) {
-        static const int sms = [] { int d = 0, v = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d); return v > 0 ? v : 46; }();
+        static int sms_by_dev[64] = {};
+        const int di = g->dev & 63;
+        int sms = sms_by_dev[di];
+        if (!sms) {
+            int v = 0;
+            cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, g->dev);
+            sms = v > 0 ? v : 46;
+            sms_by_dev[di] = sms;
+        }
         nsplit = (int64_t) sms * 4 / T;
         const int64_t most = ng / (4 * k);
         if (nsplit > most) nsplit = most;
@@ -3519,13 +3530,24 @@ int ns_qw4_idx_select(ns_gpu* g, const float* s, int32_t* idx, int32_t* n, int64
         static size_t have[64] = {};
         const size_t want = (size_t) T * parts * XP_KMAX * sizeof(float2);
         const int dv = g->dev & 63;
+        bool can_part = true;
         if (parts > 1 && have[dv] < want) {
-            if (buf[dv]) NS_CU(cudaFree(buf[dv]));
-            NS_CU(cudaMalloc(&buf[dv], want));
-            have[dv] = want;
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            cudaStreamIsCapturing(Q(g), &cs);
+            if (cs != cudaStreamCaptureStatusNone) {
+                can_part = false;
+            } else {
+                if (buf[dv]) NS_CU(cudaFree(buf[dv]));
+                NS_CU(cudaMalloc(&buf[dv], want));
+                have[dv] = want;
+            }
         }
-        if (parts > 1) idx_part_k<<<(unsigned) (T * parts), XP_T, 0, Q(g)>>>(s, (float2*) buf[dv], ng, (int) k, p0, gsz, (int) parts);
-        idx_finish_k<<<(unsigned) T, XP_T, 0, Q(g)>>>(s, (const float2*) buf[dv], idx, n, ng, (int) k, p0, gsz, cap_idx, (int) parts);
+        if (can_part) {
+            if (parts > 1) idx_part_k<<<(unsigned) (T * parts), XP_T, 0, Q(g)>>>(s, (float2*) buf[dv], ng, (int) k, p0, gsz, (int) parts);
+            idx_finish_k<<<(unsigned) T, XP_T, 0, Q(g)>>>(s, (const float2*) buf[dv], idx, n, ng, (int) k, p0, gsz, cap_idx, (int) parts);
+        } else {
+            idx_select_k<<<(unsigned) T, 1024, 0, Q(g)>>>(s, idx, n, ng, k, p0, gsz, cap_idx);
+        }
         static const bool check = getenv("NS_QW4_SELECT_CHECK") && atoi(getenv("NS_QW4_SELECT_CHECK")) != 0;
         if (check) {
             // (a check: idx_select_k's selection beside it, every row compared)
@@ -3957,8 +3979,12 @@ static int sparse_attn_any(ns_gpu* g, const float* q, int64_t qs, const void* kc
     static const bool v1 = [] { const char* e = getenv("NS_QW4_SPARSE_V1"); return e && atoi(e) != 0; }();
     const int64_t G = Hkv > 0 ? Hq / Hkv : 0;
     const size_t shg = (size_t) (G * D + G * cap_idx) * sizeof(float);
-    int dev_max = 0;
-    cudaDeviceGetAttribute(&dev_max, cudaDevAttrMaxSharedMemoryPerBlockOptin, g->dev);
+    static int dev_max_cache[64] = {};
+    int dev_max = dev_max_cache[g->dev & 63];
+    if (!dev_max) {
+        cudaDeviceGetAttribute(&dev_max, cudaDevAttrMaxSharedMemoryPerBlockOptin, g->dev);
+        dev_max_cache[g->dev & 63] = dev_max;
+    }
     // decode / verify rows: the split kernel (NS_QW4_SPARSE_SPLIT=0: off), its partials in a device scratch made on a
     // first call outside a graph capture (during one: the grouped kernel)
     static const bool split_off = [] { const char* e = getenv("NS_QW4_SPARSE_SPLIT"); return e && atoi(e) == 0; }();

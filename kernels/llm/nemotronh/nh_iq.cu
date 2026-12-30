@@ -212,16 +212,24 @@ unsigned blocks_for(int64_t n, int per) { return (unsigned) ((n + per - 1) / per
 // as the columns grow (each decoded piece used more), K split where the rows are long and few (ffn_down: too few
 // warps otherwise). sm_86 likes more rows and the split sooner (fewer, slower SMs). NS_NH_MMVQ=R,KS forces one
 struct Shape { int r, ks; };
-Shape mmvq_shape(int nc, int n_in, int n_out) {
+int dev_major(int dev) {
+    static int cache[64] = {};
+    const int idx = dev & 63;
+    int m = cache[idx];
+    if (!m) {
+        cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, dev);
+        cache[idx] = m;
+    }
+    return m;
+}
+Shape mmvq_shape(int dev, int nc, int n_in, int n_out) {
     static const Shape over = [] {
         Shape s{0, 0};
         if (const char* v = std::getenv("NS_NH_MMVQ")) std::sscanf(v, "%d,%d", &s.r, &s.ks);
         return s;
     }();
     if (over.r > 0 && over.ks > 0) return over;
-    int dev = 0, major = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    const int major = dev_major(dev);
     const bool longk = n_in > n_out;
     if (major >= 9) {
         if (!longk) return nc == 1 ? Shape{1, 1} : nc == 2 ? Shape{2, 1} : Shape{4, 1};
@@ -237,8 +245,8 @@ void mmvq_go(const uint8_t* w, size_t rb, const Q8_1* x, float* y, int n_in, int
 }
 
 template<int T, int NC>
-void mmvq_pick(const uint8_t* w, size_t rb, const Q8_1* x, float* y, int n_in, int n_out, int nc, cudaStream_t q) {
-    const Shape s = mmvq_shape(nc, n_in, n_out);
+void mmvq_pick(int dev, const uint8_t* w, size_t rb, const Q8_1* x, float* y, int n_in, int n_out, int nc, cudaStream_t q) {
+    const Shape s = mmvq_shape(dev, nc, n_in, n_out);
     switch (s.r * 10 + s.ks) {
         case 11: mmvq_go<T, NC, 1, 1>(w, rb, x, y, n_in, n_out, nc, q); break;
         case 14: mmvq_go<T, NC, 1, 4>(w, rb, x, y, n_in, n_out, nc, q); break;
@@ -252,8 +260,8 @@ void mmvq_pick(const uint8_t* w, size_t rb, const Q8_1* x, float* y, int n_in, i
 
 // the shape one column takes (its k-split KS: a row's sum the same bits as a one-column product's), for nc columns
 template<int T, int NC>
-void mmvq_pick_one(const uint8_t* w, size_t rb, const Q8_1* x, float* y, int n_in, int n_out, int nc, cudaStream_t q) {
-    const Shape s = mmvq_shape(1, n_in, n_out);
+void mmvq_pick_one(int dev, const uint8_t* w, size_t rb, const Q8_1* x, float* y, int n_in, int n_out, int nc, cudaStream_t q) {
+    const Shape s = mmvq_shape(dev, 1, n_in, n_out);
     switch (s.ks) {
         case 4: mmvq_go<T, NC, 1, 4>(w, rb, x, y, n_in, n_out, nc, q); break;
         case 2: mmvq_go<T, NC, 2, 2>(w, rb, x, y, n_in, n_out, nc, q); break;
@@ -262,7 +270,7 @@ void mmvq_pick_one(const uint8_t* w, size_t rb, const Q8_1* x, float* y, int n_i
 }
 
 template<int T>
-void mmvq_launch_one(const uint8_t* w, const Q8_1* x, float* y, int n_in, int n_out, int ncols, cudaStream_t q) {
+void mmvq_launch_one(int dev, const uint8_t* w, const Q8_1* x, float* y, int n_in, int n_out, int ncols, cudaStream_t q) {
     const size_t rb = (size_t) (n_in / Fmt<T>::qk) * Fmt<T>::bytes;
     const int nsub = n_in / 32;
     for (int c0 = 0; c0 < ncols; c0 += 8) {
@@ -270,18 +278,18 @@ void mmvq_launch_one(const uint8_t* w, const Q8_1* x, float* y, int n_in, int n_
         const Q8_1* xc = x + (size_t) c0 * nsub;
         float* yc = y + (size_t) c0 * n_out;
         switch (nc) {
-            case 1: mmvq_pick_one<T, 1>(w, rb, xc, yc, n_in, n_out, nc, q); break;
-            case 2: mmvq_pick_one<T, 2>(w, rb, xc, yc, n_in, n_out, nc, q); break;
-            case 3: mmvq_pick_one<T, 3>(w, rb, xc, yc, n_in, n_out, nc, q); break;
-            case 4: mmvq_pick_one<T, 4>(w, rb, xc, yc, n_in, n_out, nc, q); break;
-            case 5: case 6: mmvq_pick_one<T, 6>(w, rb, xc, yc, n_in, n_out, nc, q); break;
-            default: mmvq_pick_one<T, 8>(w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 1: mmvq_pick_one<T, 1>(dev, w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 2: mmvq_pick_one<T, 2>(dev, w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 3: mmvq_pick_one<T, 3>(dev, w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 4: mmvq_pick_one<T, 4>(dev, w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 5: case 6: mmvq_pick_one<T, 6>(dev, w, rb, xc, yc, n_in, n_out, nc, q); break;
+            default: mmvq_pick_one<T, 8>(dev, w, rb, xc, yc, n_in, n_out, nc, q); break;
         }
     }
 }
 
 template<int T>
-void mmvq_launch(const uint8_t* w, const Q8_1* x, float* y, int n_in, int n_out, int ncols, cudaStream_t q) {
+void mmvq_launch(int dev, const uint8_t* w, const Q8_1* x, float* y, int n_in, int n_out, int ncols, cudaStream_t q) {
     const size_t rb = (size_t) (n_in / Fmt<T>::qk) * Fmt<T>::bytes;
     const int nsub = n_in / 32;
     for (int c0 = 0; c0 < ncols; c0 += 8) {
@@ -289,12 +297,12 @@ void mmvq_launch(const uint8_t* w, const Q8_1* x, float* y, int n_in, int n_out,
         const Q8_1* xc = x + (size_t) c0 * nsub;
         float* yc = y + (size_t) c0 * n_out;
         switch (nc) {
-            case 1: mmvq_pick<T, 1>(w, rb, xc, yc, n_in, n_out, nc, q); break;
-            case 2: mmvq_pick<T, 2>(w, rb, xc, yc, n_in, n_out, nc, q); break;
-            case 3: mmvq_pick<T, 3>(w, rb, xc, yc, n_in, n_out, nc, q); break;
-            case 4: mmvq_pick<T, 4>(w, rb, xc, yc, n_in, n_out, nc, q); break;
-            case 5: case 6: mmvq_pick<T, 6>(w, rb, xc, yc, n_in, n_out, nc, q); break;
-            default: mmvq_pick<T, 8>(w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 1: mmvq_pick<T, 1>(dev, w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 2: mmvq_pick<T, 2>(dev, w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 3: mmvq_pick<T, 3>(dev, w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 4: mmvq_pick<T, 4>(dev, w, rb, xc, yc, n_in, n_out, nc, q); break;
+            case 5: case 6: mmvq_pick<T, 6>(dev, w, rb, xc, yc, n_in, n_out, nc, q); break;
+            default: mmvq_pick<T, 8>(dev, w, rb, xc, yc, n_in, n_out, nc, q); break;
         }
     }
 }
@@ -411,7 +419,7 @@ int ns_nh_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, int
     const auto* W = (const uint8_t*) w;
     const auto* X = (const Q8_1*) xq;
     switch (type) {
-#define NH_MV(T) case T: mmvq_launch<T>(W, X, y, (int) n_in, (int) n_out, (int) ncols, g->q); break;
+#define NH_MV(T) case T: mmvq_launch<T>(g->dev, W, X, y, (int) n_in, (int) n_out, (int) ncols, g->q); break;
         NSQ_TYPES_NH(NH_MV)
 #undef NH_MV
     }
@@ -430,7 +438,7 @@ int ns_nh_mmvq_one(ns_gpu* g, int type, const void* w, const void* xq, float* y,
     const auto* W = (const uint8_t*) w;
     const auto* X = (const Q8_1*) xq;
     switch (type) {
-#define NH_MV1(T) case T: mmvq_launch_one<T>(W, X, y, (int) n_in, (int) n_out, (int) ncols, g->q); break;
+#define NH_MV1(T) case T: mmvq_launch_one<T>(g->dev, W, X, y, (int) n_in, (int) n_out, (int) ncols, g->q); break;
         NSQ_TYPES_NH(NH_MV1)
 #undef NH_MV1
     }

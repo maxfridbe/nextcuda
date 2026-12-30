@@ -17,10 +17,17 @@ extern "C" {
 int ns_q35_mmq_layout(int type) { return ns_q35_tiles_layout(type); }
 
 int ns_q35_mmq_supported(int type) {
-    int dev = 0, major = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return 0;
+    if (ns_q35_tiles_layout(type) <= 0) return 0;
+    static int dev_major[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    int major = dev_major[dev & 63];
+    if (!major) {
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return 0;
+        dev_major[dev & 63] = major;
+    }
     // the int8 tensor-core products (mma m16n8k32): Ampere and later (both cards here: sm_86, sm_120)
-    return ns_q35_tiles_layout(type) > 0 && major >= 8 ? 1 : 0;
+    return major >= 8 ? 1 : 0;
 }
 
 size_t ns_q35_mmq_q8_bytes(int64_t K, int64_t T) { return ns_q35_tiles_q8_bytes(K, T); }
