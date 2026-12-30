@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_int;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use nextcuda_core::{Arena, DevBuf, Gpu, HostBuf};
@@ -284,6 +284,32 @@ pub struct SlotState {
     snap: DevBuf,
 }
 
+/// Cached static CUDA graph exec for one contiguous GPU layer segment.
+struct SegGraph {
+    gpu: Arc<Gpu>,
+    exec: *mut std::ffi::c_void,
+    bank_ptr: usize,
+    msg_ptr: usize,
+    arena_mark: usize,
+    full_ns: usize,
+    win_ns: usize,
+}
+
+// SAFETY: CUDA graph exec handle owned by the driver, only accessed under Inkling2::work mutex.
+unsafe impl Send for SegGraph {}
+
+impl Drop for SegGraph {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            if let Ok(api) = ffi::api() {
+                // SAFETY: `self.gpu` is live and `self.exec` is owned exclusively by this SegGraph.
+                unsafe { (api.capture_drop)(self.gpu.raw(), self.exec) };
+            }
+            self.exec = std::ptr::null_mut();
+        }
+    }
+}
+
 /// A conversation
 pub struct Session {
     pub pos: usize,
@@ -293,6 +319,8 @@ pub struct Session {
     last_rows: usize,
     /// the DSpark drafter's caches and f_rnn (a drafter loaded), on the head's GPU
     ds: Option<dspark::DsState>,
+    /// cached static decode graphs keyed by `(segment_idx, rows, drafting)` (bounded; never grows with context)
+    seg_graphs: HashMap<(usize, usize, bool), SegGraph>,
 }
 
 /// A conversation's state in host memory: per slot its keys / values still seen, then its convolution state
@@ -381,13 +409,47 @@ impl Decoder {
 
 /// NS_INK2_EXPERT_UNION=0: decode passes of several rows read an expert shared by rows once a row (A/B; on by default)
 fn union_on() -> bool {
-    std::env::var("NS_INK2_EXPERT_UNION").map_or(true, |v| v != "0")
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_INK2_EXPERT_UNION").map_or(true, |v| v != "0"))
+}
+
+/// NS_INK2_STATIC_GRAPH=0: disable static per-segment CUDA decode graphs (default: on)
+fn static_graph_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_INK2_STATIC_GRAPH").map_or(true, |v| v != "0"))
 }
 
 /// NS_INK2_PATTN=0 / NS_INK2_PGEMM=0: a prompt pass's attention / routed experts on the engine's own kernels, not the
 /// silo's (A/B)
 fn prompt_silo(var: &str) -> bool {
-    std::env::var(var).map_or(true, |v| v != "0")
+    match var {
+        "NS_INK2_PATTN" => {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| std::env::var("NS_INK2_PATTN").map_or(true, |v| v != "0"))
+        }
+        "NS_INK2_PGEMM" => {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| std::env::var("NS_INK2_PGEMM").map_or(true, |v| v != "0"))
+        }
+        _ => std::env::var(var).map_or(true, |v| v != "0"),
+    }
+}
+
+/// Number of 64-token attention splits per static CUDA graph bucket (4 splits = 256 tokens).
+const SPLIT_BUCKET: usize = 4;
+/// Keys per split in `kernels/llm/inkling2/silo/attn.cu` (`KB = 64`).
+const ATTN_SPLIT_KEYS: usize = 64;
+
+/// Bucketed split counts `(full_ns, win_ns)` for static decode graph capture and replay.
+fn static_buckets(sl: &ffi::Silo, t: usize, p0: usize, win: usize) -> (usize, usize) {
+    // SAFETY: pure integer arithmetic in `ns_ink2s_attn_splits`.
+    let full_live = unsafe { (sl.fused.attn_splits)(t as i64, p0 as i64, 0) } as usize;
+    let full_ns = full_live.div_ceil(SPLIT_BUCKET) * SPLIT_BUCKET;
+    // SAFETY: pure integer arithmetic in `ns_ink2s_attn_splits`.
+    let win_live = unsafe { (sl.fused.attn_splits)(t as i64, p0 as i64, win as i64) } as usize;
+    let win_cap = ((win + MAXV).div_ceil(ATTN_SPLIT_KEYS) + 1).max(win_live);
+    let win_ns = (win_live.div_ceil(SPLIT_BUCKET) * SPLIT_BUCKET).min(win_cap);
+    (full_ns, win_ns)
 }
 
 /// NS_INK2_UNION: by rows a pass, (distinct experts summed, layer applications, the most)
@@ -405,6 +467,8 @@ pub struct Dev {
     staging: Mutex<HostBuf>,
     /// a pass's rows' drafter features [chunk, 4, C] (a drafter loaded)
     feats: Option<DevBuf>,
+    /// 8-byte device buffer holding the current decode token position `p0` for static CUDA graph replay
+    pos_dev: DevBuf,
 }
 
 impl Dev {
@@ -719,7 +783,7 @@ impl<'g> Inkling2<'g> {
             });
             // (its work memory once the weights are in: `arena.set` below)
             devs.push(Dev { arena: Arena::new(&gpu, 256)?, w16: DevBuf::new(&gpu, w16_bytes)?, silo, staging: Mutex::new(HostBuf::new(&gpu, STAGING)?),
-                            feats: None, gpu });
+                            feats: None, pos_dev: DevBuf::new(&gpu, 8)?, gpu });
         }
         let hd = 0;
         let cd = devs.len() - 1;
@@ -1745,7 +1809,7 @@ impl<'g> Inkling2<'g> {
     /// `layer` for decode rows with the silo: the same steps in fused launches
     #[allow(clippy::too_many_arguments)]
     fn layer_dec(&self, sl: &ffi::Silo, ss: &SlotState, slot: usize, l: usize, cur: &DevBuf, dst: &DevBuf, blocks: &mut Vec<DevBuf>, msgs: Option<(&Loop, &DevBuf)>,
-                 t: usize, p0: usize, tap: Tap) -> Result<()> {
+                 t: usize, p0: usize, pos_graph: Option<(&DevBuf, usize, usize)>, tap: Tap) -> Result<()> {
         let (g, f) = (&self.g, &sl.fused);
         let ly = &self.layers[l];
         let d = &self.devs[ly.dev];
@@ -1816,8 +1880,11 @@ impl<'g> Inkling2<'g> {
             vdw: if inline { ly.v_dyn.as_ref().map_or(std::ptr::null(), |m| m.buf.ptr().cast()) } else { std::ptr::null() },
             kvq: g.kv_q8 as i64,
         };
-        // SAFETY: every buffer as Ink2sQkv describes it.
-        self.op(d, "post qkv silo", || unsafe { (f.post_qkv)(d.raw(), &p) })?;
+        // SAFETY: every buffer as Ink2sQkv describes it; pos_dev holds 1 int64 when replaying a static graph.
+        match (pos_graph, f.post_qkv_pos) {
+            (Some((pos_dev, _, _)), Some(pq_pos)) => self.op(d, "post qkv silo", || unsafe { pq_pos(d.raw(), &p, pos_dev.ptr().cast()) })?,
+            _ => self.op(d, "post qkv silo", || unsafe { (f.post_qkv)(d.raw(), &p) })?,
+        }
         tap(&format!("Qcur-{slot}"), &q)?;
         tap(&format!("Kcur-{slot}"), &kout)?;
         tap(&format!("Vcur-{slot}"), &vout)?;
@@ -1825,16 +1892,29 @@ impl<'g> Inkling2<'g> {
         // the attention split by key positions, merged with the sink, gated and quantized for the output product
         let win = g.win(slot) as i64;
         let extent = if ly.swa { g.window } else { g.rel_extent } as i64;
-        // SAFETY: arithmetic only.
-        let ns = unsafe { (f.attn_splits)(t as i64, p0 as i64, win) } as usize;
+        let ns = match (pos_graph, f.attn_part_pos) {
+            (Some((_, full_ns, win_ns)), Some(_)) => if ly.swa { win_ns } else { full_ns },
+            // SAFETY: arithmetic only.
+            _ => (unsafe { (f.attn_splits)(t as i64, p0 as i64, win) }) as usize,
+        };
         let part = self.f32(d, t * hq * ns * (hd + 2))?;
         let att = self.f32(d, t * qd)?;
         // SAFETY: arithmetic only.
         let aq = self.ab(d, unsafe { (sl.xq_bytes)(t as i64, qd as i64) })?;
         // SAFETY: the rows and caches as silo.h names them.
         unsafe {
-            self.op(d, "attention silo", || (f.attn_part)(d.raw(), q.fp(), ss.kc.ptr(), ss.vc.ptr(), r.fp(), ly.rel_bias.fp(), extent, g.rel_len as i64, part.fp(),
-                                                          t as i64, hq as i64, hk as i64, ss.cap as i64, p0 as i64, win, 1.0 / (hd as f32).sqrt(), g.kv_q8 as i64))?;
+            match (pos_graph, f.attn_part_pos) {
+                (Some((pos_dev, _, _)), Some(ap_pos)) => {
+                    self.op(d, "attention silo", || ap_pos(d.raw(), q.fp(), ss.kc.ptr(), ss.vc.ptr(), r.fp(), ly.rel_bias.fp(), extent, g.rel_len as i64,
+                                                           part.fp(), t as i64, hq as i64, hk as i64, ss.cap as i64, pos_dev.ptr().cast(), win, ns as i64,
+                                                           1.0 / (hd as f32).sqrt(), g.kv_q8 as i64))?;
+                }
+                _ => {
+                    self.op(d, "attention silo", || (f.attn_part)(d.raw(), q.fp(), ss.kc.ptr(), ss.vc.ptr(), r.fp(), ly.rel_bias.fp(), extent, g.rel_len as i64,
+                                                                  part.fp(), t as i64, hq as i64, hk as i64, ss.cap as i64, p0 as i64, win,
+                                                                  1.0 / (hd as f32).sqrt(), g.kv_q8 as i64))?;
+                }
+            }
             self.op(d, "merge silo", || (f.merge_gate_xq)(d.raw(), part.fp(), sink.fp(), gate.fp(), att.fp(), aq.ptr(), t as i64, hq as i64, ns as i64))?;
         }
         let o = self.mmq(d, &ly.o, &att, Some(&aq), t)?;
@@ -1884,7 +1964,7 @@ impl<'g> Inkling2<'g> {
 
     fn pass(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         let _w = self.work.lock().unwrap();
-        match self.pass_out(s, tokens, n_out, None, tap)? {
+        match self.pass_out(s, tokens, n_out, None, false, tap)? {
             Out::Logits(l) => Ok(l),
             Out::Ids(_) => Err(e("a pass's logits")),
         }
@@ -1920,7 +2000,7 @@ impl<'g> Inkling2<'g> {
 
     /// A pass's last `n_out` rows: their logits, or (`pick`: a decoder whose logits nothing reads) each one's token
     /// picked on the GPU - the argmax (greedy), or a draw (`Some(sampling)`)
-    fn pass_out(&self, s: &mut Session, tokens: &[u32], n_out: usize, pick: Option<Option<nextcuda_llm::DeviceSampling>>, tap: Tap) -> Result<Out> {
+    fn pass_out(&self, s: &mut Session, tokens: &[u32], n_out: usize, pick: Option<Option<nextcuda_llm::DeviceSampling>>, allow_graph: bool, tap: Tap) -> Result<Out> {
         let g = &self.g;
         let t = tokens.len();
         if t == 0 {
@@ -1945,12 +2025,14 @@ impl<'g> Inkling2<'g> {
         let mut at = self.layers[0].dev;
         {
             let d = &self.devs[at];
+            let emark = d.arena.mark();
             let emb = self.embed(d, tokens)?;
             tap("inp_embd", &emb)?;
             let x0 = sv(at, X0)?;
             // SAFETY: emb, x0 [t, c], the norm's weight on the head's GPU (the embedding's)
             let tn = &self.tok_norm;
             self.op(d, "rms norm", || unsafe { (self.k.rms_norm)(d.raw(), emb.fp(), tn.fp(), x0.fp(), t as i64, c as i64, g.eps) })?;
+            d.arena.rewind(emark);
         }
         let (cs, ce) = g.core;
         // the depth attention's blocks and the stream, as bank slots
@@ -1959,8 +2041,20 @@ impl<'g> Inkling2<'g> {
         let mut prelude_blocks = 0;
         let drafting = s.ds.is_some() && self.ds.is_some();
         let taps: &[usize] = self.ds.as_ref().map_or(&[], |d| &d.taps);
+        let has_streamed = !self.pools.lock().unwrap().is_empty();
+        let can_graph = allow_graph && static_graph_on() && t <= MAXV && self.fused_on && self.prof.is_none() && !self.gpu_stamps
+            && self.union.is_none() && !has_streamed;
+        // Partition the ordered layer applications into contiguous per-GPU segments so each segment can replay as one
+        // static CUDA graph (with p0 in device memory) instead of launching ~12 small kernels per layer on the host.
+        let mut segments: Vec<(usize, Vec<(usize, usize, usize, usize)>)> = Vec::new();
         for (app, (slot, l, p)) in g.order().into_iter().enumerate() {
             let dv = self.layers[l].dev;
+            match segments.last_mut() {
+                Some((last_dv, list)) if *last_dv == dv => list.push((app, slot, l, p)),
+                _ => segments.push((dv, vec![(app, slot, l, p)])),
+            }
+        }
+        for (seg_idx, (dv, apps)) in segments.into_iter().enumerate() {
             if dv != at {
                 // the streams the rest of the pass reads: the blocks, the stream, the loop's prelude output and bank
                 let mut live: Vec<usize> = blocks.clone();
@@ -1971,59 +2065,180 @@ impl<'g> Inkling2<'g> {
                 at = dv;
             }
             let d = &self.devs[at];
-            if l == cs {
-                if p == 0 {
-                    banks[at].copy_within(PRE * tc, &banks[at], cur * tc, tc)?;
-                    prelude_blocks = blocks.len();
-                } else {
-                    // the bank: the previous pass's blocks after its first (its block at the loop's start is the prelude)
-                    if blocks.len() != prelude_blocks + 2 {
-                        return Err(e(format!("the loop's bank: {} blocks", blocks.len())));
-                    }
-                    banks[at].copy_within(S12P * tc, &banks[at], S12 * tc, tc)?;
-                    banks[at].copy_within(POUT * tc, &banks[at], cur * tc, tc)?;
-                    blocks.truncate(prelude_blocks);
-                }
-                cur = PRE;
-            }
-            if l > cs && l.is_multiple_of(g.block) {
-                // a block's first layer: the stream into a buffer of its own (it joins the blocks)
-                let keep = if l < ce { S12 } else { S18 };
-                banks[at].copy_within(keep * tc, &banks[at], cur * tc, tc)?;
-                cur = keep;
-            }
-            let lp = if p > 0 {
-                let lp = &self.loops[l - cs];
-                let mk = d.arena.mark();
-                let (sp, po) = (sv(at, S12P)?, sv(at, POUT)?);
-                let m = match self.fused(d, t) {
-                    Some(sl) => self.mix_norm(d, &sl.fused, &[&sp, &po], &lp.msg_q, 4, None, t)?.0,
-                    None => self.mix(d, &[&sp, &po], &lp.msg_q, 4, t)?,
-                };
-                msgs[at].copy_within(0, &m, 0, 4 * tc)?;
-                d.arena.rewind(mk);
-                Some((lp, &msgs[at]))
+            let graph_sl = if can_graph {
+                self.fused(d, t).filter(|sl| sl.fused.post_qkv_pos.is_some() && sl.fused.attn_part_pos.is_some())
             } else {
                 None
             };
-            if let (true, Some(fb), Some(k)) = (drafting, d.feats.as_ref(), taps.iter().position(|&a| a == app)) {
-                // the drafter's feature k: the stream going into this application
-                let sl = d.silo.ok_or_else(|| e("drafts need the silo"))?;
-                let cv = sv(at, cur)?;
-                // SAFETY: cur [t, c] -> feature k of fb [t, 4, c].
-                self.op(d, "draft feature", || unsafe { (sl.draft.feat_put)(d.raw(), cv.fp(), fb.fp(), t as i64, c as i64, dspark::FEATS as i64, k as i64) })?;
+            if let Some(sl) = graph_sl {
+                d.pos_dev.write_async(0, &(p0 as i64).to_le_bytes())?;
+                let (full_ns, win_ns) = static_buckets(sl, t, p0, g.window);
+                let bank_ptr = banks[at].ptr() as usize;
+                let msg_ptr = msgs[at].ptr() as usize;
+                let arena_mark = d.arena.mark();
+                let key = (seg_idx, t, drafting);
+                let hit = s.seg_graphs.get(&key).is_some_and(|sg| {
+                    !sg.exec.is_null() && sg.bank_ptr == bank_ptr && sg.msg_ptr == msg_ptr && sg.arena_mark == arena_mark
+                        && sg.full_ns == full_ns && sg.win_ns == win_ns
+                });
+                if hit {
+                    let sg = &s.seg_graphs[&key];
+                    // SAFETY: sg.exec was captured with identical bank/msg/arena/slot addresses and split buckets; pos_dev updated above.
+                    ffi::check(unsafe { (self.k.graph_launch)(d.raw(), sg.exec) }, "launching static decode graph")?;
+                    for &(_app, _slot, l, p) in &apps {
+                        if l == cs {
+                            if p == 0 {
+                                prelude_blocks = blocks.len();
+                            } else {
+                                if blocks.len() != prelude_blocks + 2 {
+                                    return Err(e(format!("the loop's bank: {} blocks", blocks.len())));
+                                }
+                                blocks.truncate(prelude_blocks);
+                            }
+                            cur = PRE;
+                        }
+                        if l > cs && l.is_multiple_of(g.block) {
+                            cur = if l < ce { S12 } else { S18 };
+                        }
+                        let dst = if cur == SA { SB } else { SA };
+                        if l.is_multiple_of(g.block) {
+                            blocks.push(cur);
+                        }
+                        cur = dst;
+                    }
+                    continue;
+                }
+                // Drop any superseded exec before starting stream capture (destroying inside capture invalidates it).
+                s.seg_graphs.remove(&key);
+                // SAFETY: live GPU handle on an idle capture state.
+                ffi::check(unsafe { (self.k.capture_begin)(d.raw()) }, "starting static graph capture")?;
+                let mut cap_res: Result<()> = Ok(());
+                for &(app, slot, l, p) in &apps {
+                    let step_r = (|| -> Result<()> {
+                        if l == cs {
+                            if p == 0 {
+                                banks[at].copy_within(PRE * tc, &banks[at], cur * tc, tc)?;
+                                prelude_blocks = blocks.len();
+                            } else {
+                                if blocks.len() != prelude_blocks + 2 {
+                                    return Err(e(format!("the loop's bank: {} blocks", blocks.len())));
+                                }
+                                banks[at].copy_within(S12P * tc, &banks[at], S12 * tc, tc)?;
+                                banks[at].copy_within(POUT * tc, &banks[at], cur * tc, tc)?;
+                                blocks.truncate(prelude_blocks);
+                            }
+                            cur = PRE;
+                        }
+                        if l > cs && l.is_multiple_of(g.block) {
+                            let keep = if l < ce { S12 } else { S18 };
+                            banks[at].copy_within(keep * tc, &banks[at], cur * tc, tc)?;
+                            cur = keep;
+                        }
+                        let lp = if p > 0 {
+                            let lp = &self.loops[l - cs];
+                            let mk = d.arena.mark();
+                            let (sp, po) = (sv(at, S12P)?, sv(at, POUT)?);
+                            let m = self.mix_norm(d, &sl.fused, &[&sp, &po], &lp.msg_q, 4, None, t)?.0;
+                            msgs[at].copy_within(0, &m, 0, 4 * tc)?;
+                            d.arena.rewind(mk);
+                            Some((lp, &msgs[at]))
+                        } else {
+                            None
+                        };
+                        if let (true, Some(fb), Some(k)) = (drafting, d.feats.as_ref(), taps.iter().position(|&a| a == app)) {
+                            // SAFETY: cur [t, c] -> feature k of fb [t, 4, c].
+                            let cv = sv(at, cur)?;
+                            self.op(d, "draft feature", || unsafe { (sl.draft.feat_put)(d.raw(), cv.fp(), fb.fp(), t as i64, c as i64, dspark::FEATS as i64, k as i64) })?;
+                        }
+                        let dst = if cur == SA { SB } else { SA };
+                        let (cv, dv_) = (sv(at, cur)?, sv(at, dst)?);
+                        let mut bv: Vec<DevBuf> = blocks.iter().map(|b| sv(at, *b)).collect::<Result<_>>()?;
+                        self.layer_dec(sl, &s.slots[slot], slot, l, &cv, &dv_, &mut bv, lp, t, p0, Some((&d.pos_dev, full_ns, win_ns)), &mut *tap)?;
+                        if l.is_multiple_of(g.block) {
+                            blocks.push(cur);
+                        }
+                        cur = dst;
+                        Ok(())
+                    })();
+                    if let Err(err) = step_r {
+                        cap_res = Err(err);
+                        break;
+                    }
+                }
+                let mut exec = std::ptr::null_mut();
+                match cap_res {
+                    Ok(()) => {
+                        // SAFETY: stream is actively capturing; exec receives the instantiated graph exec.
+                        if let Err(err) = ffi::check(unsafe { (self.k.capture_launch_keep)(d.raw(), &mut exec) }, "instantiating static decode graph") {
+                            // SAFETY: abort capture if launch/instantiate failed while capturing.
+                            unsafe { (self.k.capture_abort)(d.raw()) };
+                            return Err(err);
+                        }
+                        s.seg_graphs.insert(key, SegGraph { gpu: Arc::clone(&d.gpu), exec, bank_ptr, msg_ptr, arena_mark, full_ns, win_ns });
+                    }
+                    Err(err) => {
+                        // SAFETY: stream is actively capturing; abort before returning error.
+                        unsafe { (self.k.capture_abort)(d.raw()) };
+                        return Err(err);
+                    }
+                }
+                continue;
             }
-            let dst = if cur == SA { SB } else { SA };
-            let (cv, dv_) = (sv(at, cur)?, sv(at, dst)?);
-            let mut bv: Vec<DevBuf> = blocks.iter().map(|b| sv(at, *b)).collect::<Result<_>>()?;
-            match self.fused(d, t) {
-                Some(sl) => self.layer_dec(sl, &s.slots[slot], slot, l, &cv, &dv_, &mut bv, lp, t, p0, &mut *tap)?,
-                None => self.layer(&s.slots[slot], slot, l, &cv, &dv_, &mut bv, lp, t, p0, &mut *tap)?,
+            for (app, slot, l, p) in apps {
+                if l == cs {
+                    if p == 0 {
+                        banks[at].copy_within(PRE * tc, &banks[at], cur * tc, tc)?;
+                        prelude_blocks = blocks.len();
+                    } else {
+                        // the bank: the previous pass's blocks after its first (its block at the loop's start is the prelude)
+                        if blocks.len() != prelude_blocks + 2 {
+                            return Err(e(format!("the loop's bank: {} blocks", blocks.len())));
+                        }
+                        banks[at].copy_within(S12P * tc, &banks[at], S12 * tc, tc)?;
+                        banks[at].copy_within(POUT * tc, &banks[at], cur * tc, tc)?;
+                        blocks.truncate(prelude_blocks);
+                    }
+                    cur = PRE;
+                }
+                if l > cs && l.is_multiple_of(g.block) {
+                    // a block's first layer: the stream into a buffer of its own (it joins the blocks)
+                    let keep = if l < ce { S12 } else { S18 };
+                    banks[at].copy_within(keep * tc, &banks[at], cur * tc, tc)?;
+                    cur = keep;
+                }
+                let lp = if p > 0 {
+                    let lp = &self.loops[l - cs];
+                    let mk = d.arena.mark();
+                    let (sp, po) = (sv(at, S12P)?, sv(at, POUT)?);
+                    let m = match self.fused(d, t) {
+                        Some(sl) => self.mix_norm(d, &sl.fused, &[&sp, &po], &lp.msg_q, 4, None, t)?.0,
+                        None => self.mix(d, &[&sp, &po], &lp.msg_q, 4, t)?,
+                    };
+                    msgs[at].copy_within(0, &m, 0, 4 * tc)?;
+                    d.arena.rewind(mk);
+                    Some((lp, &msgs[at]))
+                } else {
+                    None
+                };
+                if let (true, Some(fb), Some(k)) = (drafting, d.feats.as_ref(), taps.iter().position(|&a| a == app)) {
+                    // the drafter's feature k: the stream going into this application
+                    let sl = d.silo.ok_or_else(|| e("drafts need the silo"))?;
+                    let cv = sv(at, cur)?;
+                    // SAFETY: cur [t, c] -> feature k of fb [t, 4, c].
+                    self.op(d, "draft feature", || unsafe { (sl.draft.feat_put)(d.raw(), cv.fp(), fb.fp(), t as i64, c as i64, dspark::FEATS as i64, k as i64) })?;
+                }
+                let dst = if cur == SA { SB } else { SA };
+                let (cv, dv_) = (sv(at, cur)?, sv(at, dst)?);
+                let mut bv: Vec<DevBuf> = blocks.iter().map(|b| sv(at, *b)).collect::<Result<_>>()?;
+                match self.fused(d, t) {
+                    Some(sl) => self.layer_dec(sl, &s.slots[slot], slot, l, &cv, &dv_, &mut bv, lp, t, p0, None, &mut *tap)?,
+                    None => self.layer(&s.slots[slot], slot, l, &cv, &dv_, &mut bv, lp, t, p0, &mut *tap)?,
+                }
+                if l.is_multiple_of(g.block) {
+                    blocks.push(cur);
+                }
+                cur = dst;
             }
-            if l.is_multiple_of(g.block) {
-                blocks.push(cur);
-            }
-            cur = dst;
         }
         if at != self.hd {
             let mut live: Vec<usize> = blocks.clone();
@@ -2127,7 +2342,7 @@ impl<'g> Inkling2<'g> {
         for d in &self.devs {
             d.gpu.sync()?;
         }
-        Ok(Session { pos: 0, max_ctx, slots, last_rows: 0, ds })
+        Ok(Session { pos: 0, max_ctx, slots, last_rows: 0, ds, seg_graphs: HashMap::new() })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
@@ -2255,7 +2470,7 @@ impl<'g> Inkling2<'g> {
                 d.drafts.clear();
                 // the tokens from the GPU when nothing reads the logits (greedy: the argmaxes; sampled: the draws)
                 let pick = if smp.greedy() { Some(None) } else { smp.device().map(Some) };
-                let picks: Vec<u32> = match self.pass_out(s, &rows, rows.len(), pick, tap)? {
+                let picks: Vec<u32> = match self.pass_out(s, &rows, rows.len(), pick, true, tap)? {
                     Out::Logits(l) => l.iter().map(|r| smp.sample(r)).collect(),
                     Out::Ids(v) => v,
                 };

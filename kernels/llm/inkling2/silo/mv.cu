@@ -251,10 +251,10 @@ __global__ void __launch_bounds__(MV_WARPS * WS) moe_down_k(const void* wv, int6
 }
 
 // down, the union form: each distinct expert (blockIdx.y) against its pairs: part [P, n_out] = scale (W . act)
-template <int TY>
+template <int TY, int NP>
 __global__ void __launch_bounds__(MV_WARPS * WS) moe_down_union_k(const void* wv, int64_t E, const float* scale, const int32_t* uni, const void* actv, float* part, int64_t T, int64_t K,
                                  int64_t F, int64_t n_out) {
-    __shared__ int spairs[MAXT];
+    __shared__ int spairs[NP];
     const int u = (int) blockIdx.y;
     if (u >= uni[0]) return;
     const int lane = threadIdx.x % OCT;
@@ -263,11 +263,11 @@ __global__ void __launch_bounds__(MV_WARPS * WS) moe_down_union_k(const void* wv
     const int64_t row = live ? rw : 0;
     const int64_t P = T * K;
     const int e = uni[1 + u], np = uni[1 + P + u];
-    if (threadIdx.x < MAXT) spairs[threadIdx.x] = threadIdx.x < np ? uni[1 + 2 * P + u * 16 + threadIdx.x] : 0;
+    if (threadIdx.x < NP) spairs[threadIdx.x] = threadIdx.x < np ? uni[1 + 2 * P + u * 16 + threadIdx.x] : 0;
     __syncthreads();
     const Packed w = packed(TY, wv, E * n_out, F);
-    float acc[MAXT];
-    row_dot<TY, MAXT, true>(w, (int64_t) e * n_out + row, F, xq_q((void*) actv), xq_d((void*) actv, P, F), spairs, np, lane, acc);
+    float acc[NP];
+    row_dot<TY, NP, true>(w, (int64_t) e * n_out + row, F, xq_q((void*) actv), xq_d((void*) actv, P, F), spairs, np, lane, acc);
     if (lane == 0 && live) {
         const float sc = scale ? scale[e] : 1.0f;
         for (int i = 0; i < np; ++i) part[(int64_t) spairs[i] * n_out + row] = __fmul_rn(sc, acc[i]);
@@ -591,9 +591,14 @@ int ns_ink2s_moe_gu_union(ns_gpu* g, int type, const void* w, int64_t E, const f
     if (T <= 0) return 0;
     NS_CU(cudaSetDevice(g->dev));
     const dim3 grid((unsigned) (F / 32), (unsigned) (T * K));
-    // an expert's pairs: at most one a row
-    if (type == 40) moe_gu_k<40, MAXT><<<grid, 64 * OCT, 0, g->q>>>(w, E, scale, nullptr, uni, xq, act_q, T, K, n_in, F, beta, lb);
-    else moe_gu_k<8, MAXT><<<grid, 64 * OCT, 0, g->q>>>(w, E, scale, nullptr, uni, xq, act_q, T, K, n_in, F, beta, lb);
+    // an expert's pairs: at most one a row, so T bounds NP
+#define GU_GO(TY) \
+    if (T <= 2) moe_gu_k<TY, 2><<<grid, 64 * OCT, 0, g->q>>>(w, E, scale, nullptr, uni, xq, act_q, T, K, n_in, F, beta, lb); \
+    else if (T <= 4) moe_gu_k<TY, 4><<<grid, 64 * OCT, 0, g->q>>>(w, E, scale, nullptr, uni, xq, act_q, T, K, n_in, F, beta, lb); \
+    else if (T <= 8) moe_gu_k<TY, 8><<<grid, 64 * OCT, 0, g->q>>>(w, E, scale, nullptr, uni, xq, act_q, T, K, n_in, F, beta, lb); \
+    else moe_gu_k<TY, MAXT><<<grid, 64 * OCT, 0, g->q>>>(w, E, scale, nullptr, uni, xq, act_q, T, K, n_in, F, beta, lb)
+    if (type == 40) { GU_GO(40); } else { GU_GO(8); }
+#undef GU_GO
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
@@ -620,8 +625,13 @@ int ns_ink2s_moe_down_union(ns_gpu* g, int type, const void* w, int64_t E, const
     if (T <= 0) return 0;
     NS_CU(cudaSetDevice(g->dev));
     const dim3 grid((unsigned) ((n_out + RPB - 1) / RPB), (unsigned) (T * K));
-    if (type == 40) moe_down_union_k<40><<<grid, MV_WARPS * WS, 0, g->q>>>(w, E, scale, uni, act_q, part, T, K, F, n_out);
-    else moe_down_union_k<8><<<grid, MV_WARPS * WS, 0, g->q>>>(w, E, scale, uni, act_q, part, T, K, F, n_out);
+#define DN_GO(TY) \
+    if (T <= 2) moe_down_union_k<TY, 2><<<grid, MV_WARPS * WS, 0, g->q>>>(w, E, scale, uni, act_q, part, T, K, F, n_out); \
+    else if (T <= 4) moe_down_union_k<TY, 4><<<grid, MV_WARPS * WS, 0, g->q>>>(w, E, scale, uni, act_q, part, T, K, F, n_out); \
+    else if (T <= 8) moe_down_union_k<TY, 8><<<grid, MV_WARPS * WS, 0, g->q>>>(w, E, scale, uni, act_q, part, T, K, F, n_out); \
+    else moe_down_union_k<TY, MAXT><<<grid, MV_WARPS * WS, 0, g->q>>>(w, E, scale, uni, act_q, part, T, K, F, n_out)
+    if (type == 40) { DN_GO(40); } else { DN_GO(8); }
+#undef DN_GO
     NS_LAUNCH_CHECK();
     moe_combine_k<<<blocks(T * n_out), 256, 0, g->q>>>(part, wts, y, T, K, n_out);
     NS_LAUNCH_CHECK();

@@ -152,6 +152,8 @@ typedef struct Ink2sQkv {
     int64_t kvq;
 } Ink2sQkv;
 int ns_ink2s_post_qkv(ns_gpu* g, const Ink2sQkv* p);
+/* the same with the pass's starting position read from device memory (p0_dev: one int64), for static CUDA graphs */
+int ns_ink2s_post_qkv_pos(ns_gpu* g, const Ink2sQkv* p, const int64_t* p0_dev);
 /* the decode attention's splits (part: the base kernel's layout) merged in order with the sink, times sigmoid(gate),
  * into out [T, Hq x 128] and its quantized rows xq */
 int ns_ink2s_merge_gate_xq(ns_gpu* g, const float* part, const float* sink, const float* gate, float* out, void* xq, int64_t T, int64_t Hq, int64_t ns);
@@ -175,6 +177,9 @@ int ns_ink2s_attn_part_block(ns_gpu* g, const float* q, const void* kc, const vo
                              int64_t win, float scale);
 int ns_ink2s_attn_part(ns_gpu* g, const float* q, const void* kc, const void* vc, const float* r, const float* relb, int64_t E, int64_t R, float* part,
                        int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0, int64_t win, float scale, int64_t kvq);
+/* the same with p0 read from device memory and a fixed bucketed split count ns_max (for static CUDA graph replay) */
+int ns_ink2s_attn_part_pos(ns_gpu* g, const float* q, const void* kc, const void* vc, const float* r, const float* relb, int64_t E, int64_t R, float* part,
+                           int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, const int64_t* p0_dev, int64_t win, int64_t ns_max, float scale, int64_t kvq);
 /* (kvq: the caches' rows, as Ink2sQkv's) */
 
 /* ---- a prompt chunk's routed experts (pgemm.cu) ---- */

@@ -480,7 +480,7 @@ impl Llama {
         let t = tokens.len();
         let ids = a.bytes(t * 4)?;
         let raw: Vec<u8> = tokens.iter().flat_map(|x| (*x as i32).to_le_bytes()).collect();
-        ids.write(0, &raw)?;
+        ids.write_async(0, &raw)?;
         let x = a.f32(t * g.n_embd)?;
         let row_bytes = self.embd.ty.bytes(g.n_embd as u64).ok_or_else(|| e("the embedding's row size"))? as i64;
         // SAFETY: the table [vocab][n_embd] in its blocks, t token ids on the GPU, x [t][n_embd].
@@ -596,6 +596,22 @@ impl Llama {
         let logits = self.arena.f32(n * self.g.vocab)?;
         self.matmul(&self.out, h, &mut Vec::new(), n, &logits)?;
         logits.to_f32()
+    }
+
+    /// Single-token greedy decode pass: runs layers + head + GPU argmax and reads back 4 bytes instead of full logits.
+    fn pass_greedy(&self, s: &mut LSession, token: u32) -> Result<u32> {
+        let _w = self.work.lock().unwrap();
+        self.arena.reset();
+        let x = self.embed(&[token])?;
+        let h = self.layers_pass(&mut [s], &[1], x, &[1])?;
+        let logits = self.arena.f32(self.g.vocab)?;
+        self.matmul(&self.out, &h, &mut Vec::new(), 1, &logits)?;
+        let best = self.arena.bytes(4)?;
+        // SAFETY: logits [1][vocab] float32 -> 1 int32 token id in best.
+        ffi::check(unsafe { (self.k.argmax)(self.raw(), logits.fp(), 1, self.g.vocab as i64, best.ptr().cast()) }, "argmax")?;
+        let mut b = [0u8; 4];
+        best.read(0, &mut b)?;
+        Ok(i32::from_le_bytes(b) as u32)
     }
 
     /// The GPU it runs on
@@ -755,8 +771,12 @@ impl Engine for Llama {
         let y = match (d.logits.take(), d.next.take()) {
             (Some(l), _) => smp.sample(&l),
             (None, Some(x)) => {
-                let l = self.pass(sess_mut(s)?, &[x], 1)?.pop().unwrap_or_default();
-                smp.sample(&l)
+                if smp.greedy() {
+                    self.pass_greedy(sess_mut(s)?, x)?
+                } else {
+                    let l = self.pass(sess_mut(s)?, &[x], 1)?.pop().unwrap_or_default();
+                    smp.sample(&l)
+                }
             }
             (None, None) => return Err(e("a decoder with nothing to draw from")),
         };

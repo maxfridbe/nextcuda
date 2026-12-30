@@ -175,7 +175,8 @@ __global__ void conv_res_k(const float* x, float* state, const float* w, float* 
 }
 
 // blocks: Hkv for k, Hkv for v (a thread a channel, its rows in order), Hq for q, Hq for r; 128 threads
-__global__ void post_qkv_k(Ink2sQkv p) {
+__global__ void post_qkv_k(Ink2sQkv p, const int64_t* p0_dev) {
+    if (p0_dev) p.p0 = *p0_dev;
     __shared__ float rows[16 * 128];
     __shared__ float dloc[16 * 4];
     __shared__ float sh[32];
@@ -302,9 +303,12 @@ __global__ void merge_k(const float* part, const float* sink, const float* gate,
     for (int64_t i = 0; i < ns; ++i) M = fmaxf(M, pp[i * (D + 2) + D]);
     float S = sink ? __expf(sk - M) : 0.0f, A = 0.0f;
     for (int64_t i = 0; i < ns; ++i) {
-        const float c = __expf(pp[i * (D + 2) + D] - M);
-        S += pp[i * (D + 2) + D + 1] * c;
-        A += pp[i * (D + 2) + dd] * c;
+        const float mi = pp[i * (D + 2) + D];
+        if (mi > -INFINITY) {
+            const float c = __expf(mi - M);
+            S += pp[i * (D + 2) + D + 1] * c;
+            A += pp[i * (D + 2) + dd] * c;
+        }
     }
     const int64_t at = t * n + hq * D + dd;
     const float y = gate ? A / S * (1.0f / (1.0f + __expf(-gate[at]))) : A / S;
@@ -523,7 +527,18 @@ int ns_ink2s_post_qkv(ns_gpu* g, const Ink2sQkv* pp) {
     const Ink2sQkv p = *pp;
     if (p.T < 1 || p.T > 16 || p.D != 128 || p.R > 128) return ns_fail("ns_ink2s_post_qkv: 1..16 rows, heads of 128");
     NS_CU(cudaSetDevice(g->dev));
-    post_qkv_k<<<(unsigned) (2 * p.Hkv + 2 * p.Hq), 128, 0, g->q>>>(p);
+    post_qkv_k<<<(unsigned) (2 * p.Hkv + 2 * p.Hq), 128, 0, g->q>>>(p, nullptr);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_ink2s_post_qkv_pos(ns_gpu* g, const Ink2sQkv* pp, const int64_t* p0_dev) {
+    NS_TRY
+    const Ink2sQkv p = *pp;
+    if (p.T < 1 || p.T > 16 || p.D != 128 || p.R > 128) return ns_fail("ns_ink2s_post_qkv_pos: 1..16 rows, heads of 128");
+    NS_CU(cudaSetDevice(g->dev));
+    post_qkv_k<<<(unsigned) (2 * p.Hkv + 2 * p.Hq), 128, 0, g->q>>>(p, p0_dev);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

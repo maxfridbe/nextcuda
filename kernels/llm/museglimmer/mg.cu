@@ -1204,22 +1204,24 @@ __global__ void __launch_bounds__(TCW * 32) attn_tc_k(const float* q, int64_t qs
 // alone, the online softmax and the merge per row and head. Under a mask the pass's own keys sit in a slab beside the
 // tile, and each lane points the matrix loads at its row's path keys (ldmatrix takes a row address a lane).
 constexpr int TVS = 32;   // the slab's rows: a pass's keys
-constexpr int TCV_T = 32; // 32-key tiles: halves sc/pa_ register footprint & smem so sm_120/sm_86 stop spilling
-template <int W>
+// KT = 32 on sm_90+/sm_120 (halves sc/pa_ register footprint so sm_120 stops spilling: +32..48% decode on RTX 5070);
+// KT = 64 on sm_86 (keeps 100% bit-exact TCV=1 outputs on A5000/3060 where KT=64 already runs without spills).
+template <int KT>
 struct TcvSmem {
-    __half k[TCV_T][TCP];
-    __half v[TCV_T][TCP];
+    __half k[KT][TCP];
+    __half v[KT][TCP];
     __half sk[TVS][TCP];
     __half sv[TVS][TCP];
     __half zero[TCP];
 };
 
-template <int W>
+template <int W, int KT>
 __global__ void __launch_bounds__(W * 32) attn_tcv_k(const float* q, int64_t qs, const __half* kc, const __half* vc, int T, int Hq, int64_t cap,
                                                     int64_t p0, int64_t window, const int32_t* rpos, const uint32_t* mask, float* pm, float* pl,
                                                     float* pa, int64_t s0) {
+    constexpr int UP = KT / 16;
     extern __shared__ __align__(16) unsigned char raw[];
-    TcvSmem<W>& sm = *(TcvSmem<W>*) raw;
+    TcvSmem<KT>& sm = *(TcvSmem<KT>*) raw;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, tig = lane & 3;
     const int kvh = blockIdx.y;
@@ -1270,10 +1272,10 @@ __global__ void __launch_bounds__(W * 32) attn_tcv_k(const float* q, int64_t qs,
     for (int i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     float mx[2] = {-1e30f, -1e30f}, sum[2] = {0.f, 0.f};
     const float sl2 = rsqrtf((float) D) * 1.4426950408889634f;
-    const int64_t first = blo < bhi ? (blo / TCV_T) * TCV_T : bhi;
-    for (int64_t k0 = first; k0 < bhi; k0 += TCV_T) {
+    const int64_t first = blo < bhi ? (blo / KT) * KT : bhi;
+    for (int64_t k0 = first; k0 < bhi; k0 += KT) {
         __syncthreads();
-        for (int i = threadIdx.x; i < TCV_T * (D / 8); i += blockDim.x) {
+        for (int i = threadIdx.x; i < KT * (D / 8); i += blockDim.x) {
             const int kk = i >> 4, c = (i & 15) * 8;
             const int64_t kp = k0 + kk;
             uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
@@ -1286,7 +1288,7 @@ __global__ void __launch_bounds__(W * 32) attn_tcv_k(const float* q, int64_t qs,
             *(uint4*) &sm.v[kk][c] = vv;
         }
         __syncthreads();
-        if (!mine || k0 > rp || k0 + TCV_T <= rlo) continue;   // none of this tile's keys are the row's
+        if (!mine || k0 > rp || k0 + KT <= rlo) continue;   // none of this tile's keys are the row's
         // where a key's row is: the tile's, or under a mask past p0 its path key's in the slab (none: zeros)
         auto krow = [&](int ki, bool val) -> const __half* {
             const int64_t kp = k0 + ki;
@@ -1294,11 +1296,11 @@ __global__ void __launch_bounds__(W * 32) attn_tcv_k(const float* q, int64_t qs,
             const int64_t s = kp <= rp ? path_slot(mt, kp, p0) : -1;
             return s < 0 ? sm.zero : (val ? sm.sv[s - p0] : sm.sk[s - p0]);
         };
-        float sc[4][4];
+        float sc[2 * UP][4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) sc[i][0] = sc[i][1] = sc[i][2] = sc[i][3] = 0.f;
+        for (int i = 0; i < 2 * UP; ++i) sc[i][0] = sc[i][1] = sc[i][2] = sc[i][3] = 0.f;
 #pragma unroll
-        for (int up = 0; up < 2; ++up) {
+        for (int up = 0; up < UP; ++up) {
             const __half* kr = krow(16 * up + (lane >> 4) * 8 + (lane & 7), false);
 #pragma unroll
             for (int c = 0; c < 8; ++c) {
@@ -1308,12 +1310,12 @@ __global__ void __launch_bounds__(W * 32) attn_tcv_k(const float* q, int64_t qs,
                 tc_mma(sc[2 * up + 1], qa[c], bb[2], bb[3]);
             }
         }
-        uint32_t pa_[2][4];
+        uint32_t pa_[UP][4];
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             float best = mx[h];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < 4 * UP; ++i) {
                 const int64_t kp = k0 + (i >> 1) * 8 + tig * 2 + (i & 1);
                 float& v = sc[i >> 1][2 * h + (i & 1)];
                 v = kp >= rlo && kp <= rp && (!mask || kp < p0 || kp - p0 < npath) ? v * sl2 : -1e30f;
@@ -1330,14 +1332,14 @@ __global__ void __launch_bounds__(W * 32) attn_tcv_k(const float* q, int64_t qs,
                 o[i][2 * h + 1] *= fade;
             }
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 2 * UP; ++i) {
                 const float x = exp2f(sc[i][2 * h] - best), y = exp2f(sc[i][2 * h + 1] - best);
                 sum[h] += x + y;
                 pa_[i >> 1][(i & 1) * 2 + h] = tc_h2(x, y);
             }
         }
 #pragma unroll
-        for (int up = 0; up < 2; ++up) {
+        for (int up = 0; up < UP; ++up) {
             const __half* vr = krow(16 * up + (lane & 15), true);
 #pragma unroll
             for (int part = 0; part < 8; ++part) {
@@ -1875,19 +1877,32 @@ static int tcv_mode() {
     return n;
 }
 
-template <int W>
-static int launch_tcv(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0,
-                      int64_t window, const int32_t* rpos, const uint32_t* mask, float* pm, float* pl, float* pa, int64_t s0, int64_t S) {
-    const size_t smem = sizeof(TcvSmem<W>);
+template <int W, int KT>
+static int launch_tcv_kt(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0,
+                         int64_t window, const int32_t* rpos, const uint32_t* mask, float* pm, float* pl, float* pa, int64_t s0, int64_t S) {
+    const size_t smem = sizeof(TcvSmem<KT>);
     static bool sized[64] = {};
     if (!sized[g->dev & 63]) {
-        NS_CU(cudaFuncSetAttribute(attn_tcv_k<W>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+        NS_CU(cudaFuncSetAttribute(attn_tcv_k<W, KT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
         sized[g->dev & 63] = true;
     }
-    attn_tcv_k<W><<<dim3((unsigned) ((T + W - 1) / W), (unsigned) Hkv, (unsigned) S), W * 32, smem, g->q>>>(
+    attn_tcv_k<W, KT><<<dim3((unsigned) ((T + W - 1) / W), (unsigned) Hkv, (unsigned) S), W * 32, smem, g->q>>>(
         q, qs, (const __half*) kc, (const __half*) vc, (int) T, (int) Hq, cap, p0, window, rpos, mask, pm, pl, pa, s0);
     NS_LAUNCH_CHECK();
     return 0;
+}
+
+template <int W>
+static int launch_tcv(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0,
+                      int64_t window, const int32_t* rpos, const uint32_t* mask, float* pm, float* pl, float* pa, int64_t s0, int64_t S) {
+    static int majors[64] = {};
+    int major = majors[g->dev & 63];
+    if (!major) {
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, g->dev);
+        if (major > 0) majors[g->dev & 63] = major;
+    }
+    if (major >= 9) return launch_tcv_kt<W, 32>(g, q, qs, kc, vc, T, Hq, Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0, S);
+    return launch_tcv_kt<W, 64>(g, q, qs, kc, vc, T, Hq, Hkv, cap, p0, window, rpos, mask, pm, pl, pa, s0, S);
 }
 
 }  // namespace
@@ -2035,10 +2050,10 @@ int ns_mg_attn(ns_gpu* g, const float* q, int64_t qs, const void* kc, const void
     if (mask && T > 32) return ns_fail("ns_mg_attn: a mask with more than 32 rows");
     if (rpos && !mask) return ns_fail("ns_mg_attn: row positions without a mask");
     const size_t smem = sizeof(AttnSmem);
-    static bool sized = false;
-    if (!sized) {
+    static bool sized[64] = {};
+    if (!sized[g->dev & 63]) {
         NS_CU(cudaFuncSetAttribute(attn_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
-        sized = true;
+        sized[g->dev & 63] = true;
     }
     // the oldest key a row may see must still be in the ring (the pass's own keys stored over the oldest slots)
     const int64_t lo_all = window > 0 && p0 - window + 1 > 0 ? p0 - window + 1 : 0;

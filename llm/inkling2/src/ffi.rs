@@ -50,6 +50,12 @@ pub struct Api {
     pub argmax: unsafe extern "C" fn(G, *const f32, *mut i32, i64, i64) -> c_int,
     /// (logits, out, T, n, temperature, top_p, seed, pos0)
     pub sample: unsafe extern "C" fn(G, *const f32, *mut i32, i64, i64, f32, f32, u64, i64) -> c_int,
+    // ns.h graph capture / static replay
+    pub capture_begin: unsafe extern "C" fn(G) -> c_int,
+    pub capture_launch_keep: unsafe extern "C" fn(G, *mut *mut c_void) -> c_int,
+    pub capture_abort: unsafe extern "C" fn(G) -> c_int,
+    pub graph_launch: unsafe extern "C" fn(G, *mut c_void) -> c_int,
+    pub capture_drop: unsafe extern "C" fn(G, *mut c_void) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -104,6 +110,11 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             softcap: sym!("ns_ink2_softcap"),
             argmax: sym!("ns_ink2_argmax"),
             sample: sym!("ns_ink2_sample"),
+            capture_begin: sym!("ns_capture_begin"),
+            capture_launch_keep: sym!("ns_capture_launch_keep"),
+            capture_abort: sym!("ns_capture_abort"),
+            graph_launch: sym!("ns_graph_launch"),
+            capture_drop: sym!("ns_capture_drop"),
         })
     })
     .as_ref()
@@ -208,6 +219,8 @@ pub struct Fused {
     /// (x, state, w, snap, base, dst, out, T, C, inv)
     pub conv_res: unsafe extern "C" fn(G, *const f32, *mut f32, *const f32, *mut f32, *const f32, *mut f32, *mut f32, i64, i64, f32) -> c_int,
     pub post_qkv: unsafe extern "C" fn(G, *const Qkv) -> c_int,
+    /// (qkv, p0_dev): post_qkv reading `p0` from device memory for static CUDA graph replay
+    pub post_qkv_pos: Option<unsafe extern "C" fn(G, *const Qkv, *const i64) -> c_int>,
     /// (part, sink, gate, out, xq, T, Hq, ns)
     pub merge_gate_xq: unsafe extern "C" fn(G, *const f32, *const f32, *const f32, *mut f32, M, i64, i64, i64) -> c_int,
     /// (cur, msg, down, u, T, C, rank, eps)
@@ -224,6 +237,8 @@ pub struct Fused {
     pub attn_splits: unsafe extern "C" fn(i64, i64, i64) -> i64,
     /// (q, kc, vc, r, relb, E, R, part, T, Hq, Hkv, cap, p0, win, scale)
     pub attn_part: unsafe extern "C" fn(G, *const f32, P, P, *const f32, *const f32, i64, i64, *mut f32, i64, i64, i64, i64, i64, i64, f32, i64) -> c_int,
+    /// (q, kc, vc, r, relb, E, R, part, T, Hq, Hkv, cap, p0_dev, win, ns_max, scale, kvq)
+    pub attn_part_pos: Option<unsafe extern "C" fn(G, *const f32, P, P, *const f32, *const f32, i64, i64, *mut f32, i64, i64, i64, i64, *const i64, i64, i64, f32, i64) -> c_int>,
 }
 
 /// The silo's DSpark drafter steps (draft.cpp; attn.cpp's block attention)
@@ -295,6 +310,18 @@ fn bind(path: &std::path::Path, symbol: impl Fn(&str) -> *mut c_void) -> std::re
                 }
             }};
         }
+        macro_rules! opt_sym {
+            ($name:literal) => {{
+                let p = symbol($name);
+                if p.is_null() {
+                    None
+                } else {
+                    // SAFETY: the optional symbol is declared in silo.h with the field's signature.
+                    #[allow(clippy::missing_transmute_annotations)]
+                    Some(unsafe { std::mem::transmute::<*mut c_void, _>(p) })
+                }
+            }};
+        }
         Ok(Silo {
             path: path.to_path_buf(),
             xq_bytes: sym!("ns_ink2s_xq_bytes"),
@@ -335,6 +362,7 @@ fn bind(path: &std::path::Path, symbol: impl Fn(&str) -> *mut c_void) -> std::re
                 mix_norm: sym!("ns_ink2s_mix_norm"),
                 conv_res: sym!("ns_ink2s_conv_res"),
                 post_qkv: sym!("ns_ink2s_post_qkv"),
+                post_qkv_pos: opt_sym!("ns_ink2s_post_qkv_pos"),
                 merge_gate_xq: sym!("ns_ink2s_merge_gate_xq"),
                 ctrl_down: sym!("ns_ink2s_ctrl_down"),
                 ctrl_down_many: sym!("ns_ink2s_ctrl_down_many"),
@@ -343,6 +371,7 @@ fn bind(path: &std::path::Path, symbol: impl Fn(&str) -> *mut c_void) -> std::re
                 router: sym!("ns_ink2s_router"),
                 attn_splits: sym!("ns_ink2s_attn_splits"),
                 attn_part: sym!("ns_ink2s_attn_part"),
+                attn_part_pos: opt_sym!("ns_ink2s_attn_part_pos"),
             },
         })
     }

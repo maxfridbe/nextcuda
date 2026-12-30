@@ -172,16 +172,19 @@ namespace {
 using nsq::Q8_1;
 
 // the k-split nh_iq.cu's mmvq_shape gives nc columns (its NS_NH_MMVQ too): a row's sums depend on it, and on nothing else
-int split_of(int nc, int64_t n_in, int64_t n_out) {
+int split_of(int dev, int nc, int64_t n_in, int64_t n_out) {
     static const int over = [] {
         int r = 0, ks = 0;
         if (const char* v = std::getenv("NS_NH_MMVQ")) std::sscanf(v, "%d,%d", &r, &ks);
         return r > 0 && ks > 0 ? ks : 0;
     }();
     if (over) return over;
-    int dev = 0, major = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    static int majors[64] = {};
+    int major = majors[dev & 63];
+    if (!major) {
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        if (major > 0) majors[dev & 63] = major;
+    }
     const bool longk = n_in > n_out;
     if (major >= 9) {
         if (!longk) return 1;
@@ -241,7 +244,7 @@ int ns_llm_glm5next_mv(ns_gpu* g, int type, const void* w, const void* xq, float
         return one ? ns_nh_mmvq_one(g, type, w, xq, y, n_in, n_out, ncols) : ns_nh_mmvq(g, type, w, xq, y, n_in, n_out, ncols);
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
-    const int ks = split_of(one ? 1 : (int) ncols, n_in, n_out);
+    const int ks = split_of(g->dev, one ? 1 : (int) ncols, n_in, n_out);
     const auto* W = (const uint8_t*) w;
     const auto* X = (const Q8_1*) xq;
     if (type == nsq::Q8_0) launch<nsq::Q8_0>(ks, W, X, y, (int) n_in, (int) n_out, (int) ncols, g->q);

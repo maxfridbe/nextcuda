@@ -37,6 +37,8 @@ pub struct Api {
     pub mmq: unsafe extern "C" fn(G, c_int, P, i64, i64, P, i64, FM) -> c_int,
     pub attn_scratch: unsafe extern "C" fn(i64, i64, i64, i64) -> i64,
     pub attn: unsafe extern "C" fn(G, F, i64, P, P, i64, i64, i64, i64, i64, i64, FM, FM) -> c_int,
+    /// (logits, rows, n, out): GPU argmax per row (4 bytes read back instead of full vocab logits)
+    pub argmax: unsafe extern "C" fn(G, F, i64, i64, *mut i32) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -81,6 +83,7 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             mmq: sym!("ns_q35_mmq"),
             attn_scratch: sym!("ns_q35_dsp_attn_scratch"),
             attn: sym!("ns_q35_dsp_attn"),
+            argmax: sym!("ns_q35_argmax"),
         })
     })
     .as_ref()

@@ -21,11 +21,16 @@ void range(int64_t T, int64_t p0, int64_t win, int64_t& s0, int64_t& ns) {
 }
 
 __global__ void attn_part_k(const float* qp, const __half* kc, const __half* vc, const float* r, const float* relb, int64_t E, int64_t R, float* part,
-                            int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0, int64_t win, float scale, int64_t s0, int64_t ns, bool block,
-                            int kvq) {
+                            int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0, const int64_t* p0_dev, int64_t win, float scale, int64_t s0, int64_t ns,
+                            bool block, int kvq) {
     __shared__ __align__(16) __half ks[KB * D];
     __shared__ __align__(16) __half vs[KB * D];
     __shared__ float qs[G][D + 32 + KB];
+    if (p0_dev) {
+        p0 = *p0_dev;
+        const int64_t lo_all = win > 0 ? (p0 + 1 - win > 0 ? p0 + 1 - win : 0) : 0;
+        s0 = lo_all / KB;
+    }
     const int lane = threadIdx.x % WS, wi = threadIdx.x / WS;
     int64_t gi = blockIdx.x;
     const int64_t sp = gi % ns;
@@ -129,8 +134,8 @@ int attn_part(ns_gpu* g, const float* qp, const void* kcv, const void* vcv, cons
     NS_CU(cudaSetDevice(g->dev));
     int64_t s0, ns;
     range(T, p0, win, s0, ns);
-    attn_part_k<<<(unsigned) (T * Hkv * ns), G * WS, 0, g->q>>>(qp, (const __half*) kcv, (const __half*) vcv, r, relb, E, R, part, T, Hq, Hkv, cap, p0, win, scale, s0,
-                                                            ns, block, kvq);
+    attn_part_k<<<(unsigned) (T * Hkv * ns), G * WS, 0, g->q>>>(qp, (const __half*) kcv, (const __half*) vcv, r, relb, E, R, part, T, Hq, Hkv, cap, p0, nullptr, win,
+                                                            scale, s0, ns, block, kvq);
     NS_LAUNCH_CHECK();
     return 0;
 }
@@ -149,6 +154,19 @@ int ns_ink2s_attn_part(ns_gpu* g, const float* qp, const void* kcv, const void* 
                        int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0, int64_t win, float scale, int64_t kvq) {
     NS_TRY
     return attn_part(g, qp, kcv, vcv, r, relb, E, R, part, T, Hq, Hkv, cap, p0, win, scale, false, (int) kvq);
+    NS_CATCH
+}
+
+int ns_ink2s_attn_part_pos(ns_gpu* g, const float* qp, const void* kcv, const void* vcv, const float* r, const float* relb, int64_t E, int64_t R, float* part,
+                           int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, const int64_t* p0_dev, int64_t win, int64_t ns_max, float scale, int64_t kvq) {
+    NS_TRY
+    if (Hq != G * Hkv || R > WS || T < 1 || T > 16 || ns_max < 1)
+        return ns_fail("ns_ink2s_attn_part_pos: 3 query heads a key head, a bias of at most 32, 1..16 rows");
+    NS_CU(cudaSetDevice(g->dev));
+    attn_part_k<<<(unsigned) (T * Hkv * ns_max), G * WS, 0, g->q>>>(qp, (const __half*) kcv, (const __half*) vcv, r, relb, E, R, part, T, Hq, Hkv, cap, 0, p0_dev,
+                                                                win, scale, 0, ns_max, false, (int) kvq);
+    NS_LAUNCH_CHECK();
+    return 0;
     NS_CATCH
 }
 
