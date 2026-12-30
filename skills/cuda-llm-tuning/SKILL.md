@@ -36,10 +36,14 @@ grep -rnE "\b(expf|powf|ldexpf|tanhf|logf)\b" kernels/llm/
 ```
 **Rules by site:**
 - **UE4M3 / MXFP4 / NVFP4 dequant** (`nh_blocks.cuh`, `qw4.cu`, `ink.cu`): NEVER use `ldexpf` or `__constant__` tables indexed dynamically inside inner loops. Use branchless IEEE-754 exponent bit-packing for UE4M3 (`((e + 120u) << 23) | (m << 20)`, handling `e==0` subnormals and `0x7F` NaN->0 bit-exact) and register-only `__byte_perm` LUTs for 4-bit E2M1 levels.
-- **Softmax, SiLU, Sigmoid, SwiGLU, SiTU, Softplus**: use `__expf(x)` (or `ex2.approx.f32` with `x * log2(e)` inside FlashAttention inner loops) and `tanh.approx.f32`. Always verify `--top 8` KL < 0.002 afterward.
+- **Softmax, SiLU, Sigmoid, SwiGLU, SiTU, Softplus**: only use `__expf(x)` (or `ex2.approx.f32` with `x * log2(e)` inside FlashAttention inner loops) and `tanh.approx.f32` in **compute/SFU-bound** kernels where profiling proves a real speedup, and always verify `--top 8` KL < 0.002 afterward. On memory-bound or host-streamed MoE engines (`qwen4`, `deepseek41`, `glm5next`, `ling3`, `ergo`, `nemochonk`), replacing `expf` with `__expf` typically gives 0% speedup on `sm_86` while shifting greedy tokens — keep IEEE `expf` wherever there is no measured gain.
 - **Keep IEEE `expf` in recurrent decay gates (SSM / DeltaNet) and MoE routers**: decay errors compound exponentially over thousands of prompt tokens, and tiny router-score perturbations can flip a borderline expert selection; both take negligible GPU time compared to matmuls and attention.
-- **RoPE (`powf(base, -2*p/D)`)**: replace `powf` with `expf((float)p * log_step)` + `sincosf(ang, &s, &c)` — and when all heads share the same angles (`llama.cu`), precompute `(cos, sin)` once per block in shared memory (40–64x fewer trig calls, bit-exact). Never use `__cosf`/`__sinf` at high positions (> 8K) where range reduction loses phase precision.
+- **RoPE (`powf(base, -2*p/D)`)**: replace `powf` with `expf((float)p * log_step)` + `sincosf(ang, &s, &c)` only where RoPE is measurable (and when all heads share the same angles, as in `llama.cu`, precompute `(cos, sin)` once per block in shared memory for 40–64x fewer trig calls, bit-exact). Never use `__cosf`/`__sinf` at high positions (> 8K) where range reduction loses phase precision.
 - **Preserve bit-exact host-matched math**: leave explicit `__fmul_rn` / `__fadd_rn` / Cephes polynomials untouched where exact cross-verify bit equality is required (see `docs/lessons.md`, `nc_act` in `nc.cu`).
+- **Vectorized loads and row-count specialization**:
+  - Replace scalar byte-by-byte weight loads in quantized decode matvecs (`Q6_K` `mv_load<14>` in `qw4.cu`) with 2-byte-aligned `uint32_t` loads (`ld32_2`, 5 `__ldg` loads vs 19 byte loads: -13.8% bit-exact).
+  - Never add unconditional `#pragma unroll` across multi-format templated loops (`mv_part<TY, R>`): an unroll that helps `Q6_K` can regress `Q8_0` (`R=8`) by +8.6% via register pressure. Always verify per-kernel timings in `nsys`.
+  - Template decode MoE kernels on max rows `R` (`R in {1, 4, 8, 16}`, e.g. `qwen4/silo/decmoe.cu`) instead of hardcoding `kMaxRows = 16`, cutting registers (71 -> 40 at `T=1`) and shared memory (18 KiB -> 1.1 KiB) for -16.6% `gate_up_k` and -10.4% `down_k` (bit-exact).
 
 ### 1.3 Host Launch & Driver Query Audit
 ```sh
@@ -53,8 +57,8 @@ grep -rn "std::env::var" llm/ crates/
 - **Device resource leaks**: verify `ns_gpu_close` synchronizes and destroys all aux streams/events, and Rust engines implement `Drop` for any cached CUDA graphs (`ns_graph_free`).
 
 ### 1.4 Format Coverage & Default Fast-Path Audit
-Compare the GGUF quant types present in real model files (especially GSQ-RCO mixed quants: `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `NVFP4`, `MXFP4`) against every fast path's `switch` / `supported()` predicate:
-- Any missing type silently falls back to slow scalar dequant + cuBLAS or single-row `dp4a`.
+Compare the GGUF quant types present in real model files (especially GSQ-RCO mixed quants: `Q2_0`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `NVFP4`, `MXFP4`) against every fast path's `switch` / `supported()` predicate:
+- Any missing type silently falls back to slow scalar dequant + cuBLAS or single-row `dp4a` (e.g., `Q2_0`, `IQ1_S`, and `IQ1_M` accounted for 14.4% of GPU kernel time in Muse Glimmer 1.5 `IQ2_S` before adding them to `q35_tiles.cu` `mr_k`/`v1_k`/`mq_k`).
 - Ensure bit-exact shared fast paths (e.g. `q35_tiles.cu` `k2::opts() = 119` for `mr_k`/`v1_k`/wave-spread) are enabled by default for all engines, not gated behind a call only one engine makes.
 
 ---
@@ -100,7 +104,8 @@ Every optimization MUST pass all four gates:
    - For speculative engines: run `llm spec-check` and confirm **0.00000 max diff** (0/N top-1 diffs) between verify rows and single-row decode.
 2. **Warm A/B Benchmarks (Same Lock, Same Prompt, Same Binary/Flags)**:
    - Always test BOTH short prompt (~70–200 tok) and long prompt (~4K–6K tok) so regressions in small-T heuristics or long-context attention are caught.
-   - Always test against the unmodified production/base build in the same session under `flock`.
+   - Always test against the unmodified production/base build in the same session under `flock`, alternating `B -> N -> B -> N`.
+   - On disk/page-cache-sensitive models larger than host RAM (e.g. 45 GB Qwen4 `.basalt` on 31 GB RAM where n-gram table reads swing wall-clock ±25%), always confirm GPU kernel speedups directly with `nsys stats -r cuda_gpu_kern_sum` (or `NS_PROFILE=gpu`) alongside wall-clock runs.
    - Never overwrite the live `:8000` service's libraries; stage into `/tmp/nc-perf-dist/` and invoke with `NEXTCUDA_LIB=... NS_SILO_DIR=...`.
 3. **Dual-Architecture Verification (`sm_86` + `sm_120`)**:
    - Verify on `brainiac-nvidia` (RTX 5070 `sm_120` + RTX 3060 `sm_86`, single-GPU and split-GPU) AND coordinate A5000 (`sm_86`, 16 GB) verification on `deepthought` via `git bundle` + agentbus.

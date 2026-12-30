@@ -17,10 +17,6 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
-__device__ __forceinline__ float warp_max(float v) {
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    return v;
-}
 
 // a block's sum, every thread getting it (a block of whole warps, at most 1024 threads)
 __device__ float block_sum(float v) {
@@ -35,7 +31,7 @@ __device__ float block_sum(float v) {
 }
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
-__device__ __forceinline__ float silu(float x) { return x / (1.f + __expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return x / (1.f + expf(-x)); }
 __device__ __forceinline__ int64_t tid() { return (int64_t) blockIdx.x * blockDim.x + threadIdx.x; }
 
 inline unsigned blocks_for(int64_t n, int64_t per) { return (unsigned) ((n + per - 1) / per); }
@@ -409,7 +405,7 @@ __global__ void __launch_bounds__(256) attend_k(const float* qa, const uint8_t* 
         load(i, v);
 #pragma unroll
         for (int h = 0; h < HG; ++h) {
-            const float q = __expf(sc[h * MAXN + i] - mx[h]);
+            const float q = expf(sc[h * MAXN + i] - mx[h]);
             sum[h] += q;
 #pragma unroll
             for (int e = 0; e < 16; ++e) a[h][e] += q * v[e];
@@ -544,7 +540,7 @@ __global__ void __launch_bounds__(128, 1) attend_many_k(const float* qa, const u
         n0 = fmaxf(n0, m0);
         n1 = fmaxf(n1, m1);
         if (__any_sync(0xffffffffu, n0 > m0 || n1 > m1)) {
-            const float f0 = __expf(m0 - n0), f1 = __expf(m1 - n1);
+            const float f0 = expf(m0 - n0), f1 = expf(m1 - n1);
             s0 *= f0;
             s1 *= f1;
 #pragma unroll
@@ -558,7 +554,7 @@ __global__ void __launch_bounds__(128, 1) attend_many_k(const float* qa, const u
             m1 = n1;
         }
 #pragma unroll
-        for (int k = 0; k < 4; ++k) c[k] = __expf(c[k] - (k & 1 ? m1 : m0));
+        for (int k = 0; k < 4; ++k) c[k] = expf(c[k] - (k & 1 ? m1 : m0));
         ps[w][j][g] = __float2half_rn(c[0]);
         ps[w][j + 1][g] = __float2half_rn(c[1]);
         ps[w][j][g + 8] = __float2half_rn(c[2]);
@@ -604,7 +600,7 @@ __global__ void idx_pool_k(const float* ring, const float* ik, const float* ig, 
     }
     float s = 0.f, acc = 0.f;
     for (int m = 0; m < 4; ++m) {
-        const float e = __expf(lg[m] - mx);
+        const float e = expf(lg[m] - mx);
         s += e;
         acc += e * kv[m];
     }

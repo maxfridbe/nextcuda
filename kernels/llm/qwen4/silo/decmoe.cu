@@ -58,7 +58,7 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float silu(float x) { return x / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 
 // rows [t][n] of x to int8 (q [t][n]) with a scale a 32 values (d [t][n / 32]): a warp a 32-value block
 __global__ void quant_k(const float* __restrict__ x, int8_t* __restrict__ q, float* __restrict__ d, int64_t blocks) {
@@ -75,6 +75,7 @@ __global__ void quant_k(const float* __restrict__ x, int8_t* __restrict__ q, flo
 }
 
 // gate and up row r of entry j for each of its rows (tokens), SwiGLU into act [slot][F]; a warp a row
+template <int R>
 __global__ void __launch_bounds__(kThreads) gate_up_k(const void* const* __restrict__ ptrs, const int32_t* __restrict__ beg,
                                                       const int32_t* __restrict__ cnt, const int32_t* __restrict__ tok,
                                                       const int32_t* __restrict__ slot, const int8_t* __restrict__ xq,
@@ -84,15 +85,15 @@ __global__ void __launch_bounds__(kThreads) gate_up_k(const void* const* __restr
     const int r = blockIdx.x * (kThreads / 32) + threadIdx.x / 32;
     if (r >= F) return;
     const uint8_t* blob = (const uint8_t*) ptrs[j];
-    const int n = min(cnt[j], kMaxRows);
+    const int n = min(cnt[j], R);
     const int32_t* tk = tok + beg[j];
     const int32_t* sl = slot + beg[j];
     const int64_t row_bytes = (int64_t) H / 64 * 36;
     const uint8_t* gr = blob + r * row_bytes;
     const uint8_t* ur = blob + up_off + r * row_bytes;
-    float ag[kMaxRows], au[kMaxRows];
+    float ag[R], au[R];
 #pragma unroll
-    for (int i = 0; i < kMaxRows; ++i) ag[i] = au[i] = 0.0f;
+    for (int i = 0; i < R; ++i) ag[i] = au[i] = 0.0f;
     // lane l: sub-blocks l, l + 32, ... of the row's H / 16
     for (int s = lane; s < H / 16; s += 32) {
         const int64_t bo = (int64_t) (s >> 2) * 36;
@@ -103,7 +104,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_k(const void* const* __restr
         const uint32_t ga = *(const uint32_t*) (gp + 4 + 8 * k), gb = *(const uint32_t*) (gp + 8 + 8 * k);
         const uint32_t ua = *(const uint32_t*) (up + 4 + 8 * k), ub = *(const uint32_t*) (up + 8 + 8 * k);
 #pragma unroll
-        for (int i = 0; i < kMaxRows; ++i) {
+        for (int i = 0; i < R; ++i) {
             if (i >= n) break;
             const int4 x = *(const int4*) (xq + (int64_t) tk[i] * H + 16 * s);
             const float dx = xd[((int64_t) tk[i] * H + 16 * s) / 32];
@@ -114,7 +115,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_k(const void* const* __restr
     const float* sc = (const float*) (blob + scale_off);
     const float sg = sc[0], su = sc[1];
 #pragma unroll
-    for (int i = 0; i < kMaxRows; ++i) {
+    for (int i = 0; i < R; ++i) {
         if (i >= n) break;
         const float g = warp_sum(ag[i]) * sg, u = warp_sum(au[i]) * su;
         if (lane == 0) act[(int64_t) sl[i] * F + r] = silu(g) * u;
@@ -123,16 +124,16 @@ __global__ void __launch_bounds__(kThreads) gate_up_k(const void* const* __restr
 
 // down row r of entry j for each of its rows: y [slot][H]; eight lanes a row (F / 16 sub-blocks over them), the
 // entry's SwiGLU rows rounded to int8 into shared memory first
-template <int F_MAX>
+template <int F_MAX, int R>
 __global__ void __launch_bounds__(kThreads) down_k(const void* const* __restrict__ ptrs, const int32_t* __restrict__ beg,
                                                    const int32_t* __restrict__ cnt, const int32_t* __restrict__ slot,
                                                    const float* __restrict__ act, float* __restrict__ y, int H, int F,
                                                    int64_t down_off, int64_t scale_off) {
-    __shared__ __align__(16) int8_t sq[kMaxRows][F_MAX];
-    __shared__ float sd[kMaxRows][F_MAX / 32];
+    __shared__ __align__(16) int8_t sq[R][F_MAX];
+    __shared__ float sd[R][F_MAX / 32];
     const int j = blockIdx.y, tid = threadIdx.x, lane = tid & 31;
     const uint8_t* blob = (const uint8_t*) ptrs[j];
-    const int n = min(cnt[j], kMaxRows);
+    const int n = min(cnt[j], R);
     const int32_t* sl = slot + beg[j];
     // the rows' act to int8, a warp a 32-value block
     for (int b = tid / 32; b < n * (F / 32); b += kThreads / 32) {
@@ -150,16 +151,16 @@ __global__ void __launch_bounds__(kThreads) down_k(const void* const* __restrict
     if (r >= H) return;
     const int64_t row_bytes = (int64_t) F / 64 * 36;
     const uint8_t* wr = blob + down_off + r * row_bytes;
-    float a[kMaxRows];
+    float a[R];
 #pragma unroll
-    for (int i = 0; i < kMaxRows; ++i) a[i] = 0.0f;
+    for (int i = 0; i < R; ++i) a[i] = 0.0f;
     for (int s = t; s < F / 16; s += 8) {
         const uint8_t* p = wr + (int64_t) (s >> 2) * 36;
         const int k = s & 3;
         const float dw = ue4m3_half(p[k]);
         const uint32_t wa = *(const uint32_t*) (p + 4 + 8 * k), wb = *(const uint32_t*) (p + 8 + 8 * k);
 #pragma unroll
-        for (int i = 0; i < kMaxRows; ++i) {
+        for (int i = 0; i < R; ++i) {
             if (i >= n) break;
             const int4 x = *(const int4*) (&sq[i][16 * s]);
             a[i] += (float) sub_dot(wa, wb, x.x, x.y, x.z, x.w) * (dw * sd[i][s / 2]);
@@ -167,13 +168,24 @@ __global__ void __launch_bounds__(kThreads) down_k(const void* const* __restrict
     }
     const float sdn = ((const float*) (blob + scale_off))[2];
 #pragma unroll
-    for (int i = 0; i < kMaxRows; ++i) {
+    for (int i = 0; i < R; ++i) {
         if (i >= n) break;
         float v = a[i];
 #pragma unroll
         for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
         if (t == 0) y[(int64_t) sl[i] * H + r] = v * sdn;
     }
+}
+
+template <int R>
+void launch_dec_moe(ns_gpu* g, const void* const* ptrs, const int32_t* beg, const int32_t* cnt, const int32_t* tok, const int32_t* slot,
+                    int64_t n_entries, const int8_t* xq, const float* xd, float* act, float* y, int64_t H, int64_t F, int64_t up_off,
+                    int64_t down_off, int64_t scale_off) {
+    gate_up_k<R><<<dim3((unsigned) ((F + 7) / 8), (unsigned) n_entries), kThreads, 0, g->q>>>(ptrs, beg, cnt, tok, slot, xq, xd, act, (int) H, (int) F,
+                                                                                              up_off, scale_off);
+    const dim3 dg((unsigned) ((H + 31) / 32), (unsigned) n_entries);
+    if (F <= 512) down_k<512, R><<<dg, kThreads, 0, g->q>>>(ptrs, beg, cnt, slot, act, y, (int) H, (int) F, down_off, scale_off);
+    else down_k<1024, R><<<dg, kThreads, 0, g->q>>>(ptrs, beg, cnt, slot, act, y, (int) H, (int) F, down_off, scale_off);
 }
 
 }  // namespace
@@ -193,12 +205,10 @@ extern "C" int ns_qw4s_dec_moe(ns_gpu* g, const void* const* ptrs, const int32_t
     const int64_t blocks = T * H / 32;
     quant_k<<<(unsigned) ((blocks + 7) / 8), kThreads, 0, g->q>>>(x, xq, xd, blocks);
     NS_LAUNCH_CHECK();
-    gate_up_k<<<dim3((unsigned) ((F + 7) / 8), (unsigned) n_entries), kThreads, 0, g->q>>>(ptrs, beg, cnt, tok, slot, xq, xd, act, (int) H, (int) F,
-                                                                                             up_off, scale_off);
-    NS_LAUNCH_CHECK();
-    const dim3 dg((unsigned) ((H + 31) / 32), (unsigned) n_entries);
-    if (F <= 512) down_k<512><<<dg, kThreads, 0, g->q>>>(ptrs, beg, cnt, slot, act, y, (int) H, (int) F, down_off, scale_off);
-    else down_k<1024><<<dg, kThreads, 0, g->q>>>(ptrs, beg, cnt, slot, act, y, (int) H, (int) F, down_off, scale_off);
+    if (T == 1) launch_dec_moe<1>(g, ptrs, beg, cnt, tok, slot, n_entries, xq, xd, act, y, H, F, up_off, down_off, scale_off);
+    else if (T <= 4) launch_dec_moe<4>(g, ptrs, beg, cnt, tok, slot, n_entries, xq, xd, act, y, H, F, up_off, down_off, scale_off);
+    else if (T <= 8) launch_dec_moe<8>(g, ptrs, beg, cnt, tok, slot, n_entries, xq, xd, act, y, H, F, up_off, down_off, scale_off);
+    else launch_dec_moe<kMaxRows>(g, ptrs, beg, cnt, tok, slot, n_entries, xq, xd, act, y, H, F, up_off, down_off, scale_off);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

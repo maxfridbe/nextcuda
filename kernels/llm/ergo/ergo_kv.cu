@@ -295,11 +295,11 @@ __global__ void __launch_bounds__(CH) attn_q(const float* __restrict__ q, const 
         __syncthreads();
 #pragma unroll
         for (int h = 0; h < HQ; ++h) {
-            const float f = __expf(mx[h] - nm[h]);
+            const float f = expf(mx[h] - nm[h]);
             sum[h] *= f;
             acc[h] *= f;
             mx[h] = nm[h];
-            const float e = me < n ? __expf(s[h] - nm[h]) : 0.f;
+            const float e = me < n ? expf(s[h] - nm[h]) : 0.f;
             sc[h][me] = e;
             const float w = warp_sum(e);
             if (lane == 0) red[h][wp] = w;

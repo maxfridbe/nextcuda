@@ -67,10 +67,10 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
 }
 
 __device__ __forceinline__ float sigm(float x) {
-    return 1.0f / (1.0f + __expf(-x));
+    return 1.0f / (1.0f + expf(-x));
 }
 __device__ __forceinline__ float silu(float x) {
-    return x / (1.0f + __expf(-x));
+    return x / (1.0f + expf(-x));
 }
 
 unsigned blocks(int64_t n, int t) {
@@ -527,13 +527,12 @@ __global__ void idx_compress_k(const float* raw, __half* ck, const float* w, int
     __syncthreads();
     const float pos = (float) (gi * gsz);
     const int64_t half = n_rot / 2;
-    const float log_step = -2.0f * logf(theta) / (float) n_rot;
     for (int64_t i = threadIdx.x; i < d; i += blockDim.x) {
         float v = m[i];
         if (i < n_rot) {
             const int64_t p = i < half ? i : i - half;
             const float at = ppos ? (float) ppos[(p % 3) * ng + blockIdx.x] : pos;
-            const float ang = at * expf((float) p * log_step);
+            const float ang = at * powf(theta, -2.0f * (float) p / (float) n_rot);
             float sn, cs;
             sincosf(ang, &sn, &cs);
             v = i < half ? m[i] * cs - m[i + half] * sn : m[i] * cs + m[i - half] * sn;
@@ -1116,7 +1115,7 @@ __global__ void sparse_attn_k(const float* q, int64_t qs, const __half* kc, cons
     mx = block_max(mx, sh);
     float sum = 0.0f;
     for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        const float p = __expf(sc[j] - mx);
+        const float p = expf(sc[j] - mx);
         sc[j] = p;
         sum += p;
     }
@@ -1182,7 +1181,7 @@ __global__ void __launch_bounds__(512) sparse_attn_gqa_k(const float* q, int64_t
 #pragma unroll
         for (int o = WS / 2; o > 0; o /= 2) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
         float sum = 0.0f;
-        for (int j = lane; j < n; j += WS) { const float p = __expf(s[j] - mx); s[j] = p; sum += p; }
+        for (int j = lane; j < n; j += WS) { const float p = expf(s[j] - mx); s[j] = p; sum += p; }
         sum = warp_sum(sum);
         if (lane == 0) red[wp][0] = sum > 0.0f ? 1.0f / sum : 0.0f;
     }
@@ -1309,7 +1308,7 @@ __global__ void __launch_bounds__(256) sparse_attn_split_k(const float* q, int64
 #pragma unroll
         for (int o = WS / 2; o > 0; o /= 2) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
         float sum = 0.0f;
-        for (int j = lane; j < cnt; j += WS) { const float p = __expf(r[j] - mx); r[j] = p; sum += p; }
+        for (int j = lane; j < cnt; j += WS) { const float p = expf(r[j] - mx); r[j] = p; sum += p; }
         sum = warp_sum(sum);
         if (lane == 0) mls[wp] = make_float2(mx, sum);
     }
@@ -1361,7 +1360,7 @@ __global__ void sparse_combine_k(const float* part, const float2* ml, float* out
         for (int s = 0; s < SPS; ++s) {
             const float2 m = ml[(b0 + s) * G + hh];
             if (m.y <= 0.0f) continue;
-            const float w = __expf(m.x - M);
+            const float w = expf(m.x - M);
             num += w * part[((b0 + s) * G + hh) * D + threadIdx.x];
             den += w * m.y;
         }
@@ -1375,6 +1374,10 @@ __global__ void sparse_combine_k(const float* part, const float2* ml, float* out
 // Tall matrices (the head, the up-projections): a warp a row. Wide, short ones (the hyper-connections' gate: 256 rows of
 // 8,192; the injection: 4): a block a row, its warps splitting the row, so a few rows still fill the GPU. F32, BF16
 // (8 values a lane a step, one 16-byte load) and Q8_0 (8 values of a block a lane a step); the sums in float32.
+__device__ __forceinline__ uint32_t ld32_2(const uint8_t* p) {   // 4 bytes from a 2-byte aligned address
+    return (uint32_t) __ldg((const uint16_t*) p) | ((uint32_t) __ldg((const uint16_t*) (p + 2)) << 16);
+}
+
 template <int TY>
 __device__ __forceinline__ void mv_load(const uint8_t* row, int64_t i, float* w) {
     if constexpr (TY == 30) {
@@ -1394,15 +1397,19 @@ __device__ __forceinline__ void mv_load(const uint8_t* row, int64_t i, float* w)
         // 32 (q & 1)], two bits of qh[32 n + l] at 2 q, the scale of 16 values sc[8 n + l / 16 + 2 q]
         const uint8_t* b = row + (i / 256) * 210;
         const int j = (int) (i % 256), n = j / 128, q = (j % 128) / 32, l0 = j % 32;
-        const float d = __half2float(__ushort_as_half((uint16_t) (b[208] | (b[209] << 8))));
-        const float dl = d * (float) (int8_t) b[192 + 8 * n + l0 / 16 + 2 * q];
+        const float d = __half2float(__ushort_as_half(__ldg((const uint16_t*) (b + 208))));
+        const float dl = d * (float) (int8_t) __ldg(b + 192 + 8 * n + l0 / 16 + 2 * q);
         const uint8_t* ql = b + 64 * n + 32 * (q & 1) + l0;
         const uint8_t* qh = b + 128 + 32 * n + l0;
+        const uint32_t l0w = ld32_2(ql), l1w = ld32_2(ql + 4);
+        const uint32_t h0w = ld32_2(qh), h1w = ld32_2(qh + 4);
+        const int nib = (q >> 1) * 4, sh = 2 * q;
+        const uint32_t v0 = ((l0w >> nib) & 0x0F0F0F0Fu) | (((h0w >> sh) & 0x03030303u) << 4);
+        const uint32_t v1 = ((l1w >> nib) & 0x0F0F0F0Fu) | (((h1w >> sh) & 0x03030303u) << 4);
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const int lo = q < 2 ? (ql[e] & 15) : (ql[e] >> 4);
-            const int hi = (qh[e] >> (2 * q)) & 3;
-            w[e] = dl * (float) ((lo | (hi << 4)) - 32);
+        for (int e = 0; e < 4; ++e) {
+            w[e] = dl * (float) ((int) ((v0 >> (8 * e)) & 0x3Fu) - 32);
+            w[e + 4] = dl * (float) ((int) ((v1 >> (8 * e)) & 0x3Fu) - 32);
         }
     } else if constexpr (TY == 2) {
         // Q4_0 (ggml's): a block of 32 is a half d and 16 bytes, value j the low nibble of qs[j] (j < 16) or the high one
@@ -1586,10 +1593,6 @@ extern "C" size_t ns_nh_q8_1_bytes(int64_t C, int64_t T);
 extern "C" int ns_nh_quantize(ns_gpu* g, const float* x, int64_t T, int64_t C, void* out);
 namespace {
 struct Q81 { __half2 ds; int8_t qs[32]; };
-
-__device__ __forceinline__ uint32_t ld32_2(const uint8_t* p) {   // 4 bytes from a 2-byte aligned address
-    return (uint32_t) __ldg((const uint16_t*) p) | ((uint32_t) __ldg((const uint16_t*) (p + 2)) << 16);
-}
 
 template <int R>
 __global__ void __launch_bounds__(256) mv_q6k_k(const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out, int T,
@@ -3106,10 +3109,10 @@ int ns_qw4_sample(ns_gpu* g, const float* x, int32_t* out, int64_t T, int64_t n,
     if (T <= 0) return 0;
     if (n < SMP_K) return ns_fail("ns_qw4_sample: fewer than 256 values a row");
     SETDEV(g);
-    static bool attr = false;
-    if (!attr) {
+    static bool attr[64] = {};
+    if (!attr[g->dev & 63]) {
         cudaFuncSetAttribute(smp_tail_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * SMP_CAP * 4);
-        attr = true;
+        attr[g->dev & 63] = true;
     }
     for (int64_t r0 = 0; r0 < T; r0 += SMP_MAXT) {
         const int64_t m = T - r0 < SMP_MAXT ? T - r0 : SMP_MAXT;

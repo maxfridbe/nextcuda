@@ -54,5 +54,15 @@
 - **Don't leave bit-exact fast paths gated off for other engines.** Shared kernels like `q35_tiles.cu` had `k2::opts()`
   defaulting to `0` while only one engine (`museglimmer`) enabled `mr_k`/`v1_k`/wave-spread (`119`), leaving Qwen3.8,
   Looped Qwen3.8, Qwen4, and Llama on slower paths. Default bit-exact fast paths on (with an env override), and keep
-  every quant type (`Q2_K`, `Q3_K`, `IQ1_M`, `IQ2_XS`, `IQ2_XXS`, `IQ2_S`) registered across all tile/verify kernels.
+  every quant type (`Q2_0`, `IQ1_S`, `IQ1_M`, `Q2_K`, `Q3_K`, `IQ2_XS`, `IQ2_XXS`, `IQ2_S`) registered across all tile/verify kernels.
+- **Only use `__expf` where profiling proves a gain; keep `sm_86` output-neutral otherwise.** On memory-bound and
+  host-streamed MoEs (`qwen4`, `deepseek41`, `glm5next`, `ling3`, `ergo`, `nemochonk`), replacing `expf` with `__expf`
+  gave 0% speedup on the A5000 (`sm_86`) while shifting greedy tokens. Keep IEEE `expf`/`powf` everywhere it does not
+  measurably speed up the kernel, and separate GPU kernel timing (`nsys` / `NS_PROFILE=gpu`) from page-cache wall-clock
+  variance on host-backed models.
+- **Specialize decode MoE kernels by row count `R` and verify templated unrolls per-kernel in `nsys`.** Hardcoding
+  `kMaxRows = 16` in `qwen4/silo/decmoe.cu` wasted registers (71 vs 40) and shared memory (18 KiB vs 1.1 KiB) for
+  `T = 1..4`; templating `R in {1, 4, 8, 16}` sped up `gate_up_k` by 16.6% and `down_k` by 10.4% bit-exact. Conversely,
+  an unconditional `#pragma unroll 4` in `mv_part<TY, R>` helped `Q6_K` but regressed `Q8_0` (`R=8`) by +8.6% until
+  caught by `nsys` — vectorizing `Q6_K` with `ld32_2` gave -13.8% with 0% `Q8_0` regression.
   See `skills/cuda-llm-tuning/SKILL.md` for the full systematic detection and tuning methodology.

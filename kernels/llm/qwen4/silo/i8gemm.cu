@@ -214,9 +214,7 @@ __global__ void __launch_bounds__(256) norm_q8_k(float* __restrict__ x, const fl
     const int C4 = C / 4, K4 = G * C4, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     float4* xr = reinterpret_cast<float4*>(x + r * (int64_t) G * C);
     const float4* orow = o ? reinterpret_cast<const float4*>(o + r * (int64_t) C) : nullptr;
-#pragma unroll
-    for (int g = 0; g < 8; ++g) {
-        if (g >= G) break;
+    for (int g = 0; g < G; ++g) {
         const float iw = o ? inj[r * G + g] : 0.0f;
         float s = 0.0f;
         for (int c = tid; c < C4; c += 256) {
@@ -255,18 +253,21 @@ __global__ void __launch_bounds__(256) norm_q8_k(float* __restrict__ x, const fl
     const float inv = a > 0.0f ? 127.0f / a : 0.0f;
     char4* h4 = reinterpret_cast<char4*>(hi + r * (int64_t) G * C);
     char4* l4 = reinterpret_cast<char4*>(lo + r * (int64_t) G * C);
+    auto qpair = [&](float x, signed char& oh, signed char& ol) {
+        const float q = x * inv;
+        const float h = fminf(fmaxf(rintf(q), -127.0f), 127.0f);
+        oh = (signed char) h;
+        ol = (signed char) fminf(fmaxf(rintf((q - h) * LO), -127.0f), 127.0f);
+    };
     for (int i = tid; i < K4; i += 256) {
         const float4 v = rw[i];
-        const float q[4] = {v.x * inv, v.y * inv, v.z * inv, v.w * inv};
-        signed char hh[4], ll[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float h = fminf(fmaxf(rintf(q[j]), -127.0f), 127.0f);
-            hh[j] = (signed char) h;
-            ll[j] = (signed char) fminf(fmaxf(rintf((q[j] - h) * LO), -127.0f), 127.0f);
-        }
-        h4[i] = make_char4(hh[0], hh[1], hh[2], hh[3]);
-        l4[i] = make_char4(ll[0], ll[1], ll[2], ll[3]);
+        char4 hc, lc;
+        qpair(v.x, hc.x, lc.x);
+        qpair(v.y, hc.y, lc.y);
+        qpair(v.z, hc.z, lc.z);
+        qpair(v.w, hc.w, lc.w);
+        h4[i] = hc;
+        l4[i] = lc;
     }
     if (tid == 0) sc[r] = a / 127.0f;
 }

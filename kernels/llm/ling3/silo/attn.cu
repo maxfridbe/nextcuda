@@ -105,7 +105,7 @@ __global__ void __launch_bounds__(LING_NW * 32, 1) attend_many_k(const float* qa
         n0 = fmaxf(n0, m0);
         n1 = fmaxf(n1, m1);
         if (__any_sync(0xffffffffu, n0 > m0 || n1 > m1)) {
-            const float f0 = __expf(m0 - n0), f1 = __expf(m1 - n1);
+            const float f0 = expf(m0 - n0), f1 = expf(m1 - n1);
             s0 *= f0;
             s1 *= f1;
 #pragma unroll
@@ -119,7 +119,7 @@ __global__ void __launch_bounds__(LING_NW * 32, 1) attend_many_k(const float* qa
             m1 = n1;
         }
 #pragma unroll
-        for (int k = 0; k < 4; ++k) c[k] = __expf(c[k] - (k & 1 ? m1 : m0));
+        for (int k = 0; k < 4; ++k) c[k] = expf(c[k] - (k & 1 ? m1 : m0));
         sm.ps[w][j][g] = __float2half_rn(c[0]);
         sm.ps[w][j + 1][g] = __float2half_rn(c[1]);
         sm.ps[w][j][g + 8] = __float2half_rn(c[2]);
