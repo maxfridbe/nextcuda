@@ -5,6 +5,7 @@
 //! Phase 2: the forward pass (`forward`) with the experts in VRAM, page-locked RAM and the file (`store`).
 
 pub mod cpu;
+pub mod echo;
 pub mod engine;
 pub mod engram;
 mod ffi;

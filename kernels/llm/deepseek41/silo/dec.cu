@@ -7,6 +7,7 @@
 #include "silo.h"
 #include "../ds41_deq.cuh"
 
+#include <cstdlib>
 #include <string>
 
 namespace {
@@ -272,6 +273,222 @@ static int many(ns_gpu* g, int type, int n, const void* const* w, const int64_t*
     return 0;
 }
 
+// ---- a few rows (2 to 8: a draft's check) ----
+// mv_k (ds41_std.cu) for nc columns, bit for bit for every (row, column): a warp a row, lane g the group g of each piece,
+// a column's 8 products of a lane in order, the pieces in order, the lanes' xor tree - each column's sum the very sum
+// of mv1_k and of mv_k<T, NC>; the weights' raw words read U pieces ahead and decoded once for all the columns. Up to
+// NS_DS41S_MANY products in one launch, each its own x and y with their row strides
+namespace {
+struct ManyN {
+    const uint8_t* w[NS_DS41S_MANY];
+    const float* x[NS_DS41S_MANY];
+    float* y[NS_DS41S_MANY];
+    int64_t rowb[NS_DS41S_MANY], rows[NS_DS41S_MANY], xs[NS_DS41S_MANY], ys[NS_DS41S_MANY];
+    int first[NS_DS41S_MANY + 1];
+    int n;
+    int64_t nb;
+};
+
+template <int T, int NC, int U, int R>
+__global__ void __launch_bounds__(32 * WARPS) mvn_k(const ManyN m, int nc) {
+    constexpr int SB = sb_bytes(T);
+    int e = 0;
+    while (e + 1 < m.n && (int) blockIdx.x >= m.first[e + 1]) ++e;
+    // a warp R rows side by side (each its own sums, in mv_k's order), each activation value read once for them
+    const int64_t r0 = ((int64_t) (blockIdx.x - m.first[e]) * WARPS + threadIdx.y) * R;
+    const int64_t rows = m.rows[e];
+    if (r0 >= rows) return;
+    const int lane = threadIdx.x;
+    const uint8_t* row[R];
+#pragma unroll
+    for (int i = 0; i < R; ++i) row[i] = m.w[e] + (r0 + i < rows ? r0 + i : r0) * m.rowb[e];
+    const float* x = m.x[e];
+    const int64_t nb = m.nb, xs = m.xs[e];
+    float acc[R][NC];
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[i][c] = 0.f;
+    for (int64_t k0 = 0; k0 < nb; k0 += U) {
+        Raw<T> raw[R][U];
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (k0 + u < nb) raw[i][u].load(row[i] + (k0 + u) * SB, lane);
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            if (k0 + u >= nb) break;
+            float wv[R][8];
+#pragma unroll
+            for (int i = 0; i < R; ++i) raw[i][u].make(lane, wv[i]);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c >= nc) break;
+                const float4* xv = reinterpret_cast<const float4*>(x + (int64_t) c * xs + (k0 + u) * 256 + lane * 8);
+                const float4 a = xv[0], b = xv[1];
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    float s = acc[i][c];
+                    s = fmaf(wv[i][0], a.x, s); s = fmaf(wv[i][1], a.y, s); s = fmaf(wv[i][2], a.z, s); s = fmaf(wv[i][3], a.w, s);
+                    s = fmaf(wv[i][4], b.x, s); s = fmaf(wv[i][5], b.y, s); s = fmaf(wv[i][6], b.z, s); s = fmaf(wv[i][7], b.w, s);
+                    acc[i][c] = s;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c >= nc) break;
+            const float s = warp_sum(acc[i][c]);
+            if (lane == 0 && r0 + i < rows) m.y[e][(int64_t) c * m.ys[e] + r0 + i] = s;
+        }
+}
+
+// blocks for each product at R rows a warp; the launch
+template <int T, int NC, int U, int R>
+void mvn_go(ns_gpu* g, ManyN& m, int nc) {
+    int blocks = 0;
+    for (int i = 0; i < m.n; ++i) {
+        m.first[i] = blocks;
+        blocks += (int) ((m.rows[i] + WARPS * R - 1) / (WARPS * R));
+    }
+    m.first[m.n] = blocks;
+    if (blocks > 0) mvn_k<T, NC, U, R><<<blocks, dim3(32, WARPS), 0, g->q>>>(m, nc);
+}
+
+// mvn_k with the activations in shared memory, P pieces at a time for the block's SW warps (each R rows): x read from L2
+// once a block in place of once a warp; [piece][column][half][lane] so that a warp's float4 reads are one line each.
+// Every (row, column) the sums of mvn_k (and so of mv1_k / mv_k): a lane's 8 products in order, the pieces in order
+constexpr int SW = 8;
+template <int T, int NC, int R, int P>
+__global__ void __launch_bounds__(32 * SW) mvs_k(const ManyN m, int nc) {
+    constexpr int SB = sb_bytes(T);
+    __shared__ float4 xs4[P * NC * 64];
+    int e = 0;
+    while (e + 1 < m.n && (int) blockIdx.x >= m.first[e + 1]) ++e;
+    const int64_t r0 = ((int64_t) (blockIdx.x - m.first[e]) * SW + threadIdx.y) * R;
+    const int64_t rows = m.rows[e];
+    const bool live = r0 < rows;
+    const int lane = threadIdx.x, tid = threadIdx.y * 32 + lane;
+    const uint8_t* row[R];
+#pragma unroll
+    for (int i = 0; i < R; ++i) row[i] = m.w[e] + (r0 + i < rows ? r0 + i : rows - 1) * m.rowb[e];
+    const float* x = m.x[e];
+    const int64_t nb = m.nb, xs = m.xs[e];
+    float acc[R][NC];
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[i][c] = 0.f;
+    for (int64_t k0 = 0; k0 < nb; k0 += P) {
+        const int np = nb - k0 < P ? (int) (nb - k0) : P;
+        Raw<T> raw[R][P];
+        if (live) {
+#pragma unroll
+            for (int u = 0; u < P; ++u)
+#pragma unroll
+                for (int i = 0; i < R; ++i)
+                    if (u < np) raw[i][u].load(row[i] + (k0 + u) * SB, lane);
+        }
+        __syncthreads();
+        for (int j = tid; j < np * nc * 64; j += 32 * SW) {
+            const int u = j / (nc * 64), rem = j % (nc * 64), c = rem / 64, q = rem % 64;
+            xs4[(u * NC + c) * 64 + (q & 1) * 32 + (q >> 1)] = reinterpret_cast<const float4*>(x + (int64_t) c * xs + (k0 + u) * 256)[q];
+        }
+        __syncthreads();
+        if (live) {
+#pragma unroll
+            for (int u = 0; u < P; ++u) {
+                if (u >= np) break;
+                float wv[R][8];
+#pragma unroll
+                for (int i = 0; i < R; ++i) raw[i][u].make(lane, wv[i]);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    if (c >= nc) break;
+                    const float4 a = xs4[(u * NC + c) * 64 + lane], b = xs4[(u * NC + c) * 64 + 32 + lane];
+#pragma unroll
+                    for (int i = 0; i < R; ++i) {
+                        float s = acc[i][c];
+                        s = fmaf(wv[i][0], a.x, s); s = fmaf(wv[i][1], a.y, s); s = fmaf(wv[i][2], a.z, s); s = fmaf(wv[i][3], a.w, s);
+                        s = fmaf(wv[i][4], b.x, s); s = fmaf(wv[i][5], b.y, s); s = fmaf(wv[i][6], b.z, s); s = fmaf(wv[i][7], b.w, s);
+                        acc[i][c] = s;
+                    }
+                }
+            }
+        }
+    }
+    if (!live) return;
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c >= nc) break;
+            const float s = warp_sum(acc[i][c]);
+            if (lane == 0 && r0 + i < rows) m.y[e][(int64_t) c * m.ys[e] + r0 + i] = s;
+        }
+}
+
+template <int T, int NC, int R>
+void mvs_go(ns_gpu* g, ManyN& m, int nc) {
+    int blocks = 0;
+    for (int i = 0; i < m.n; ++i) {
+        m.first[i] = blocks;
+        blocks += (int) ((m.rows[i] + SW * R - 1) / (SW * R));
+    }
+    m.first[m.n] = blocks;
+    if (blocks > 0) mvs_k<T, NC, R, 2><<<blocks, dim3(32, SW), 0, g->q>>>(m, nc);
+}
+
+// (NC the columns rounded up: 2, 4, 8; R rows a warp: 1, 2 or 4)
+template <int T, int U>
+void mvn_launch(ns_gpu* g, ManyN& m, int nc, int r, bool sm) {
+    if (sm) {
+        if (nc <= 2) mvs_go<T, 2, 2>(g, m, nc);
+        else if (nc <= 4) { if (r >= 4) mvs_go<T, 4, 4>(g, m, nc); else mvs_go<T, 4, 2>(g, m, nc); }
+        else { if (r >= 4) mvs_go<T, 8, 4>(g, m, nc); else mvs_go<T, 8, 2>(g, m, nc); }
+        return;
+    }
+    if (nc <= 2) { if (r >= 2) mvn_go<T, 2, U, 2>(g, m, nc); else mvn_go<T, 2, U, 1>(g, m, nc); }
+    else if (nc <= 4) { if (r >= 4) mvn_go<T, 4, U, 4>(g, m, nc); else if (r >= 2) mvn_go<T, 4, U, 2>(g, m, nc); else mvn_go<T, 4, U, 1>(g, m, nc); }
+    else { if (r >= 4) mvn_go<T, 8, U, 4>(g, m, nc); else if (r >= 2) mvn_go<T, 8, U, 2>(g, m, nc); else mvn_go<T, 8, U, 1>(g, m, nc); }
+}
+}  // namespace
+
+static int many_n(ns_gpu* g, int type, int n, const void* const* w, const int64_t* rowb, const float* const* x, const int64_t* xs, float* const* y,
+                  const int64_t* ys, const int64_t* rows, int64_t cols, int64_t ncols, int u, int r, bool sm) {
+    if (n < 1 || n > NS_DS41S_MANY) return ns_fail("ns_ds41s_mvn_many: 1 to 8 products");
+    if (ncols < 1 || ncols > 8) return ns_fail("ns_ds41s_mvn_many: 1 to 8 columns");
+    if (!ns_ds41s_mv1_supported(type, cols)) return ns_fail("ns_ds41s_mvn: type " + std::to_string(type) + " with " + std::to_string(cols) + " columns");
+    ManyN m{};
+    m.n = n;
+    m.nb = cols / 256;
+    int64_t all = 0;
+    for (int i = 0; i < n; ++i) {
+        if (((uintptr_t) x[i] & 15) || ((uintptr_t) w[i] & 15) || (xs[i] & 3) || rowb[i] != cols / 256 * sb_bytes(type))
+            return ns_fail("ns_ds41s_mvn: x, its rows or the matrix not 16-byte aligned, or the matrix's rows");
+        m.w[i] = reinterpret_cast<const uint8_t*>(w[i]);
+        m.x[i] = x[i];
+        m.y[i] = y[i];
+        m.rowb[i] = rowb[i];
+        m.rows[i] = rows[i];
+        m.xs[i] = xs[i];
+        m.ys[i] = ys[i];
+        all += rows[i];
+    }
+    if (all == 0) return 0;
+    NS_CU(cudaSetDevice(g->dev));
+    const int nc = (int) ncols;
+    if (type == T_Q8_0) { if (u >= 2) mvn_launch<T_Q8_0, 2>(g, m, nc, r, sm); else mvn_launch<T_Q8_0, 1>(g, m, nc, r, sm); }
+    else if (type == T_F32) { if (u >= 2) mvn_launch<T_F32, 2>(g, m, nc, r, sm); else mvn_launch<T_F32, 1>(g, m, nc, r, sm); }
+    else { if (u >= 2) mvn_launch<T_Q5_K, 2>(g, m, nc, r, sm); else mvn_launch<T_Q5_K, 1>(g, m, nc, r, sm); }
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
 namespace {
 }  // namespace
 
@@ -292,6 +509,21 @@ int ns_ds41s_mv1(ns_gpu* g, int type, const void* w, int64_t rowb, const float* 
 int ns_ds41s_mv1_many(ns_gpu* g, int type, int n, const void* const* w, const int64_t* rowb, const float* const* x, float* const* y, const int64_t* rows, int64_t cols) {
     NS_TRY
     return many(g, type, n, w, rowb, x, y, rows, cols);
+    NS_CATCH
+}
+
+int ns_ds41s_mvn_many(ns_gpu* g, int type, int n, const void* const* w, const int64_t* rowb, const float* const* x, const int64_t* xs, float* const* y,
+                      const int64_t* ys, const int64_t* rows, int64_t cols, int64_t ncols) {
+    NS_TRY
+    static const int u = [] { const char* v = getenv("NS_DS41S_MVN_U"); return v ? atoi(v) : 1; }();
+    // rows a warp: NS_DS41S_MVN_R, else 1 for up to 2 columns, 2 for 3 or 4, 4 for more
+    static const int rf = [] { const char* v = getenv("NS_DS41S_MVN_R"); return v ? atoi(v) : 0; }();
+    const int r = rf > 0 ? rf : ncols <= 2 ? 1 : ncols <= 4 ? 2 : 4;
+    // the activations through shared memory (mvs_k): NS_DS41S_MVN_SMEM columns or more (default 0: never; measured
+    // 2026-12-26 slower at 3 to 6 columns, faster at 8)
+    static const int smin = [] { const char* v = getenv("NS_DS41S_MVN_SMEM"); return v ? atoi(v) : 0; }();
+    const bool sm = smin > 0 && ncols >= smin;
+    return many_n(g, type, n, w, rowb, x, xs, y, ys, rows, cols, ncols, u, sm && rf <= 0 ? 2 : r, sm);
     NS_CATCH
 }
 

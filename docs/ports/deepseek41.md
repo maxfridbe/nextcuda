@@ -1041,3 +1041,219 @@ Time a picture (ViT and aligner): 1.6 s at 35 x 46 patches (0.4 s of it reading 
 4.8 s at 66 x 126. Answers (AtomicChat tested pictures on AD-MXFP4 only; here on IQ2_XXS): a 1969 newspaper front page read word
 for word (headline, date, edition, price), ggml's matmul layout diagram described right (C^T = A B^T against C = B A^T, the ne
 labels, row- against column-major), a browser screenshot read in detail.
+
+## 12. Drafts from the conversation: echoes (2026-12-26, opt-in)
+
+DeepSeek has no MTP block, and the DSpark drafter lost (37-47 % of its drafts right against a break-even of ~55 %), so
+until now every decode step was one row. `NS_DS41_ECHO=1` drafts from the conversation itself: where the context's last
+tokens stood before and what followed them there (glm5next's echo index, `echo.rs`: every pair of neighbouring tokens and its
+places; each earlier place of the last pair votes for the token after it by its match's length squared; museglimmer's
+`tree::Echo`, after Sneo, MIT). A step drafts only when the match is long (`NS_DS41_ECHO_MIN`, default 12 tokens) and holds
+at least half the votes (`NS_DS41_ECHO_SHARE`), up to `NS_DS41_ECHO_MAX` (default 5, at most 7: a verify pass is 8 rows at
+most). The verify pass and its acceptance are the drafter's: one draw of the sampler a committed row, the pass rolled back
+behind the first draft that differs. So the text is the same with and without echoes; they only change how many tokens a
+pass keeps. The index lives in the decoder, made from the session's tokens at its first step and kept in step with them
+(a rollback trims it, a new conversation makes it again), so the server, checkpoints and the prompt cache need nothing new.
+
+Bench support: `NS_DS41_ECHO_SEQ` gives each new decoder the next setting of a list (`0` or MIN:MAX:SHARE), so that
+`llm generate --prompt-files A,A,...` runs echo off and on in one load; `--ids-out F` writes each prompt's ids to `F.N` there,
+and `--seed S` starts each prompt's sampler afresh. `NS_DS41_ECHO_STATS=1`: a line a generation (steps, steps with echoes,
+echoes kept). `llm spec-check --rows A-B` checks every width from A to B in one load.
+
+Checks (2026-12-26, the installed settings: no drafter, chunk 1024, every keeper flag, `--ctx 32768`):
+
+- Verify passes of 2 to 8 rows against one-row decode (`spec-check --rows 2-8`), every row's logits: bit for bit at a short
+  prompt (40 tokens, 1,232 rows) and after a ~9K-token prompt (p10k, 24 tokens, 672 rows; `NS_DS41_RESERVE_MIB=800` there: with 300
+  spec-check's own plan, 2 sessions of exactly the prompt, ran out of VRAM by 11 MB - not seen with the server's plan).
+  `--replay` (passes undone by rollbacks): 0 of 40 steps differ.
+- Echo off and on in one load, every generation's ids against the first of its prompt: equal on all 2 edits, 5 chats and
+  the 9K-token copy, greedy and sampled (temperature 1, top-p 0.95, seed 7): 25 + 25 chat and 10 + 10 edit comparisons, 3
+  long-copy ones, and the reruns: 106 comparisons in all, every one equal.
+- Unit tests 32 of 32 (the echo index's 6 among them), architecture 19 of 19.
+
+Cost of a verify pass by rows (`--rows-bench`, ctx 32768): 79 / 134 / 152 / 169 / 192 / 233 / 265 / 312 ms for 1 to 8 rows.
+The second row costs most (55 ms: a pass of more than one row leaves the one-row paths - RECENT8's VRAM admission, the
+host's inline experts, the next layer's prefetch), each one after it 20 to 45 ms (its own experts from RAM). So a 6-row
+pass that keeps all its echoes (5.9 tokens on edits) runs at ~25 tokens/s against 12.7 a row.
+
+Speed, tokens/s of decode (prompt time apart); echo off and on alternate in one load in mirrored order (off, 12:5, 8:7, 8:7,
+12:5, off), because the machine's speed drifts from process to process (power shared with the card, the page cache: a
+plain process anywhere from 9.5 to 14 tokens/s) and within one. MIN:MAX are NS_DS41_ECHO_MIN and _MAX.
+
+Edits (an ~1,300-token Python file with a rename and a docstring, an ~1,400-token Rust file with a rename; the whole file
+back; 5,410 tokens a setting):
+
+| | off | echo 12:5 | echo 8:7 |
+|---|---|---|---|
+| greedy, each prompt's first generation a warm-up not counted | 11.64 | 16.70 (+43 %) | 17.38 (+49 %) |
+| greedy (another session's build ran during part of it) | 13.32 | 18.35 (+38 %) | 18.98 (+42 %) |
+| sampled, temperature 1, seed 7 | 9.67 | 14.42 (+49 %) | 15.13 (+56 %) |
+| steps with echoes | - | 69 % | 72 % |
+| echoes kept | - | 98.5 % (4,186 of 4,250) | 96.6 % (4,492 of 4,650) |
+
+A copy out of a 9,016-token prompt (its last 60 lines with a word replaced; 273 tokens, greedy): off 13.04 and 14.40, 12:5
+20.12 and 19.93 (+45 %), 214 of 215 echoes kept, 73 % of the steps.
+
+Chat (the template's default effort; facts, chat_bread, code_py, and in the sampled and first greedy runs chat_trip and
+math too; 400 tokens each):
+
+| | off | echo 12:5 | echo 8:7 |
+|---|---|---|---|
+| greedy, warm-up not counted (3 prompts, 1,860 tokens a setting) | 10.66 | 11.12 | 11.16 |
+| greedy (5 prompts; the build ran during part of it) | 10.11 | 10.88 | 10.66 |
+| sampled, temperature 1, seed 7 (5 prompts) | 9.81 | 10.63 | 10.54 |
+| steps with echoes | - | 0.1-0.3 % | 0.1-1.0 % |
+| echoes kept | - | 0-56 % (34 of 90 in all) | 23-57 % (140 of 452 in all) |
+
+Echoes come in at most 1 % of chat's steps, so chat is as fast as without them. The differences in that table are the
+order of the runs: the off runs stand at the ends of each prompt's group, and a prompt's first generation is slow while the
+VRAM placement moves to its experts (facts: 6.1 tokens/s for the warm-up, then 13.07 / 13.00 / 13.00).
+
+Not done here: GLM's units (a pass's rows in two groups one behind the other, so the host's experts of one overlap the
+card's work of the other: glm5next gained 4 % -> 15 % on edits from it) need a row pipeline that deepseek41 does not have.
+The larger lever is the second row's 55 ms: passes of 2 to 8 rows taking the one-row paths (RECENT8's admission, inline
+host experts, the prefetch) would make every echo step cheaper.
+
+## 13. Draft checks on few-row products (2026-12-26, opt-in)
+
+An echo step is a verify pass of up to 6 rows (5 echoes and the committed row), so with echoes on, the cost of a pass of
+2 to 8 rows decides the edits' speed. Section 12 measured 79 / 134 / 152 / 169 / 192 / 233 / 265 / 312 ms for 1 to 8
+rows. This round finds where those extra milliseconds go and puts the dense half of the work on few-row silo kernels with
+the same bits.
+
+### Where a few-row pass's time goes
+
+`Times::by_rows` counts, for each pass of 1 to 8 rows, its wall time, its layers, FFN, experts, the store's `place`, the
+host's products, the card's wait, and the store's uploads, host products and demand reads. With `NS_DS41_STAGE_TIMES=1` it
+also counts the six stages. `report()` prints it, also after `llm generate --prompt-files`. The figures below come from
+`--rows-bench` on code_py (ctx 32768, the installed settings), in ms a pass:
+
+| rows | pass | FFN | host products (ms) | card wait | uploads | host products | demand reads |
+|---|---|---|---|---|---|---|---|
+| 1 | 78.2 | 71.6 | 37.5 | 19.8 | 24.8 | 112 | 1.1 |
+| 2 | 107.6 | 100.8 | 51.3 | 33.3 | 26.3 | 148 | 2.5 |
+| 4 | 162.3 | | 59.1 | 52.2 | | 171 | |
+| 6 | 205.9 | | 82.2 | 73.3 | | 245 | |
+| 8 | 264.3 | | 130.1 | 85.3 | | 384 | |
+
+`card` is the wait for the router's read-back: the card's attention-side work, plus the last layer's experts if they are
+still running. Stages, with a sync at each (ms a pass):
+
+| rows | mixes | projections | compressor+indexer | core | output | FFN |
+|---|---|---|---|---|---|---|
+| 1 | 2.91 | 5.53 | 1.07 | 3.43 | 6.24 | 55.3 |
+| 2 | 3.51 | 8.57 | 1.20 | 6.35 | 13.01 | 70.1 |
+| 4 | 4.24 | 12.15 | 1.61 | 10.28 | 19.61 | 120.5 |
+| 8 | 5.49 | 19.18 | 2.30 | 19.19 | 32.31 | 212.8 |
+
+Two causes:
+
+- **The host's experts.** Each extra row brings its own experts: 2.8 host experts a layer at 1 row, 6.1 at 6 rows. Each
+  costs ~0.33 ms, so this cost follows the number of distinct experts. Rows that share an expert already read it once
+  (`expert_rows` groups the jobs by expert, up to 8 rows a read).
+- **The card's dense work.** A pass of more than one row left the silo. Its products fell to the engine's `mv_k<T, NC>`,
+  which reads the weights once but with byte loads and nothing read ahead. `o_a` ran as 8 launches, and the routers, q_a/kv
+  and the shared expert's gate/up as separate launches. The attention read each key row once for every two heads. At 2
+  rows the output stage cost 2x its one-row time, the projections 1.5x, and the attention 1.85x.
+
+### What changed
+
+All of it is behind `NS_DS41_ROWS_SILO=1` (default off) and keeps the same bits:
+
+- **`ns_ds41s_mvn_many`** (silo dec.cu) runs up to 8 products of 2 to 8 columns in one launch. A warp takes 1, 2 or 4
+  matrix rows (by the columns: `NS_DS41S_MVN_R`). Each row's raw words are decoded once for all the columns. Every
+  (row, column) sum is `mv1_k`'s and `mv_k`'s bit for bit: a lane's 8 `fmaf` in order, the pieces in order, the xor tree.
+  `mv()`, `mm_pair` (q_a+kv, the shared expert's gate+up), `o_a`'s 8 groups and both routers use it for passes of 2 to 8
+  rows.
+- **`ns_ds41s_attend_rope` takes 4 heads a block** (`attendx_k<4>`, already one of `NS_DS41_MV_BENCH`'s variants; window +
+  top-k at most 1024). Passes of `NS_DS41_ROWS_HG4` rows or more (default 3) use it, so each key row is read once for 4
+  heads. One-row passes keep 2 heads a block (`NS_DS41_ATT_PAIR`): at one row, 4 heads a block would leave the card's SMs
+  idle.
+- `NS_DS41_ROWS_SEQ=0,1,...` sets the switch for each decoder in turn, for benches that compare off and on in one load.
+
+Tried and not kept:
+
+- Reading pieces ahead (`NS_DS41S_MVN_U=2`) was slower at 4 to 8 columns: 168 registers at 8 columns x 4 rows.
+- Activations through shared memory (`mvs_k`, `NS_DS41S_MVN_SMEM`) read x from L2 once a block instead of once a warp.
+  It was slower at 3 to 6 columns (6 rows 175.4 against 170.5 ms) and faster at 8 (226.3 against 234.6). It stays in the
+  code, default off.
+- `NS_DS41_ROWS_HOST=1` makes a few-row pass's host experts use `NS_DS41_CPU_TILE` parts. It saved 1-2 ms of host time a
+  pass, within the pass's noise.
+
+Stages with everything on (ms a pass, with a sync at each):
+
+| rows | mixes | projections | compressor+indexer | core | output | FFN |
+|---|---|---|---|---|---|---|
+| 2 | 3.20 | 6.32 | 1.19 | 6.26 | 8.56 | 69.5 |
+| 4 | 3.89 | 7.64 | 1.57 | 9.19 | 12.54 | 119.5 |
+| 6 | 4.41 | 10.49 | 2.05 | 9.99 | 17.23 | 137.1 |
+| 8 | 5.00 | 12.29 | 2.32 | 13.90 | 20.37 | 177.7 |
+
+At 6 rows the dense stages now take 44 ms and the FFN 137 ms. Of the FFN, the host's distinct experts take ~80 ms and the
+store's place ~17 ms; place grows with the demand reads of experts that are in neither RAM nor VRAM.
+
+Checks (2026-12-26, the installed settings + `NS_DS41_ROWS_SILO=1`, `--ctx 32768`):
+
+- **Verify passes of 2 to 8 rows against one-row decode** (`spec-check --rows 2-8`, every row's logits) were bit for bit at
+  a short prompt (40 tokens, 1,232 rows) and after the ~9K-token prompt (p10k, 24 tokens, 672 rows,
+  `NS_DS41_RESERVE_MIB=800`). They were checked again after each change: few-row products, 4 heads a block, shared memory.
+  `--replay` (passes undone by rollbacks): 0 of 40 steps differ.
+- **In one load, each prompt's decoders in turn** (echo, few-row products): (off, off), (on, off), (on, on), (on, on),
+  (on, off). That is 2 edits and 3 chats (facts, chat_bread, code_py), greedy and sampled (temperature 1, top-p 0.95,
+  seed 7). Every generation's ids matched its prompt's first: 50 generations, 40 comparisons, all equal.
+- **The installed build** (sha 15f590f5b317f1ab; echo on, off, on), the same prompts: its ids equal the new build's on
+  every prompt, greedy and sampled, so the one-row path is unchanged.
+- Unit tests 32 of 32, architecture tests 19 of 19.
+
+Cost of a verify pass by rows (`--rows-bench` on code_py, ctx 32768, ms a pass, median of 6). The processes ran in mirrored
+order, off / on / on / off, 60 s apart:
+
+| rows | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| off (13:23Z, first after 2 h of generation) | 75.0 | 133.3 | 149.4 | 170.6 | 191.1 | 228.8 | 264.5 | 308.9 |
+| on (13:25Z) | 69.4 | 98.9 | 110.9 | 133.4 | 152.2 | 182.0 | 214.5 | 253.5 |
+| on (13:27Z) | 69.6 | 99.4 | 111.9 | 132.5 | 152.6 | 182.8 | 213.0 | 255.1 |
+| off (13:29Z) | 69.4 | 105.2 | 128.6 | 146.6 | 176.8 | 206.3 | 233.9 | 265.4 |
+| off (10:40Z) | 69.7 | 104.4 | 128.2 | 146.8 | 176.4 | 206.0 | 234.5 | 265.4 |
+| on (11:10Z, final settings) | 69.5 | 94.7 | 110.0 | 127.6 | 146.5 | 172.4 | 201.3 | 232.7 |
+
+The first process after the long runs was slow, about as slow as section 12's numbers. Against the off runs next to it,
+the few-row path saves 6-10 ms at 2 rows, 17-18 ms at 3, 24-34 ms at 6 and 10-33 ms at 8. The one-row pass is unchanged.
+
+Speed, tokens/s of decode, in one load (the decoders above; echo on = the installed 12:5:0.5):
+
+| | echo off | echo on | echo on + few-row products |
+|---|---|---|---|
+| edits, greedy (5,410 tokens a setting) | 14.18 (warm-up) | 19.35 | 20.66 (+6.8 %) |
+| edits, sampled (t1, seed 7) | 12.40 (warm-up) | 16.37 | 17.80 (+8.7 %) |
+| chats, greedy (1,860 tokens a setting) | 10.93 (warm-up) | 13.97 | 13.78 |
+| chats, sampled | 9.72 (warm-up) | 12.26 | 12.48 |
+
+Echoes ran in 68-70 % of the edit steps, and 1,006 of 1,020 were kept on edit_py. Chats had no echo steps, so their passes
+are one row and the few-row path does not touch them: the chat differences are run order. The installed build in its own
+processes (echo on / off / on): edits greedy 11.27 -> 15.41, sampled 11.45 -> 15.42; chats greedy 12.37 / 12.47, sampled
+12.41 / 12.52. Those are lower than the new build's in-load numbers because of process drift, not the code: its ids are the
+same.
+
+### Would a drafter for chat pay now?
+
+The question is numbers only; no drafter work was done. With one draft a step accepted at rate a, a step costs a 2-row
+pass and keeps 1 + a tokens. It pays when (1 + a) / p2 > 1 / p1, so break-even is a = p2 / p1 - 1 before the drafter's own
+time. On 2026-12-17 that was ~0.55 (115 ms for 2 rows). With section 12's 79 / 134 ms it was 0.70. Now, with 69.5 and
+94.7-99.4 ms, it is 0.36-0.43. With two drafts (1 + a + a^2 against p3 / p1 = 1.58-1.61) it is 0.43-0.45.
+
+The DSpark drafter kept 37-47 %. At 47 % and one draft, a step would be 1.47 x 69.5 / (94.7 to 99.4) = 1.03-1.08 x plain
+decode, before the drafter's own time. At 37 % it would be 0.96-1.01 x. A drafter costing 5 ms a step leaves at most
++2.5 %. So a cheap drafter of DSpark's quality would still not pay for chat, unless it kept clearly more than ~45 % of its
+drafts at almost no cost.
+
+### Left
+
+- **The host's distinct experts** are now half of a 6-row pass. Two things could cut that: a row pipeline like GLM's units,
+  where the host's experts for one half of the rows overlap the card's work for the other half, or a placement that
+  uploads more of a few-row pass's misses while the card waits on the host. `NS_DS41_UPLOAD` already does this for all
+  passes; a few-row-only setting was not tried.
+- **The card's expert products** of a few-row pass are still `mv_ptrs` for each (row, expert): rows that share a VRAM expert
+  read it once each. Up to 6 rows this is hidden behind the host's experts.
+- **The dense products** at 8 columns are still ~2x their FMA floor. Tensor cores would break that floor but would change
+  the order of the sums.

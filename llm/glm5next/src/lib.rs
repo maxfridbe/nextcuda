@@ -10,11 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nextcuda_core::{DevBuf, Gpu, HostBuf};
-use nextcuda_gguf::{GType, Gguf};
+use nextcuda_gguf::{GType, Gguf, Value};
 
 mod card;
 pub mod cpu;
 pub mod dense;
+pub mod echo;
 pub mod engine;
 mod ffi;
 mod line;
@@ -77,13 +78,19 @@ pub struct Options {
     pub line_cost: f32,
     /// the rows of a verify pass one behind the other (line.rs), not side by side
     pub line: bool,
+    /// such a pass of more rows as this many units of neighbouring rows, each side by side within itself (0: one a row)
+    pub units: usize,
     /// the dense matrices' types on the card (`dense::Spec`; empty: as the file has them)
     pub dense: String,
+    /// the decode products of Q8_0 and Q4_K matrices through glm's own kernels (`Card::mv`): the same bits, fewer loads
+    pub mv: bool,
+    /// in a verify pass one behind the other, the dense layers before the first of experts once for all its rows (line.rs)
+    pub line_dense: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { group: 8192, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_share: 1.0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, line: true, line_cost: 5.0, lend: true, dense: String::new() }
+        Options { group: 8192, reserve: 300 << 20, keep_free: 12 << 30, expert_bytes: None, threads: 0, pinned: true, draft: true, profile: None, ctx: 8192, sessions: 1, cpu_share: 1.0, cross: 1, cross_cost: 3.0, ahead: 0, warm: 2, line: true, units: 2, line_cost: 5.0, lend: true, dense: String::new(), mv: false, line_dense: false }
     }
 }
 
@@ -176,6 +183,10 @@ pub struct Times {
     pub read_experts: f64,
     pub read_cpu: f64,
     pub read_cpu_n: u64,
+    /// steps that verified the context's echoes, the echoes and how many were kept
+    pub echo_steps: u64,
+    pub echo_drafts: u64,
+    pub echo_right: u64,
 }
 
 pub struct Glm<'g> {
@@ -202,6 +213,8 @@ pub struct Glm<'g> {
     serial: AtomicU64,
     pub opt: Options,
     pub has_mtp: bool,
+    /// the tokens that end a turn or a text (the file's eos, eot, eom): no draft goes past one
+    pub(crate) ends: Vec<u32>,
     pub load_s: f64,
     pub load_bytes: u64,
     pub times: Mutex<Times>,
@@ -321,6 +334,7 @@ impl<'g> Glm<'g> {
         let mut opt = opt.clone();
         opt.group = opt.group.clamp(CHUNK, 16384);
         let has_mtp = opt.draft && g.n_mtp > 0;
+        let ends = ["eos", "eot", "eom"].iter().filter_map(|k| file.meta(&format!("tokenizer.ggml.{k}_token_id")).and_then(Value::as_u64)).map(|v| v as u32).collect();
         let blocks = g.n_layer + has_mtp as u64;
         // the RAM first: it is what is refused most often
         let mut store = Store::load(&m, gpu, blocks, opt.keep_free, opt.pinned)?;
@@ -335,6 +349,7 @@ impl<'g> Glm<'g> {
         let t = opt.group;
         let mut card = Card::new(gpu, g.work(t))?;
         card.dense = dense::Spec::parse(&opt.dense).map_err(e)?;
+        card.mv.store(opt.mv, std::sync::atomic::Ordering::Relaxed);
         let mut bl = Vec::new();
         for l in 0..blocks {
             bl.push(Glm::block(&card, &m, l)?);
@@ -362,7 +377,7 @@ impl<'g> Glm<'g> {
         gpu.sync()?;
         let threads = if opt.threads > 0 { opt.threads } else { physical_cores() };
         let mut s = Glm { g, file, work: None, embd, card, blocks: bl, out_norm, output, ident, store, pool: cpu::Pool::new(threads), lead: cpu::Lead::new(), back: Mutex::new(back), undo: Mutex::new(Undo { of: 0, rows: undo }),
-                          stage: Mutex::new(stage), wide: Mutex::new(wide), serial: AtomicU64::new(1), opt, has_mtp, load_s: 0.0, load_bytes: 0, times: Mutex::new(Times::default()), listen: false.into() };
+                          stage: Mutex::new(stage), wide: Mutex::new(wide), serial: AtomicU64::new(1), opt, has_mtp, ends, load_s: 0.0, load_bytes: 0, times: Mutex::new(Times::default()), listen: false.into() };
         s.stage.get_mut().unwrap_or_else(|x| x.into_inner()).bias = biases;
         let free = gpu.memory()?.1.unwrap_or(0);
         let state = s.session_bytes(s.opt.ctx) * s.opt.sessions.max(1) as u64;
@@ -562,7 +577,11 @@ impl<'g> Glm<'g> {
                 return Ok(y);
             }
             let xq = c.quantized(x, t * h, n_in)?;
-            run!(c, mmvq_ptrs(ty, table.ptr(), self.ident.ptr().cast(), xq.ptr(), y.fp(), n_in as i64, n_out as i64, (t * h) as i64))?;
+            if c.mv.load(std::sync::atomic::Ordering::Relaxed) {
+                run!(c, mv_ptrs(ty, table.ptr(), self.ident.ptr().cast(), xq.ptr(), y.fp(), n_in as i64, n_out as i64, (t * h) as i64))?;
+            } else {
+                run!(c, mmvq_ptrs(ty, table.ptr(), self.ident.ptr().cast(), xq.ptr(), y.fp(), n_in as i64, n_out as i64, (t * h) as i64))?;
+            }
             Ok(y)
         };
         let qt = heads(b.mat(Role::MlaKB)?, kt, &q, hd, lat)?;
@@ -818,6 +837,17 @@ impl<'g> Glm<'g> {
     /// The work memory: bytes used at most so far, all there are, and how often something did not fit
     pub fn work(&self) -> (usize, usize, usize) {
         (self.card.arena.peak.load(Relaxed), self.card.arena.len(), self.card.arena.spills.load(Relaxed))
+    }
+
+    /// The context's echoes verified so far, and kept
+    pub fn echo_counts(&self) -> (u64, u64) {
+        let t = self.times.lock().unwrap_or_else(|x| x.into_inner());
+        (t.echo_drafts, t.echo_right)
+    }
+
+    /// The decode products through the engine's own kernels or nemotronh's (`Options::mv`), from now on
+    pub fn mv(&self, on: bool) {
+        self.card.mv.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// For checks: each row's products apart from the others', so that its bits do not depend on how many there are

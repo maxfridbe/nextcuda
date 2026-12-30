@@ -188,7 +188,7 @@ fn gib(b: u64) -> f64 {
 pub(crate) fn engines() -> Vec<EngineKind> {
     vec![nextcuda_llm_nemotronh::engine::kind(), nextcuda_llm_qwen35::kind(), nextcuda_llm_qwen35loop::kind(), nextcuda_llm_inkling2::kind(),
          nextcuda_llm_llama::kind(), nextcuda_llm_qwen4::kind(), nextcuda_llm_ergo::engine::kind(), nextcuda_llm_glm5next::kind(),
-         nextcuda_llm_deepseek41::kind(), nextcuda_llm_nemochonk::kind(), nextcuda_llm_museglimmer::kind()]
+         nextcuda_llm_deepseek41::kind(), nextcuda_llm_ling3::kind(), nextcuda_llm_nemochonk::kind(), nextcuda_llm_museglimmer::kind()]
 }
 
 /// The architectures whose prompts run products on cuBLAS. It is opened at its first call, inside the first prompt; with
@@ -615,18 +615,26 @@ fn generate(args: &[String]) -> Result<(), String> {
     let mut none = |_: &str, _: &nextcuda_core::DevBuf| -> nextcuda_core::Result<()> { Ok(()) };
     if !multi_ids.is_empty() {
         let mut rng = Rng(0x9E3779B97F4A7C15);
+        // --seed S: each prompt sampled from the same start (as a run of its own), so that runs of the same prompt in one
+        // load compare token for token; else one generator through them all
+        let seed: Option<u64> = opt("--seed").and_then(|v| v.parse().ok());
         for (pi, ids) in multi_ids.iter().enumerate() {
             let mut sess = eng.session(ctx).map_err(e)?;
             let t0 = std::time::Instant::now();
             let logits = eng.feed(&mut sess, ids, &mut none).map_err(e)?;
             let prefill = t0.elapsed().as_secs_f64();
-            let mut draw = TempSampler { temp, top_p, rng: &mut rng, seed: 1, top: 0 };
+            if seed.is_some() {
+                rng = Rng(0x9E3779B97F4A7C15);
+            }
+            let mut draw = TempSampler { temp, top_p, rng: &mut rng, seed: seed.unwrap_or(1), top: 0 };
             let mut dec = eng.decoder(logits, mtp);
             dec.set_context(ids);
             let t1 = std::time::Instant::now();
             let mut gen: Vec<u32> = Vec::new();
+            let mut steps = 0usize;
             let max = maxes.get(pi).copied().unwrap_or(max);
             'mg: while gen.len() < max {
+                steps += 1;
                 for next in eng.step(&mut sess, &mut dec, &mut draw, &mut none).map_err(e)? {
                     if (!ignore_eos && tok.stop.contains(&next)) || gen.len() >= max {
                         break 'mg;
@@ -637,8 +645,19 @@ fn generate(args: &[String]) -> Result<(), String> {
             let dt = t1.elapsed().as_secs_f64();
             println!("=== {} ===\n{}", multi.as_ref().unwrap()[pi], String::from_utf8_lossy(&tok.decode_bytes(&gen)));
             let (drafted, accepted) = dec.drafts();
-            eprintln!("[prompt {} tokens in {prefill:.1} s ({:.1} tok/s); {} generated in {dt:.1} s ({:.2} tok/s); drafts {accepted} of {drafted} accepted]",
-                      ids.len(), ids.len() as f64 / prefill, gen.len(), gen.len() as f64 / dt.max(1e-9));
+            let (ng_drafted, ng_accepted) = dec.lookup_drafts();
+            eprintln!("[prompt {} tokens in {prefill:.1} s ({:.1} tok/s); {} generated in {dt:.1} s ({:.2} tok/s) in {steps} steps; drafts {accepted} of {drafted} accepted{}]",
+                      ids.len(), ids.len() as f64 / prefill, gen.len(), gen.len() as f64 / dt.max(1e-9),
+                      if ng_drafted > 0 { format!(" (prompt lookup {ng_accepted} of {ng_drafted})") } else { String::new() });
+            // --ids-out FILE: each prompt's generated ids in FILE.N (N its place in --prompt-files)
+            if let Some(f) = opt("--ids-out") {
+                let f = format!("{f}.{pi}");
+                std::fs::write(&f, gen.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")).map_err(|x| format!("{f}: {x}"))?;
+            }
+            drop(dec);
+        }
+        for line in eng.report(0) {
+            eprintln!("{line}");
         }
         return Ok(());
     }
@@ -1002,29 +1021,44 @@ fn spec_check(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    println!("{:>4} {:>4} {:>12} {:>10} {:>6} {:>8}", "pos", "row", "max |diff|", "max |ref|", "top1", "margin");
-    let (mut worst, mut flips) = (0f32, 0);
-    // --rows R: verify passes of R tokens (2 = one draft; up to 5 with NS_NGRAM=4's snapshots)
-    let asked: usize = opt("--rows").and_then(|v| v.parse().ok()).unwrap_or(2);
-    let width = asked.clamp(2, eng.max_verify().max(2));
-    if width < asked {
-        eprintln!("[--rows {asked}: this engine verifies {width} rows at most as configured (NS_NGRAM=4 or NS_DRAFTS=2 widen it)]");
-    }
-    for i in 0..n + 1 - width {
-        let rows = eng.forward_rows(&mut b, &toks[i..i + width], width, &mut none).map_err(e)?;
-        for (r, (got, want)) in rows.iter().zip(&refs[i..i + width]).enumerate() {
-            let d = got.iter().zip(want.iter()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-            let mx = want.iter().map(|x| x.abs()).fold(0f32, f32::max);
-            let same = argmax(got) == argmax(want);
-            worst = worst.max(d / mx);
-            flips += usize::from(!same);
-            if i < 4 || !same || i % 8 == 0 || d > 0.0 {
-                println!("{:>4} {:>4} {:>12.5} {:>10.3} {:>6} {:>8.4}", i, r, d, mx, if same { "same" } else { "FLIP" }, margin(want));
-            }
+    // --rows R: verify passes of R tokens (2 = one draft; up to 5 with NS_NGRAM=4's snapshots); --rows A-B: each width
+    // from A to B in turn, each from the prompt's state (a copy of it), its rows bit for bit or not
+    let asked = opt("--rows").unwrap_or_else(|| "2".into());
+    let (lo, hi) = match asked.split_once('-') {
+        Some((a, b)) => (a.trim().parse().unwrap_or(2usize), b.trim().parse().unwrap_or(2usize)),
+        None => (asked.trim().parse().unwrap_or(2usize), asked.trim().parse().unwrap_or(2usize)),
+    };
+    let top = eng.max_verify().max(2);
+    for asked in lo.max(2)..=hi.max(lo.max(2)) {
+        let width = asked.clamp(2, top);
+        if width < asked {
+            eprintln!("[--rows {asked}: this engine verifies {width} rows at most as configured (NS_NGRAM=4 or NS_DRAFTS=2 widen it)]");
+            break;
         }
-        eng.rollback(&mut b, 1).map_err(e)?;
+        if width > n {
+            break;
+        }
+        // (the reference's session holds the prompt and every token: a copy of the prompt's state for each width)
+        eng.copy_session(&mut a, &b).map_err(e)?;
+        println!("{:>4} {:>4} {:>12} {:>10} {:>6} {:>8}", "pos", "row", "max |diff|", "max |ref|", "top1", "margin");
+        let (mut worst, mut flips, mut differ) = (0f32, 0, 0);
+        for i in 0..n + 1 - width {
+            let rows = eng.forward_rows(&mut a, &toks[i..i + width], width, &mut none).map_err(e)?;
+            for (r, (got, want)) in rows.iter().zip(&refs[i..i + width]).enumerate() {
+                let d = got.iter().zip(want.iter()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                let mx = want.iter().map(|x| x.abs()).fold(0f32, f32::max);
+                let same = argmax(got) == argmax(want);
+                worst = worst.max(d / mx);
+                flips += usize::from(!same);
+                differ += usize::from(got.iter().zip(want.iter()).any(|(x, y)| x.to_bits() != y.to_bits()));
+                if i < 4 || !same || i % 8 == 0 || d > 0.0 {
+                    println!("{:>4} {:>4} {:>12.5} {:>10.3} {:>6} {:>8.4}", i, r, d, mx, if same { "same" } else { "FLIP" }, margin(want));
+                }
+            }
+            eng.rollback(&mut a, 1).map_err(e)?;
+        }
+        println!("worst max|diff| / max|ref| {worst:.2e}; top-1 differs in {flips} of {} rows ({width}-row passes); {differ} rows not bit for bit", width * (n + 1 - width));
     }
-    println!("worst max|diff| / max|ref| {worst:.2e}; top-1 differs in {flips} of {} rows ({width}-row passes)", width * (n + 1 - width));
     Ok(())
 }
 

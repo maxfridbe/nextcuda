@@ -4,17 +4,20 @@
 //!                                 that match one of --tap PREFIX,..}
 //!   glm MODEL rows FILE [--at N]  short passes against single rows from position N on: the logits' bits, and after a rollback
 //!   glm MODEL turns FILE,FILE.. [--n 256] [--turn 16] [--pols 0,1:0.7:0.6,..]   the policies in turns along the files' answers,
-//!                                 at most --n tokens each; a policy: DRAFTS[:FLOOR[:ALL[:CROSS[:COST[:AHEAD[:WARM[:LINE[:LCOST]]]]]]]]
+//!                                 at most --n tokens each; a policy: DRAFTS[:FLOOR[:ALL[:CROSS[:COST[:AHEAD[:WARM[:LINE[:LCOST[:UNITS[:MV[:LDENSE]]]]]]]]]]]
+//!                                 [/ECHO_MIN[:ECHO_MAX[:ECHO_SHARE[:ECHO_MODE[:ECHO_TRUST]]]]] (the context's echoes, engine::EchoPolicy)
 //!                                 [--temp T --top-p P --seed N]: sampled answers instead of the likeliest tokens
+//!                                 [--ids DIR]: each answer's tokens to DIR/<file's name>.ids (u32)
 //!   glm MODEL drafts FILE,FILE.. [--n 128]   how sure the draft block is and how often it is right, gate or no gate
 //! --sections 1 (in `run`: reading's time on the card by section, slower as it is waited for)
-//! --ctx N, --chunk N (the prompt N rows a pass), --max N --floor P --all P (drafts in `run`)
+//! --ctx N, --chunk N (the prompt N rows a pass), --max N --floor P --all P --echo MIN:MAX:SHARE:MODE:TRUST (drafts in `run`)
 use std::io::Write;
 use std::time::Instant;
 
 use nextcuda_core::{DevBuf, Gpu};
 use nextcuda_gguf::Gguf;
-use nextcuda_llm_glm5next::engine::Policy;
+use nextcuda_llm_glm5next::echo::Echo;
+use nextcuda_llm_glm5next::engine::{EchoPolicy, Policy};
 use nextcuda_llm_glm5next::{Glm, Options};
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -27,6 +30,13 @@ fn argmax(l: &[f32]) -> u32 {
         }
     }
     k as u32
+}
+
+/// MIN[:MAX[:SHARE[:MODE[:TRUST]]]]
+fn echo_policy(s: &str) -> EchoPolicy {
+    let v: Vec<f32> = s.split(':').filter_map(|x| x.parse().ok()).collect();
+    EchoPolicy { min: v.first().map_or(0, |x| *x as usize), max: v.get(1).map_or(5, |x| *x as usize).clamp(1, nextcuda_llm_glm5next::VERIFY - 1),
+                 share: v.get(2).copied().unwrap_or(0.5), mode: v.get(3).map_or(0, |x| *x as u8), trust: v.get(4).copied().unwrap_or(0.0) }
 }
 
 fn raw<T>(v: &[T]) -> &[u8] {
@@ -64,7 +74,7 @@ fn main() -> R<()> {
     let chunk = (num("--chunk", m.opt.group as f64) as usize).min(m.opt.group);
     let mut s = m.session(ctx)?;
     let quiet = &mut |_: &str, _: &DevBuf| Ok(());
-    let pol = Policy { max: num("--max", 0.0) as usize, floor: num("--floor", 0.3) as f32, all: num("--all", 0.0) as f32 };
+    let pol = Policy { max: num("--max", 0.0) as usize, floor: num("--floor", 0.3) as f32, all: num("--all", 0.0) as f32, echo: opt("--echo").map_or_else(EchoPolicy::default, |v| echo_policy(&v)) };
     match what.as_str() {
         "run" => {
             let (list, out) = (std::fs::read_to_string(&a[2])?, &a[3]);
@@ -117,8 +127,10 @@ fn main() -> R<()> {
                 toks.push(x);
                 *m.times.lock().unwrap() = Default::default();
                 let (t1, mut drafts, mut right, mut steps) = (Instant::now(), 0, 0, 0);
+                let mut echo = Echo::default();
+                echo.push(&ids);
                 while toks.len() - ids.len() < n && ![154820, 154827, 154829].contains(&x) {
-                    let (y, d) = m.step(&mut s, x, pol, &mut draw)?;
+                    let (y, d) = m.step(&mut s, x, pol, Some(&mut echo), &mut draw)?;
                     (drafts, right, steps) = (drafts + d, right + y.len() - 1, steps + 1);
                     toks.extend(&y);
                     x = *toks.last().unwrap();
@@ -251,21 +263,25 @@ fn main() -> R<()> {
         }
         "turns" => {
             let (n, turn) = (num("--n", 256.0) as usize, num("--turn", 16.0) as usize);
-            let line = (m.opt.line, m.opt.line_cost);
+            let line = (m.opt.line, m.opt.line_cost, m.opt.units);
             let (cross, cost, ahead, warm) = (m.opt.cross, m.opt.cross_cost, m.opt.ahead, m.opt.warm);
-            let pols: Vec<(String, Policy, usize, f32, usize, usize, (bool, f32))> = opt("--pols").unwrap_or_else(|| "0,1,2".into()).split(',').map(|p| {
-                let v: Vec<f32> = p.split(':').filter_map(|x| x.parse().ok()).collect();
-                (p.to_string(), Policy { max: v.first().map_or(0, |x| *x as usize), floor: v.get(1).copied().unwrap_or(0.3), all: v.get(2).copied().unwrap_or(0.0) },
+            let (mv, ldense) = (m.opt.mv, m.opt.line_dense);
+            let pols: Vec<(String, Policy, usize, f32, usize, usize, (bool, f32, usize), (bool, bool))> = opt("--pols").unwrap_or_else(|| "0,1,2".into()).split(',').map(|p| {
+                let (main, echo) = p.split_once('/').unwrap_or((p, ""));
+                let v: Vec<f32> = main.split(':').filter_map(|x| x.parse().ok()).collect();
+                (p.to_string(), Policy { max: v.first().map_or(0, |x| *x as usize), floor: v.get(1).copied().unwrap_or(0.3), all: v.get(2).copied().unwrap_or(0.0), echo: echo_policy(echo) },
                  v.get(3).map_or(cross, |x| *x as usize), v.get(4).copied().unwrap_or(cost), v.get(5).map_or(ahead, |x| *x as usize), v.get(6).map_or(warm, |x| *x as usize),
-                 (v.get(7).map_or(line.0, |x| *x != 0.0), v.get(8).map_or(line.1, |x| *x as f32)))
+                 (v.get(7).map_or(line.0, |x| *x != 0.0), v.get(8).map_or(line.1, |x| *x as f32), v.get(9).map_or(line.2, |x| *x as usize)), (v.get(10).map_or(mv, |x| *x != 0.0), v.get(11).map_or(ldense, |x| *x != 0.0)))
             }).collect();
             let (temp, top_p, mut seed) = (num("--temp", 0.0) as f32, num("--top-p", 0.95) as f32, nextcuda_llm::sampling::Rng(num("--seed", 1.0) as u64));
             let mut pick = move |l: &[f32]| nextcuda_llm::sampling::sample(l, temp, top_p, &mut seed);
             let mut sum = vec![(0usize, 0f64, 0usize, 0usize, 0usize); pols.len()];
             let mut k = 0;
-            let mut all: Vec<(Vec<f64>, [f64; 12])> = vec![Default::default(); pols.len()];
+            let mut all: Vec<(Vec<f64>, [f64; 15])> = vec![Default::default(); pols.len()];
             for file in a[2].split(',') {
                 let ids = t.ids(file)?;
+                let mut echo = Echo::default();
+                echo.push(&ids);
                 m.reset(&mut s)?;
                 let mut last = Vec::new();
                 for part in ids.chunks(chunk) {
@@ -278,11 +294,13 @@ fn main() -> R<()> {
                     // forwards, then backwards
                     let i = if (k / pols.len()) % 2 == 0 { k % pols.len() } else { pols.len() - 1 - k % pols.len() };
                     (m.opt.cross, m.opt.cross_cost, m.opt.ahead, m.opt.warm) = (pols[i].2, pols[i].3, pols[i].4, pols[i].5);
-                    (m.opt.line, m.opt.line_cost) = pols[i].6;
+                    (m.opt.line, m.opt.line_cost, m.opt.units) = pols[i].6;
+                    m.mv(pols[i].7 .0);
+                    m.opt.line_dense = pols[i].7 .1;
                     *m.times.lock().unwrap() = Default::default();
                     let (t0, mut made) = (Instant::now(), 0);
                     while made < turn && !over {
-                        let (y, d) = m.step(&mut s, x, pols[i].1, &mut pick)?;
+                        let (y, d) = m.step(&mut s, x, pols[i].1, Some(&mut echo), &mut pick)?;
                         made += y.len();
                         sum[i] = (sum[i].0, sum[i].1, sum[i].2 + d, sum[i].3 + y.len() - 1, sum[i].4 + 1);
                         x = *y.last().unwrap();
@@ -294,7 +312,8 @@ fn main() -> R<()> {
                     sum[i].1 += w;
                     all[i].0.push(made as f64 / w);
                     let t = *m.times.lock().unwrap();
-                    for (a, b) in all[i].1.iter_mut().zip([t.passes as f64, t.rows as f64, t.pass * 1e3, t.wait * 1e3, t.cpu * 1e3, t.mult * 1e3, t.draft * 1e3, t.hot as f64, t.crossed as f64, t.cold as f64, t.early as f64, t.early_used as f64]) {
+                    for (a, b) in all[i].1.iter_mut().zip([t.passes as f64, t.rows as f64, t.pass * 1e3, t.wait * 1e3, t.cpu * 1e3, t.mult * 1e3, t.draft * 1e3, t.hot as f64, t.crossed as f64, t.cold as f64, t.early as f64, t.early_used as f64,
+                                                           t.echo_steps as f64, t.echo_drafts as f64, t.echo_right as f64]) {
                         *a += b;
                     }
                     k += 1;
@@ -305,13 +324,17 @@ fn main() -> R<()> {
                 if opt("--text").is_some() {
                     println!("== {file}: {} tokens\n{}", answer.len(), t.tok.decode(&answer));
                 }
+                if let Some(dir) = opt("--ids") {
+                    let name = std::path::Path::new(file).file_name().map_or("answer".into(), |n| n.to_string_lossy().to_string());
+                    std::fs::write(format!("{dir}/{name}.ids"), raw(&answer))?;
+                }
             }
             println!("a pass: ms all / waiting / experts / their products / drafting; a layer: in VRAM / crossing / CPU / guessed / guessed right");
             for ((p, v), (r, t)) in pols.iter().zip(&sum).zip(&mut all) {
                 r.sort_by(f64::total_cmp);
                 let (n, l) = (t[0].max(1.0), t[0].max(1.0) * 42.0);
-                println!("{:18} {:6.2} tokens/s (turns {:.1} .. {:.1} .. {:.1}); {} tokens in {} steps, {} of {} drafts right; {:.2} rows {:.1} / {:.1} / {:.1} / {:.1} / {:.1} ms; {:.2} / {:.2} / {:.2} / {:.2} / {:.2}",
-                         p.0, v.0 as f64 / v.1, r[0], r[r.len() / 2], r[r.len() - 1], v.0, v.4, v.3, v.2, t[1] / n, t[2] / n, t[3] / n, t[4] / n, t[5] / n, t[6] / n, t[7] / l, t[8] / l, t[9] / l, t[10] / l, t[11] / l);
+                println!("{:18} {:6.2} tokens/s (turns {:.1} .. {:.1} .. {:.1}); {} tokens in {} steps, {} of {} drafts right; {:.2} rows {:.1} / {:.1} / {:.1} / {:.1} / {:.1} ms; {:.2} / {:.2} / {:.2} / {:.2} / {:.2}; echoes in {} steps, {} of {} right",
+                         p.0, v.0 as f64 / v.1, r[0], r[r.len() / 2], r[r.len() - 1], v.0, v.4, v.3, v.2, t[1] / n, t[2] / n, t[3] / n, t[4] / n, t[5] / n, t[6] / n, t[7] / l, t[8] / l, t[9] / l, t[10] / l, t[11] / l, t[12], t[14], t[13]);
             }
         }
         _ => return Err("run, rows or turns".into()),

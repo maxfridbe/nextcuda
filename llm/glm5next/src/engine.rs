@@ -1,5 +1,5 @@
-//! The engine behind the runtime's `Engine` contract (`nextcuda-llm`): sessions, the decode step with the MTP block's drafts,
-//! and checkpoints of a conversation's state in host memory. `kind()` is its registry entry.
+//! The engine behind the runtime's `Engine` contract (`nextcuda-llm`): sessions, the decode step with the MTP block's drafts
+//! and the context's echoes (`echo`), and checkpoints of a conversation's state in host memory. `kind()` is its registry entry.
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -8,6 +8,7 @@ use nextcuda_core::{At, DevBuf, EngineOption, Gpu, Result};
 use nextcuda_gguf::Gguf;
 use nextcuda_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, EngineKind, ExpertStats, GpuInfo, LoadOptions, Sampler, Session, SessionState, Tap};
 
+use crate::echo::Echo;
 use crate::{e, model, Glm, Options, State, VERIFY};
 
 pub const ARCH: &str = "glm5-next";
@@ -26,10 +27,19 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "line-cost", env: "NS_GLM_LINE_COST", value: "X", help: "in such a verify pass: a missing expert crosses to the card when the row lacks this many for each that does (default 5)", at: At::Load },
     EngineOption { name: "lend", env: "NS_GLM_LEND", value: "0|1", help: "the work memory that only prompts need holds experts while it answers (default 1)", at: At::Load },
     EngineOption { name: "line", env: "NS_GLM_LINE", value: "0|1", help: "the rows of a verify pass one behind the other: the card does one row's dense part while the CPU has the experts of another (default 1; 0: side by side)", at: At::Load },
+    EngineOption { name: "line-units", env: "NS_GLM_LINE_UNITS", value: "N", help: "a verify pass of more rows than this goes as this many units of neighbouring rows one behind the other, each unit side by side (its rows share the reads of their experts; each product of the card a row at a time: the same bits). Default 2 (passes of 2 rows: one a row); 0: one unit a row", at: At::Load },
     EngineOption { name: "dense", env: "NS_GLM_DENSE", value: "SPEC", help: "the dense matrices' types on the card: file (as stored, the default), q5k, q4k, or a list such as q4k,attn_=q5k,output=file - faster with room for more experts, other numbers (docs/ports/glm5next.md has what it costs)", at: At::Load },
+    EngineOption { name: "mv", env: "NS_GLM_MV", value: "0|1", help: "the card's products of a token's rows through the engine's own kernels: fewer, wider loads of the Q8_0 and Q4_K matrices and the attention heads, a pass's rows in one launch, the same bits (default 0)", at: At::Load },
+    EngineOption { name: "line-dense", env: "NS_GLM_LINE_DENSE", value: "0|1", help: "in a verify pass one behind the other, the dense layers before the first of experts once for all its rows (with mv each of their matrices read once), the same bits (default 0)", at: At::Load },
     EngineOption { name: "draft-max", env: "NS_GLM_DRAFT_MAX", value: "N", help: "drafts a verify pass takes at most (default 1, at most 5; 0: none)", at: At::Load },
     EngineOption { name: "draft-floor", env: "NS_GLM_DRAFT_FLOOR", value: "P", help: "a draft is verified when the draft block gives it at least this chance (default 0.3)", at: At::Load },
     EngineOption { name: "draft-all", env: "NS_GLM_DRAFT_ALL", value: "P", help: "and while all of them together are at least this likely to be right (default 0)", at: At::Load },
+    EngineOption { name: "echo", env: "NS_GLM_ECHO", value: "0|1", help: "drafts from the conversation itself: where its last tokens stood before, what followed them there (an edit of a file it holds is mostly the file again); checked like the draft block's, the same text (default 0)", at: At::Load },
+    EngineOption { name: "echo-min", env: "NS_GLM_ECHO_MIN", value: "N", help: "an echo is drafted when its match is at least this many tokens long (2 to 24, default 12)", at: At::Load },
+    EngineOption { name: "echo-max", env: "NS_GLM_ECHO_MAX", value: "N", help: "echoes a verify pass takes at most (1 to 5, default 5)", at: At::Load },
+    EngineOption { name: "echo-share", env: "NS_GLM_ECHO_SHARE", value: "P", help: "and when it has at least this share of the votes of the earlier places (default 0.5)", at: At::Load },
+    EngineOption { name: "echo-trust", env: "NS_GLM_ECHO_TRUST", value: "P", help: "echoes are drafted while at least this share of those verified lately in the conversation were right (wrong ones weigh half after about 140 tokens; default 0: always)", at: At::Load },
+    EngineOption { name: "echo-mode", env: "NS_GLM_ECHO_MODE", value: "0|1", help: "0: echoes take the place of the draft block's drafts, which then is not run (default); 1: the draft block runs, the echoes are taken when its first draft is theirs or it has none", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -71,7 +81,10 @@ impl Options {
             line_cost: var("NS_GLM_LINE_COST").unwrap_or(d.line_cost),
             lend: var("NS_GLM_LEND").map_or(d.lend, |v: usize| v != 0),
             line: var("NS_GLM_LINE").map_or(d.line, |v: usize| v != 0),
+            units: var("NS_GLM_LINE_UNITS").unwrap_or(d.units),
             dense: var("NS_GLM_DENSE").unwrap_or_default(),
+            mv: var("NS_GLM_MV").map_or(d.mv, |v: usize| v != 0),
+            line_dense: var("NS_GLM_LINE_DENSE").map_or(d.line_dense, |v: usize| v != 0),
             ..d
         }
     }
@@ -83,11 +96,35 @@ pub struct Policy {
     pub max: usize,
     pub floor: f32,
     pub all: f32,
+    pub echo: EchoPolicy,
+}
+
+/// When the context's echoes are drafted (`echo::Echo::chain`)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EchoPolicy {
+    /// the shortest match, tokens (0: no echoes)
+    pub min: usize,
+    pub max: usize,
+    pub share: f32,
+    /// 0: in place of the draft block's drafts (it is not run); 1: after its first draft when that is theirs, or it has none
+    pub mode: u8,
+    /// echoes are drafted while at least this share of those verified lately in the conversation was kept (`Echo::record`)
+    pub trust: f32,
+}
+
+impl EchoPolicy {
+    pub fn of_env() -> EchoPolicy {
+        if var::<usize>("NS_GLM_ECHO").unwrap_or(0) == 0 {
+            return EchoPolicy::default();
+        }
+        EchoPolicy { min: var("NS_GLM_ECHO_MIN").unwrap_or(12usize).clamp(2, crate::echo::REACH), max: var("NS_GLM_ECHO_MAX").unwrap_or(5usize).clamp(1, VERIFY - 1),
+                     share: var("NS_GLM_ECHO_SHARE").unwrap_or(0.5), mode: var("NS_GLM_ECHO_MODE").unwrap_or(0), trust: var("NS_GLM_ECHO_TRUST").unwrap_or(0.0) }
+    }
 }
 
 impl Policy {
     pub fn of_env() -> Policy {
-        Policy { max: var("NS_GLM_DRAFT_MAX").unwrap_or(1).min(VERIFY - 1), floor: var("NS_GLM_DRAFT_FLOOR").unwrap_or(0.3), all: var("NS_GLM_DRAFT_ALL").unwrap_or(0.0) }
+        Policy { max: var("NS_GLM_DRAFT_MAX").unwrap_or(1).min(VERIFY - 1), floor: var("NS_GLM_DRAFT_FLOOR").unwrap_or(0.3), all: var("NS_GLM_DRAFT_ALL").unwrap_or(0.0), echo: EchoPolicy::of_env() }
     }
 }
 
@@ -127,17 +164,32 @@ impl SessionState for crate::Session {
     }
 }
 
-/// Generation from a fed prompt: the logits to draw the next token from, or the committed token not fed yet
+/// Generation from a fed prompt: the logits to draw the next token from, or the committed token not fed yet; the tokens fed,
+/// for the echoes
 pub struct GlmDecoder {
     logits: Option<Vec<f32>>,
     next: Option<u32>,
     draft: bool,
     counts: (u64, u64),
+    echo: Echo,
+    echoes: (u64, u64),
 }
 
 impl DecoderState for GlmDecoder {
     fn drafts(&self) -> (u64, u64) {
         self.counts
+    }
+    fn lookup_drafts(&self) -> (u64, u64) {
+        self.echoes
+    }
+    fn set_context(&mut self, tokens: &[u32]) {
+        // (the committed token not fed yet may end it)
+        let fed = match self.next {
+            Some(y) if tokens.last() == Some(&y) => &tokens[..tokens.len() - 1],
+            _ => tokens,
+        };
+        self.echo.clear();
+        self.echo.push(fed);
     }
     fn pending(&mut self) -> Option<u32> {
         self.next.take()
@@ -299,10 +351,32 @@ impl Glm<'_> {
     }
 
     /// The tokens after the committed `x`, not fed yet: the drafts that `sample` confirms and the one it draws after them;
-    /// and how many drafts there were
-    pub fn step(&self, s: &mut crate::Session, x: u32, pol: Policy, sample: &mut dyn FnMut(&[f32]) -> u32) -> Result<(Vec<u32>, usize)> {
+    /// and how many drafts there were. `echo`: the tokens fed so far (the kept ones are added), for drafts of the context's
+    /// own when `pol.echo` asks for them. Whoever drafted, each row's token is drawn as a pass of its own would draw it.
+    pub fn step(&self, s: &mut crate::Session, x: u32, pol: Policy, echo: Option<&mut Echo>, sample: &mut dyn FnMut(&[f32]) -> u32) -> Result<(Vec<u32>, usize)> {
+        let room = s.max_ctx.saturating_sub(s.pos + 1).min(VERIFY - 1);
+        let said = match &echo {
+            Some(e) if pol.echo.min > 0 && room > 0 && e.record() >= pol.echo.trust => e.chain(x, pol.echo.min, pol.echo.max.min(room), pol.echo.share),
+            _ => Vec::new(),
+        };
         let mut toks = vec![x];
-        toks.extend(self.draft(s, x, pol.max, pol.floor, pol.all)?.into_iter().map(|d| d.0));
+        let echoed = !said.is_empty() && (pol.echo.mode == 0 || {
+            let d = self.draft(s, x, pol.max, pol.floor, pol.all)?;
+            let agree = d.first().is_none_or(|f| f.0 == said[0]);
+            if !agree {
+                toks.extend(d.into_iter().map(|d| d.0));
+            }
+            agree
+        });
+        if echoed {
+            toks.extend(&said);
+        } else if said.is_empty() {
+            toks.extend(self.draft(s, x, pol.max, pol.floor, pol.all)?.into_iter().map(|d| d.0));
+        }
+        // (a server ends the reply there: a session that has read on is no start of the next turn's conversation)
+        if let Some(i) = toks.iter().position(|t| self.ends.contains(t)) {
+            toks.truncate(i + 1);
+        }
         let rows = self.pass(s, &toks, toks.len(), &mut |_, _| Ok(()))?;
         let mut out = Vec::with_capacity(toks.len());
         for (i, r) in rows.iter().enumerate() {
@@ -313,6 +387,16 @@ impl Glm<'_> {
             }
         }
         self.rollback(s, out.len())?;
+        if let Some(e) = echo {
+            if echoed {
+                e.tell(toks.len() - 1, out.len() - 1);
+            }
+            e.push(&toks[..out.len()]);
+        }
+        if echoed {
+            let mut t = self.times.lock().unwrap_or_else(|x| x.into_inner());
+            (t.echo_steps, t.echo_drafts, t.echo_right) = (t.echo_steps + 1, t.echo_drafts + toks.len() as u64 - 1, t.echo_right + out.len() as u64 - 1);
+        }
         Ok((out, toks.len() - 1))
     }
 }
@@ -328,7 +412,7 @@ impl Engine for Served<'_> {
         self.m.load_bytes
     }
     fn has_draft(&self) -> bool {
-        self.m.has_mtp
+        self.m.has_mtp || self.pol.echo.min > 0
     }
     fn prefill_chunk(&self) -> usize {
         self.m.opt.group
@@ -388,10 +472,10 @@ impl Engine for Served<'_> {
         false
     }
     fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
-        Decoder::new(GlmDecoder { logits: Some(logits), next: None, draft, counts: (0, 0) })
+        Decoder::new(GlmDecoder { logits: Some(logits), next: None, draft, counts: (0, 0), echo: Echo::default(), echoes: (0, 0) })
     }
     fn decoder_after(&self, next: u32, draft: bool) -> Decoder {
-        Decoder::new(GlmDecoder { logits: None, next: Some(next), draft, counts: (0, 0) })
+        Decoder::new(GlmDecoder { logits: None, next: Some(next), draft, counts: (0, 0), echo: Echo::default(), echoes: (0, 0) })
     }
     fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, _tap: Tap) -> Result<Vec<u32>> {
         let d = d.get_mut::<GlmDecoder>().ok_or_else(|| e("a decoder of another engine"))?;
@@ -399,9 +483,12 @@ impl Engine for Served<'_> {
             (Some(l), _) => vec![smp.sample(&l)],
             (None, Some(x)) => {
                 let _w = self.work.lock().unwrap();
-                let pol = if d.draft { self.pol } else { Policy { max: 0, ..self.pol } };
-                let (y, n) = self.m.step(sess_mut(s)?, x, pol, &mut |l| smp.sample(l))?;
+                let pol = if d.draft { self.pol } else { Policy { max: 0, echo: Default::default(), ..self.pol } };
+                let before = self.m.echo_counts();
+                let (y, n) = self.m.step(sess_mut(s)?, x, pol, Some(&mut d.echo), &mut |l| smp.sample(l))?;
+                let after = self.m.echo_counts();
                 d.counts = (d.counts.0 + n as u64, d.counts.1 + y.len() as u64 - 1);
+                d.echoes = (d.echoes.0 + after.0 - before.0, d.echoes.1 + after.1 - before.1);
                 y
             }
             (None, None) => return Err(e("a decoder with nothing to draw from")),

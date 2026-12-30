@@ -63,6 +63,8 @@ api! {
     quantize = "ns_nh_quantize"(F, i64, i64, M);
     mmvq = "ns_nh_mmvq"(c_int, P, P, FM, i64, i64, i64);
     mmvq_ptrs = "ns_nh_mmvq_ptrs"(c_int, P, I, P, FM, i64, i64, i64);
+    mv = "ns_llm_glm5next_mv"(c_int, P, P, FM, i64, i64, i64, c_int);
+    mv_ptrs = "ns_llm_glm5next_mv_ptrs"(c_int, P, I, P, FM, i64, i64, i64);
 }
 
 pub fn api() -> nextcuda_core::Result<&'static Api> {

@@ -14,6 +14,9 @@ extern "C" {
 int ns_gpu_open(int, ns_gpu**); int ns_alloc(ns_gpu*, size_t, void**); int ns_sync(ns_gpu*); int ns_free(ns_gpu*, void*);
 int ns_copy_to(ns_gpu*, void*, const void*, size_t); int ns_copy_from(ns_gpu*, void*, const void*, size_t);
 const char* ns_last_error(void);
+int ns_nh_quantize(ns_gpu*, const float*, int64_t, int64_t, void*); size_t ns_nh_q8_1_bytes(int64_t, int64_t);
+int ns_nh_mmvq(ns_gpu*, int, const void*, const void*, float*, int64_t, int64_t, int64_t);
+int ns_nh_mmvq_ptrs(ns_gpu*, int, const void*, const int32_t*, const void*, float*, int64_t, int64_t, int64_t);
 }
 #define OK(c) do { if (c) { printf("FAILED %s: %s\n", #c, ns_last_error()); exit(1); } } while (0)
 typedef std::vector<float> V;
@@ -255,9 +258,56 @@ static void router() {
     cmp("heads", du.get(), u, 1e-6);
 }
 
+// glm_mv.cu against nemotronh's products on made-up blocks: the same bits, a column alone (one) or beside others, and the heads
+static void mv() {
+    struct S { int type, in, out; } shapes[] = {{8, 4096, 1100}, {8, 1536, 2050}, {8, 128, 700}, {8, 8192, 300}, {12, 4096, 900}, {12, 1024, 3000}};
+    for (const S& sh : shapes) {
+        const int bk = sh.type == 8 ? 32 : 256, by = sh.type == 8 ? 34 : 144, nb = sh.in / bk;
+        std::vector<uint8_t> wb((size_t) sh.out * nb * by);
+        for (auto& b : wb) b = (uint8_t) rnd();
+        for (size_t k = 0; k < (size_t) sh.out * nb; ++k)
+            for (int h = 0; h < (sh.type == 8 ? 1 : 2); ++h) { const uint16_t u = to_half(((rnd() >> 8) / 8388608.f - 1.f) * .01f); memcpy(&wb[k * by + 2 * h], &u, 2); }
+        Dev dw(wb.size()); OK(ns_copy_to(g, dw.p, wb.data(), wb.size()));
+        const int T = 8; V x = rv((size_t) T * sh.in, 2.f); Dev dx(x), dq(ns_nh_q8_1_bytes(sh.in, T)), da((size_t) T * sh.out * 4), db((size_t) T * sh.out * 4);
+        OK(ns_nh_quantize(g, dx.f(), T, sh.in, dq.p));
+        const size_t qrow = ns_nh_q8_1_bytes(sh.in, 1);
+        char what[64];
+        for (int nc = 1; nc <= T; ++nc) {
+            // one: each column the bits of nemotronh's product of that column alone
+            for (int c = 0; c < nc; ++c) OK(ns_nh_mmvq(g, sh.type, dw.p, dq.p + c * qrow, da.f((size_t) c * sh.out), sh.in, sh.out, 1));
+            OK(ns_llm_glm5next_mv(g, sh.type, dw.p, dq.p, db.f(), sh.in, sh.out, nc, 1));
+            V a = da.get(), b = db.get();
+            snprintf(what, sizeof what, "mv %d %dx%d, %d one", sh.type, sh.out, sh.in, nc); same(what, a.data(), b.data(), (size_t) nc * sh.out);
+            // and of nemotronh's product of all of them together
+            OK(ns_nh_mmvq(g, sh.type, dw.p, dq.p, da.f(), sh.in, sh.out, nc));
+            OK(ns_llm_glm5next_mv(g, sh.type, dw.p, dq.p, db.f(), sh.in, sh.out, nc, 0));
+            a = da.get(); b = db.get();
+            snprintf(what, sizeof what, "mv %d %dx%d, %d together", sh.type, sh.out, sh.in, nc); same(what, a.data(), b.data(), (size_t) nc * sh.out);
+        }
+    }
+    // the heads: 64 of k_b (256 -> 512) and v_b (512 -> 256), x rows by an index
+    for (int kind = 0; kind < 2; ++kind) {
+        const int in = kind ? 512 : 256, out = kind ? 256 : 512, E = 64, rb = in / 32 * 34;
+        std::vector<uint8_t> wb((size_t) E * out * rb);
+        for (auto& b : wb) b = (uint8_t) rnd();
+        for (size_t k = 0; k < wb.size() / 34; ++k) { const uint16_t u = to_half(((rnd() >> 8) / 8388608.f - 1.f) * .01f); memcpy(&wb[k * 34], &u, 2); }
+        Dev dw(wb.size()); OK(ns_copy_to(g, dw.p, wb.data(), wb.size()));
+        std::vector<uint64_t> ptr(E); std::vector<int32_t> xr(E);
+        for (int e = 0; e < E; ++e) { ptr[e] = (uint64_t) (dw.p + (size_t) ((e * 37) % E) * out * rb); xr[e] = (e * 11) % E; }
+        Dev dp(ptr.size() * 8); OK(ns_copy_to(g, dp.p, ptr.data(), ptr.size() * 8));
+        Dev di(xr); V x = rv((size_t) E * in, 2.f); Dev dx(x), dq(ns_nh_q8_1_bytes(in, E)), da((size_t) E * out * 4), db((size_t) E * out * 4);
+        OK(ns_nh_quantize(g, dx.f(), E, in, dq.p));
+        OK(ns_nh_mmvq_ptrs(g, 8, dp.p, di.i(), dq.p, da.f(), in, out, E));
+        OK(ns_llm_glm5next_mv_ptrs(g, 8, dp.p, di.i(), dq.p, db.f(), in, out, E));
+        const V a = da.get(), b = db.get();
+        same(kind ? "mv_ptrs v_b" : "mv_ptrs k_b", a.data(), b.data(), a.size());
+    }
+    printf("%-28s %s\n", "mv, mv_ptrs", bad ? "" : "the same bits");
+}
+
 int main() {
     OK(ns_gpu_open(0, &g));
-    hc(); router(); products(); kda(); middle(); attention(); indexer(); combine();
+    hc(); router(); products(); kda(); middle(); attention(); indexer(); combine(); mv();
     printf(bad ? "%d checks FAILED\n" : "all ok\n", bad);
     return bad != 0;
 }
