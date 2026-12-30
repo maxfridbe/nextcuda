@@ -774,6 +774,7 @@ pub struct Arena {
     off: std::sync::Mutex<usize>,
     pub peak: std::sync::atomic::AtomicUsize,
     pub spills: std::sync::atomic::AtomicUsize,
+    held: std::sync::atomic::AtomicBool,
 }
 
 impl Arena {
@@ -781,7 +782,7 @@ impl Arena {
         Ok(Arena::on(DevBuf::new(gpu, bytes)?))
     }
     pub fn on(buf: DevBuf) -> Arena {
-        Arena { buf: std::sync::Mutex::new(buf), off: std::sync::Mutex::new(0), peak: 0.into(), spills: 0.into() }
+        Arena { buf: std::sync::Mutex::new(buf), off: std::sync::Mutex::new(0), peak: 0.into(), spills: 0.into(), held: false.into() }
     }
     pub fn set(&self, buf: DevBuf) {
         *self.buf.lock().unwrap() = buf;
@@ -818,12 +819,21 @@ impl Arena {
         self.bytes(n * 4)
     }
     pub fn reset(&self) {
+        self.hold(false);
         *self.off.lock().unwrap() = 0;
+    }
+    /// While held, `rewind` gives nothing back. On one stream a scratch buffer can be handed out again at once (the next
+    /// launch runs after the last one that read it); what a second stream still reads must not be, until the streams join
+    pub fn hold(&self, on: bool) {
+        self.held.store(on, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn mark(&self) -> usize {
         *self.off.lock().unwrap()
     }
     pub fn rewind(&self, mark: usize) {
+        if self.held.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let mut off = self.off.lock().unwrap();
         if mark < *off {
             *off = mark;

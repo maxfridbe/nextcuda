@@ -3542,6 +3542,9 @@ impl<'g> Qwen4<'g> {
         if aux {
             // SAFETY: the GPU's streams; ended below, waited for before moe_finish.
             ffi::check(unsafe { (k.aux_begin)(raw) }, "aux stream")?;
+            // its products' scratch (mm's Q8_1 rows) stays taken: the routed experts' tables are made beside it (UD-IQ2_M's
+            // shared expert has such products: their rows landed on the experts' pointers, an illegal address)
+            a.hold(true);
         }
         match ly.sh_gu.as_ref().filter(|gu| self.fusable_rows(t, 8, &[gu])) {
             Some(gu) => {
@@ -3569,6 +3572,7 @@ impl<'g> Qwen4<'g> {
         if aux {
             // SAFETY: back to the work stream.
             ffi::check(unsafe { (k.aux_end)(raw) }, "aux stream")?;
+            a.hold(false);
         }
         self.time.mark(&self.gpu, "moe shared");
         let pairs = t * kk;
