@@ -163,16 +163,27 @@ __global__ void __launch_bounds__(256) ssm_tile_k(const float* xbc, int64_t xs, 
         __syncthreads();
         for (int r = 0; r < tn; ++r) {
             const float xv = sx[r][p], xdt = xv * sd[r], dA = sa[r];
+            const float4* bp = reinterpret_cast<const float4*>(&sB[r][q * 32]);
+            const float4* cp = reinterpret_cast<const float4*>(&sC[r][q * 32]);
             float part = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                s[i] = s[i] * dA + sB[r][q * 32 + i] * xdt;
-                part += s[i] * sC[r][q * 32 + i];
+            for (int i = 0; i < 8; ++i) {
+                const float4 bv = bp[i], cv = cp[i];
+                s[4 * i + 0] = __fmaf_rn(bv.x, xdt, s[4 * i + 0] * dA);
+                s[4 * i + 1] = __fmaf_rn(bv.y, xdt, s[4 * i + 1] * dA);
+                s[4 * i + 2] = __fmaf_rn(bv.z, xdt, s[4 * i + 2] * dA);
+                s[4 * i + 3] = __fmaf_rn(bv.w, xdt, s[4 * i + 3] * dA);
+                part = __fmaf_rn(s[4 * i + 0], cv.x, part);
+                part = __fmaf_rn(s[4 * i + 1], cv.y, part);
+                part = __fmaf_rn(s[4 * i + 2], cv.z, part);
+                part = __fmaf_rn(s[4 * i + 3], cv.w, part);
             }
             part += __shfl_xor_sync(0xffffffffu, part, 1);
             part += __shfl_xor_sync(0xffffffffu, part, 2);
-            if (q == 0) y[(t0 + r) * xd + h * P + p] = part + dd * xv;
+            if (q == 0) sx[r][p] = part + dd * xv;
         }
+        __syncthreads();
+        for (int i = tid; i < tn * P; i += 256) y[(t0 + i / P) * xd + h * P + i % P] = sx[i / P][i % P];
     }
     for (int i = 0; i < 32; ++i) sp[i] = s[i];
 }
@@ -278,6 +289,59 @@ __global__ void add_rms_k(float* x, const float* a, const float* w, float* y, in
 __global__ void add_k(float* y, const float* x, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += x[i];
+}
+
+// Tiled FP32 GEMM for prompt passes (T >= 16): y[T][R] = x[T][C] . W[R][C]^T without opening cuBLAS.
+// 64 x 64 output tile, BK=16, 256 threads (16 x 16 grid of 4 x 4 register tiles), zero bank conflicts.
+__global__ void __launch_bounds__(256, 2) gemm_f32_k(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
+                                                     int64_t T, int64_t R, int64_t C) {
+    constexpr int GM = 64, GN = 64, GK = 16;
+    __shared__ float xs[GK][GM + 1];
+    __shared__ float ws[GK][GN + 1];
+    const int tid = threadIdx.x;
+    const int tx = tid & 15, ty = tid >> 4;
+    const int64_t t0 = (int64_t) blockIdx.y * GM;
+    const int64_t r0 = (int64_t) blockIdx.x * GN;
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    for (int64_t k0 = 0; k0 < C; k0 += GK) {
+        // Load 64 x 16 of x and W transposed into xs[k][m], ws[k][n] (4 floats per thread each)
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int idx = tid + u * 256;
+            const int row = idx >> 4, kk = idx & 15;
+            xs[kk][row] = (t0 + row < T && k0 + kk < C) ? x[(t0 + row) * C + k0 + kk] : 0.0f;
+            ws[kk][row] = (r0 + row < R && k0 + kk < C) ? W[(r0 + row) * C + k0 + kk] : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < GK; ++kk) {
+            float xv[4], wv[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xv[i] = xs[kk][ty * 4 + i];
+                wv[i] = ws[kk][tx * 4 + i];
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = __fmaf_rn(xv[i], wv[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t t = t0 + ty * 4 + i;
+        if (t >= T) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int64_t r = r0 + tx * 4 + j;
+            if (r < R) y[t * R + r] = acc[i][j];
+        }
+    }
 }
 
 // a warp a (row of W): the tokens' dot products
@@ -692,6 +756,12 @@ int ns_nh_gemv_f32(ns_gpu* g, const float* W, const float* x, float* y, int64_t 
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (T <= 0) return 0;
+    if (T >= 16) {
+        const dim3 grid((unsigned) ((R + 63) / 64), (unsigned) ((T + 63) / 64));
+        gemm_f32_k<<<grid, 256, 0, g->q>>>(W, x, y, T, R, C);
+        NS_LAUNCH_CHECK();
+        return 0;
+    }
     if (R < 512 && T <= 8 && C % 4 == 0) {
         // few rows (Qwen3.8's DeltaNet alpha / beta: 48): a block a row, its 256 threads over the columns, so the
         // matrix is read by enough of the card

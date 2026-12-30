@@ -879,7 +879,7 @@ __global__ void plan_gate_kernel(const int32_t* __restrict__ bounds, int n, int3
     if (j == 0) blk_gate[0] = 0;
 }
 
-__device__ __forceinline__ float fin_sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
+__device__ __forceinline__ float fin_sigm(float v) { return 1.0f / (1.0f + __expf(-v)); }
 
 // the MoE's end into the streams: v = the experts (K rows a token times their weights, or one combined row: K 0) +
 // sigmoid(shg) * the shared expert, x [t][g] += v * inj [t][g] (qw4.cu's moe_finish_k, four columns a thread)

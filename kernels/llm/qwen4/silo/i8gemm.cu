@@ -280,7 +280,11 @@ extern "C" int ns_qw4s_i8_norm_rows(ns_gpu* g, float* x, const float* o, const f
     if (G < 1 || G > 8 || C % 4 != 0 || G * C > 12288) return ns_fail("ns_qw4s_i8_norm_rows: 1 to 8 groups of a multiple of 4, 12,288 values a row at most");
     NS_CU(cudaSetDevice(g->dev));
     const int smem = (int) (G * C * 4);
-    if (smem > 48 * 1024) NS_CU(cudaFuncSetAttribute(norm_q8_k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    static int set[64] = {};
+    if (smem > 48 * 1024 && set[g->dev & 63] < smem) {
+        NS_CU(cudaFuncSetAttribute(norm_q8_k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        set[g->dev & 63] = smem;
+    }
     norm_q8_k<<<(unsigned) rows, 256, smem, g->q>>>(x, o, inj, w, (int) G, (int) C, eps, nrm, hi, lo, scale);
     NS_LAUNCH_CHECK();
     return 0;
@@ -317,10 +321,18 @@ extern "C" int ns_qw4s_i8_gemm(ns_gpu* g, const int8_t* xh, const int8_t* xl, co
     const bool one = xl == nullptr;   // the activations' first term alone (Basalt's W8A8)
     const dim3 grid((unsigned) ((n + BN - 1) / BN), (unsigned) ((m + BM - 1) / BM));
     if (one) {
-        NS_CU(cudaFuncSetAttribute(gemm_k<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM1));
+        static bool set1[64] = {};
+        if (!set1[g->dev & 63]) {
+            NS_CU(cudaFuncSetAttribute(gemm_k<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM1));
+            set1[g->dev & 63] = true;
+        }
         gemm_k<false, false><<<grid, THREADS, SMEM1, g->q>>>(xh, xl, sx, w, sw, y, (int) m, (int) n, (int) k, ldy, nullptr, nullptr, 0);
     } else {
-        NS_CU(cudaFuncSetAttribute(gemm_k<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+        static bool set2[64] = {};
+        if (!set2[g->dev & 63]) {
+            NS_CU(cudaFuncSetAttribute(gemm_k<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+            set2[g->dev & 63] = true;
+        }
         gemm_k<true, false><<<grid, THREADS, SMEM, g->q>>>(xh, xl, sx, w, sw, y, (int) m, (int) n, (int) k, ldy, nullptr, nullptr, 0);
     }
     NS_LAUNCH_CHECK();
@@ -352,10 +364,18 @@ extern "C" int ns_qw4s_i8_gemm_mix(ns_gpu* g, const int8_t* xh, const int8_t* xl
     NS_CU(cudaSetDevice(g->dev));
     const dim3 grid((unsigned) (n / BN), (unsigned) ((m + BM - 1) / BM));
     if (!xl) {
-        NS_CU(cudaFuncSetAttribute(gemm_k<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+        static bool set1[64] = {};
+        if (!set1[g->dev & 63]) {
+            NS_CU(cudaFuncSetAttribute(gemm_k<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+            set1[g->dev & 63] = true;
+        }
         gemm_k<false, true><<<grid, THREADS, SMEM, g->q>>>(xh, xl, sx, w, sw, nullptr, (int) m, (int) n, (int) k, 0, nrm, mix, (int) C);
     } else {
-        NS_CU(cudaFuncSetAttribute(gemm_k<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+        static bool set2[64] = {};
+        if (!set2[g->dev & 63]) {
+            NS_CU(cudaFuncSetAttribute(gemm_k<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+            set2[g->dev & 63] = true;
+        }
         gemm_k<true, true><<<grid, THREADS, SMEM, g->q>>>(xh, xl, sx, w, sw, nullptr, (int) m, (int) n, (int) k, 0, nrm, mix, (int) C);
     }
     NS_LAUNCH_CHECK();

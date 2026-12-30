@@ -58,7 +58,7 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return x / (1.0f + __expf(-x)); }
 
 // rows [t][n] of x to int8 (q [t][n]) with a scale a 32 values (d [t][n / 32]): a warp a 32-value block
 __global__ void quant_k(const float* __restrict__ x, int8_t* __restrict__ q, float* __restrict__ d, int64_t blocks) {

@@ -356,8 +356,16 @@ namespace k2 {
 // options a process sets (ns_q35_tiles_options), all the same bits (only which block computes a row, where the codebook
 // is read from, or which kernel takes the rows): bit 0 the last wave's rows spread over every slot; bit 1 IQ2_S's
 // codebook in shared memory up to 32 input rows; bit 2 one input row on v1_k; bit 4 2..32 input rows of Q4_K, IQ3_XXS
-// and IQ3_S on mr_k; bit 5 mr_k with fewer instructions (mr_dev's F); bit 6 IQ2_S's on mr_k too
-inline int& opts() { static int o = 0; return o; }
+// and IQ3_S on mr_k; bit 5 mr_k with fewer instructions (mr_dev's F); bit 6 IQ2_S/IQ2_XS/IQ2_XXS/Q2_K/Q3_K on mr_k too.
+// Defaults to 119 (all bit-exact optimizations on) so every engine using q35_tiles gets mr_k/v1_k/wave-spread unless
+// overridden via NS_Q35_TILE_OPTS or ns_q35_tiles_options().
+inline int& opts() {
+    static int o = []() {
+        const char* e = std::getenv("NS_Q35_TILE_OPTS");
+        return e ? std::atoi(e) : 119;
+    }();
+    return o;
+}
 constexpr int CH = 256, SV = 128;        // a chunk's values (one block a row); a step's
 constexpr int BM = 64;
 constexpr int TP = 128;                  // x's rows padded to a multiple of this (the products read whole tiles)

@@ -46,10 +46,10 @@ __device__ __forceinline__ Packed packed(int type, const void* w, int64_t rows, 
     return Packed{(const uint8_t*) w, (const uint8_t*) w + scales_at(type, rows, n)};
 }
 
-// row `row` of a repacked matrix (of n values) against activation rows xr[0..nt) (each its quants, its scales): this
-// lane's share of each row's dot, lines lane, lane + 8, ...; the octet's sums after
-template <int TY, int TT>
-__device__ __forceinline__ void row_dot(Packed w, int64_t row, int64_t n, const int8_t* const* xq, const float* const* xd, int nt, int lane, float* acc) {
+// row `row` of a repacked matrix (of n values) against activation rows 0..nt (or row_idx[0..nt) when INDEXED):
+// base pointers + shared index table avoid storing 32 64-bit pointers (64 regs) per thread for TT=16.
+template <int TY, int TT, bool INDEXED = false>
+__device__ __forceinline__ void row_dot(Packed w, int64_t row, int64_t n, const int8_t* xq0, const float* xd0, const int* row_idx, int nt, int lane, float* acc) {
     const int64_t L = n / 32;
 #pragma unroll
     for (int t = 0; t < TT; ++t) acc[t] = 0.0f;
@@ -65,11 +65,12 @@ __device__ __forceinline__ void row_dot(Packed w, int64_t row, int64_t n, const 
 #pragma unroll
             for (int t = 0; t < TT; ++t) {
                 if (t >= nt) break;
-                const int4* xp = (const int4*) (xq[t] + l * 32);
+                const int64_t ri = INDEXED ? (int64_t) row_idx[t] : (int64_t) t;
+                const int4* xp = (const int4*) (xq0 + ri * n + l * 32);
                 const int4 x0 = __ldg(xp), x1 = __ldg(xp + 1);
                 const int ia = __dp4a(d3, x0.w, __dp4a(d2, x0.z, __dp4a(d1, x0.y, __dp4a(d0, x0.x, 0))));
                 const int ib = __dp4a(e3, x1.w, __dp4a(e2, x1.z, __dp4a(e1, x1.y, __dp4a(e0, x1.x, 0))));
-                acc[t] = __fmaf_rn(__ldg(xd[t] + l), __fmaf_rn(sa, (float) ia, __fmul_rn(sbb, (float) ib)), acc[t]);
+                acc[t] = __fmaf_rn(__ldg(xd0 + ri * L + l), __fmaf_rn(sa, (float) ia, __fmul_rn(sbb, (float) ib)), acc[t]);
             }
         }
     } else {
@@ -81,7 +82,8 @@ __device__ __forceinline__ void row_dot(Packed w, int64_t row, int64_t n, const 
 #pragma unroll
             for (int t = 0; t < TT; ++t) {
                 if (t >= nt) break;
-                const int4* xp = (const int4*) (xq[t] + l * 32);
+                const int64_t ri = INDEXED ? (int64_t) row_idx[t] : (int64_t) t;
+                const int4* xp = (const int4*) (xq0 + ri * n + l * 32);
                 const int4 x0 = __ldg(xp), x1 = __ldg(xp + 1);
                 int s = __dp4a((int) a.x, x0.x, 0);
                 s = __dp4a((int) a.y, x0.y, s);
@@ -91,7 +93,7 @@ __device__ __forceinline__ void row_dot(Packed w, int64_t row, int64_t n, const 
                 s = __dp4a((int) b.y, x1.y, s);
                 s = __dp4a((int) b.z, x1.z, s);
                 s = __dp4a((int) b.w, x1.w, s);
-                acc[t] = __fmaf_rn(__ldg(xd[t] + l), __fmul_rn(wd, (float) s), acc[t]);
+                acc[t] = __fmaf_rn(__ldg(xd0 + ri * L + l), __fmul_rn(wd, (float) s), acc[t]);
             }
         }
     }
@@ -120,7 +122,7 @@ struct MvJobs {
 
 // y [T, rows] = W . x for each job (its blocks of RPB rows after the earlier jobs'), T rows of activations
 template <int TT>
-__global__ void mv_k(MvJobs jobs, int64_t T) {
+__global__ void __launch_bounds__(MV_WARPS * WS) mv_k(MvJobs jobs, int64_t T) {
     int ji = 0;
     while (ji + 1 < jobs.n && (int64_t) blockIdx.x >= jobs.j[ji + 1].blocks0) ++ji;
     const MvJob jb = jobs.j[ji];
@@ -129,17 +131,12 @@ __global__ void mv_k(MvJobs jobs, int64_t T) {
     // a row past the matrix computes row 0 and writes nothing (every lane of the warp stays for the shuffles)
     const bool live = rw < jb.rows;
     const int64_t row = live ? rw : 0;
-    const int8_t* xq[TT];
-    const float* xd[TT];
-#pragma unroll
-    for (int t = 0; t < TT; ++t) {
-        xq[t] = xq_q((void*) jb.xq) + t * jb.n;
-        xd[t] = xq_d((void*) jb.xq, T, jb.n) + t * (jb.n / 32);
-    }
+    const int8_t* xq0 = xq_q((void*) jb.xq);
+    const float* xd0 = xq_d((void*) jb.xq, T, jb.n);
     float acc[TT];
     const Packed w = packed(jb.ty, jb.w, jb.rows, jb.n);
-    if (jb.ty == 40) row_dot<40, TT>(w, row, jb.n, xq, xd, (int) T, lane, acc);
-    else row_dot<8, TT>(w, row, jb.n, xq, xd, (int) T, lane, acc);
+    if (jb.ty == 40) row_dot<40, TT, false>(w, row, jb.n, xq0, xd0, nullptr, (int) T, lane, acc);
+    else row_dot<8, TT, false>(w, row, jb.n, xq0, xd0, nullptr, (int) T, lane, acc);
     if (lane == 0 && live) {
 #pragma unroll
         for (int t = 0; t < TT; ++t)
@@ -169,9 +166,14 @@ bool supported(int type, int64_t n) {
 }
 
 // ---- the routed experts ----
+__device__ __forceinline__ float fast_tanh(float x) {
+    float r;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
 __device__ __forceinline__ float situ(float g, float u, float beta, float lb) {
-    const float a = beta * tanhf(g / beta) * (1.0f / (1.0f + expf(-g)));
-    const float v = lb > 0.0f ? lb * tanhf(u / lb) : u;
+    const float a = beta * fast_tanh(g / beta) * (1.0f / (1.0f + __expf(-g)));
+    const float v = lb > 0.0f ? lb * fast_tanh(u / lb) : u;
     return a * v;
 }
 
@@ -182,33 +184,36 @@ template <int TY, int NP>
 __global__ void __launch_bounds__(512) moe_gu_k(const void* wv, int64_t E, const float* scale, const int32_t* ids, const int32_t* uni, const void* xqv, void* actv, int64_t T,
                          int64_t K, int64_t n, int64_t F, float beta, float lb) {
     __shared__ float vals[NP][64];
+    __shared__ int spairs[NP];
+    __shared__ int stoks[NP];
     const int64_t P = T * K;
     int np = 1, e;
-    int pairs[NP];
     if (uni) {
         const int u = (int) blockIdx.y;
         if (u >= uni[0]) return;
         e = uni[1 + u];
         np = uni[1 + P + u];
-        for (int i = 0; i < NP; ++i) pairs[i] = i < np ? uni[1 + 2 * P + u * 16 + i] : 0;
+        if (threadIdx.x < NP) {
+            const int p = threadIdx.x < np ? uni[1 + 2 * P + u * 16 + threadIdx.x] : 0;
+            spairs[threadIdx.x] = p;
+            stoks[threadIdx.x] = (int) (p / K);
+        }
     } else {
-        pairs[0] = (int) blockIdx.y;
-        e = ids[pairs[0]];
+        const int p = (int) blockIdx.y;
+        e = ids[p];
+        if (threadIdx.x == 0) {
+            spairs[0] = p;
+            stoks[0] = (int) (p / K);
+        }
     }
+    __syncthreads();
     const int lane = threadIdx.x % OCT;
     const int r = threadIdx.x / OCT;                  // 0..63
     const int64_t j0 = (int64_t) blockIdx.x * 32;
     const int64_t row = (int64_t) e * 2 * F + (r < 32 ? j0 + r : F + j0 + r - 32);
-    const int8_t* xq[NP];
-    const float* xd[NP];
-    for (int i = 0; i < NP; ++i) {
-        const int64_t t = pairs[i] / K;
-        xq[i] = xq_q((void*) xqv) + t * n;
-        xd[i] = xq_d((void*) xqv, T, n) + t * (n / 32);
-    }
     float acc[NP];
     const Packed w = packed(TY, wv, E * 2 * F, n);
-    row_dot<TY, NP>(w, row, n, xq, xd, np, lane, acc);
+    row_dot<TY, NP, true>(w, row, n, xq_q((void*) xqv), xq_d((void*) xqv, T, n), stoks, np, lane, acc);
     const float sc = scale ? scale[e] : 1.0f;
     if (lane == 0)
         for (int i = 0; i < NP; ++i)
@@ -218,14 +223,14 @@ __global__ void __launch_bounds__(512) moe_gu_k(const void* wv, int64_t E, const
     const int wi = threadIdx.x / WS, wl = threadIdx.x % WS;
     for (int i = wi; i < np; i += 16) {
         const float a = situ(vals[i][wl], vals[i][32 + wl], beta, lb);
-        const int64_t p = pairs[i];
+        const int64_t p = spairs[i];
         quant32(a, wl, xq_q(actv) + p * F + j0, xq_d(actv, P, F) + p * (F / 32) + j0 / 32);
     }
 }
 
 // down: the K experts of row t (blockIdx.y), each row of the block's RPB output rows weighted and summed in order
 template <int TY>
-__global__ void moe_down_k(const void* wv, int64_t E, const float* scale, const int32_t* ids, const float* wts, const void* actv, float* y, int64_t T,
+__global__ void __launch_bounds__(MV_WARPS * WS) moe_down_k(const void* wv, int64_t E, const float* scale, const int32_t* ids, const float* wts, const void* actv, float* y, int64_t T,
                            int64_t K, int64_t F, int64_t n_out) {
     const int lane = threadIdx.x % OCT;
     const int64_t rw = (int64_t) blockIdx.x * RPB + threadIdx.x / OCT, t = blockIdx.y;
@@ -237,10 +242,8 @@ __global__ void moe_down_k(const void* wv, int64_t E, const float* scale, const 
     for (int64_t k = 0; k < K; ++k) {
         const int64_t p = t * K + k;
         const int e = ids[p];
-        const int8_t* xq[1] = {xq_q((void*) actv) + p * F};
-        const float* xd[1] = {xq_d((void*) actv, P, F) + p * (F / 32)};
         float acc[1];
-        row_dot<TY, 1>(w, (int64_t) e * n_out + row, F, xq, xd, 1, lane, acc);
+        row_dot<TY, 1, false>(w, (int64_t) e * n_out + row, F, xq_q((void*) actv) + p * F, xq_d((void*) actv, P, F) + p * (F / 32), nullptr, 1, lane, acc);
         const float part = __fmul_rn(scale ? scale[e] : 1.0f, acc[0]);
         sum = __fmaf_rn(wts[p], part, sum);
     }
@@ -249,8 +252,9 @@ __global__ void moe_down_k(const void* wv, int64_t E, const float* scale, const 
 
 // down, the union form: each distinct expert (blockIdx.y) against its pairs: part [P, n_out] = scale (W . act)
 template <int TY>
-__global__ void moe_down_union_k(const void* wv, int64_t E, const float* scale, const int32_t* uni, const void* actv, float* part, int64_t T, int64_t K,
+__global__ void __launch_bounds__(MV_WARPS * WS) moe_down_union_k(const void* wv, int64_t E, const float* scale, const int32_t* uni, const void* actv, float* part, int64_t T, int64_t K,
                                  int64_t F, int64_t n_out) {
+    __shared__ int spairs[MAXT];
     const int u = (int) blockIdx.y;
     if (u >= uni[0]) return;
     const int lane = threadIdx.x % OCT;
@@ -259,19 +263,14 @@ __global__ void moe_down_union_k(const void* wv, int64_t E, const float* scale, 
     const int64_t row = live ? rw : 0;
     const int64_t P = T * K;
     const int e = uni[1 + u], np = uni[1 + P + u];
-    const int8_t* xq[MAXT];
-    const float* xd[MAXT];
-    for (int i = 0; i < MAXT; ++i) {
-        const int64_t p = i < np ? uni[1 + 2 * P + u * 16 + i] : 0;
-        xq[i] = xq_q((void*) actv) + p * F;
-        xd[i] = xq_d((void*) actv, P, F) + p * (F / 32);
-    }
+    if (threadIdx.x < MAXT) spairs[threadIdx.x] = threadIdx.x < np ? uni[1 + 2 * P + u * 16 + threadIdx.x] : 0;
+    __syncthreads();
     const Packed w = packed(TY, wv, E * n_out, F);
     float acc[MAXT];
-    row_dot<TY, MAXT>(w, (int64_t) e * n_out + row, F, xq, xd, np, lane, acc);
+    row_dot<TY, MAXT, true>(w, (int64_t) e * n_out + row, F, xq_q((void*) actv), xq_d((void*) actv, P, F), spairs, np, lane, acc);
     if (lane == 0 && live) {
         const float sc = scale ? scale[e] : 1.0f;
-        for (int i = 0; i < np; ++i) part[(int64_t) uni[1 + 2 * P + u * 16 + i] * n_out + row] = __fmul_rn(sc, acc[i]);
+        for (int i = 0; i < np; ++i) part[(int64_t) spairs[i] * n_out + row] = __fmul_rn(sc, acc[i]);
     }
 }
 

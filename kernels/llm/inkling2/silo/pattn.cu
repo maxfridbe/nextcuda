@@ -140,16 +140,16 @@ __global__ void __launch_bounds__(NW * WS) pattn_k(const float* q, const __half*
         mxa = fmaxf(mxa, __shfl_xor_sync(0xffffffffu, mxa, 2));
         mxb = fmaxf(mxb, __shfl_xor_sync(0xffffffffu, mxb, 1));
         mxb = fmaxf(mxb, __shfl_xor_sync(0xffffffffu, mxb, 2));
-        const float ca = expf(ma - mxa), cb = expf(mb - mxb);
+        const float ca = __expf(ma - mxa), cb = __expf(mb - mxb);
         ma = mxa;
         mb = mxb;
         float suma = 0.0f, sumb = 0.0f;
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
-            s[nt][0] = expf(s[nt][0] - ma);
-            s[nt][1] = expf(s[nt][1] - ma);
-            s[nt][2] = expf(s[nt][2] - mb);
-            s[nt][3] = expf(s[nt][3] - mb);
+            s[nt][0] = __expf(s[nt][0] - ma);
+            s[nt][1] = __expf(s[nt][1] - ma);
+            s[nt][2] = __expf(s[nt][2] - mb);
+            s[nt][3] = __expf(s[nt][3] - mb);
             suma += s[nt][0] + s[nt][1];
             sumb += s[nt][2] + s[nt][3];
         }

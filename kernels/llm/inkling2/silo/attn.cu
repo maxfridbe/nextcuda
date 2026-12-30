@@ -96,7 +96,7 @@ __global__ void attn_part_k(const float* qp, const __half* kc, const __half* vc,
     float s = 0.0f;
 #pragma unroll
     for (int u = 0; u < PK; ++u) {
-        const float p = lane + u * WS < nk ? expf(lg[u] - m) : 0.0f;
+        const float p = lane + u * WS < nk ? __expf(lg[u] - m) : 0.0f;
         px[lane + u * WS] = p;
         s += p;
     }

@@ -34,8 +34,8 @@ __device__ float block_sum(float v) {
     return t;
 }
 
-__device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
-__device__ __forceinline__ float silu(float x) { return x / (1.f + expf(-x)); }
+__device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return x / (1.f + __expf(-x)); }
 __device__ __forceinline__ int64_t tid() { return (int64_t) blockIdx.x * blockDim.x + threadIdx.x; }
 
 inline unsigned blocks_for(int64_t n, int64_t per) { return (unsigned) ((n + per - 1) / per); }
@@ -240,7 +240,7 @@ __global__ void kda_gate_k(float* gate, const float* dt_bias, const float* A, in
     const int64_t i = tid();
     if (i >= n) return;
     const int64_t c = i % HD;
-    gate[i] = expf(low / (1.f + expf((gate[i] + dt_bias[c]) * A[c / D])));
+    gate[i] = __expf(low / (1.f + __expf((gate[i] + dt_bias[c]) * A[c / D])));
 }
 __global__ void sigmoid_k(float* x, int64_t n) {
     const int64_t i = tid();
@@ -409,7 +409,7 @@ __global__ void __launch_bounds__(256) attend_k(const float* qa, const uint8_t* 
         load(i, v);
 #pragma unroll
         for (int h = 0; h < HG; ++h) {
-            const float q = expf(sc[h * MAXN + i] - mx[h]);
+            const float q = __expf(sc[h * MAXN + i] - mx[h]);
             sum[h] += q;
 #pragma unroll
             for (int e = 0; e < 16; ++e) a[h][e] += q * v[e];
@@ -471,25 +471,29 @@ __device__ __forceinline__ uint32_t halves(float a, float b) {
     return (uint32_t) __half_as_ushort(__float2half_rn(a)) | (uint32_t) __half_as_ushort(__float2half_rn(b)) << 16;
 }
 
-__global__ void __launch_bounds__(256, 1) attend_many_k(const float* qa, const uint8_t* cache, float* u, int64_t H, int64_t pos0, float scale, const int32_t* sel,
+constexpr int QSH_STR = LAT / 2 + 4;   // 260 words: 8 heads x 4 lanes -> 32 distinct banks (zero conflicts)
+constexpr size_t ATTEND_MANY_SMEM = (size_t) TILE * (LAT / 2) * 4 + (size_t) 4 * 8 * TILE * 2 + (size_t) 4 * 8 * QSH_STR * 4;
+
+__global__ void __launch_bounds__(128, 1) attend_many_k(const float* qa, const uint8_t* cache, float* u, int64_t H, int64_t pos0, float scale, const int32_t* sel,
                                                         const int32_t* cnt, int64_t K) {
-    __shared__ __align__(16) uint32_t cell[TILE][LAT / 2];
-    __shared__ __align__(16) __half ps[8][8][TILE];
-    const int64_t t = blockIdx.x / (H / 64), p = pos0 + t;
-    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, j = (lane & 3) * 2;
-    const int64_t h0 = (blockIdx.x % (H / 64)) * 64 + w * 8;
+    extern __shared__ __align__(16) uint8_t sm_raw[];
+    uint32_t (*cell)[LAT / 2] = reinterpret_cast<uint32_t (*)[LAT / 2]>(sm_raw);
+    __half (*ps)[8][TILE] = reinterpret_cast<__half (*)[8][TILE]>(sm_raw + (size_t) TILE * (LAT / 2) * 4);
+    uint32_t (*qsh)[8][QSH_STR] = reinterpret_cast<uint32_t (*)[8][QSH_STR]>(sm_raw + (size_t) TILE * (LAT / 2) * 4 + (size_t) 4 * 8 * TILE * 2);
+    const int64_t t = blockIdx.x / (H / 32), p = pos0 + t;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, j = (lane & 3) * 2, q4 = lane & 3;
+    const int64_t h0 = (blockIdx.x % (H / 32)) * 32 + w * 8;
     const int ns = cnt ? cnt[t] : -1;
     const int64_t tail = 4 * ((p + 1) / 4);
     const int n = (int) (ns < 0 ? p + 1 : 4 * (int64_t) ns + (p + 1 - tail));
     constexpr int E = LAT / 16;
-    uint32_t q[E][2];
     float acc[E][4];
     {
         const float* r = qa + (t * H + h0 + g) * LAT + j;
 #pragma unroll
         for (int e = 0; e < E; ++e) {
-            q[e][0] = halves(r[16 * e], r[16 * e + 1]);
-            q[e][1] = halves(r[16 * e + 8], r[16 * e + 9]);
+            qsh[w][g][8 * e + q4] = halves(r[16 * e], r[16 * e + 1]);
+            qsh[w][g][8 * e + 4 + q4] = halves(r[16 * e + 8], r[16 * e + 9]);
 #pragma unroll
             for (int k = 0; k < 4; ++k) acc[e][k] = 0.f;
         }
@@ -499,8 +503,8 @@ __global__ void __launch_bounds__(256, 1) attend_many_k(const float* qa, const u
     for (int at = 0; at < n; at += TILE) {
         __syncthreads();
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int b = threadIdx.x * 2 + k, r = b >> 5, ch = b & 31, i = at + r;   // 16 values of cell r: two chunks
+        for (int k = 0; k < 4; ++k) {
+            const int b = threadIdx.x * 4 + k, r = b >> 5, ch = b & 31, i = at + r;   // 16 values of cell r: two chunks
             uint32_t v[8] = {};
             if (i < n) {
                 const int64_t c = ns < 0 ? i : i < 4 * ns ? 4 * (int64_t) sel[t * K + i / 4] + i % 4 : tail + (i - 4 * ns);
@@ -524,7 +528,7 @@ __global__ void __launch_bounds__(256, 1) attend_many_k(const float* qa, const u
         for (int e = 0; e < E; ++e) {
             const int r = lane & 15, ch = 2 * e + (lane >> 4);
             ldm(a, &cell[r][(ch ^ (r & 7)) * 4]);
-            mma(c, a, q[e][0], q[e][1]);
+            mma(c, a, qsh[w][g][8 * e + q4], qsh[w][g][8 * e + 4 + q4]);
         }
         const bool in0 = at + g < n, in1 = at + g + 8 < n;
         c[0] = in0 ? c[0] * scale : -INFINITY;
@@ -540,7 +544,7 @@ __global__ void __launch_bounds__(256, 1) attend_many_k(const float* qa, const u
         n0 = fmaxf(n0, m0);
         n1 = fmaxf(n1, m1);
         if (__any_sync(0xffffffffu, n0 > m0 || n1 > m1)) {
-            const float f0 = expf(m0 - n0), f1 = expf(m1 - n1);
+            const float f0 = __expf(m0 - n0), f1 = __expf(m1 - n1);
             s0 *= f0;
             s1 *= f1;
 #pragma unroll
@@ -554,7 +558,7 @@ __global__ void __launch_bounds__(256, 1) attend_many_k(const float* qa, const u
             m1 = n1;
         }
 #pragma unroll
-        for (int k = 0; k < 4; ++k) c[k] = expf(c[k] - (k & 1 ? m1 : m0));
+        for (int k = 0; k < 4; ++k) c[k] = __expf(c[k] - (k & 1 ? m1 : m0));
         ps[w][j][g] = __float2half_rn(c[0]);
         ps[w][j + 1][g] = __float2half_rn(c[1]);
         ps[w][j][g + 8] = __float2half_rn(c[2]);
@@ -600,7 +604,7 @@ __global__ void idx_pool_k(const float* ring, const float* ik, const float* ig, 
     }
     float s = 0.f, acc = 0.f;
     for (int m = 0; m < 4; ++m) {
-        const float e = expf(lg[m] - mx);
+        const float e = __expf(lg[m] - mx);
         s += e;
         acc += e * kv[m];
     }
@@ -850,8 +854,13 @@ int ns_llm_glm5next_attend(ns_gpu* g, const float* qa, const void* cache, float*
 int ns_llm_glm5next_attend_many(ns_gpu* g, const float* qa, const void* cache, float* u, int64_t T, int64_t H, int64_t pos0, float scale, const int32_t* sel,
                                 const int32_t* cnt, int64_t K) {
     GLM_BEGIN(T <= 0);
-    if (H % 64 != 0) return ns_fail("ns_llm_glm5next_attend_many: a multiple of 64 heads");
-    attend_many_k<<<(unsigned) (T * (H / 64)), 256, 0, g->q>>>(qa, (const uint8_t*) cache, u, H, pos0, scale, sel, cnt, K);
+    if (H % 32 != 0) return ns_fail("ns_llm_glm5next_attend_many: a multiple of 32 heads");
+    static bool sized[64] = {};
+    if (!sized[g->dev & 63]) {
+        NS_CU(cudaFuncSetAttribute(attend_many_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) ATTEND_MANY_SMEM));
+        sized[g->dev & 63] = true;
+    }
+    attend_many_k<<<(unsigned) (T * (H / 32)), 128, ATTEND_MANY_SMEM, g->q>>>(qa, (const uint8_t*) cache, u, H, pos0, scale, sel, cnt, K);
     GLM_END
 }
 

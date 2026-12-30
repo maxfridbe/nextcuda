@@ -41,7 +41,7 @@ __global__ void df_rope_k(float* x, int64_t T, int64_t H, int D, int64_t p0, flo
     const int64_t t = i / (H * half);
     const int j = (int) (i % half);
     float* r = x + (i / half) * D;
-    const float f = powf(theta, -2.0f * (float) j / (float) D);
+    const float f = expf(-2.0f * (float) j * logf(theta) / (float) D);
     const float a = (float) (p0 + t) * f;
     float sn, cs;
     sincosf(a, &sn, &cs);

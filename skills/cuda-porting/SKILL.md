@@ -6,7 +6,9 @@ description: Port or tune a GPU model engine on NVIDIA CUDA behind nextcuda's co
 # Porting and tuning an engine on NVIDIA CUDA
 
 The method nextsycl uses for its SYCL engines, kept for CUDA: the order of the sections is the order to work in, and
-each step leaves a measurement behind.
+each step leaves a measurement behind. For LLM-specific CUDA bottleneck detection (`-Xptxas -v` spill audits, slow-math
+and driver-query scans, `nsys` prompt/decode triage, static CUDA graphs, and `--top 8` KL verification across `sm_86`
+and `sm_120`), see also `skills/cuda-llm-tuning/SKILL.md` and `docs/moe-decode-playbook.md`.
 
 ## 1. Safety first
 

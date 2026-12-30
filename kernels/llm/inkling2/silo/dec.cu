@@ -88,7 +88,7 @@ __global__ void mix_k(MixArgs a) {
         float sum = 0.0f;
 #pragma unroll
         for (int s = 0; s < S; ++s) {
-            pr[qi][s] = expf(pr[qi][s] - mx);
+            pr[qi][s] = __expf(pr[qi][s] - mx);
             sum += pr[qi][s];
         }
 #pragma unroll
@@ -300,14 +300,14 @@ __global__ void merge_k(const float* part, const float* sink, const float* gate,
     const float sk = sink ? sink[rh] : -INFINITY;
     float M = sk;
     for (int64_t i = 0; i < ns; ++i) M = fmaxf(M, pp[i * (D + 2) + D]);
-    float S = sink ? expf(sk - M) : 0.0f, A = 0.0f;
+    float S = sink ? __expf(sk - M) : 0.0f, A = 0.0f;
     for (int64_t i = 0; i < ns; ++i) {
-        const float c = expf(pp[i * (D + 2) + D] - M);
+        const float c = __expf(pp[i * (D + 2) + D] - M);
         S += pp[i * (D + 2) + D + 1] * c;
         A += pp[i * (D + 2) + dd] * c;
     }
     const int64_t at = t * n + hq * D + dd;
-    const float y = gate ? A / S * (1.0f / (1.0f + expf(-gate[at]))) : A / S;
+    const float y = gate ? A / S * (1.0f / (1.0f + __expf(-gate[at]))) : A / S;
     out[at] = y;
     // the warp's 32 dims are one block of 32
     const int wi = dd / WS, lane = dd % WS;
@@ -445,7 +445,7 @@ __global__ void router_choice_k(const float* logits, const float* bias, int32_t*
     const int e2 = threadIdx.x;
     float pe = 0.0f, ve = -INFINITY;
     if (e2 < E) {
-        pe = 1.0f / (1.0f + expf(-logits[t * E + e2]));
+        pe = 1.0f / (1.0f + __expf(-logits[t * E + e2]));
         ve = bias ? pe + bias[e2] : pe;
     }
     vv[e2] = ve;

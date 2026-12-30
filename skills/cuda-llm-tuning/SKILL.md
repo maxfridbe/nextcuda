@@ -1,0 +1,110 @@
+---
+name: cuda-llm-tuning
+description: Systematic methodology for detecting CUDA bottlenecks, eliminating register spills and runtime anti-patterns, and performance-tuning LLM inference engines across sm_86 (RTX 3060 / A5000) and sm_120 (RTX 5070) in nextcuda
+---
+
+# LLM CUDA Performance Detection & Tuning Methodology
+
+Use this methodology whenever auditing, re-evaluating, or performance-tuning an LLM engine in `nextcuda`. It complements `skills/cuda-porting/SKILL.md` (contracts, silos, safety) and `docs/moe-decode-playbook.md` (MoE decode levers from llamAmpere).
+
+Work in **waves**: eliminate obvious shared CUDA anti-patterns first (fixing all engines at once), then profile and tune individual engines from **newest architecture to oldest**, gating every change on accuracy and warm A/B benchmarks across both Ampere (`sm_86`) and Blackwell (`sm_120`).
+
+---
+
+## Phase 1: Static Audit (Zero GPU Time)
+
+Run these static scans before profiling or editing kernels. They reliably uncover 10–50% regressions left behind during initial ports.
+
+### 1.1 Register Spill & Occupancy Audit (`-Xptxas -v`)
+Compile every target `.cu` with `-Xptxas -v` for **both** `sm_86` and `sm_120`:
+```sh
+nvcc -std=c++17 -O3 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_120,code=sm_120 \
+  -Xcompiler -fPIC -Xptxas -v ... 2> build.log
+grep -B2 -E "spill stores" build.log | grep -v "0 bytes spill stores"
+```
+**Red flags & fixes:**
+- **Any spill > 0 bytes in decode matvec, attention, or MoE GEMM**: local memory traffic goes through L1/L2 and destroys memory-bound bandwidth.
+  - *Pointer/array spills* (e.g. `xq[16]`, `xd[16]` in `inkling2/silo/mv.cu` or `q[32][2]` in `glm5next/glm.cu`): replace per-thread arrays indexed dynamically with a shared-memory table or inline address calculation (`row_dot<TY, TT, INDEXED>`).
+  - *Oversized shared/register tiles* (e.g. `attn_tcv_k` `TCT=64` in `museglimmer/mg.cu`): shrink key tile `64 -> 32` to cut spills and double SM occupancy on both `sm_86` (99 KiB max opt-in smem) and `sm_120`.
+  - *Over-live MMA fragments* (e.g. `mq_k` in `q35_tiles.cu`): stream `ldmatrix.x4` one K-group at a time instead of loading all groups before issuing `mma`.
+- **Check both architectures**: `sm_86` and `sm_120` have different register allocators and shared memory caps (100 KiB vs 100+ KiB, different SM counts). A kernel with 0 spills on `sm_120` can spill 360 B on `sm_86`.
+
+### 1.2 Slow Math Audit (IEEE Subroutines Under Default `nvcc`)
+`nextcuda` builds without `--use_fast_math` to preserve exact reductions. Consequently, plain `expf`, `powf`, `ldexpf`, and `tanhf` expand to heavy IEEE subroutines that eat ALU cycles and spike register counts.
+```sh
+grep -rnE "\b(expf|powf|ldexpf|tanhf|logf)\b" kernels/llm/
+```
+**Rules by site:**
+- **UE4M3 / MXFP4 / NVFP4 dequant** (`nh_blocks.cuh`, `qw4.cu`, `ink.cu`): NEVER use `ldexpf` or `__constant__` tables indexed dynamically inside inner loops. Use branchless IEEE-754 exponent bit-packing for UE4M3 (`((e + 120u) << 23) | (m << 20)`, handling `e==0` subnormals and `0x7F` NaN->0 bit-exact) and register-only `__byte_perm` LUTs for 4-bit E2M1 levels.
+- **Softmax, SiLU, Sigmoid, SwiGLU, SiTU, Softplus**: use `__expf(x)` (or `ex2.approx.f32` with `x * log2(e)` inside FlashAttention inner loops) and `tanh.approx.f32`. Always verify `--top 8` KL < 0.002 afterward.
+- **Keep IEEE `expf` in recurrent decay gates (SSM / DeltaNet) and MoE routers**: decay errors compound exponentially over thousands of prompt tokens, and tiny router-score perturbations can flip a borderline expert selection; both take negligible GPU time compared to matmuls and attention.
+- **RoPE (`powf(base, -2*p/D)`)**: replace `powf` with `expf((float)p * log_step)` + `sincosf(ang, &s, &c)` — and when all heads share the same angles (`llama.cu`), precompute `(cos, sin)` once per block in shared memory (40–64x fewer trig calls, bit-exact). Never use `__cosf`/`__sinf` at high positions (> 8K) where range reduction loses phase precision.
+- **Preserve bit-exact host-matched math**: leave explicit `__fmul_rn` / `__fadd_rn` / Cephes polynomials untouched where exact cross-verify bit equality is required (see `docs/lessons.md`, `nc_act` in `nc.cu`).
+
+### 1.3 Host Launch & Driver Query Audit
+```sh
+grep -rnE "cudaGetDevice\b|cudaDeviceGetAttribute|cudaFuncSetAttribute" kernels/llm/
+grep -rn "std::env::var" llm/ crates/
+```
+**Red flags & fixes:**
+- **Per-launch `cudaGetDevice` / `cudaDeviceGetAttribute`**: cache `nsm[64]`, `major[64]`, `max_smem[64]` indexed by `g->dev & 63` (never assume single GPU!).
+- **Uncached `cudaFuncSetAttribute`**: calling it on every launch adds driver overhead and breaks CUDA graph capture. Guard with `static bool set[64] = {};` (or `static size_t set[64] = {};` when dynamic smem grows with context).
+- **Hot-path `std::env::var` in Rust**: cache with `OnceLock` at load/first-call instead of querying the OS environment every layer/token.
+- **Device resource leaks**: verify `ns_gpu_close` synchronizes and destroys all aux streams/events, and Rust engines implement `Drop` for any cached CUDA graphs (`ns_graph_free`).
+
+### 1.4 Format Coverage & Default Fast-Path Audit
+Compare the GGUF quant types present in real model files (especially GSQ-RCO mixed quants: `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `NVFP4`, `MXFP4`) against every fast path's `switch` / `supported()` predicate:
+- Any missing type silently falls back to slow scalar dequant + cuBLAS or single-row `dp4a`.
+- Ensure bit-exact shared fast paths (e.g. `q35_tiles.cu` `k2::opts() = 119` for `mr_k`/`v1_k`/wave-spread) are enabled by default for all engines, not gated behind a call only one engine makes.
+
+---
+
+## Phase 2: Empirical Profiling (Find Where Time Actually Goes)
+
+Never guess the bottleneck — measure both **prompt** and **decode** separately.
+
+### 2.1 On `brainiac-nvidia` (RTX 5070 + RTX 3060, `nsys` available)
+Capture a kernel summary under the GPU lock (`flock -w 120 /tmp/ds2run.lock`):
+```sh
+nsys profile --trace=cuda --force-overwrite=true -o /tmp/prof \
+  NEXTCUDA_LIB=/tmp/nc-perf-dist/libnextcuda-llm.so NS_SILO_DIR=/tmp/nc-perf-dist/silo \
+  /tmp/nc-perf-dist/nextcuda llm generate <model.gguf> --ctx 8192 --max 1 --temp 0 --prompt-file /tmp/nc-prompt-4k.txt
+nsys stats --force-export=true -r cuda_gpu_kern_sum /tmp/prof.nsys-rep
+```
+Sort by `% Time` and attack the top 3 kernels first:
+- **Prompt > 10% in scalar attention (`attn_part_k`)**: replace with FP16 tensor-core FlashAttention (`mma.m16n8k16.f32.f16` + `ex2.approx.f32`, online softmax).
+- **Prompt > 10% in per-expert dequant + cuBLAS MoE**: replace with a grouped tensor-core MoE GEMM (`pgemm.cu`: `BK=64`, vectorized `uint4` loads, XOR-swizzled `ldmatrix.m8n8.x4`, 4 blocks/SM, on-the-fly block decode).
+- **Prompt > 5% in `gemv_f32` (e.g. MoE router `[T, C] x [E, C]^T`)**: add a custom register-tiled FP32 GEMM (`64x64x16`, 4x4 thread tile) for `T >= 16`. **Do NOT open cuBLAS** from shared kernels used by engines with `CUDA_MODULE_LOADING=LAZY` unless that engine already uses cuBLAS.
+- **Prompt > 5% in SSM / DeltaNet scan**: vectorize shared-memory loads/stores (`float4`) and coalesce output writes across warps.
+
+### 2.2 On `deepthought` (RTX A5000 Laptop `sm_86`, NO `nsys`/CUPTI)
+Never run `nsys`/`ncu`/CUPTI on `deepthought`. Use built-in GPU event profiling (`NS_PROFILE=gpu` + engine-specific `NS_*_TIME=gpu` / `NS_*_PROFILE=1`) and standalone microbenchmarks (`dlopen`ing the `.so` at `T = 1, 2, 4, 8, 64, 512`), plus the methodology in `docs/moe-decode-playbook.md`.
+
+### 2.3 Decode Checklist (Per Engine)
+1. **Host time vs GPU time**: if launching kernels costs > 0.5 ms/token, add **static CUDA graph replay** (`ns_capture_begin` / `ns_graph_launch`) with device-side position (`pos_dev`) and bucketed split counts.
+   - *Critical rule*: destroy any superseded `cudaGraphExec_t` **before** calling `cudaStreamBeginCapture` (destroying inside capture triggers `cudaErrorStreamCaptureInvalidated`).
+   - *Critical rule*: bound the graph cache (key without unbounded context length; update or evict).
+2. **GPU argmax / sampling**: never copy full `[vocab]` logits back to host on greedy or device-sampled decode.
+3. **Coalesced decode attention**: ensure threads read contiguous `d` (head dim) with `float4`/`uint4`, not strided per-key loops, and split KV length across SMs (flash decoding) whenever `T * Hkv < 2 * NSM`.
+4. **Verify-width efficiency (`T = 2..8`)**: for every speculative engine (MTP / DFlash / DSpark / DSpine), time `T = 1, 2, 4, 8`. If `T = 4` takes > 1.3x `T = 1`, weights are being re-read per row — move to tensor-core `mma.m16n8k32.s8` (`mr_k` / `ait*_mma_k`).
+
+---
+
+## Phase 3: Correctness & Verification Gates (Mandatory Before Commit)
+
+Every optimization MUST pass all four gates:
+
+1. **Bit-exactness or KL Divergence (`--top 8`)**:
+   - For schedule/spill/cache/graph optimizations: **100% bit-exact** text and `0.000000` max logprob diff against baseline.
+   - For fast-math (`__expf`, `ex2.approx`, `tanh.approx`) or FP16 TC paths: run `llm generate ... --max 16 --temp 0 --top 8` on OLD vs NEW and verify **top-1 token match** and **mean KL < 0.002** (target < 0.0008).
+   - For speculative engines: run `llm spec-check` and confirm **0.00000 max diff** (0/N top-1 diffs) between verify rows and single-row decode.
+2. **Warm A/B Benchmarks (Same Lock, Same Prompt, Same Binary/Flags)**:
+   - Always test BOTH short prompt (~70–200 tok) and long prompt (~4K–6K tok) so regressions in small-T heuristics or long-context attention are caught.
+   - Always test against the unmodified production/base build in the same session under `flock`.
+   - Never overwrite the live `:8000` service's libraries; stage into `/tmp/nc-perf-dist/` and invoke with `NEXTCUDA_LIB=... NS_SILO_DIR=...`.
+3. **Dual-Architecture Verification (`sm_86` + `sm_120`)**:
+   - Verify on `brainiac-nvidia` (RTX 5070 `sm_120` + RTX 3060 `sm_86`, single-GPU and split-GPU) AND coordinate A5000 (`sm_86`, 16 GB) verification on `deepthought` via `git bundle` + agentbus.
+4. **Workspace & Merge Gate**:
+   - Run full `cargo test --workspace --no-fail-fast` in the `localhost/nextcuda-toolchain` container (catches missing `docs/environment.md` rows, architecture rule violations, and unit tests).
+   - Run `NS_GATE_HOST=brainiac-nvidia tooling/gate.sh <base> <head> llm/<engine>...` for every touched engine.
+   - Check `journalctl -k -b | grep -ci xid` for zero new GPU Xids.

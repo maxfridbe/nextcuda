@@ -28,3 +28,31 @@
   so a verify row differed from its one-row pass in the last bits - rarely visible, then carried on through the
   states (Qwen3.8 and the looped engine at the card's split, layers 0-22 on the 3060). Every step `__fmul_rn` /
   `__fmaf_rn` / `__fadd_rn` (never fused) made them equal; `llm spec-check` at NS_SPLIT=23 is now a gate run.
+
+- **Always compile with `-Xptxas -v` on both `sm_86` and `sm_120` before touching algorithms.** Local-memory spills
+  (40-360 B per thread) silently wreck decode bandwidth and tensor-core occupancy, and often appear only on `sm_86`
+  even when `sm_120` looks clean (or vice versa). Common causes in LLM kernels: per-thread pointer/register arrays
+  (`xq[16]`, `q[32][2]`), oversized key tiles (`TCT=64` vs `32`), or keeping all `ldmatrix` fragments live across
+  multiple K-substeps instead of streaming one group at a time.
+- **Never call `cudaGetDevice`, `cudaDeviceGetAttribute`, or `cudaFuncSetAttribute` in a launch path.** Every uncached
+  driver query adds host overhead per matmul and breaks CUDA graph capture; cache per-device arrays (`[64]`) indexed
+  by `g->dev`. Likewise, static `bool` guards for `cudaFuncSetAttribute` must be per-device `[64]` on multi-GPU boxes.
+- **Check `expf`, `powf`, `ldexpf`, and `tanhf` in hot loops.** `nvcc` without `--use_fast_math` emits full IEEE
+  subroutines (tens of instructions and extra registers) for `expf`/`ldexpf`/`powf`/`tanhf`. In FlashAttention
+  softmax, SiLU/sigmoid/SiTU, and UE4M3/MXFP4 dequant, `__expf` / `ex2.approx.f32`, `tanh.approx.f32`, branchless
+  IEEE bit-packing for UE4M3, and `__byte_perm` LUTs for MXFP4/NVFP4 eliminate both compute stalls and register
+  pressure with KL < 0.0005. Keep FP32/FP64 precision for RoPE angle exponents (`expf`/`sincosf`, precomputed in shared
+  memory across heads).
+- **Profile prompt bottlenecks with `nsys` before guessing — a "tiny" F32 router can take 16% of prompt time.** On
+  Cascade-3 (6,333-token prompt), a naive 16-block `gemv_f32_k` on the `[1024, 2688] x [128, 2688]^T` MoE router took
+  306 ms (16.1% of total prompt time). Replacing it with a custom register-tiled 64x64x16 `gemm_f32_k` (without
+  opening cuBLAS, respecting `CUDA_MODULE_LOADING=LAZY`) plus a `BK=64` `ldmatrix` grouped MoE GEMM doubled Cascade-3
+  prompt throughput (1,414 -> 2,836 tok/s NVFP4, 1,184 -> 2,575 tok/s Q4_K_S).
+- **When destroying a superseded CUDA graph exec, do it *before* `cudaStreamBeginCapture`.** Calling
+  `cudaGraphExecDestroy` inside an active stream capture invalidates the capture (`cudaErrorStreamCaptureInvalidated`)
+  on the very first shape/split change.
+- **Don't leave bit-exact fast paths gated off for other engines.** Shared kernels like `q35_tiles.cu` had `k2::opts()`
+  defaulting to `0` while only one engine (`museglimmer`) enabled `mr_k`/`v1_k`/wave-spread (`119`), leaving Qwen3.8,
+  Looped Qwen3.8, Qwen4, and Llama on slower paths. Default bit-exact fast paths on (with an env override), and keep
+  every quant type (`Q2_K`, `Q3_K`, `IQ1_M`, `IQ2_XS`, `IQ2_XXS`, `IQ2_S`) registered across all tile/verify kernels.
+  See `skills/cuda-llm-tuning/SKILL.md` for the full systematic detection and tuning methodology.

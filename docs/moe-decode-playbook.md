@@ -7,7 +7,9 @@ llamAmpere (a llama.cpp fork tuned for Ampere). Starting point 56 tok/s decode; 
 ~140-150 with MTP speculation.
 
 **Ordered by measured impact on this model.** The gain you get depends on your engine: each item says how to check if
-it applies before spending time on it. The full story with every number is in `perf-lessons-llamampere.md`.
+it applies before spending time on it. The full story with every number is in `perf-lessons-llamampere.md`. For the
+broader cross-engine CUDA static-audit, spill-triage, prompt-tuning, and verification workflow across `sm_86` and
+`sm_120`, see `skills/cuda-llm-tuning/SKILL.md`.
 
 ## Before you start: measure the right things
 

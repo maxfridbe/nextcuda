@@ -58,9 +58,9 @@ constexpr int VB_Q8 = 32, BB_Q8 = 34, VB_FP4 = 64, BB_FP4 = 36;
 
 __device__ __forceinline__ float ue4m3(uint8_t x) {
     if (x == 0 || x == 0x7F) return 0.0f;
-    const int e = (x >> 3) & 0xF, m = x & 0x7;
-    // (1 + m / 8) 2^(e - 7) / 2 = (8 + m) 2^(e - 11); subnormal m 2^-9 / 2
-    return e == 0 ? ldexpf((float) m, -10) : ldexpf((float) (8 + m), e - 11);
+    const uint32_t e = (x >> 3) & 0xFu, m = x & 0x7u;
+    // (1 + m / 8) 2^(e - 7) / 2 = (8 + m) 2^(e - 11); subnormal m 2^-10 (bit-exact IEEE-754)
+    return e == 0u ? (float) m * (1.0f / 1024.0f) : __uint_as_float(((e + 119u) << 23) | (m << 20));
 }
 
 __device__ __forceinline__ float e2m1x2(int c) {
@@ -286,7 +286,7 @@ __global__ void attn_k(const float* qp, const __half* kc, const __half* vc, cons
             if (d < E && lane < R) part_l += rv * relb[d * R + lane];
             const float lg = warp_sum(part_l);
             const float mn = fmaxf(m, lg);
-            const float c = expf(m - mn), p = expf(lg - mn);
+            const float c = __expf(m - mn), p = __expf(lg - mn);
             s = s * c + p;
 #pragma unroll
             for (int i = 0; i < DL; ++i) acc[i] = acc[i] * c + p * __half2float(vs[jj * D_ATT + lane * DL + i]);
@@ -314,9 +314,9 @@ __global__ void attn_merge_k(const float* part, const float* sink, float* out, i
     const float* pp = part + rh * ns * (D_ATT + 2);
     float M = sink[rh];
     for (int64_t i = 0; i < ns; ++i) M = fmaxf(M, pp[i * (D_ATT + 2) + D_ATT]);
-    float S = expf(sink[rh] - M), A = 0.0f;
+    float S = __expf(sink[rh] - M), A = 0.0f;
     for (int64_t i = 0; i < ns; ++i) {
-        const float c = expf(pp[i * (D_ATT + 2) + D_ATT] - M);
+        const float c = __expf(pp[i * (D_ATT + 2) + D_ATT] - M);
         S += pp[i * (D_ATT + 2) + D_ATT + 1] * c;
         A += pp[i * (D_ATT + 2) + dd] * c;
     }
@@ -346,7 +346,7 @@ __global__ void route_k(const float* logits, const float* bias, int32_t* ids, fl
 #pragma unroll
     for (int i = 0; i < PER; ++i) {
         const int e = lane + i * WS;
-        p[i] = e < E ? 1.0f / (1.0f + expf(-l[e])) : 0.0f;
+        p[i] = e < E ? 1.0f / (1.0f + __expf(-l[e])) : 0.0f;
         v[i] = e < E ? (bias ? p[i] + bias[e] : p[i]) : -INFINITY;
     }
     float sum = 0.0f;
@@ -449,7 +449,7 @@ __global__ void mix_k(Ptrs st, int64_t ns, const float* query, int64_t nq, float
         }
         float sum = 0.0f;
         for (int s = 0; s < ns; ++s) {
-            pr[qi][s] = expf(pr[qi][s] - mx);
+            pr[qi][s] = __expf(pr[qi][s] - mx);
             sum += pr[qi][s];
         }
         for (int s = 0; s < ns; ++s) pr[qi][s] /= sum;
@@ -619,7 +619,7 @@ __global__ void kv_store_q8_k(const float* k, const float* v, int64_t Hkv, int64
 
 __global__ void gate_k(float* x, const float* gate, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] *= 1.0f / (1.0f + expf(-gate[i]));
+    if (i < n) x[i] *= 1.0f / (1.0f + __expf(-gate[i]));
 }
 
 __global__ void add_k(const float* a, const float* b, float* y, int64_t n) {

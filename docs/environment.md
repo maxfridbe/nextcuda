@@ -484,11 +484,14 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_NH_DEV_ROUTE` | 1 | 0: a decode pass's MoE routing (top 6 of 128 by sigmoid plus bias, the weights) on the host after reading the router back, rather than on the GPU (`ns_nh_route`) when the layer's experts are in VRAM | llm nemotronh |
 | `NS_NH_PEER_HAND` | 1 | 0: a decode pass's rows read back to the host and uploaded to the next GPU, rather than a copy ordered on the GPUs only (the host queues the next GPU's work meanwhile) | llm nemotronh |
 | `NS_NH_GRAPH` | 1 | 0: a decode pass's layers launched kernel by kernel, rather than captured as CUDA graphs (the instantiated graphs kept and updated each token) when every layer's work stays on the GPU | llm nemotronh |
+| `NS_NH_STATIC_GRAPH` | 1 | 0: re-capture and `cudaGraphExecUpdate` each decode pass instead of replaying a static decode graph with device-side position (`pos_dev`) | llm nemotronh |
 | `NS_NH_GRAPH_LAYERS` | 4 | layers a decode graph holds (the first holds one: the GPU starts on it while the host captures the next) | llm nemotronh |
 | `NS_NH_GPU_PICK` | 1 | 0: a greedy decode reads the logits back and takes the argmax on the host, rather than on the GPU (4 bytes read back) | llm nemotronh |
 | `NS_NH_ADD_RMS` | 1 | 0: a decode pass's residual add and the next layer's norm as two kernels, not one | llm nemotronh |
 | `NS_NH_SSM_WARP` | 1 | 0: decode's Mamba-2 scan by a block a row (`ssm_k`) rather than a warp a row (`ssm_warp_k`) | kernels:llm |
 | `NS_NHS_ATTN_DEC` | 1 | 0: a decode row's attention by the prompt kernel (`attn_part_k`) rather than the silo's decode kernel (`attn_dec_k`: a thread a key, splits of 256 keys) | llm nemotronh |
+| `NS_NHS_ATTN_TC` | 1 | 0: disable the nemotronh silo's FP16 tensor-core prompt FlashAttention (`attn_tc_prompt_k`) and fall back to scalar `attn_part_k` | kernels:nemotronh silo |
+| `NS_NHS_PGEMM` | 1 | 0: disable the nemotronh silo's grouped FP16 tensor-core prompt MoE GEMM (`moe_prompt_k`) and fall back to per-expert dequant + cuBLAS | llm nemotronh |
 | `NS_NH_PROFILE` | off | Debug: 1 waits for each kernel of the nemotronh engine and times it by name (the wall time it costs, launch overhead included; the waits slow the pass), the table printed after a run | llm nemotronh |
 | `NS_NH_BORROW` | 1 | 0: a long prompt does not borrow VRAM from the hot experts' tail for its passes (it then keeps only NS_NH_RESIDENT_ROWS a pass) | llm nemotronh |
 | `NS_NH_COPY_BATCH` | 1 | 0: a layer's staging copies one by one, not in one ns_stream_copy_batch (cudaMemcpyBatchAsync) when the core library has it | llm nemotronh |
@@ -576,6 +579,7 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_Q35_VQ8_WARPS` | 8 under 2,048 rows, else 4 | Experiment: warps a block of q35_vq8 (2, 4 or 8) | kernels:qwen35 |
 | `NS_Q35_VERIFY_MMQ` | 9 (never) | the rows from which a decode / verify pass's products are the prompt products' (int8 tensor cores) where it has the matrix's type, instead of the decode products': one number, or one a card in the engine's order (`9,6`: the 3060 never, the 5070 from 6 rows) | llm qwen35 |
 | `NS_Q35_MMQ` | 1 | 0: a prompt chunk's products by each matrix expanded to half and cuBLAS instead of the tile products (`q35_tiles.cu`: int8 tensor cores from the blocks) | llm qwen35 |
+| `NS_Q35_TILE_OPTS` | 119 | Bitmask of bit-exact tile optimizations in `q35_tiles.cu` (bit 0: wave spread, bit 1: IQ2_S shared codebook, bit 2: `v1_k` 1-row, bit 4: `mr_k` 2..32 rows, bit 5: `mr_k` F-mode, bit 6: IQ2_*/Q2_K/Q3_K on `mr_k`; 0 disables all) | kernels:qwen35 |
 | `NS_Q35_VISION` | 1 | 0: no vision tower (the mmproj beside the model left unloaded: no pictures, its memory to the context) | llm qwen35 |
 | `NS_Q38_CASES` | none | Test: a directory the Qwen3.8 template test writes each case's prompt to (compared with the jinja template by tooling) | tok (tests) |
 | `NS_Q35_MMVQ_GROUPS` | 512 | Experiment: work-groups of the silo's matrix-vector kernels with a lookup table | kernels:qwen35 silo |

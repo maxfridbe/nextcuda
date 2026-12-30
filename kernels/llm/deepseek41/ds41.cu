@@ -46,7 +46,7 @@ __device__ float block_max(float v) {
     return t;
 }
 
-__device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
+__device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
 __device__ __forceinline__ int64_t tid() { return (int64_t) blockIdx.x * blockDim.x + threadIdx.x; }
 inline unsigned blocks_for(int64_t n, int64_t per) { return (unsigned) ((n + per - 1) / per); }
 
@@ -94,7 +94,7 @@ __global__ void swiglu_k(const float* gate, const float* up, float* out, int64_t
     const int64_t i = tid();
     if (i >= n) return;
     const float g = fminf(gate[i], c), u = fminf(fmaxf(up[i], -c), c);
-    out[i] = g / (1.f + expf(-g)) * u;
+    out[i] = g / (1.f + __expf(-g)) * u;
 }
 
 // ---- hyper-connections
@@ -150,7 +150,7 @@ __global__ void hc_mix_k(const float* part, const float* scale, const float* bas
     };
     float m = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 1));
     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
-    c = expf(c - m);
+    c = __expf(c - m);
     c = c / sum(c, 1) + hc_eps;
     c /= hc_eps + sum(c, 4);
     for (int k = 1; k < iters; ++k) {
@@ -241,9 +241,9 @@ __global__ void comp_pool_k(const float* kv, const float* sc, float* out, int64_
     float m = -INFINITY;
     for (int64_t j = 0; j < ratio; ++j) m = fmaxf(m, sc[(b * ratio + j) * D + d]);
     float s = 0.f;
-    for (int64_t j = 0; j < ratio; ++j) s += expf(sc[(b * ratio + j) * D + d] - m);
+    for (int64_t j = 0; j < ratio; ++j) s += __expf(sc[(b * ratio + j) * D + d] - m);
     float v = 0.f;
-    for (int64_t j = 0; j < ratio; ++j) v += kv[(b * ratio + j) * D + d] * (expf(sc[(b * ratio + j) * D + d] - m) / s);
+    for (int64_t j = 0; j < ratio; ++j) v += kv[(b * ratio + j) * D + d] * (__expf(sc[(b * ratio + j) * D + d] - m) / s);
     out[i] = v;
 }
 
@@ -418,11 +418,11 @@ __global__ void __launch_bounds__(32 * ATT_W) attend_k(const float* q, const flo
     // the denominator in key order, by one warp's lanes then its tree (a fixed order)
     float den = 0.f;
     for (int k = id; k < n; k += 32 * ATT_W) {
-        const float e = expf(sc[k] - m);
+        const float e = __expf(sc[k] - m);
         sc[k] = e;
         den += e;
     }
-    den = block_sum(den) + expf(sink - m);
+    den = block_sum(den) + __expf(sink - m);
     __syncthreads();
     const float inv = 1.f / den;
     float* o = out + (t * H + h) * D;
@@ -494,7 +494,7 @@ __global__ void __launch_bounds__(32 * ATT_W) attend_g_k(const float* q, const f
         for (int j = 0; j < ATT_W; ++j) {
             part[j] = 0.f;
             for (int k = 32 * j + lane; k < n; k += 32 * ATT_W) {
-                const float e = expf(sh[k] - m);
+                const float e = __expf(sh[k] - m);
                 sh[k] = e;
                 part[j] += e;
             }
@@ -502,7 +502,7 @@ __global__ void __launch_bounds__(32 * ATT_W) attend_g_k(const float* q, const f
         float den = 0.f;
 #pragma unroll
         for (int j = 0; j < ATT_W; ++j) den += warp_sum(part[j]);
-        den += expf(sink - m);
+        den += __expf(sink - m);
         if (lane == 0) inv[h] = 1.f / den;
     }
     __syncthreads();

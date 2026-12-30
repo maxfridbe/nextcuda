@@ -67,10 +67,10 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
 }
 
 __device__ __forceinline__ float sigm(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return 1.0f / (1.0f + __expf(-x));
 }
 __device__ __forceinline__ float silu(float x) {
-    return x / (1.0f + expf(-x));
+    return x / (1.0f + __expf(-x));
 }
 
 unsigned blocks(int64_t n, int t) {
@@ -1116,7 +1116,7 @@ __global__ void sparse_attn_k(const float* q, int64_t qs, const __half* kc, cons
     mx = block_max(mx, sh);
     float sum = 0.0f;
     for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        const float p = expf(sc[j] - mx);
+        const float p = __expf(sc[j] - mx);
         sc[j] = p;
         sum += p;
     }
@@ -1182,7 +1182,7 @@ __global__ void __launch_bounds__(512) sparse_attn_gqa_k(const float* q, int64_t
 #pragma unroll
         for (int o = WS / 2; o > 0; o /= 2) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
         float sum = 0.0f;
-        for (int j = lane; j < n; j += WS) { const float p = expf(s[j] - mx); s[j] = p; sum += p; }
+        for (int j = lane; j < n; j += WS) { const float p = __expf(s[j] - mx); s[j] = p; sum += p; }
         sum = warp_sum(sum);
         if (lane == 0) red[wp][0] = sum > 0.0f ? 1.0f / sum : 0.0f;
     }
@@ -1309,7 +1309,7 @@ __global__ void __launch_bounds__(256) sparse_attn_split_k(const float* q, int64
 #pragma unroll
         for (int o = WS / 2; o > 0; o /= 2) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
         float sum = 0.0f;
-        for (int j = lane; j < cnt; j += WS) { const float p = expf(r[j] - mx); r[j] = p; sum += p; }
+        for (int j = lane; j < cnt; j += WS) { const float p = __expf(r[j] - mx); r[j] = p; sum += p; }
         sum = warp_sum(sum);
         if (lane == 0) mls[wp] = make_float2(mx, sum);
     }
@@ -1361,7 +1361,7 @@ __global__ void sparse_combine_k(const float* part, const float2* ml, float* out
         for (int s = 0; s < SPS; ++s) {
             const float2 m = ml[(b0 + s) * G + hh];
             if (m.y <= 0.0f) continue;
-            const float w = expf(m.x - M);
+            const float w = __expf(m.x - M);
             num += w * part[((b0 + s) * G + hh) * D + threadIdx.x];
             den += w * m.y;
         }
@@ -2413,7 +2413,11 @@ int ns_qw4_moe_gate_up(ns_gpu* g, const void* const* ptrs, const int32_t* beg, c
     SETDEV(g);
     dim3 grid(blocks(F, MOE_W), (unsigned) n_entries);
     const size_t shm = (size_t) MOE_W * 2 * (H / 64 * 36);
-    if (shm > 48 * 1024) NS_CU(cudaFuncSetAttribute(moe_gate_up_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm));
+    static size_t set[64] = {};
+    if (shm > 48 * 1024 && set[g->dev & 63] < shm) {
+        NS_CU(cudaFuncSetAttribute(moe_gate_up_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm));
+        set[g->dev & 63] = shm;
+    }
     moe_gate_up_k<<<grid, MOE_W * WS, shm, Q(g)>>>(ptrs, beg, cnt, tok, slot, x, act, H, F, up_off, scale_off);
     NS_LAUNCH_CHECK();
     return 0;
@@ -2426,7 +2430,11 @@ int ns_qw4_moe_down(ns_gpu* g, const void* const* ptrs, const int32_t* beg, cons
     SETDEV(g);
     dim3 grid(blocks(H, MOE_W), (unsigned) n_entries);
     const size_t shm = (size_t) MOE_W * (F / 64 * 36);
-    if (shm > 48 * 1024) NS_CU(cudaFuncSetAttribute(moe_down_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm));
+    static size_t set[64] = {};
+    if (shm > 48 * 1024 && set[g->dev & 63] < shm) {
+        NS_CU(cudaFuncSetAttribute(moe_down_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm));
+        set[g->dev & 63] = shm;
+    }
     moe_down_k<<<grid, MOE_W * WS, shm, Q(g)>>>(ptrs, beg, cnt, slot, act, y, H, F, down_off, scale_off);
     NS_LAUNCH_CHECK();
     return 0;
@@ -4021,7 +4029,11 @@ static int sparse_attn_any(ns_gpu* g, const float* q, int64_t qs, const void* kc
         sparse_combine_k<<<(unsigned) (T * Hq), 256, 0, Q(g)>>>(part, ml, out, Hq, Hkv);
         NS_LAUNCH_CHECK();
     } else if (!v1 && D == 256 && G >= 1 && G <= SPG_MAX && Hq % Hkv == 0 && shg <= (size_t) dev_max) {
-        if (shg > 48 * 1024) NS_CU(cudaFuncSetAttribute(sparse_attn_gqa_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shg));
+        static size_t set_gqa[64] = {};
+        if (shg > 48 * 1024 && set_gqa[g->dev & 63] < shg) {
+            NS_CU(cudaFuncSetAttribute(sparse_attn_gqa_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shg));
+            set_gqa[g->dev & 63] = shg;
+        }
         sparse_attn_gqa_k<<<(unsigned) (T * Hkv), 512, shg, Q(g)>>>(q, qs, (const __half*) kc, (const __half*) vc, idx, n, cap_idx, out, Hq, Hkv, cap, sj);
         NS_LAUNCH_CHECK();
     }
@@ -4048,7 +4060,11 @@ static int sparse_attn_any(ns_gpu* g, const float* q, int64_t qs, const void* kc
     }
     if (sj.rec) return ns_fail("ns_qw4_sparse_attn_sj: heads of 256, the grouped kernel only");
     const size_t shm = (size_t) cap_idx * sizeof(float);
-    if (shm > 48 * 1024) NS_CU(cudaFuncSetAttribute(sparse_attn_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm));
+    static size_t set_sp[64] = {};
+    if (shm > 48 * 1024 && set_sp[g->dev & 63] < shm) {
+        NS_CU(cudaFuncSetAttribute(sparse_attn_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm));
+        set_sp[g->dev & 63] = shm;
+    }
     sparse_attn_k<<<(unsigned) (T * Hq), 256, shm, Q(g)>>>(q, qs, (const __half*) kc, (const __half*) vc, idx, n, cap_idx, out, Hq, Hkv, D, cap);
     NS_LAUNCH_CHECK();
     return 0;

@@ -82,7 +82,7 @@ __global__ void __launch_bounds__(NT) attend1_k(const float* q, const float* rin
     float den = 0.f;
     if (id < OLD) {
         for (int k = id; k < n; k += OLD) {
-            const float e = expf(sc[k] - m);
+            const float e = __expf(sc[k] - m);
             sc[k] = e;
             den += e;
         }
@@ -92,7 +92,7 @@ __global__ void __launch_bounds__(NT) attend1_k(const float* q, const float* rin
     __syncthreads();
     float tot = 0.f;
     for (int i = 0; i < OLD / 32; ++i) tot += red[i];
-    den = tot + expf(sink - m);
+    den = tot + __expf(sink - m);
     const float inv = 1.f / den;
     float* o = out + (t * H + h) * D;
     for (int64_t d = id; d < D; d += NT) {
@@ -211,7 +211,7 @@ __global__ void __launch_bounds__(NT) attendx_k(const float* q, const float* rin
 #pragma unroll
         for (int h = 0; h < HG; ++h) {
             const float m = mh[h];
-            for (int k = id; k < n; k += NT) sc[h][k] = expf(sc[h][k] - m);
+            for (int k = id; k < n; k += NT) sc[h][k] = __expf(sc[h][k] - m);
         }
         __syncthreads();
     }
@@ -224,7 +224,7 @@ __global__ void __launch_bounds__(NT) attendx_k(const float* q, const float* rin
             if constexpr (E) {
                 den += sc[hh][k];
             } else {
-                const float e = expf(sc[hh][k] - m);
+                const float e = __expf(sc[hh][k] - m);
                 sc[hh][k] = e;
                 den += e;
             }
@@ -236,7 +236,7 @@ __global__ void __launch_bounds__(NT) attendx_k(const float* q, const float* rin
     if (id < HG) {
         float tot = 0.f;
         for (int i = 0; i < OLD / 32; ++i) tot += red[id][i];
-        inv[id] = 1.f / (tot + expf(sinks[h0 + id] - mh[id]));
+        inv[id] = 1.f / (tot + __expf(sinks[h0 + id] - mh[id]));
     }
     __syncthreads();
     for (int64_t d = id; d < D; d += NT) {
