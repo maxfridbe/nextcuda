@@ -80,7 +80,9 @@ __global__ void __launch_bounds__(32 * WARPS) q8_mm_k(const uint64_t* __restrict
     constexpr int SB = sb_bytes(T), PARTS = T == T_IQ2_XXS ? 1 : 2;
     __shared__ float dx[2][MAXB][TILE];                  // the uses' block scales: first parts, second parts
     __shared__ uint32_t many[CG];                        // the pairs in which some use of the 8 has a second part
-    const int id = threadIdx.x, lane = id & 31, g = lane >> 2, j = lane & 3;
+    // Tree-reduction stack in shared memory (4 levels x 16 floats/lane/warp = 32 KiB) so IQ2_S compiles with 0 spills on sm_86.
+    __shared__ float st_sm[WARPS][4][CG * 4][32];
+    const int id = threadIdx.x, lane = id & 31, warp = id >> 5, g = lane >> 2, j = lane & 3;
     const int first = tiles[2 * blockIdx.y], n = tiles[2 * blockIdx.y + 1], cg = (n + 7) / 8;
     const int nb2 = (int) (nq / 256), np = nb2 / 2;
     for (int i = id; i < 2 * nb2 * TILE; i += 32 * WARPS) {
@@ -95,7 +97,7 @@ __global__ void __launch_bounds__(32 * WARPS) q8_mm_k(const uint64_t* __restrict
         many[id] = m;
     }
     __syncthreads();
-    const int64_t r0 = (int64_t) (blockIdx.x * WARPS + (id >> 5)) * 16;
+    const int64_t r0 = (int64_t) (blockIdx.x * WARPS + warp) * 16;
     if (r0 >= rows) return;
     const uint8_t* w0 = reinterpret_cast<const uint8_t*>(wptrs[first]) + (r0 + g) * nb * SB;
     const uint8_t* w1 = w0 + (int64_t) 8 * nb * SB;
@@ -108,7 +110,6 @@ __global__ void __launch_bounds__(32 * WARPS) q8_mm_k(const uint64_t* __restrict
         x[k] = c < n ? q + (int64_t) (arow ? arow[first + c] : first + c) * nq + 4 * j : nullptr;
         more[k] = many[k];
     }
-    float st[5][CG][4];
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
         const int L = ((i & 1) << 3) | ((i & 2) << 1) | ((i & 4) >> 1) | ((i & 8) >> 3), h = L >> 3, l = L & 7;
@@ -152,17 +153,15 @@ __global__ void __launch_bounds__(32 * WARPS) q8_mm_k(const uint64_t* __restrict
             for (int e = 0; e < 4; ++e) {
                 float v = acc[k][e];
 #pragma unroll
-                for (int u = 0; u < up; ++u) v = __fadd_rn(st[u][k][e], v);
-                st[up][k][e] = v;
+                for (int u = 0; u < up; ++u) v = __fadd_rn(st_sm[warp][u][k * 4 + e][lane], v);
+                if (up < 4) {
+                    st_sm[warp][up][k * 4 + e][lane] = v;
+                } else {
+                    const int c = 8 * k + 2 * j + (e & 1);
+                    if (c < n) y[(int64_t) (first + c) * rows + r0 + g + (e >> 1) * 8] = v;
+                }
             }
     }
-#pragma unroll
-    for (int k = 0; k < CG; ++k)
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int c = 8 * k + 2 * j + (e & 1);
-            if (c < n) y[(int64_t) (first + c) * rows + r0 + g + (e >> 1) * 8] = st[4][k][e];
-        }
 }
 
 }  // namespace

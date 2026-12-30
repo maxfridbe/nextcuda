@@ -410,8 +410,20 @@ __global__ void xq_k(const float* __restrict__ x, uint8_t* __restrict__ xq, int6
     if ((lane & 1) == 0) S[(c * tp + t) * 16 + lane / 2] = (int16_t) sum;
 }
 
+template<int T> __host__ __device__ constexpr int k2_mins() { return T == nsq::IQ1_S ? 0 : Fmt<T>::mins; }
+template<int T> __host__ __device__ constexpr int k2_cb() { return (CH / Fmt<T>::qk) * Fmt<T>::bytes; }
+
 // a piece's integer scales (per half of 16: s0, s1; the mins m0, m1) and the block's d and dmin, value = d s q - dmin m
 template<int T> __device__ __forceinline__ void iscale(const uint8_t* b, int s, int& s0, int& s1, int& m0, int& m1, float& d, float& dm);
+template<> __device__ __forceinline__ void iscale<nsq::Q2_0>(const uint8_t* b, int s, int& s0, int& s1, int& m0, int& m1, float& d, float& dm) {
+    s0 = s1 = 1; m0 = m1 = 0;
+    d = nsq::half_at(b + (s >> 1) * 18); dm = 0.f;
+}
+template<> __device__ __forceinline__ void iscale<nsq::IQ1_S>(const uint8_t* b, int s, int& s0, int& s1, int& m0, int& m1, float& d, float& dm) {
+    const uint32_t qh = nsq::u16_at(b + 34 + 2 * s);
+    s0 = s1 = 2 * (int) ((qh >> 12) & 7) + 1; m0 = m1 = 0;
+    d = 0.125f * nsq::half_at(b); dm = 0.f;
+}
 template<> __device__ __forceinline__ void iscale<nsq::Q2_K>(const uint8_t* b, int s, int& s0, int& s1, int& m0, int& m1, float& d, float& dm) {
     const int a = b[2 * s], c = b[2 * s + 1];
     s0 = a & 15; s1 = c & 15; m0 = a >> 4; m1 = c >> 4;
@@ -496,6 +508,18 @@ template<> struct Grid<nsq::IQ2_XS> { static constexpr int N = 512; using E = ui
 template<> struct Grid<nsq::IQ2_S> { static constexpr int N = 1024; using E = uint64_t; static __device__ const E* src() { return nsq_iq2s_grid; } };
 
 template<int T> __device__ __forceinline__ void gsub(const uint8_t* b, int s, Sub& o, const typename Grid<T>::E*) { nsq::sub<T>(b, s, o); }
+template<> __device__ __forceinline__ void gsub<nsq::Q2_0>(const uint8_t* b, int s, Sub& o, const uint32_t*) {
+    nsq::sub<nsq::Q2_0>(b + (s >> 1) * 18, s & 1, o);
+}
+template<> __device__ __forceinline__ void gsub<nsq::IQ1_S>(const uint8_t* b, int s, Sub& o, const uint32_t*) {
+    const uint32_t qh = nsq::u16_at(b + 34 + 2 * s), qs = nsq::u32_at(b + 2 + 4 * s);
+    const bool neg = (qh & 0x8000u) != 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t e = nsq_iq1s_grid[((qs >> (8 * l)) & 255) | (((qh >> (3 * l)) & 7) << 8)];
+        nsq::iq1_grid(e, neg, o.v[2 * l], o.v[2 * l + 1]);
+    }
+}
 template<> __device__ __forceinline__ void gsub<nsq::IQ3_S>(const uint8_t* b, int s, Sub& o, const uint32_t* grid) {
     using namespace nsq;
     const int qh = b[66 + s];
@@ -576,14 +600,14 @@ __device__ __forceinline__ int swz(int r, int k) { return r * SV + ((k ^ (r & 7)
 
 // the staged blocks: a row's block copied as the 16-byte units it overlaps (RU of them: the block 0 .. 14 bytes into
 // the first, blocks being 2-byte aligned), RW words a row
-template<int T> struct Raw { static constexpr int CB = Fmt<T>::bytes, RU = (CB + 14 + 15) / 16, RW = 4 * RU; };
+template<int T> struct Raw { static constexpr int CB = k2_cb<T>(), RU = (CB + 14 + 15) / 16, RW = 4 * RU; };
 
 // the weights' stages (two): the step's int8 [BM][128], their scales and mins a 16 [BM][8] (int8), d and dmin [BM];
 // x's (three: copied two steps ahead): int8 [BN][128], the scale [BN], (the K-quants') sums of 16 [BN][8]
 struct WSt { static constexpr int W = 0, WS = W + BM * SV, WM = WS + BM * 8, WD = WM + BM * 8, BYTES = WD + BM * 8; };
 template<int BN, bool SUMS> struct XSt { static constexpr int X = 0, XD = X + BN * SV, XS = XD + BN * 4, BYTES = XS + (SUMS ? BN * 16 : 0); };
 template<int T, int BN, int NR> constexpr size_t smem() {
-    return (size_t) 2 * WSt::BYTES + (size_t) 3 * XSt<BN, Fmt<T>::mins != 0>::BYTES + (size_t) NR * BM * Raw<T>::RW * 4 +
+    return (size_t) 2 * WSt::BYTES + (size_t) 3 * XSt<BN, k2_mins<T>() != 0>::BYTES + (size_t) NR * BM * Raw<T>::RW * 4 +
            (size_t) Grid<T>::N * sizeof(typename Grid<T>::E);
 }
 
@@ -594,7 +618,7 @@ __global__ void __launch_bounds__(128 * WN + 32 * PW, 1) kmm_k(const uint8_t* __
                                                              int K, int n_out, int ntok, int tp, size_t ystride) {
     constexpr int BN = 8 * NT * WN, CT = 128 * WN, NTH = 32 * PW, ALL = CT + NTH;
     constexpr bool HV = nsq::Halves<T>::v;
-    constexpr int MN = Fmt<T>::mins;
+    constexpr int MN = k2_mins<T>();
     using XS_ = XSt<BN, MN != 0>;
     using R = Raw<T>;
     using GE = typename Grid<T>::E;
@@ -906,7 +930,7 @@ template<int T> __host__ __device__ constexpr bool msgrid() { return Grid<T>::N 
 // (ns_q35_tiles_options bit 1: the same values from a nearer place)
 template<int T, int J> __host__ __device__ constexpr bool msgrid2() { return msgrid<T>() || (T == nsq::IQ2_S && J <= 32); }
 template<int T, int J> constexpr size_t msmem() {
-    return (size_t) MSt<J, Fmt<T>::mins != 0, SV / mqg<T>()>::BYTES + (msgrid2<T, J>() ? (size_t) Grid<T>::N * sizeof(typename Grid<T>::E) : 0);
+    return (size_t) MSt<J, k2_mins<T>() != 0, SV / mqg<T>()>::BYTES + (msgrid2<T, J>() ? (size_t) Grid<T>::N * sizeof(typename Grid<T>::E) : 0);
 }
 
 // Stream-k (mmq.cuh's mul_mat_q stream-k path and mul_mat_q_stream_k_fixup; ggml, MIT): the thread blocks share the
@@ -917,8 +941,9 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
                                                int K, int n_out, int ntok, int tp, float* __restrict__ fixup, int full, int h2, int gs) {
     constexpr int NT = J / 8;
     constexpr bool HV = nsq::Halves<T>::v;
-    constexpr int MN = Fmt<T>::mins;
+    constexpr int MN = k2_mins<T>();
     constexpr bool Q8 = T == nsq::Q8_0;
+    constexpr bool Q20 = T == nsq::Q2_0;
     constexpr int XN = SV / mqg<T>();
     using S = MSt<J, MN != 0, XN>;
     using GE = typename Grid<T>::E;
@@ -982,7 +1007,7 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
         // chunk, not a branch a piece
         // a row's block: its word k into the int8 row at byte 4j of piece p (both nibble halves for the 4-bit types)
         auto put4 = [&](int r, int p, int j, uint32_t v) { *(uint32_t*) (sm + S::W + swz2(r, 2 * p + (j >> 2)) + 4 * (j & 3)) = v; };
-        auto rowp = [&](int r) { return w + (size_t) min(row0 + r, n_out - 1) * rb + (size_t) c * Fmt<T>::bytes; };
+        auto rowp = [&](int r) { return w + (size_t) min(row0 + r, n_out - 1) * rb + (size_t) c * k2_cb<T>(); };
         auto load = [&](auto al) {
             constexpr int AL = decltype(al)::value;
             if constexpr (Q8) {
@@ -1054,7 +1079,7 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
                 const int item = tid + 256 * u, r = item >> 3, p = item & 7;
                 if (r >= hr) continue;
                 const uint8_t* blk = (const uint8_t*) __builtin_assume_aligned(
-                    w + (size_t) min(row0 + r, n_out - 1) * rb + (size_t) c * Fmt<T>::bytes, AL);
+                    w + (size_t) min(row0 + r, n_out - 1) * rb + (size_t) c * k2_cb<T>(), AL);
                 Sub sb;
                 int s0, s1, m0, m1;
                 float d, dm;
@@ -1062,13 +1087,17 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
                 iscale<T>(blk, p, s0, s1, m0, m1, d, dm);
                 *(int4*) (sm + S::W + swz2(r, 2 * p)) = make_int4(sb.v[0], sb.v[1], sb.v[2], sb.v[3]);
                 *(int4*) (sm + S::W + swz2(r, 2 * p + 1)) = make_int4(sb.v[4], sb.v[5], sb.v[6], sb.v[7]);
-                *(char2*) (sm + S::WS + r * 16 + 2 * p) = make_char2((char) s0, (char) s1);
-                if (MN != 0) *(char2*) (sm + S::WM + r * 16 + 2 * p) = make_char2((char) m0, (char) m1);
-                if (p == 0) *(float2*) (sm + S::WD + r * 8) = make_float2(d, dm);
+                if constexpr (Q20) {
+                    if ((p & 1) == 0) ((float*) (sm + S::WS))[r * 4 + (p >> 1)] = d;
+                } else {
+                    *(char2*) (sm + S::WS + r * 16 + 2 * p) = make_char2((char) s0, (char) s1);
+                    if (MN != 0) *(char2*) (sm + S::WM + r * 16 + 2 * p) = make_char2((char) m0, (char) m1);
+                    if (p == 0) *(float2*) (sm + S::WD + r * 8) = make_float2(d, dm);
+                }
             }
         };
         {
-            const uintptr_t a0 = (uintptr_t) (w + (size_t) row0 * rb + (size_t) c * Fmt<T>::bytes) | (rb & 15);
+            const uintptr_t a0 = (uintptr_t) (w + (size_t) row0 * rb + (size_t) c * k2_cb<T>()) | (rb & 15);
             if ((a0 & 15) == 0) load(std::integral_constant<int, 16>());
             else if ((a0 & 3) == 0) load(std::integral_constant<int, 4>());
             else load(std::integral_constant<int, 2>());
@@ -1138,6 +1167,54 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
                             A0[1] += (dx0.y * wa) * (float) c0[1];
                             A0[2] += (dx0.x * wb) * (float) c0[2];
                             A0[3] += (dx0.y * wb) * (float) c0[3];
+                        }
+                    }
+                }
+            } else if constexpr (Q20) {
+                if (R0 < hr) {
+                    // Q2_0: two 64-value blocks per 128-value half (each its own float scale in WS), shared x scale dx
+#pragma unroll
+                    for (int b = 0; b < 2; ++b) {
+                        int ai[NT][4];
+#pragma unroll
+                        for (int i = 0; i < NT; ++i)
+#pragma unroll
+                            for (int k = 0; k < 4; ++k) ai[i][k] = 0;
+#pragma unroll
+                        for (int sub = 0; sub < 2; ++sub) {
+                            const int pl = 2 * b + sub, p = 4 * hh + pl;
+                            int a[4];
+                            ldsm4(sm + S::W + swz2(R0 + (lane & 7) + ((lane >> 3) & 1) * 8, 2 * p + (lane >> 4)), a[0], a[1], a[2], a[3]);
+#pragma unroll
+                            for (int n2 = 0; n2 + 1 < NT; n2 += 2) {
+                                int b0, b1, b2, b3;
+                                ldsm4(sm + S::X + o + swz(n2 * 8 + (lane & 7) + (lane >> 4) * 8, 2 * pl + ((lane >> 3) & 1)), b0, b1, b2, b3);
+                                int c0[4], c1[4];
+                                imma32(c0, a[0], a[1], a[2], a[3], b0, b1);
+                                imma32(c1, a[0], a[1], a[2], a[3], b2, b3);
+                                ai[n2][0] += c0[0]; ai[n2][1] += c0[1]; ai[n2][2] += c0[2]; ai[n2][3] += c0[3];
+                                ai[n2 + 1][0] += c1[0]; ai[n2 + 1][1] += c1[1]; ai[n2 + 1][2] += c1[2]; ai[n2 + 1][3] += c1[3];
+                            }
+                            if constexpr ((NT & 1) != 0) {
+                                int b0, b1;
+                                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+                                             : "=r"(b0), "=r"(b1)
+                                             : "r"((unsigned) __cvta_generic_to_shared(sm + S::X + o + swz((NT - 1) * 8 + (lane & 7), 2 * pl + ((lane >> 3) & 1)))));
+                                int c0[4];
+                                imma32(c0, a[0], a[1], a[2], a[3], b0, b1);
+                                ai[NT - 1][0] += c0[0]; ai[NT - 1][1] += c0[1]; ai[NT - 1][2] += c0[2]; ai[NT - 1][3] += c0[3];
+                            }
+                        }
+                        const float da = ((const float*) (sm + S::WS))[(R0 + g) * 4 + 2 * hh + b];
+                        const float db = ((const float*) (sm + S::WS))[(R0 + g + 8) * 4 + 2 * hh + b];
+#pragma unroll
+                        for (int nt = 0; nt < NT; ++nt) {
+                            const int t = nt * 8 + 2 * q;
+                            const float2 dx = *(const float2*) (sm + S::XD + o + t * 4);
+                            acc[nt][0] += (dx.x * da) * (float) ai[nt][0];
+                            acc[nt][1] += (dx.y * da) * (float) ai[nt][1];
+                            acc[nt][2] += (dx.x * db) * (float) ai[nt][2];
+                            acc[nt][3] += (dx.y * db) * (float) ai[nt][3];
                         }
                     }
                 }
@@ -1354,13 +1431,13 @@ __device__ __forceinline__ uint32_t sgnodd(uint32_t v, uint32_t s4) {
     return v ^ (m & 0xfefefefeu);
 }
 template<int T> struct RDf {
-    static constexpr int CB = Fmt<T>::bytes;
+    static constexpr int CB = k2_cb<T>();
     static constexpr int RU = T == nsq::Q4_K ? CB / 16 : (CB + 14 + 15) / 16;   // (Q4_K: aligned blocks only)
     static constexpr int RS0 = RU * 16, RS = (RS0 / 4) % 8 == 4 ? RS0 : RS0 + 16; // a row's bytes: 8 rows on 8 bank groups
 };
 template<int T, int J> struct RSt {
     static constexpr int RAW = 0, X = RAW + 8 * 2 * 16 * RDf<T>::RS, XD = X + J * CH, XS = XD + 2 * J * 4,
-                         BYTES = XS + (Fmt<T>::mins != 0 ? J * 32 : 0);
+                         BYTES = XS + (k2_mins<T>() != 0 ? J * 32 : 0);
 };
 template<int T, int J> constexpr size_t rsmem() { return (size_t) RSt<T, J>::BYTES + (size_t) Grid<T>::N * sizeof(typename Grid<T>::E); }
 
@@ -1374,7 +1451,7 @@ template<int T, int J, bool F>
 __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uint8_t* __restrict__ w, size_t rb, const uint8_t* __restrict__ xq,
                                        float* __restrict__ y, int K, int n_out, int ntok, int tp, float* __restrict__ fixup, int full, int h2, int P) {
     constexpr int NT = J / 8;
-    constexpr int MN = Fmt<T>::mins;
+    constexpr int MN = k2_mins<T>();
     using D = RDf<T>;
     using S = RSt<T, J>;
     using GE = typename Grid<T>::E;
@@ -1516,8 +1593,17 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                 hg[2] = nsq::u32_at(bg + 70); h8[2] = nsq::u32_at(b8 + 70);
             } else if constexpr (T == nsq::IQ3_XXS) {
                 da = make_float2(0.25f * nsq::half_at(bg), 0.f); db = make_float2(0.25f * nsq::half_at(b8), 0.f);
-            } else if constexpr (T == nsq::IQ2_S || T == nsq::IQ2_XS || T == nsq::IQ2_XXS) {
+            } else if constexpr (T == nsq::IQ2_S || T == nsq::IQ2_XS || T == nsq::IQ2_XXS || T == nsq::IQ1_S) {
                 da = make_float2(0.125f * nsq::half_at(bg), 0.f); db = make_float2(0.125f * nsq::half_at(b8), 0.f);
+            } else if constexpr (T == nsq::IQ1_M) {
+                auto d_iq1m = [](const uint8_t* b) {
+                    const uint32_t sc0 = nsq::u16_at(b + 48), sc1 = nsq::u16_at(b + 50), sc2 = nsq::u16_at(b + 52), sc3 = nsq::u16_at(b + 54);
+                    const __half_raw hr = {(unsigned short) ((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000))};
+                    return 0.125f * __half2float(__half(hr));
+                };
+                da = make_float2(d_iq1m(bg), 0.f); db = make_float2(d_iq1m(b8), 0.f);
+            } else if constexpr (T == nsq::Q2_0) {
+                da = make_float2(0.f, 0.f); db = make_float2(0.f, 0.f);
             } else if constexpr (T == nsq::Q2_K) {
                 da = make_float2(nsq::half_at(bg + 80), nsq::half_at(bg + 82)); db = make_float2(nsq::half_at(b8 + 80), nsq::half_at(b8 + 82));
             } else if constexpr (T == nsq::Q3_K) {
@@ -1614,6 +1700,34 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                     };
                     sc0 = sc_at(2 * p); sc1 = sc_at(2 * p + 1);
                     mn0 = mn1 = 0;
+                } else if constexpr (T == nsq::IQ1_S) {
+                    const uint32_t qh = nsq::u16_at(b + 34 + 2 * p);
+                    const uint32_t idx = b[2 + 4 * p + q] | (((qh >> (3 * q)) & 7u) << 8);
+                    int a0, a1;
+                    nsq::iq1_grid(nsq_iq1s_grid[idx], (qh & 0x8000u) != 0, a0, a1);
+                    v0 = (uint32_t) a0; v1 = (uint32_t) a1;
+                    sc0 = sc1 = 2 * (int) ((qh >> 12) & 7u) + 1;
+                    mn0 = mn1 = 0;
+                } else if constexpr (T == nsq::IQ1_M) {
+                    const int l = q >> 1, hf = q & 1;
+                    const uint32_t h0 = b[32 + 2 * p], h1 = b[33 + 2 * p];
+                    const uint32_t i0 = b[4 * p + l] | ((h0 << (8 - 4 * l)) & 0x700u);
+                    const uint32_t i1 = b[4 * p + 2 + l] | ((h1 << (8 - 4 * l)) & 0x700u);
+                    int a0, a1, c0, c1;
+                    nsq::iq1_grid(nsq_iq1s_grid[i0], (h0 & (l ? 0x80u : 0x08u)) != 0, a0, a1);
+                    nsq::iq1_grid(nsq_iq1s_grid[i1], (h1 & (l ? 0x80u : 0x08u)) != 0, c0, c1);
+                    v0 = (uint32_t) (hf ? a1 : a0);
+                    v1 = (uint32_t) (hf ? c1 : c0);
+                    const uint32_t sc = nsq::u16_at(b + 48 + 2 * (p / 2));
+                    sc0 = 2 * (int) ((sc >> (6 * (p & 1))) & 7u) + 1;
+                    sc1 = 2 * (int) ((sc >> (6 * (p & 1) + 3)) & 7u) + 1;
+                    mn0 = mn1 = 0;
+                } else if constexpr (T == nsq::Q2_0) {
+                    const uint32_t u = nsq::u16_at(b + (p >> 1) * 18 + 2 + 8 * (p & 1) + 2 * q);
+                    const uint32_t x0 = u & 255u, x1 = u >> 8;
+                    v0 = __vsub4((x0 | x0 << 6 | x0 << 12 | x0 << 18) & 0x03030303u, 0x01010101u);
+                    v1 = __vsub4((x1 | x1 << 6 | x1 << 12 | x1 << 18) & 0x03030303u, 0x01010101u);
+                    sc0 = sc1 = 1; mn0 = mn1 = 0;
                 } else if constexpr (T == nsq::IQ3_XXS) {
                     const uint32_t aux = nsq::u32_at(b + 66 + 4 * p), qs = nsq::u16_at(b + 2 + 8 * p + 2 * q);
                     const uint32_t sg = nsq::signs7(aux >> (7 * q));
@@ -1637,6 +1751,44 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
             };
 #pragma unroll
             for (int hh = 0; hh < 2; ++hh) {
+                if constexpr (T == nsq::Q2_0) {
+#pragma unroll
+                    for (int b = 0; b < 2; ++b) {
+                        const int blk = 2 * hh + b;
+                        const float da0 = nsq::half_at(bg + 18 * blk), db0 = nsq::half_at(b8 + 18 * blk);
+                        int ai[NT][4];
+#pragma unroll
+                        for (int i = 0; i < NT; ++i)
+#pragma unroll
+                            for (int k = 0; k < 4; ++k) ai[i][k] = 0;
+#pragma unroll
+                        for (int sub = 0; sub < 2; ++sub) {
+                            const int p = 4 * hh + 2 * b + sub;
+                            uint32_t a0, a1, a2, a3;
+                            int d0, d1, d2, d3;
+                            dec(bg, hg, p, a0, a2, d0, d1, d2, d3);
+                            dec(b8, h8, p, a1, a3, d0, d1, d2, d3);
+#pragma unroll
+                            for (int nt = 0; nt < NT; ++nt) {
+                                const int t = nt * 8 + g;
+                                const uint2 bx = *(const uint2*) (sm + S::X + t * CH + (((2 * p + (q >> 1)) ^ (t & 7)) << 4) + 8 * (q & 1));
+                                int cc[4];
+                                imma32(cc, (int) a0, (int) a1, (int) a2, (int) a3, (int) bx.x, (int) bx.y);
+                                ai[nt][0] += cc[0]; ai[nt][1] += cc[1]; ai[nt][2] += cc[2]; ai[nt][3] += cc[3];
+                            }
+                        }
+#pragma unroll
+                        for (int nt = 0; nt < NT; ++nt) {
+                            const int t = nt * 8 + 2 * q;
+                            const float2 dx = *(const float2*) (sm + S::XD + (hh * J + t) * 4);
+                            acc[nt][0] += (dx.x * da0) * (float) ai[nt][0];
+                            acc[nt][1] += (dx.y * da0) * (float) ai[nt][1];
+                            acc[nt][2] += (dx.x * db0) * (float) ai[nt][2];
+                            acc[nt][3] += (dx.y * db0) * (float) ai[nt][3];
+                        }
+                    }
+                    continue;
+                }
                 int ai[NT][4];
 #pragma unroll
                 for (int i = 0; i < NT; ++i)
@@ -1895,7 +2047,8 @@ bool mr4_launch(int n, const uint8_t* const* W, const int64_t* n_outs, int64_t K
 }
 template<int T> bool mr_ok(const uint8_t* W, size_t rb) {
     if constexpr (T == nsq::Q4_K) return ((uintptr_t) W & 15) == 0 && rb % 16 == 0;
-    else if constexpr (T == nsq::IQ2_S || T == nsq::IQ2_XS || T == nsq::IQ2_XXS || T == nsq::Q2_K || T == nsq::Q3_K) return (opts() & 64) != 0;
+    else if constexpr (T == nsq::IQ2_S || T == nsq::IQ2_XS || T == nsq::IQ2_XXS || T == nsq::Q2_K || T == nsq::Q3_K || T == nsq::IQ1_S || T == nsq::IQ1_M ||
+                       T == nsq::Q2_0) return (opts() & 64) != 0;
     else return T == nsq::IQ3_S || T == nsq::IQ3_XXS;
 }
 // mmq_x the way MMQ picks it (mul_mat_q_switch_J): the fewest column tiles, then the narrowest; 8 .. 64 here
@@ -1909,7 +2062,7 @@ void mq_launch(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint
     }
     // (option bit 4: 2..32 input rows on mr_k - direct fragment decode, same bits as mq_k)
     if constexpr (T == nsq::IQ3_S || T == nsq::IQ3_XXS || T == nsq::Q4_K || T == nsq::IQ2_S || T == nsq::IQ2_XS || T == nsq::IQ2_XXS || T == nsq::Q2_K ||
-                  T == nsq::Q3_K) {
+                  T == nsq::Q3_K || T == nsq::IQ1_S || T == nsq::IQ1_M || T == nsq::Q2_0) {
         if ((opts() & 16) && ntok >= 2 && ntok <= 32 && mr_ok<T>(W, rb)) {
             if (ntok <= 8) mr_go<T, 8>(W, rb, n_out, K, x, ntok, y, dev, s);
             else if (ntok <= 16) mr_go<T, 16>(W, rb, n_out, K, x, ntok, y, dev, s);
@@ -1948,7 +2101,8 @@ template<int T>
 __global__ void __launch_bounds__(128) v1_k(const uint8_t* __restrict__ w, size_t rb, const uint8_t* __restrict__ xq, float* __restrict__ y, int K,
                                             int n_out, int tp, int nb) {
     constexpr bool HV = nsq::Halves<T>::v;
-    constexpr int MN = Fmt<T>::mins;
+    constexpr int MN = k2_mins<T>();
+    constexpr bool Q20 = T == nsq::Q2_0;
     using GE = typename Grid<T>::E;
     constexpr int GB = (Grid<T>::N * (int) sizeof(GE) + 15) / 16 * 16;
     extern __shared__ __align__(16) uint8_t sm[];
@@ -1962,18 +2116,19 @@ __global__ void __launch_bounds__(128) v1_k(const uint8_t* __restrict__ w, size_
     int* AI = (int*) (sm + GB) + (size_t) warp * 4 * nch;
     int* MS = AI + 2 * nch;
     float2* DD = (float2*) ((int*) (sm + GB) + (size_t) 4 * 4 * nch) + (size_t) warp * nch;
+    float* D20 = (float*) ((int*) (sm + GB) + (size_t) 4 * 4 * nch) + (size_t) warp * 4 * nch;
     const int r = blockIdx.x * 4 + warp;
     if (r >= n_out) return;
     const float* xD = (const float*) (xq + (size_t) nch * tp * CH);
     const int16_t* xS = (const int16_t*) (xD + (size_t) nch * 2 * tp);
     const uint8_t* wr = w + (size_t) r * rb;
-    const bool al16 = (((uintptr_t) wr | (uintptr_t) Fmt<T>::bytes) & 15) == 0;
+    const bool al16 = (((uintptr_t) wr | (uintptr_t) k2_cb<T>()) & 15) == 0;
     for (int i0 = 0; i0 < nch * 8; i0 += 32) {
         const int i = i0 + lane, c = i >> 3, p = i & 7;
         int a = 0, mn = 0;
         float d = 0.f, dm = 0.f;
         if (i < nch * 8) {
-            const uint8_t* blk = wr + (size_t) c * Fmt<T>::bytes;
+            const uint8_t* blk = wr + (size_t) c * k2_cb<T>();
             int s0, s1, m0, m1;
             iscale<T>(blk, p, s0, s1, m0, m1, d, dm);
             int v[8];
@@ -2013,15 +2168,22 @@ __global__ void __launch_bounds__(128) v1_k(const uint8_t* __restrict__ w, size_
             }
         }
         a += __shfl_xor_sync(0xffffffffu, a, 1);
-        a += __shfl_xor_sync(0xffffffffu, a, 2);
-        if constexpr (MN != 0) {
-            mn += __shfl_xor_sync(0xffffffffu, mn, 1);
-            mn += __shfl_xor_sync(0xffffffffu, mn, 2);
-        }
-        if (i < nch * 8 && (p & 3) == 0) {
-            AI[2 * c + (p >> 2)] = a;
-            MS[2 * c + (p >> 2)] = mn;
-            if (p == 0) DD[c] = make_float2(d, dm);
+        if constexpr (Q20) {
+            if (i < nch * 8 && (p & 1) == 0) {
+                AI[4 * c + (p >> 1)] = a;
+                D20[4 * c + (p >> 1)] = d;
+            }
+        } else {
+            a += __shfl_xor_sync(0xffffffffu, a, 2);
+            if constexpr (MN != 0) {
+                mn += __shfl_xor_sync(0xffffffffu, mn, 1);
+                mn += __shfl_xor_sync(0xffffffffu, mn, 2);
+            }
+            if (i < nch * 8 && (p & 3) == 0) {
+                AI[2 * c + (p >> 2)] = a;
+                MS[2 * c + (p >> 2)] = mn;
+                if (p == 0) DD[c] = make_float2(d, dm);
+            }
         }
     }
     __syncwarp();
@@ -2030,12 +2192,21 @@ __global__ void __launch_bounds__(128) v1_k(const uint8_t* __restrict__ w, size_
     auto part = [&](int ca, int cb) {
         float acc = 0.f;
         for (int c = ca; c < cb; ++c) {
-            const float2 da = DD[c];
+            if constexpr (Q20) {
 #pragma unroll
-            for (int hh = 0; hh < 2; ++hh) {
-                const float dx = xD[(size_t) (c * 2 + hh) * tp];
-                if constexpr (MN != 0) acc += dx * (da.x * (float) AI[2 * c + hh] - da.y * (float) MS[2 * c + hh]);
-                else acc += (dx * da.x) * (float) AI[2 * c + hh];
+                for (int hh = 0; hh < 2; ++hh) {
+                    const float dx = xD[(size_t) (c * 2 + hh) * tp];
+                    acc += (dx * D20[4 * c + 2 * hh]) * (float) AI[4 * c + 2 * hh];
+                    acc += (dx * D20[4 * c + 2 * hh + 1]) * (float) AI[4 * c + 2 * hh + 1];
+                }
+            } else {
+                const float2 da = DD[c];
+#pragma unroll
+                for (int hh = 0; hh < 2; ++hh) {
+                    const float dx = xD[(size_t) (c * 2 + hh) * tp];
+                    if constexpr (MN != 0) acc += dx * (da.x * (float) AI[2 * c + hh] - da.y * (float) MS[2 * c + hh]);
+                    else acc += (dx * da.x) * (float) AI[2 * c + hh];
+                }
             }
         }
         return acc;
@@ -2063,7 +2234,8 @@ void v1_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t*
     int nsm = 0, major = 0;
     dev_props(dev, nsm, major);
     const int nch = (int) (K / CH);
-    const size_t sm = (size_t) (Grid<T>::N * (int) sizeof(typename Grid<T>::E) + 15) / 16 * 16 + (size_t) 4 * 24 * nch;
+    constexpr int per_ch = T == nsq::Q2_0 ? 32 : 24;
+    const size_t sm = (size_t) (Grid<T>::N * (int) sizeof(typename Grid<T>::E) + 15) / 16 * 16 + (size_t) 4 * per_ch * nch;
     if (!set[dev & 63]) {
         cudaFuncSetAttribute(v1_k<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024);
         set[dev & 63] = true;
@@ -2077,12 +2249,16 @@ void kmm_launch(const void* w, int64_t n_out, int64_t K, const uint8_t* x, int64
     const size_t rb = (size_t) (K / Fmt<T>::qk) * Fmt<T>::bytes;
     // (option bit 2: one input row of a matrix mq_k takes, on v1_k - the same bits)
     if constexpr (T == nsq::IQ3_S || T == nsq::IQ3_XXS || T == nsq::IQ2_S || T == nsq::IQ2_XS || T == nsq::IQ2_XXS || T == nsq::Q2_K || T == nsq::Q3_K ||
-                  T == nsq::Q4_K) {
+                  T == nsq::Q4_K || T == nsq::IQ1_S || T == nsq::IQ1_M || T == nsq::Q2_0) {
         if ((opts() & 4) && ntok == 1 && n_out > 2048 && K <= 65536) {
             v1_go<T>((const uint8_t*) w, rb, n_out, K, x, y, dev, s);
             return;
         }
     }
+    if constexpr (T == nsq::Q2_0) {
+        mq_launch<nsq::Q2_0>((const uint8_t*) w, rb, n_out, K, x, ntok, y, dev, s);
+        return;
+    } else {
     int nsm = 0, major = 0;
     dev_props(dev, nsm, major);
     bool mq = n_out > 2048;
@@ -2095,6 +2271,7 @@ void kmm_launch(const void* w, int64_t n_out, int64_t K, const uint8_t* x, int64
         return;
     }
     kmm_g<T, SV>((const uint8_t*) w, rb, n_out, K, x, ntok, y, dev, s);
+    }
 }
 }  // namespace k2
 
@@ -2225,8 +2402,8 @@ void xmm_launch(const void* w, int64_t n_out, int64_t K, const uint8_t* x, int64
 // the decode products or are expanded to half by the engine)
 bool xmm_type(int t) {
     switch (t) {
-        case nsq::Q2_K: case nsq::Q3_K: case nsq::Q4_K: case nsq::Q6_K: case nsq::IQ1_M: case nsq::IQ2_XXS: case nsq::IQ2_XS: case nsq::IQ2_S:
-        case nsq::IQ3_XXS: case nsq::IQ3_S: case nsq::IQ4_XS: case nsq::Q8_0:
+        case nsq::Q2_0: case nsq::Q2_K: case nsq::Q3_K: case nsq::Q4_K: case nsq::Q6_K: case nsq::IQ1_S: case nsq::IQ1_M: case nsq::IQ2_XXS:
+        case nsq::IQ2_XS: case nsq::IQ2_S: case nsq::IQ3_XXS: case nsq::IQ3_S: case nsq::IQ4_XS: case nsq::Q8_0:
             return true;
         default:
             return false;
@@ -2248,8 +2425,8 @@ int xmm(ns_gpu* g, int type, const void* w, int64_t n_out, int64_t K, const void
     if (ntok <= 0 || n_out <= 0) return 0;
     switch (type) {
 #define Q35_XMM(T) case T: if (rows) vq_launch<T>(w, n_out, K, (const Q8_1*) xq, ntok, y, g->q); else xmm_launch<T>(w, n_out, K, (const uint8_t*) xq, ntok, y, g->dev, g->q); break;
-        Q35_XMM(nsq::Q2_K) Q35_XMM(nsq::Q3_K) Q35_XMM(nsq::Q4_K) Q35_XMM(nsq::Q6_K) Q35_XMM(nsq::IQ1_M) Q35_XMM(nsq::IQ2_XXS) Q35_XMM(nsq::IQ2_XS)
-        Q35_XMM(nsq::IQ2_S) Q35_XMM(nsq::IQ3_XXS) Q35_XMM(nsq::IQ3_S) Q35_XMM(nsq::IQ4_XS) Q35_XMM(nsq::Q8_0)
+        Q35_XMM(nsq::Q2_0) Q35_XMM(nsq::Q2_K) Q35_XMM(nsq::Q3_K) Q35_XMM(nsq::Q4_K) Q35_XMM(nsq::Q6_K) Q35_XMM(nsq::IQ1_S) Q35_XMM(nsq::IQ1_M)
+        Q35_XMM(nsq::IQ2_XXS) Q35_XMM(nsq::IQ2_XS) Q35_XMM(nsq::IQ2_S) Q35_XMM(nsq::IQ3_XXS) Q35_XMM(nsq::IQ3_S) Q35_XMM(nsq::IQ4_XS) Q35_XMM(nsq::Q8_0)
 #undef Q35_XMM
     }
     return 0;
@@ -2326,8 +2503,8 @@ int ns_q35_tiles_mmq(ns_gpu* g, int type, const void* w, int64_t n_out, int64_t 
         if (T <= 0 || n_out <= 0) return 0;
         switch (type) {
 #define Q35_KMM(TY) case TY: k2::kmm_launch<TY>(w, n_out, K, (const uint8_t*) xq, T, y, g->dev, g->q); break;
-            Q35_KMM(nsq::Q2_K) Q35_KMM(nsq::Q3_K) Q35_KMM(nsq::Q4_K) Q35_KMM(nsq::Q6_K) Q35_KMM(nsq::IQ1_M) Q35_KMM(nsq::IQ2_XXS) Q35_KMM(nsq::IQ2_XS)
-            Q35_KMM(nsq::IQ2_S) Q35_KMM(nsq::IQ3_XXS) Q35_KMM(nsq::IQ3_S) Q35_KMM(nsq::IQ4_XS)
+            Q35_KMM(nsq::Q2_0) Q35_KMM(nsq::Q2_K) Q35_KMM(nsq::Q3_K) Q35_KMM(nsq::Q4_K) Q35_KMM(nsq::Q6_K) Q35_KMM(nsq::IQ1_S) Q35_KMM(nsq::IQ1_M)
+            Q35_KMM(nsq::IQ2_XXS) Q35_KMM(nsq::IQ2_XS) Q35_KMM(nsq::IQ2_S) Q35_KMM(nsq::IQ3_XXS) Q35_KMM(nsq::IQ3_S) Q35_KMM(nsq::IQ4_XS)
 #undef Q35_KMM
         }
     } else if (q8_chunks(type, K)) {
