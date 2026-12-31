@@ -28,6 +28,7 @@ grep -B2 -E "spill stores" build.log | grep -v "0 bytes spill stores"
   - *Oversized shared/register tiles* (e.g. `attn_tcv_k` `TCT=64` in `museglimmer/mg.cu`): shrink key tile `64 -> 32` to cut spills and double SM occupancy on both `sm_86` (99 KiB max opt-in smem) and `sm_120`.
   - *Over-live MMA fragments* (e.g. `mq_k` in `q35_tiles.cu`): stream `ldmatrix.x4` one K-group at a time instead of loading all groups before issuing `mma`.
 - **Check both architectures**: `sm_86` and `sm_120` have different register allocators and shared memory caps (100 KiB vs 100+ KiB, different SM counts). A kernel with 0 spills on `sm_120` can spill 360 B on `sm_86`.
+- **Beware spill-fix smem blowup on `sm_86`**: Never eliminate a small local-memory spill by adding a large shared-memory buffer if it cuts active blocks/SM (e.g., moving `st[5][CG][4]` to 32 KiB shared memory in `ling3/silo/q8mm.cu` removed 40 B spills but cut `sm_86` occupancy and regressed 4.9K `pp` by −7.8%, `130.5 -> 120.2 tok/s`). Conversely, in single-block-per-SM FlashAttention kernels (`glm5next/glm.cu` and `ling3/silo/attn.cu` `attend_many_k`), keep **64 heads/block (8 warps)** via opt-in dynamic shared memory (83–92 KiB ≤ 99 KiB on `sm_86`/`sm_120`) rather than shrinking to 32 heads/block, which doubles KV cache reads on long prompts.
 
 ### 1.2 Slow Math Audit (IEEE Subroutines Under Default `nvcc`)
 `nextcuda` builds without `--use_fast_math` to preserve exact reductions. Consequently, plain `expf`, `powf`, `ldexpf`, and `tanhf` expand to heavy IEEE subroutines that eat ALU cycles and spike register counts.
@@ -60,6 +61,7 @@ grep -rn "std::env::var" llm/ crates/
 Compare the GGUF quant types present in real model files (especially GSQ-RCO mixed quants: `Q2_0`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `NVFP4`, `MXFP4`) against every fast path's `switch` / `supported()` predicate:
 - Any missing type silently falls back to slow scalar dequant + cuBLAS or single-row `dp4a` (e.g., `Q2_0`, `IQ1_S`, and `IQ1_M` accounted for 14.4% of GPU kernel time in Muse Glimmer 1.5 `IQ2_S` before adding them to `q35_tiles.cu` `mr_k`/`v1_k`/`mq_k`).
 - Ensure bit-exact shared fast paths (e.g. `q35_tiles.cu` `k2::opts() = 119` for `mr_k`/`v1_k`/wave-spread) are enabled by default for all engines, not gated behind a call only one engine makes.
+- Audit silo `variants/` for architecture-agnostic fast paths locked behind narrow `cc_min`/`cc_max` guards: e.g., `qwen4/silo/moe.cu` (`ns_qw4s_gguf_moe`, standard `cp.async`/`ldmatrix`/`mma.m16n8k16`) was originally restricted to `lovelace` (`cc=89`), starving `sm_86` (+34.1% on RTX 3060 6.4K `pp`) and `sm_120` (+14–17% on RTX 5070 6.4K `pp`).
 
 ---
 
@@ -95,7 +97,7 @@ Never run `nsys`/`ncu`/CUPTI on `deepthought`. Use built-in GPU event profiling 
    - **Never read back full draft logits to CPU**: always use GPU `argmax` inside drafter loops (e.g. `ling3/src/draft.rs` — eliminates 628 KB/token PCIe D2H copy + 157K-float CPU scan).
    - **Reuse quantized activations across drafter projections**: pass already-quantized `Q8_1` buffers (`Some(&a)`) into `mm` whenever multiple projections share the same normalized input.
    - **Direct shortlisted `draft_head` gather+quantize**: avoid building a compact `Q4_0` draft head via identity-row matmuls (`qwen4` `draft_head_q4_0_k` reads ~230 MB once vs 138 GB: `0.63 s -> 0.01 s`, bit-exact).
-   - **O(1) bigram-hash prompt-lookup echoes (`echo.rs`)**: replace O(H) linear suffix scans with Sneo O(1) bigram-hash voting, default ON alongside drafters (0 extra VRAM), and support standalone mode (`NS_QW4_ECHO=1` with `NS_QW4_DRAFTS=0` — zero MTP weights/KV cache, +34% to +106% on code-edit/quoting workloads, 100% bit-exact).
+   - **O(1) bigram-hash prompt-lookup echoes (`echo.rs`)**: replace O(H) linear suffix scans with Sneo O(1) bigram-hash voting, default ON alongside 1-draft drafters (off by default when `NS_QW4_DRAFTS > 1` where multi-draft MTP already saturates), and support standalone mode (`NS_QW4_ECHO=1` with `NS_QW4_DRAFTS=0` — zero MTP weights/KV cache, +29% to +106% on code-edit/quoting workloads, 100% bit-exact). **Critical VRAM rule on hybrid MoE engines**: never pre-allocate extra multi-row recurrent rollback snapshots (e.g. 3 × 60 MiB = 180 MiB of DeltaNet state) out of the VRAM expert budget — carve transient echo snapshots from the idle prompt arena under the pass+rollback work lock (`0` expert slots lost, `0%` prompt/non-echo slowdown).
 
 ---
 

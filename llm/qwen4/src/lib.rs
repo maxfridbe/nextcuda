@@ -40,7 +40,7 @@ pub const ARCH: &str = "qwen4exp";
 
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "drafts", env: "NS_QW4_DRAFTS", value: "N", help: "tokens the GGUF's MTP layer drafts a step at most (default 1, at most 7; PIPESTOP ends a chain sooner; 0: none)", at: At::Load },
-    EngineOption { name: "echo", env: "NS_QW4_ECHO", value: "0|1", help: "prompt-lookup echoes via O(1) bigram voting: default on when MTP is loaded (0 extra VRAM); 1 enables standalone echoes even with NS_QW4_DRAFTS=0 (rollback snapshots only, no MTP weights); 0: off", at: At::Load },
+    EngineOption { name: "echo", env: "NS_QW4_ECHO", value: "0|1", help: "prompt-lookup echoes via O(1) bigram voting: default on when MTP is loaded with NS_QW4_DRAFTS<=1 (reuses idle prompt arena for rollback snapshots, 0 extra expert-slot VRAM); 1 forces on (including standalone NS_QW4_DRAFTS=0 or multi-draft MTP); 0: off", at: At::Load },
     EngineOption { name: "echo-min", env: "NS_QW4_ECHO_MIN", value: "N", help: "with echo: minimum matching prefix length, 2 to 24 (default 8)", at: At::Load },
     EngineOption { name: "echo-max", env: "NS_QW4_ECHO_MAX", value: "N", help: "with echo: maximum echoed tokens proposed per step, 1 to 16 (default 4)", at: At::Load },
     EngineOption { name: "echo-share", env: "NS_QW4_ECHO_SHARE", value: "P", help: "with echo: minimum share of votes an echo candidate needs (default 0.5)", at: At::Load },
@@ -229,13 +229,15 @@ impl Geometry {
         };
         gdn + (self.ple_conv - 1) * self.ple_dil * self.hc_dim() * 4 + sj
     }
-    /// What drafting adds to a session: (bytes a token: the MTP layer's own QSA cache; bytes a session: each DeltaNet's
-    /// state and convolution rows once a draft for the rollback, the n-gram state's copy, the pass's streams)
-    fn draft_state(&self, drafts: usize) -> usize {
+    /// Bytes for one DeltaNet rollback snapshot across all recurrent layers.
+    fn gdn_snap_bytes(&self) -> usize {
         let conv_ch = 2 * self.gdn_k_heads * self.gdn_dim + self.gdn_v_heads * self.gdn_dim;
-        let gdn = self.recurrent.iter().filter(|r| **r).count() * (self.gdn_v_heads * self.gdn_dim * self.gdn_dim + (self.gdn_conv - 1) * conv_ch) * 4;
+        self.recurrent.iter().filter(|r| **r).count() * (self.gdn_v_heads * self.gdn_dim * self.gdn_dim + (self.gdn_conv - 1) * conv_ch) * 4
+    }
+    /// What drafting/echoing adds to a session: `snap_perm` permanent DeltaNet rollback snapshots plus PLE/stream scratch for up to `verify_max` drafts.
+    fn draft_state_for(&self, snap_perm: usize, verify_max: usize) -> usize {
         let ple = (self.ple_conv - 1) * self.ple_dil * self.hc_dim() * 4;
-        drafts * gdn + ple + (2 * (drafts + 1) + 2) * self.hc_dim() * 4
+        snap_perm * self.gdn_snap_bytes() + ple + (2 * (verify_max + 1) + 2) * self.hc_dim() * 4
     }
 }
 
@@ -359,14 +361,22 @@ struct DraftState {
     chain: DevBuf,
     rows: DevBuf,
     snaps: Vec<(DevBuf, DevBuf)>,
+    /// Transient DeltaNet snapshots carved from the idle prompt arena during echo verify passes (`t - 1 > snap_perm`).
+    tmp_snaps: Vec<(DevBuf, DevBuf)>,
     ple_old: DevBuf,
     ple_rows: DevBuf,
     /// the last pass was snapped: (its first position, its rows)
     of: Option<(usize, usize)>,
 }
 
-/// Prompt-lookup echo policy (Sneo O(1) bigram voting): enabled automatically when MTP is loaded (unless disabled)
-/// or standalone with `NS_QW4_ECHO=1` even when `NS_QW4_DRAFTS=0`.
+impl DraftState {
+    fn active_snaps(&self) -> &[(DevBuf, DevBuf)] {
+        if self.tmp_snaps.is_empty() { &self.snaps } else { &self.tmp_snaps }
+    }
+}
+
+/// Prompt-lookup echo policy (Sneo O(1) bigram voting): enabled automatically when MTP is loaded with `drafts <= 1`
+/// (unless disabled), or explicitly with `NS_QW4_ECHO=1` (including standalone `NS_QW4_DRAFTS=0`).
 #[derive(Clone, Copy, Debug)]
 struct EchoPol {
     min: usize,
@@ -375,10 +385,10 @@ struct EchoPol {
 }
 
 impl EchoPol {
-    fn of_env(has_mtp: bool) -> Option<EchoPol> {
+    fn of_env(has_mtp: bool, drafts: usize) -> Option<EchoPol> {
         let on = match env_usize("NS_QW4_ECHO") {
             Some(v) => v != 0,
-            None => has_mtp && env_usize("NS_QW4_COPY_FIRST").unwrap_or(4) > 0,
+            None => has_mtp && drafts <= 1 && env_usize("NS_QW4_COPY_FIRST").unwrap_or(4) > 0,
         };
         on.then(|| {
             let max_default = env_usize("NS_QW4_COPY_FIRST").unwrap_or(4).max(1);
@@ -855,6 +865,8 @@ pub struct Qwen4<'g> {
     echo: Option<EchoPol>,
     /// maximum speculative tokens verified in one pass (max of MTP drafts and echo max)
     verify_max: usize,
+    /// permanent DeltaNet rollback snapshots pre-allocated per session (`drafts` when the arena hosts echo snapshots)
+    snap_perm: usize,
     /// the vision tower (a projector beside the model), its weights read on demand
     vision: Option<Vision>,
     /// the pictures prompts name (`add_picture`), by key: the tower's rows
@@ -1973,14 +1985,37 @@ impl<'g> Qwen4<'g> {
         // all, the most room for experts - but only a session past 64K of its own gets a hot pool: a pool works from
         // ~32K cells, a 32K session's whole context; 4 slots of 32K with pools held 660 fewer experts, decode -10%)
         let each = want_tokens.div_ceil(sessions);
-        let echo = EchoPol::of_env(mtp.is_some());
-        if let Some(ep) = echo {
-            log(format!("qwen4: prompt-lookup echoes (O(1) bigram index): min={}, max={}, share={:.2}{}", ep.min, ep.max, ep.share,
-                        if mtp.is_none() { " (standalone, no MTP weights)" } else { "" }));
-        }
+        // Keep echo rollback snapshots out of the VRAM expert budget by hosting them in the idle prompt arena
+        // during echo verify passes (`t <= 17` needs < 48 MiB of arena scratch).
+        let gdn_snap = g.gdn_snap_bytes();
+        let arena_snap_cap = arena.len().saturating_sub(48 << 20) / gdn_snap.max(1);
+        let explicit_max = env_usize("NS_QW4_ECHO_MAX").is_some();
+        let echo = EchoPol::of_env(mtp.is_some(), drafts).map(|mut ep| {
+            if !explicit_max && arena_snap_cap > 0 {
+                ep.max = ep.max.min(arena_snap_cap.max(drafts));
+            }
+            ep
+        });
         let verify_max = if mtp.is_some() { drafts.max(echo.map_or(0, |p| p.max)) } else { echo.map_or(0, |p| p.max) };
+        let snap_perm = if verify_max == 0 {
+            0
+        } else if arena_snap_cap >= verify_max {
+            drafts
+        } else {
+            verify_max
+        };
+        if let Some(ep) = echo {
+            log(format!(
+                "qwen4: prompt-lookup echoes (O(1) bigram index): min={}, max={}, share={:.2}{}{}",
+                ep.min,
+                ep.max,
+                ep.share,
+                if mtp.is_none() { " (standalone, no MTP weights)" } else { "" },
+                if snap_perm < verify_max { " (arena snapshots, 0 extra expert VRAM)" } else { "" }
+            ));
+        }
         // drafting's own state a session (the DeltaNet snapshots, the n-gram state's copy, the pass's streams; its cache is in kv_per_token)
-        let d_fixed = if verify_max > 0 { g.draft_state(verify_max) } else { 0 };
+        let d_fixed = if verify_max > 0 { g.draft_state_for(snap_perm, verify_max) } else { 0 };
         // (records in host memory: each sealed cache's hot pool)
         let pools = if sj_on() && sj_host(each) && sj_pool_cells() > 0 {
             (g.qsa_layers() + usize::from(g.mtp && !sj_draft_half(each))) * SjPool::bytes(sj_pool_cells(), g.heads_kv)
@@ -2131,7 +2166,7 @@ impl<'g> Qwen4<'g> {
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
                    prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), tail_rows: std::sync::atomic::AtomicUsize::new(0), ple_pre: Mutex::new(None), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), prompt_half: std::env::var("NS_QW4_PROMPT_MM").map_or(true, |v| v != "rows"), stage_late: std::env::var("NS_QW4_STAGE_ORDER").is_ok_and(|v| v == "late"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
                    hc_cnt,
-                   io, io_next, rows_read, gguf_moe, tables: Mutex::new((tables_host, tables_dev)), stage_hold: std::sync::atomic::AtomicBool::new(false), i8w: Mutex::new(None), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, echo, verify_max, vision, pictures: Mutex::new(std::collections::HashMap::new()),
+                   io, io_next, rows_read, gguf_moe, tables: Mutex::new((tables_host, tables_dev)), stage_hold: std::sync::atomic::AtomicBool::new(false), i8w: Mutex::new(None), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, echo, verify_max, snap_perm, vision, pictures: Mutex::new(std::collections::HashMap::new()),
                    image_token };
         q.draft_map(log)?;
         q.warm_gemm();
@@ -4487,8 +4522,13 @@ impl<'g> Qwen4<'g> {
     /// (`draw`, with pick: each row's token drawn on the GPU - the temperature and top-p, a uniform a position from the
     /// seed - instead of its argmax; nothing reads the logits either way)
     fn pass_x(&self, s: &mut QSession, tokens: &[u32], n_out: usize, pick: bool, draw: Option<nextcuda_llm::DeviceSampling>) -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
+        let w = self.work.lock().unwrap();
+        self.pass_locked(&w, s, tokens, n_out, pick, draw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pass_locked(&self, _w: &std::sync::MutexGuard<'_, ()>, s: &mut QSession, tokens: &[u32], n_out: usize, pick: bool, draw: Option<nextcuda_llm::DeviceSampling>) -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
         let t_in = Instant::now();
-        let _w = self.work.lock().unwrap();
         let t = tokens.len();
         if t == 0 {
             return Ok((Vec::new(), Vec::new()));
@@ -4573,6 +4613,14 @@ impl<'g> Qwen4<'g> {
         let snapping = s.draft.is_some() && (2..=self.verify_max + 1).contains(&t);
         if let Some(ds) = s.draft.as_mut() {
             ds.of = None;
+            ds.tmp_snaps.clear();
+            if snapping && t - 1 > self.snap_perm {
+                let mut tmp = Vec::with_capacity(s.gdn.len());
+                for (st, cv) in &s.gdn {
+                    tmp.push((a.bytes((t - 1) * st.len)?, a.bytes((t - 1) * cv.len)?));
+                }
+                ds.tmp_snaps = tmp;
+            }
         }
         let p0 = s.pos;
         let (mut gi, mut qi) = (0, 0);
@@ -4606,7 +4654,7 @@ impl<'g> Qwen4<'g> {
             v.push(s.ple.ptr() as usize);
             v.push(s.max_ctx);
             if let Some(ds) = &s.draft {
-                v.extend(ds.snaps.iter().flat_map(|x| [x.0.ptr() as usize, x.1.ptr() as usize]));
+                v.extend(ds.active_snaps().iter().flat_map(|x| [x.0.ptr() as usize, x.1.ptr() as usize]));
                 v.extend([ds.ple_old.ptr() as usize, ds.ple_rows.ptr() as usize]);
             }
             v.iter().fold(0xcbf2_9ce4_8422_2325usize, |h, x| (h ^ x).wrapping_mul(0x100_0000_01b3))
@@ -4772,7 +4820,10 @@ impl<'g> Qwen4<'g> {
                 Mixer::Gdn(_) if (t <= 8 && skip("gdn")) => gi += 1,
                 Mixer::Qsa(_) if (t <= 8 && skip("qsa")) => qi += 1,
                 Mixer::Gdn(m) => {
-                    let snap = s.draft.as_ref().filter(|_| snapping).map(|ds| (&ds.snaps[gi].0, &ds.snaps[gi].1));
+                    let snap = s.draft.as_ref().filter(|_| snapping).map(|ds| {
+                        let sn = ds.active_snaps();
+                        (&sn[gi].0, &sn[gi].1)
+                    });
                     self.gdn(m, &mut s.gdn[gi], &mixed, t, &out, snap)?;
                     gi += 1;
                     probe("deltanet", l);
@@ -5275,6 +5326,11 @@ impl<'g> Qwen4<'g> {
     /// rows from the pass's snapshots, the n-gram convolution's state remade from the one before the pass and the kept
     /// rows, the pending streams the last kept row's; the caches' later positions are written again by later passes
     fn rollback_in(&self, s: &mut QSession, keep: usize) -> Result<()> {
+        let w = self.work.lock().unwrap();
+        self.rollback_locked(&w, s, keep)
+    }
+
+    fn rollback_locked(&self, _w: &std::sync::MutexGuard<'_, ()>, s: &mut QSession, keep: usize) -> Result<()> {
         if keep == s.last_rows {
             return Ok(());
         }
@@ -5288,11 +5344,11 @@ impl<'g> Qwen4<'g> {
         if p0 + rows != s.pos || keep == 0 || keep >= rows {
             return Err(e(format!("qwen4: a rollback to {keep} of a pass of {rows} rows at {p0}; the session is at {}", s.pos)));
         }
-        let _w = self.work.lock().unwrap();
-        for ((st, cv), (ss, cs)) in s.gdn.iter().zip(&ds.snaps) {
+        for ((st, cv), (ss, cs)) in s.gdn.iter().zip(ds.active_snaps()) {
             st.copy_within(0, ss, (keep - 1) * st.len, st.len)?;
             cv.copy_within(0, cs, (keep - 1) * cv.len, cv.len)?;
         }
+        ds.tmp_snaps.clear();
         let hd = g.hc_dim();
         if g.ple_layer.is_some() {
             let lstate = (g.ple_conv - 1) * g.ple_dil;
@@ -5543,14 +5599,16 @@ impl<'g> Qwen4<'g> {
             } else {
                 None
             };
-            let mut snaps = Vec::with_capacity(gdn.len());
-            for (a, b) in &gdn {
-                snaps.push((DevBuf::new(&self.gpu, (v - 1) * a.len)?, DevBuf::new(&self.gpu, (v - 1) * b.len)?));
+            let mut snaps = Vec::with_capacity(if self.snap_perm > 0 { gdn.len() } else { 0 });
+            if self.snap_perm > 0 {
+                for (a, b) in &gdn {
+                    snaps.push((DevBuf::new(&self.gpu, self.snap_perm * a.len)?, DevBuf::new(&self.gpu, self.snap_perm * b.len)?));
+                }
             }
             let pend = DevBuf::f32(&self.gpu, hd)?;
             pend.fill(0)?;
             Some(DraftState { cache, pend, chain: DevBuf::f32(&self.gpu, hd)?, rows: DevBuf::f32(&self.gpu, v * hd)?, snaps,
-                              ple_old: DevBuf::new(&self.gpu, ple.len)?, ple_rows: DevBuf::f32(&self.gpu, v * hd)?, of: None })
+                              tmp_snaps: Vec::new(), ple_old: DevBuf::new(&self.gpu, ple.len)?, ple_rows: DevBuf::f32(&self.gpu, v * hd)?, of: None })
         } else {
             None
         };
@@ -5721,7 +5779,10 @@ impl Engine for Qwen4<'_> {
                 let draw = if greedy || !device_sample_on() { None } else { smp.device() };
                 let pick = greedy || draw.is_some();
                 let t0 = Instant::now();
-                let (logits, picks) = self.pass_x(s, &rows, rows.len(), pick, draw)?;
+                // Hold `self.work` across verify pass + rollback so transient arena snapshots (`ds.tmp_snaps`)
+                // cannot be overwritten by another concurrent session before rollback finishes.
+                let w = self.work.lock().unwrap();
+                let (logits, picks) = self.pass_locked(&w, s, &rows, rows.len(), pick, draw)?;
                 prof(0, rows.len(), t0);
                 let n = if pick { picks.len() } else { logits.len() };
                 let mut out = Vec::with_capacity(rows.len());
@@ -5738,8 +5799,11 @@ impl Engine for Qwen4<'_> {
                     break;
                 }
                 if out.len() < rows.len() {
-                    self.rollback_in(s, out.len())?;
+                    self.rollback_locked(&w, s, out.len())?;
+                } else if let Some(ds) = s.draft.as_mut() {
+                    ds.tmp_snaps.clear();
                 }
+                drop(w);
                 if d.cf.n > 0 {
                     d.cf.on_accept(out.len() - 1);
                 } else {

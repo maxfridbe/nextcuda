@@ -468,17 +468,17 @@ __device__ __forceinline__ uint32_t halves(float a, float b) {
 }
 
 constexpr int QSH_STR = LAT / 2 + 4;   // 260 words: 8 heads x 4 lanes -> 32 distinct banks (zero conflicts)
-constexpr size_t ATTEND_MANY_SMEM = (size_t) TILE * (LAT / 2) * 4 + (size_t) 4 * 8 * TILE * 2 + (size_t) 4 * 8 * QSH_STR * 4;
+constexpr size_t ATTEND_MANY_SMEM = (size_t) TILE * (LAT / 2) * 4 + (size_t) 8 * 8 * TILE * 2 + (size_t) 8 * 8 * QSH_STR * 4;
 
-__global__ void __launch_bounds__(128, 1) attend_many_k(const float* qa, const uint8_t* cache, float* u, int64_t H, int64_t pos0, float scale, const int32_t* sel,
+__global__ void __launch_bounds__(256, 1) attend_many_k(const float* qa, const uint8_t* cache, float* u, int64_t H, int64_t pos0, float scale, const int32_t* sel,
                                                         const int32_t* cnt, int64_t K) {
     extern __shared__ __align__(16) uint8_t sm_raw[];
     uint32_t (*cell)[LAT / 2] = reinterpret_cast<uint32_t (*)[LAT / 2]>(sm_raw);
     __half (*ps)[8][TILE] = reinterpret_cast<__half (*)[8][TILE]>(sm_raw + (size_t) TILE * (LAT / 2) * 4);
-    uint32_t (*qsh)[8][QSH_STR] = reinterpret_cast<uint32_t (*)[8][QSH_STR]>(sm_raw + (size_t) TILE * (LAT / 2) * 4 + (size_t) 4 * 8 * TILE * 2);
-    const int64_t t = blockIdx.x / (H / 32), p = pos0 + t;
+    uint32_t (*qsh)[8][QSH_STR] = reinterpret_cast<uint32_t (*)[8][QSH_STR]>(sm_raw + (size_t) TILE * (LAT / 2) * 4 + (size_t) 8 * 8 * TILE * 2);
+    const int64_t t = blockIdx.x / (H / 64), p = pos0 + t;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, j = (lane & 3) * 2, q4 = lane & 3;
-    const int64_t h0 = (blockIdx.x % (H / 32)) * 32 + w * 8;
+    const int64_t h0 = (blockIdx.x % (H / 64)) * 64 + w * 8;
     const int ns = cnt ? cnt[t] : -1;
     const int64_t tail = 4 * ((p + 1) / 4);
     const int n = (int) (ns < 0 ? p + 1 : 4 * (int64_t) ns + (p + 1 - tail));
@@ -499,8 +499,8 @@ __global__ void __launch_bounds__(128, 1) attend_many_k(const float* qa, const u
     for (int at = 0; at < n; at += TILE) {
         __syncthreads();
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int b = threadIdx.x * 4 + k, r = b >> 5, ch = b & 31, i = at + r;   // 16 values of cell r: two chunks
+        for (int k = 0; k < 2; ++k) {
+            const int b = threadIdx.x * 2 + k, r = b >> 5, ch = b & 31, i = at + r;   // 16 values of cell r: two chunks
             uint32_t v[8] = {};
             if (i < n) {
                 const int64_t c = ns < 0 ? i : i < 4 * ns ? 4 * (int64_t) sel[t * K + i / 4] + i % 4 : tail + (i - 4 * ns);
@@ -850,13 +850,13 @@ int ns_llm_glm5next_attend(ns_gpu* g, const float* qa, const void* cache, float*
 int ns_llm_glm5next_attend_many(ns_gpu* g, const float* qa, const void* cache, float* u, int64_t T, int64_t H, int64_t pos0, float scale, const int32_t* sel,
                                 const int32_t* cnt, int64_t K) {
     GLM_BEGIN(T <= 0);
-    if (H % 32 != 0) return ns_fail("ns_llm_glm5next_attend_many: a multiple of 32 heads");
+    if (H % 64 != 0) return ns_fail("ns_llm_glm5next_attend_many: a multiple of 64 heads");
     static bool sized[64] = {};
     if (!sized[g->dev & 63]) {
         NS_CU(cudaFuncSetAttribute(attend_many_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) ATTEND_MANY_SMEM));
         sized[g->dev & 63] = true;
     }
-    attend_many_k<<<(unsigned) (T * (H / 32)), 128, ATTEND_MANY_SMEM, g->q>>>(qa, (const uint8_t*) cache, u, H, pos0, scale, sel, cnt, K);
+    attend_many_k<<<(unsigned) (T * (H / 64)), 256, ATTEND_MANY_SMEM, g->q>>>(qa, (const uint8_t*) cache, u, H, pos0, scale, sel, cnt, K);
     GLM_END
 }
 

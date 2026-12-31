@@ -30,10 +30,11 @@ __device__ __forceinline__ uint32_t halves(float a, float b) {
     return (uint32_t) __half_as_ushort(__float2half_rn(a)) | (uint32_t) __half_as_ushort(__float2half_rn(b)) << 16;
 }
 
-// A block a row, 4 warps = 32 heads (8 heads/warp): the cells go through shared memory 16 at a time (a row's 16-byte
+// A block a row, 8 warps = 64 heads (8 heads/warp): the cells go through shared memory 16 at a time (a row's 16-byte
 // chunks swizzled so that 8 rows' reads meet no bank twice); the packed FP16 query fragments live in bank-free shared
-// memory instead of 72 registers/thread, eliminating the 120B sm_86 register spill while raising occupancy.
-constexpr int LING_NW = 4, LING_HB = LING_NW * 8;
+// memory (92 KiB total <= 99 KiB opt-in on sm_86/sm_120) instead of 72 registers/thread, keeping 0 spills while halving
+// KV cache reads relative to 32 heads/block.
+constexpr int LING_NW = 8, LING_HB = LING_NW * 8;
 constexpr int LING_E = ROW / 16, LING_EV = LAT / 16;
 struct LingAttendSmem {
     __align__(16) uint32_t cell[TILE][ROW / 2];
@@ -160,7 +161,7 @@ int ns_lings_attend(ns_gpu* g, const float* q, const void* cache, float* u, int6
                     int64_t K) {
     NS_TRY
     if (T <= 0) return 0;
-    if (H % LING_HB) return ns_fail("ns_lings_attend: the heads must be a multiple of 32");
+    if (H % LING_HB) return ns_fail("ns_lings_attend: the heads must be a multiple of 64");
     NS_CU(cudaSetDevice(g->dev));
     static bool raised[64] = {};
     if (!raised[g->dev & 63]) {
