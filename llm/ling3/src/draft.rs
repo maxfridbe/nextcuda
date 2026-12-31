@@ -218,7 +218,7 @@ impl Drafter {
             let qr = c.rms(&c.mm(&w.m[QA], &xn, Some(&a), t)?, &w.m[QAN].w, t, hp.q_lora, hp.eps)?;
             let kv = c.mm(&w.m[KVA], &xn, Some(&a), t)?;
             run!(c, cache_put(kv.fp(), w.m[KVN].w.fp(), rows.view(at * ROW, t * ROW)?.ptr(), n, pos as i64, hp.eps, base, halves))?;
-            let gate = c.mm(&w.m[GATE], &xn, None, t)?;
+            let gate = c.mm(&w.m[GATE], &xn, Some(&a), t)?;
             let q = c.mm(&w.m[QB], &qr, None, t)?;
             let qn = c.arena.f32(t * h * hp.nope)?;
             qn.copy_2d(0, hp.nope * 4, &q, 0, (hp.nope + hp.rot) * 4, hp.nope * 4, t * h)?;
@@ -265,6 +265,7 @@ impl Drafter {
         let hs = c.rms(&cur, &self.out_norm, max, d, hp.eps)?;
         let logits = c.mm(&m.output, &hs, None, max)?;
         let hv = hs.to_f32()?;
+        let best_id = c.arena.bytes(4)?;
         let (mut out, mut prev, mut p) = (Vec::with_capacity(max), x, 1f32);
         for (i, hr) in hv.chunks_exact(d).enumerate() {
             let w1 = q8_row(&self.w1, 256, prev as usize);
@@ -276,10 +277,11 @@ impl Drafter {
             let row = logits.view(i * hp.n_vocab * 4, hp.n_vocab * 4)?;
             let mark = c.arena.mark();
             run!(c, add(row.fp(), c.mm(&self.w2, &c.up(&w1)?, None, 1)?.fp(), hp.n_vocab as i64))?;
-            let v = row.to_f32()?;
+            run!(c, argmax(row.fp(), best_id.ptr().cast(), 1, hp.n_vocab as i64))?;
+            let mut id_bytes = [0u8; 4];
+            best_id.read(0, &mut id_bytes)?;
             c.arena.rewind(mark);
-            let best = v.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0;
-            prev = best as u32;
+            prev = u32::from_le_bytes(id_bytes);
             out.push(prev);
         }
         Ok(out)

@@ -19,6 +19,7 @@
 //! and the n-gram table is read from the file a row at a time. The kernels: `kernels/llm/qwen4/qw4.cu` and the
 //! qwen35, nemotronh and inkling2 engines' (ffi.rs).
 
+mod echo;
 mod ffi;
 pub mod cpu;
 pub mod ple;
@@ -26,7 +27,7 @@ pub mod vision;
 
 use std::any::Any;
 use std::ffi::{c_int, c_void};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use nextcuda_core::{Arena, DevBuf, Error, Gpu, HostBuf};
@@ -39,6 +40,10 @@ pub const ARCH: &str = "qwen4exp";
 
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "drafts", env: "NS_QW4_DRAFTS", value: "N", help: "tokens the GGUF's MTP layer drafts a step at most (default 1, at most 7; PIPESTOP ends a chain sooner; 0: none)", at: At::Load },
+    EngineOption { name: "echo", env: "NS_QW4_ECHO", value: "0|1", help: "prompt-lookup echoes via O(1) bigram voting: default on when MTP is loaded (0 extra VRAM); 1 enables standalone echoes even with NS_QW4_DRAFTS=0 (rollback snapshots only, no MTP weights); 0: off", at: At::Load },
+    EngineOption { name: "echo-min", env: "NS_QW4_ECHO_MIN", value: "N", help: "with echo: minimum matching prefix length, 2 to 24 (default 8)", at: At::Load },
+    EngineOption { name: "echo-max", env: "NS_QW4_ECHO_MAX", value: "N", help: "with echo: maximum echoed tokens proposed per step, 1 to 16 (default 4)", at: At::Load },
+    EngineOption { name: "echo-share", env: "NS_QW4_ECHO_SHARE", value: "P", help: "with echo: minimum share of votes an echo candidate needs (default 0.5)", at: At::Load },
     EngineOption { name: "kv", env: "NS_QW4_KV", value: "f16|sjk4", help: "the attention cache: half rows (f16, default) or llamAmpere's SJ-KVaRN 4/4 sealed records (sjk4: a quarter of the memory)", at: At::Load },
     EngineOption { name: "mtp-file", env: "NS_QW4_MTP_FILE", value: "PATH", help: "the MTP layer for a model without one (default: mtp-*.gguf beside the model)", at: At::Load },
     EngineOption { name: "vision", env: "NS_QW4_VISION", value: "PATH|0", help: "the vision tower (default: mmproj*.gguf beside the model; 0: none)", at: At::Load },
@@ -349,7 +354,7 @@ struct Mtp {
 /// its snapshots - each DeltaNet's state and convolution rows after each row but the last, the n-gram convolution's
 /// state before the pass and the pass's rows - so a verify pass can be cut back to its first rows
 struct DraftState {
-    cache: QsaCache,
+    cache: Option<QsaCache>,
     pend: DevBuf,
     chain: DevBuf,
     rows: DevBuf,
@@ -358,6 +363,58 @@ struct DraftState {
     ple_rows: DevBuf,
     /// the last pass was snapped: (its first position, its rows)
     of: Option<(usize, usize)>,
+}
+
+/// Prompt-lookup echo policy (Sneo O(1) bigram voting): enabled automatically when MTP is loaded (unless disabled)
+/// or standalone with `NS_QW4_ECHO=1` even when `NS_QW4_DRAFTS=0`.
+#[derive(Clone, Copy, Debug)]
+struct EchoPol {
+    min: usize,
+    max: usize,
+    share: f32,
+}
+
+impl EchoPol {
+    fn of_env(has_mtp: bool) -> Option<EchoPol> {
+        let on = match env_usize("NS_QW4_ECHO") {
+            Some(v) => v != 0,
+            None => has_mtp && env_usize("NS_QW4_COPY_FIRST").unwrap_or(4) > 0,
+        };
+        on.then(|| {
+            let max_default = env_usize("NS_QW4_COPY_FIRST").unwrap_or(4).max(1);
+            let min_default = env_usize("NS_QW4_COPY_FIRST_MIN").unwrap_or(8);
+            EchoPol {
+                min: env_usize("NS_QW4_ECHO_MIN").unwrap_or(min_default).clamp(2, echo::REACH),
+                max: env_usize("NS_QW4_ECHO_MAX").unwrap_or(max_default).clamp(1, 16),
+                share: std::env::var("NS_QW4_ECHO_SHARE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.5),
+            }
+        })
+    }
+}
+
+fn draft_graph_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("NS_QW4_DRAFT_GRAPH").is_ok_and(|v| v == "0"))
+}
+
+fn mtp_eh8_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_QW4_MTP_EH8").is_ok_and(|v| v == "1"))
+}
+
+fn mtp_attend_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_QW4_MTP_ATTEND").is_ok_and(|v| v == "1"))
+}
+
+fn device_sample_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("NS_QW4_DEVICE_SAMPLE").is_ok_and(|v| v == "0"))
+}
+
+fn ait_mma_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("NS_QW4_AIT_MMA").is_ok_and(|v| v == "0"))
 }
 
 /// The routed experts: each layer's 256 blobs (gate, up, down rows in NVFP4, then the FP32 scales). Every expert has a
@@ -794,6 +851,10 @@ pub struct Qwen4<'g> {
     mtp: Option<Mtp>,
     /// tokens drafted a step (NS_QW4_DRAFTS)
     drafts: usize,
+    /// prompt-lookup echo policy (NS_QW4_ECHO)
+    echo: Option<EchoPol>,
+    /// maximum speculative tokens verified in one pass (max of MTP drafts and echo max)
+    verify_max: usize,
     /// the vision tower (a projector beside the model), its weights read on demand
     vision: Option<Vision>,
     /// the pictures prompts name (`add_picture`), by key: the tower's rows
@@ -1278,6 +1339,7 @@ struct QDecoder {
     drafted: u64,
     accepted: u64,
     cf: CopyFirst,
+    ix: echo::Echo,
     ad: Adaptive,
 }
 
@@ -1911,8 +1973,14 @@ impl<'g> Qwen4<'g> {
         // all, the most room for experts - but only a session past 64K of its own gets a hot pool: a pool works from
         // ~32K cells, a 32K session's whole context; 4 slots of 32K with pools held 660 fewer experts, decode -10%)
         let each = want_tokens.div_ceil(sessions);
+        let echo = EchoPol::of_env(mtp.is_some());
+        if let Some(ep) = echo {
+            log(format!("qwen4: prompt-lookup echoes (O(1) bigram index): min={}, max={}, share={:.2}{}", ep.min, ep.max, ep.share,
+                        if mtp.is_none() { " (standalone, no MTP weights)" } else { "" }));
+        }
+        let verify_max = if mtp.is_some() { drafts.max(echo.map_or(0, |p| p.max)) } else { echo.map_or(0, |p| p.max) };
         // drafting's own state a session (the DeltaNet snapshots, the n-gram state's copy, the pass's streams; its cache is in kv_per_token)
-        let d_fixed = if mtp.is_some() { g.draft_state(drafts) } else { 0 };
+        let d_fixed = if verify_max > 0 { g.draft_state(verify_max) } else { 0 };
         // (records in host memory: each sealed cache's hot pool)
         let pools = if sj_on() && sj_host(each) && sj_pool_cells() > 0 {
             (g.qsa_layers() + usize::from(g.mtp && !sj_draft_half(each))) * SjPool::bytes(sj_pool_cells(), g.heads_kv)
@@ -2063,7 +2131,7 @@ impl<'g> Qwen4<'g> {
                    exact: std::env::var("NS_QW4_EXACT").is_ok_and(|v| v == "1"), ink_mv: std::env::var("NS_QW4_INK_MV").is_ok_and(|v| v == "1"),
                    prompt_int8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "1"), tail_rows: std::sync::atomic::AtomicUsize::new(0), ple_pre: Mutex::new(None), half: Mutex::new(None), prompt_q8: std::env::var("NS_QW4_PROMPT_INT8").is_ok_and(|v| v == "q8"), prompt_half: std::env::var("NS_QW4_PROMPT_MM").map_or(true, |v| v != "rows"), stage_late: std::env::var("NS_QW4_STAGE_ORDER").is_ok_and(|v| v == "late"), fuse: std::env::var("NS_QW4_FUSE").map_or(true, |v| v != "0"),
                    hc_cnt,
-                   io, io_next, rows_read, gguf_moe, tables: Mutex::new((tables_host, tables_dev)), stage_hold: std::sync::atomic::AtomicBool::new(false), i8w: Mutex::new(None), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, vision, pictures: Mutex::new(std::collections::HashMap::new()),
+                   io, io_next, rows_read, gguf_moe, tables: Mutex::new((tables_host, tables_dev)), stage_hold: std::sync::atomic::AtomicBool::new(false), i8w: Mutex::new(None), stage: Mutex::new((stage_host, stage_dev)), stage_ple, local_ids, mtp, drafts, echo, verify_max, vision, pictures: Mutex::new(std::collections::HashMap::new()),
                    image_token };
         q.draft_map(log)?;
         q.warm_gemm();
@@ -3870,7 +3938,7 @@ impl<'g> Qwen4<'g> {
     #[allow(clippy::too_many_arguments)]
     fn ait_moe(&self, types: (GType, GType, GType), x: &DevBuf, t: usize, pg: &DevBuf, pd: &DevBuf, tok: &DevBuf, slot: &DevBuf, up_off: usize, yg: &DevBuf,
                eo: &DevBuf, pairs: usize) -> Result<bool> {
-        if types != (GType::AIT3U, GType::AIT3U, GType::AIT3U) || pairs > 64 || std::env::var("NS_QW4_AIT_MMA").is_ok_and(|v| v == "0") {
+        if types != (GType::AIT3U, GType::AIT3U, GType::AIT3U) || pairs > 64 || !ait_mma_on() {
             return Ok(false);
         }
         let (k, a, g) = (self.k, &self.arena, &self.g);
@@ -4501,8 +4569,8 @@ impl<'g> Qwen4<'g> {
         let xs = a.f32(t * hd)?;
         // SAFETY: x0 [t][d], xs [t][hc][d].
         ffi::check(unsafe { (k.repeat)(raw, x0.fp(), xs.fp(), t as i64, g.hc as i64, d as i64) }, "streams")?;
-        // a verify pass (2 ..= drafts + 1 rows, drafting): every row's state kept for a rollback
-        let snapping = s.draft.is_some() && (2..=self.drafts + 1).contains(&t);
+        // a verify pass (2 ..= verify_max + 1 rows, drafting or echoing): every row's state kept for a rollback
+        let snapping = s.draft.is_some() && (2..=self.verify_max + 1).contains(&t);
         if let Some(ds) = s.draft.as_mut() {
             ds.of = None;
         }
@@ -4763,7 +4831,7 @@ impl<'g> Qwen4<'g> {
         // the MTP layer behind the pass: its cache over these rows (row i: token i with the final streams before it - the
         // pending ones, then this pass's), the last row's streams pending for the next draft
         if let (Some(ds), Some(_)) = (s.draft.as_mut(), &self.mtp) {
-            if t <= self.drafts + 1 {
+            if t <= self.verify_max + 1 {
                 ds.rows.copy_within(0, &xs, 0, t * hd * 4)?;
             }
             let mut r0 = 0;
@@ -4793,6 +4861,8 @@ impl<'g> Qwen4<'g> {
             }
             ds.pend.copy_within(0, &xs, (t - 1) * hd * 4, hd * 4)?;
             tm.mark(&self.gpu, "mtp");
+        }
+        if let Some(ds) = s.draft.as_mut() {
             if snapping {
                 ds.of = Some((p0, t));
             }
@@ -4944,20 +5014,28 @@ impl<'g> Qwen4<'g> {
         let out = DevBuf::new(gpu, n * rb)?;
         let idb = DevBuf::new(gpu, n * 4)?;
         idb.write(0, &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
-        let x = DevBuf::new(gpu, 32 * cols * 4)?;
-        let y = DevBuf::new(gpu, 32 * head.rows * 4)?;
-        for cb in 0..cols / 32 {
-            let mut xh = vec![0f32; 32 * cols];
-            for c in 0..32 {
-                xh[c * cols + cb * 32 + c] = 1.0;
+        // Fast path: gather only the `n` shortlisted rows of `head` in one GPU pass and quantize directly to Q4_0
+        // (reads ~230 MB once vs 256 identity-row matmuls reading 138 GB; bit-exact with q4_0_cols_k).
+        // SAFETY: `head.buf` holds [head.rows][cols] in `head.ty`, `idb` holds `n` validated row indices, `out` holds [n][rb].
+        let direct_rc = unsafe { (k.draft_head_q4_0)(self.raw(), head.ty.code() as c_int, head.buf.ptr(), cols as i64, idb.ptr().cast(), n as i64, out.ptr()) };
+        if direct_rc == 1 {
+            let x = DevBuf::new(gpu, 32 * cols * 4)?;
+            let y = DevBuf::new(gpu, 32 * head.rows * 4)?;
+            for cb in 0..cols / 32 {
+                let mut xh = vec![0f32; 32 * cols];
+                for c in 0..32 {
+                    xh[c * cols + cb * 32 + c] = 1.0;
+                }
+                x.write(0, &xh.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                for j in 0..4 {
+                    // SAFETY: x [32][cols] -> y [32][rows], 8 rows a product.
+                    self.mm(head, unsafe { x.fp().add(8 * j * cols) }, 8, unsafe { y.fp().add(8 * j * head.rows) })?;
+                }
+                // SAFETY: y [32][rows], ids [n], out [n][rb].
+                ffi::check(unsafe { (k.q4_0_cols)(self.raw(), y.fp(), head.rows as i64, idb.ptr().cast(), n as i64, out.ptr(), rb as i64, cb as i64) }, "draft head q4_0")?;
             }
-            x.write(0, &xh.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
-            for j in 0..4 {
-                // SAFETY: x [32][cols] -> y [32][rows], 8 rows a product.
-                self.mm(head, unsafe { x.fp().add(8 * j * cols) }, 8, unsafe { y.fp().add(8 * j * head.rows) })?;
-            }
-            // SAFETY: y [32][rows], ids [n], out [n][rb].
-            ffi::check(unsafe { (k.q4_0_cols)(self.raw(), y.fp(), head.rows as i64, idb.ptr().cast(), n as i64, out.ptr(), rb as i64, cb as i64) }, "draft head q4_0")?;
+        } else {
+            ffi::check(direct_rc, "draft head q4_0")?;
         }
         self.gpu.sync()?;
         log(format!("qwen4: draft head: {n} of {nv} rows (from {path}) as Q4_0, {:.1} MiB, built in {:.2} s", (n * rb) as f64 / (1u64 << 20) as f64, t0.elapsed().as_secs_f64()));
@@ -4984,8 +5062,9 @@ impl<'g> Qwen4<'g> {
         let gsz = g.idx_group.max(1);
         let kvb = (p0 + t).next_multiple_of(kv_bucket().max(gsz)).min(cap);
         let dense = (p0 + t) / gsz <= g.idx_budget / gsz;
-        let key = (h.ptr() as usize, ds.cache.k.ptr() as usize ^ cap.rotate_left(40), dense);
-        let use_graph = rp.is_none() && self.graph_on && self.replay && !self.time.on && t == 1 && !std::env::var("NS_QW4_DRAFT_GRAPH").is_ok_and(|v| v == "0");
+        let Some(cache) = ds.cache.as_ref() else { return Ok(None) };
+        let key = (h.ptr() as usize, cache.k.ptr() as usize ^ cap.rotate_left(40), dense);
+        let use_graph = rp.is_none() && self.graph_on && self.replay && !self.time.on && t == 1 && draft_graph_on();
         let (kept, capture) = if use_graph {
             let mut gs = self.draft_graphs.lock().unwrap();
             let kept = gs.0.iter().find(|x| x.0 == key && x.2 == kvb).map(|x| x.1).filter(|x| *x != 0);
@@ -5068,10 +5147,11 @@ impl<'g> Qwen4<'g> {
         // each read the whole matrix again: 26 us a prompt token. A few rows: 8 a product, the tensor-core products'
         // most - NS_QW4_MTP_EH8=1 keeps that for every pass)
         let rows = t * g.hc;
-        if rows > 8 && !std::env::var("NS_QW4_MTP_EH8").is_ok_and(|v| v == "1") {
+        let eh8 = mtp_eh8_on();
+        if rows > 8 && !eh8 {
             self.mm(&m.eh, cat.fp(), rows, r.fp())?;
         }
-        let mut r0 = if rows > 8 && !std::env::var("NS_QW4_MTP_EH8").is_ok_and(|v| v == "1") { rows } else { 0 };
+        let mut r0 = if rows > 8 && !eh8 { rows } else { 0 };
         while r0 < rows {
             let n = 8.min(rows - r0);
             // SAFETY: rows r0..r0+n of cat [rows][2 d] and r [rows][d].
@@ -5085,8 +5165,9 @@ impl<'g> Qwen4<'g> {
         let out = a.f32(t * d)?;
         let Mixer::Qsa(q) = &ly.mixer else { return Err(e("the MTP layer is not a QSA layer")) };
         // (cache rows: their keys and values only - NS_QW4_MTP_ATTEND=1 attends them anyway, a check)
-        let attend = best.is_some() || std::env::var("NS_QW4_MTP_ATTEND").is_ok_and(|v| v == "1");
-        self.qsa(q, &ds.cache, p0, cap, &mixed, t, if attend { Some(&out) } else { None }, pd, rp)?;
+        let attend = best.is_some() || mtp_attend_on();
+        let cache = ds.cache.as_ref().ok_or_else(|| e("mtp cache missing"))?;
+        self.qsa(q, cache, p0, cap, &mixed, t, if attend { Some(&out) } else { None }, pd, rp)?;
         self.time.mark(&self.gpu, "m: qsa");
         let Some(best) = best else { return Ok(()) };
         // SAFETY: r [t][hc][d], out [t][d], inj [t][hc].
@@ -5218,7 +5299,9 @@ impl<'g> Qwen4<'g> {
             // SAFETY: the pass's rows [rows][hd], the state before it and the state [lstate][hd].
             ffi::check(unsafe { (self.k.ple_state)(self.raw(), ds.ple_rows.fp(), ds.ple_old.fp(), s.ple.fp(), keep as i64, hd as i64, lstate as i64) }, "ple rollback")?;
         }
-        ds.pend.copy_within(0, &ds.rows, (keep - 1) * hd * 4, hd * 4)?;
+        if self.mtp.is_some() {
+            ds.pend.copy_within(0, &ds.rows, (keep - 1) * hd * 4, hd * 4)?;
+        }
         ds.of = None;
         s.hist.truncate(s.hist.len() - (rows - keep));
         s.spans.retain(|sp| sp.start < p0 + keep);
@@ -5447,14 +5530,18 @@ impl<'g> Qwen4<'g> {
         }
         let ple = DevBuf::new(&self.gpu, ((g.ple_conv - 1) * g.ple_dil * g.hc_dim() * 4).max(4))?;
         ple.fill(0)?;
-        let draft = if self.mtp.is_some() {
-            let (hd, v) = (g.hc_dim(), self.drafts + 1);
-            // the drafts' cache: half rows (sj_draft_half), or sealed as the layers'
-            let cache = if scr.is_some() && sj_draft_half(max_ctx) {
-                QsaCache { k: DevBuf::new(&self.gpu, kvh)?, v: DevBuf::new(&self.gpu, kvh)?, iraw: DevBuf::new(&self.gpu, max_ctx * g.idx_dim * 4)?,
-                           ick: DevBuf::new(&self.gpu, (max_ctx / g.idx_group + 1) * g.idx_dim * 2)?, sj: None }
+        let draft = if self.verify_max > 0 {
+            let (hd, v) = (g.hc_dim(), self.verify_max + 1);
+            // the drafts' cache: allocated only when the MTP layer is loaded (standalone echoes need only snapshots)
+            let cache = if self.mtp.is_some() {
+                Some(if scr.is_some() && sj_draft_half(max_ctx) {
+                    QsaCache { k: DevBuf::new(&self.gpu, kvh)?, v: DevBuf::new(&self.gpu, kvh)?, iraw: DevBuf::new(&self.gpu, max_ctx * g.idx_dim * 4)?,
+                               ick: DevBuf::new(&self.gpu, (max_ctx / g.idx_group + 1) * g.idx_dim * 2)?, sj: None }
+                } else {
+                    new_qsa()?
+                })
             } else {
-                new_qsa()?
+                None
             };
             let mut snaps = Vec::with_capacity(gdn.len());
             for (a, b) in &gdn {
@@ -5526,13 +5613,13 @@ impl Engine for Qwen4<'_> {
         self.load_bytes
     }
     fn has_draft(&self) -> bool {
-        self.mtp.is_some()
+        self.mtp.is_some() || self.echo.is_some()
     }
     fn prefill_chunk(&self) -> usize {
         self.chunk
     }
     fn max_verify(&self) -> usize {
-        self.drafts + 1
+        self.verify_max + 1
     }
     fn max_ctx(&self) -> Option<usize> {
         Some(self.fit.min(self.g.ctx))
@@ -5560,7 +5647,7 @@ impl Engine for Qwen4<'_> {
         s.hist.clear();
         s.spans.clear();
         if let Some(ds) = s.draft.as_mut() {
-            if let Some(sj) = &ds.cache.sj {
+            if let Some(sj) = ds.cache.as_ref().and_then(|c| c.sj.as_ref()) {
                 sj.sealed.fill(0)?;
             }
             ds.pend.fill(0)?;
@@ -5609,10 +5696,10 @@ impl Engine for Qwen4<'_> {
         false
     }
     fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
-        Decoder::new(QDecoder { logits: Some(logits), next: None, draft, drafts: Vec::new(), drafted: 0, accepted: 0, cf: CopyFirst::from_env(), ad: Adaptive::new(self.drafts) })
+        Decoder::new(QDecoder { logits: Some(logits), next: None, draft, drafts: Vec::new(), drafted: 0, accepted: 0, cf: CopyFirst::from_env(), ix: echo::Echo::default(), ad: Adaptive::new(self.drafts) })
     }
     fn decoder_after(&self, next: u32, draft: bool) -> Decoder {
-        Decoder::new(QDecoder { logits: None, next: Some(next), draft, drafts: Vec::new(), drafted: 0, accepted: 0, cf: CopyFirst::from_env(), ad: Adaptive::new(self.drafts) })
+        Decoder::new(QDecoder { logits: None, next: Some(next), draft, drafts: Vec::new(), drafted: 0, accepted: 0, cf: CopyFirst::from_env(), ix: echo::Echo::default(), ad: Adaptive::new(self.drafts) })
     }
     /// A step: the pending token and its drafts verified in one pass; the tokens sampled while each matches the draft
     /// before it, a rejected draft's rows cut back; then the next drafts after the last token
@@ -5631,7 +5718,7 @@ impl Engine for Qwen4<'_> {
                 // greedy: the argmax on the GPU; a sampler that allows it (no logprobs): the draws there too, each verify row's
                 // logits never copied to the host (~0.3 ms a row); NS_QW4_DEVICE_SAMPLE=0: drawn on the host
                 let greedy = smp.greedy();
-                let draw = if greedy || std::env::var("NS_QW4_DEVICE_SAMPLE").is_ok_and(|v| v == "0") { None } else { smp.device() };
+                let draw = if greedy || !device_sample_on() { None } else { smp.device() };
                 let pick = greedy || draw.is_some();
                 let t0 = Instant::now();
                 let (logits, picks) = self.pass_x(s, &rows, rows.len(), pick, draw)?;
@@ -5666,11 +5753,23 @@ impl Engine for Qwen4<'_> {
         d.next = Some(tail);
         if drafting {
             let t0 = Instant::now();
-            let cap = self.drafts.max(1).min(s.max_ctx.saturating_sub(s.pos + 1));
-            let want = d.cf.want(cap);
-            let span = if want > 0 { d.cf.propose(&s.hist, tail, want) } else { Vec::new() };
+            let room = s.max_ctx.saturating_sub(s.pos + 1);
+            let span = if let Some(ep) = self.echo {
+                let cap = ep.max.min(self.verify_max).min(room);
+                let want = if d.cf.max > 0 { d.cf.want(cap) } else { cap };
+                if want > 0 {
+                    d.ix.sync(&s.hist);
+                    d.ix.chain(tail, ep.min, want, ep.share)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                let cap = self.verify_max.max(1).min(room);
+                let want = d.cf.want(cap);
+                if want > 0 { d.cf.propose(&s.hist, tail, want) } else { Vec::new() }
+            };
             if span.is_empty() {
-                d.drafts = self.draft(s, tail, d.ad.depth(self.drafts))?;
+                d.drafts = if self.mtp.is_some() { self.draft(s, tail, d.ad.depth(self.drafts))? } else { Vec::new() };
             } else {
                 d.cf.n = span.len();
                 d.drafts = span;
@@ -5718,7 +5817,7 @@ impl Engine for Qwen4<'_> {
             }
         }
         // the drafts' sealed cache: its count follows the position (what it holds is only a draft's guess)
-        if let Some(sj) = s.draft.as_ref().and_then(|d| d.cache.sj.as_ref()) {
+        if let Some(sj) = s.draft.as_ref().and_then(|d| d.cache.as_ref()).and_then(|c| c.sj.as_ref()) {
             let n = (ck.pos.saturating_sub(SJ_S + sj_tail()) / SJ_G).min(sj.ngmax) as i32;
             sj.sealed.write(0, &n.to_le_bytes())?;
         }

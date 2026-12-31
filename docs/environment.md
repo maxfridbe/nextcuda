@@ -317,7 +317,7 @@ Ling-3.3-flash (`llm/ling3`, `kernels/llm/ling3`; docs/ports/ling33.md). `nextcu
 | `NS_LING3_DRAFT` | none | The DSpark drafter's file (Xylolabs' dspark-Ling-3.3-flash-Q4_K_M.gguf): up to 4 drafts a pass, checked by the model, so the text is the same. Costs 3.3 GiB of RAM and ~0.9 GiB of VRAM (--opt-draft) | llm ling3 |
 | `NS_LING3_DRAFT_MAX` | 4 | Drafts a pass checks at most, 1 to 5 (--opt-draft-max) | llm ling3 |
 | `NS_LING3_DRAFT_MIN` | 0.4 | A block's drafts are taken while the drafter gives all of them together at least this chance (--opt-draft-min) | llm ling3 |
-| `NS_LING3_ECHO` | 0 | `1`: drafts taken from the conversation itself where its last tokens stood before (prompt lookup), verified up to 6 rows a pass: the same text, fewer passes on copies. Costs a second recurrent state (265 MB of VRAM a session) and 87 MB (--opt-echo) | llm ling3 |
+| `NS_LING3_ECHO` | 1 with `NS_LING3_DRAFT`, else 0 | `1`: drafts taken from the conversation itself where its last tokens stood before (prompt lookup), verified up to 6 rows a pass: the same text, fewer passes on copies. When `NS_LING3_DRAFT` is loaded the verify state is already present (0 extra VRAM); standalone costs a second recurrent state (265 MB of VRAM a session) and 87 MB (--opt-echo) | llm ling3 |
 | `NS_LING3_ECHO_MAX` | 5 | With echo: echoes a step drafts at most, 1 to 5 (--opt-echo-max) | llm ling3 |
 | `NS_LING3_ECHO_MIN` | 12 | With echo: tokens the context's end must match there at least, 2 to 24 (--opt-echo-min) | llm ling3 |
 | `NS_LING3_ECHO_SHARE` | 0.5 | With echo: the share of the earlier places' votes an echo needs (--opt-echo-share) | llm ling3 |
@@ -411,6 +411,10 @@ Qwen4-35B-A3B from a Basalt NVFP4 pack (`llm/qwen4`, `kernels/llm/qwen4`; [ports
 | `NS_QW4_DRAFT_MAP` | built in (a 248,320-token model) | A `llama-mtp-vocab-v1` shortlist the MTP draft head scores (its rows as Q4_0, built at load). Default: Basalt's Qwen4 list built into the engine (`llm/qwen4/data/qwen4-mtp-vocab.txt`, 106,056 ids: 5070 8K ~+2%, 3060 +4%); a path: that list (e.g. llamAmpere's `docs/mtp-vocab/flash_next_65536.txt`); `0`: the whole head | llm qwen4 |
 | `NS_QW4_PIPESTOP` | 0.88 | Stop drafting once the drafter's top-1 probability falls below this (llamAmpere's PIPESTOP); 0: always NS_QW4_DRAFTS drafts | llm qwen4 |
 | `NS_QW4_COPY_FIRST` | 4 | llamAmpere's copy-first: when the last `NS_QW4_COPY_FIRST_MIN` (8) tokens repeat an earlier stretch of the session, verify up to this many tokens copied from it instead of drafting (span starts at `NS_QW4_COPY_FIRST_START` 3, doubles on a full accept; `NS_QW4_COPY_FIRST_COOL` 2 rounds off after a poor one); 0: off | llm qwen4 |
+| `NS_QW4_ECHO` | auto (1 with MTP, 0 without) | O(1) bigram-hash prompt-lookup echoes (replaces `CopyFirst`'s linear scan): `1` also enables standalone echoes when `NS_QW4_DRAFTS=0` (allocates DeltaNet/PLE rollback snapshots without loading MTP weights); `0`: off (--opt-echo) | llm qwen4 |
+| `NS_QW4_ECHO_MIN` | 8 | With echo: minimum matching prefix length, 2 to 24 (--opt-echo-min) | llm qwen4 |
+| `NS_QW4_ECHO_MAX` | 4 | With echo: maximum echoed tokens proposed per step, 1 to 16 (--opt-echo-max) | llm qwen4 |
+| `NS_QW4_ECHO_SHARE` | 0.5 | With echo: minimum share of votes an echo candidate needs (--opt-echo-share) | llm qwen4 |
 | `NS_QW4_AUX` | 1 | The shared expert on a second work stream beside the routed experts (llamAmpere's aux stream; two graph branches); 0: in line | llm qwen4 |
 | `NS_QW4_AIT_GEMM` | 1 | Prompt passes' routed experts (AIT3_U) as one grouped int8 tensor-core GEMM a matrix, the routes tiled by expert on the device; 0: per-expert half dequant + cuBLAS | llm qwen4 |
 | `NS_QW4_AIT_GEMM_CHECK` | 0 | 1: each prompt layer's grouped-GEMM expert rows compared with the half-precision path (relative RMS printed; slow) | llm qwen4 |

@@ -38,7 +38,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "units", env: "NS_LING3_UNITS", value: "0|1", help: "a pass of drafts in two units of rows one layer apart, the host's and the card's work side by side: the same bits (default 0: more work for the CPU, slower once it is warm)", at: At::Load },
     EngineOption { name: "skip-file", env: "NS_LING3_SKIP_FILE", value: "SHARE", help: "lossy: decode leaves out experts of less than this share of a row's weight that lie only in the file (default 0)", at: At::Load },
     EngineOption { name: "skip-ram", env: "NS_LING3_SKIP_RAM", value: "SHARE", help: "lossy: the same for experts in RAM (default 0)", at: At::Load },
-    EngineOption { name: "echo", env: "NS_LING3_ECHO", value: "0|1", help: "drafts taken from the conversation itself where its last tokens stood before (prompt lookup), verified a few rows a pass: the same text, fewer passes on copies; a second recurrent state (265 MB of VRAM a session) and 87 MB (default 0)", at: At::Load },
+    EngineOption { name: "echo", env: "NS_LING3_ECHO", value: "0|1", help: "drafts taken from the conversation itself where its last tokens stood before (prompt lookup), verified a few rows a pass: the same text, fewer passes on copies; default 1 when a drafter is loaded (0 extra VRAM), else 0 (265 MB of VRAM a session + 87 MB)", at: At::Load },
     EngineOption { name: "echo-min", env: "NS_LING3_ECHO_MIN", value: "N", help: "with echo: tokens the context's end must match there at least, 2 to 24 (default 12)", at: At::Load },
     EngineOption { name: "echo-max", env: "NS_LING3_ECHO_MAX", value: "N", help: "with echo: echoes a step drafts at most, 1 to 5 (default 5)", at: At::Load },
     EngineOption { name: "echo-share", env: "NS_LING3_ECHO_SHARE", value: "P", help: "with echo: the share of the earlier places' votes an echo needs (default 0.5)", at: At::Load },
@@ -107,8 +107,8 @@ fn info(f: &Gguf) -> std::result::Result<String, String> {
 
 /// How the model is loaded: the environment's settings and the caller's
 pub fn options(o: &LoadOptions) -> Result<Options> {
-    let echo = EchoPol::of_env();
     let draft = std::env::var_os("NS_LING3_DRAFT").filter(|v| !v.is_empty() && v != "0").map(std::path::PathBuf::from);
+    let echo = EchoPol::of_env(draft.is_some());
     let sessions = o.kv.1.max(1);
     let ctx = if o.kv.0 == usize::MAX { 16384 * sessions } else { o.kv.0.max(256) };
     // (a mirror of 0 - `llm check` on one card - is no answer: the store needs RAM slots under the file's reads)
@@ -157,7 +157,8 @@ pub fn options(o: &LoadOptions) -> Result<Options> {
 
 fn load<'g>(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>> {
     let g = gpus.first().ok_or_else(|| e("no GPU"))?;
-    let echo = EchoPol::of_env();
+    let has_draft = std::env::var_os("NS_LING3_DRAFT").is_some_and(|v| !v.is_empty() && v != "0");
+    let echo = EchoPol::of_env(has_draft);
     if let Some(p) = echo {
         log(format!("ling3 echo: {p:?}"));
     }
@@ -203,8 +204,12 @@ pub struct EchoPol {
 }
 
 impl EchoPol {
-    fn of_env() -> Option<EchoPol> {
-        (var::<u8>("NS_LING3_ECHO").unwrap_or(0) != 0).then(|| EchoPol {
+    fn of_env(has_draft: bool) -> Option<EchoPol> {
+        let on = match var::<u8>("NS_LING3_ECHO") {
+            Some(v) => v != 0,
+            None => has_draft,
+        };
+        on.then(|| EchoPol {
             min: var("NS_LING3_ECHO_MIN").unwrap_or(12usize).clamp(2, crate::echo::REACH),
             max: var("NS_LING3_ECHO_MAX").unwrap_or(5usize).clamp(1, VERIFY - 1),
             share: var("NS_LING3_ECHO_SHARE").unwrap_or(0.5),
@@ -381,9 +386,11 @@ impl Engine for Served<'_> {
                     }
                     debug_assert_eq!(s.pos, p0 + out.len());
                     let (tried, kept) = (rows.len() as u64 - 1, out.len() as u64 - 1);
-                    let n = if echoed { &mut d.counts } else { &mut d.drafts };
-                    *n = (n.0 + tried, n.1 + kept);
-                    if !echoed {
+                    if echoed {
+                        d.ix.tell(tried as usize, kept as usize);
+                        d.counts = (d.counts.0 + tried, d.counts.1 + kept);
+                    } else {
+                        d.drafts = (d.drafts.0 + tried, d.drafts.1 + kept);
                         self.m.times.lock().unwrap_or_else(|x| x.into_inner()).kept += kept;
                     }
                     d.next = out.last().copied();

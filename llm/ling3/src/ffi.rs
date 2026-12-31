@@ -63,6 +63,7 @@ api! {
     fmv = "ns_llm_deepseek41_mv"(c_int, P, F, i64, FM, i64, i64, i64, i64);
     rms_norm = "ns_nh_rms_norm"(F, F, FM, i64, i64, f32);
     add = "ns_nh_add"(FM, F, i64);
+    argmax = "ns_nh_argmax"(F, IM, i64, i64);
     to_half = "ns_nh_to_half"(F, M, i64);
     gemm_f16 = "ns_nh_gemm_f16"(P, P, FM, i64, i64, i64);
     dequant_f16 = "ns_nh_dequant_f16"(c_int, P, i64, M);

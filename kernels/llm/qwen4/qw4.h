@@ -153,6 +153,7 @@ int ns_qw4_hc_upmix_rows(ns_gpu* g, int type, const void* w, const float* low, i
                          int64_t T, int64_t C, int64_t rank, int64_t G);
 int ns_qw4_argmax_p(ns_gpu* g, const float* x, int64_t n, int* out);
 int ns_qw4_q4_0_cols(ns_gpu* g, const float* cols, int64_t n_rows, const int* ids, int64_t n_sel, void* out, int64_t row_bytes, int64_t cb);
+int ns_qw4_draft_head_q4_0(ns_gpu* g, int ty, const void* head, int64_t cols, const int* ids, int64_t n_sel, void* out);
 int ns_qw4_eh_concat(ns_gpu* g, const float* a, const float* b, float* out, int64_t T, int64_t G, int64_t C, int swap);
 int64_t ns_qw4_sj_rec_bytes(void);
 int ns_qw4_sj_seal(ns_gpu* g, const void* rk, const void* rv, int64_t R, void* rec, int64_t ngmax, int32_t* sealed, int64_t Hkv, int64_t p0, const int64_t* p0d,

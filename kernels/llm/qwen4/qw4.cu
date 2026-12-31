@@ -1415,14 +1415,14 @@ __device__ __forceinline__ void mv_load(const uint8_t* row, int64_t i, float* w)
         // Q4_0 (ggml's): a block of 32 is a half d and 16 bytes, value j the low nibble of qs[j] (j < 16) or the high one
         // of qs[j - 16], (q - 8) d; 8 values at i % 32 in {0, 8, 16, 24}
         const uint8_t* p = row + (i / 32) * 18;
-        const float d = __half2float(__ushort_as_half(*(const uint16_t*) p));
+        const float d = __half2float(__ushort_as_half(__ldg((const uint16_t*) p)));
         const int k = (int) (i % 32), sh = k >= 16 ? 4 : 0;
-        const uint16_t* q = (const uint16_t*) (p + 2 + (k % 16));   // 2-byte aligned
+        const uint8_t* q = p + 2 + (k % 16);   // 2-byte aligned
+        const uint32_t w0 = ld32_2(q), w1 = ld32_2(q + 4);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint16_t v = q[j];
-            w[2 * j] = d * (float) (((v >> sh) & 15) - 8);
-            w[2 * j + 1] = d * (float) (((v >> (8 + sh)) & 15) - 8);
+        for (int e = 0; e < 4; ++e) {
+            w[e] = d * (float) ((int) ((w0 >> (8 * e + sh)) & 15u) - 8);
+            w[e + 4] = d * (float) ((int) ((w1 >> (8 * e + sh)) & 15u) - 8);
         }
     } else {
         // Q8_0: 8 values of a block of 32 (34 bytes: a half d, 32 int8), so the lanes of a warp read 8 consecutive
@@ -2705,6 +2705,60 @@ __global__ void q4_0_cols_k(const float* cols, int64_t n_rows, const int* ids, i
 int ns_qw4_q4_0_cols(ns_gpu* g, const float* cols, int64_t n_rows, const int* ids, int64_t n_sel, void* out, int64_t row_bytes, int64_t cb) {
     SETDEV(g);
     q4_0_cols_k<<<blocks(n_sel, 128), 128, 0, Q(g)>>>(cols, n_rows, ids, n_sel, (uint8_t*) out, row_bytes, cb);
+    NS_LAUNCH_CHECK();
+    return 0;
+}
+
+} // extern "C"
+
+// Direct shortlisted draft-head builder: gathers only ids[0..n_sel) from `head` (F32/Q4_0/Q8_0/Q6_K/BF16) in one pass
+// and quantizes each 32-value block directly to Q4_0 with q4_0_cols_k's exact arithmetic (reads ~230 MB once vs 138 GB).
+template <int TY>
+__global__ void draft_head_q4_0_k(const uint8_t* __restrict__ head, int64_t cols, const int* __restrict__ ids, int64_t n_sel,
+                                  uint8_t* __restrict__ out) {
+    const int64_t cb_tot = cols / 32;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_sel * cb_tot) return;
+    const int64_t sidx = idx / cb_tot, cb = idx % cb_tot;
+    const int64_t r = ids[sidx];
+    const uint8_t* row = head + r * mv_row_bytes<TY>(cols);
+    float v[32], amax = 0.0f, mx = 0.0f;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) mv_load<TY>(row, cb * 32 + 8 * q, &v[8 * q]);
+#pragma unroll
+    for (int c = 0; c < 32; ++c) {
+        if (fabsf(v[c]) > amax) { amax = fabsf(v[c]); mx = v[c]; }
+    }
+    const float d = mx / -8.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+    uint8_t* b = out + (sidx * cb_tot + cb) * 18;
+    const uint16_t dh = __half_as_ushort(__float2half(d));
+    b[0] = (uint8_t) (dh & 0xFF);
+    b[1] = (uint8_t) (dh >> 8);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int lo = min(15, (int) (v[j] * id + 8.5f)), hi = min(15, (int) (v[j + 16] * id + 8.5f));
+        b[2 + j] = (uint8_t) (lo | (hi << 4));
+    }
+}
+
+extern "C" {
+
+int ns_qw4_draft_head_q4_0(ns_gpu* g, int ty, const void* head, int64_t cols, const int* ids, int64_t n_sel, void* out) {
+    if (cols % 32 != 0 || (ty == 14 && cols % 256 != 0)) return 1;
+    if (ty != 0 && ty != 2 && ty != 8 && ty != 14 && ty != 30) return 1;
+    if (n_sel <= 0) return 0;
+    SETDEV(g);
+    const int64_t total = n_sel * (cols / 32);
+    const unsigned nb = blocks(total, 256);
+    const uint8_t* h = (const uint8_t*) head;
+    uint8_t* o = (uint8_t*) out;
+    switch (ty) {
+        case 0: draft_head_q4_0_k<0><<<nb, 256, 0, Q(g)>>>(h, cols, ids, n_sel, o); break;
+        case 2: draft_head_q4_0_k<2><<<nb, 256, 0, Q(g)>>>(h, cols, ids, n_sel, o); break;
+        case 8: draft_head_q4_0_k<8><<<nb, 256, 0, Q(g)>>>(h, cols, ids, n_sel, o); break;
+        case 14: draft_head_q4_0_k<14><<<nb, 256, 0, Q(g)>>>(h, cols, ids, n_sel, o); break;
+        case 30: draft_head_q4_0_k<30><<<nb, 256, 0, Q(g)>>>(h, cols, ids, n_sel, o); break;
+    }
     NS_LAUNCH_CHECK();
     return 0;
 }
