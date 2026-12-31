@@ -144,30 +144,34 @@ __global__ void gdn_out_k(const float* o, const float* z, int64_t zs, const floa
 // ---- the router ----
 
 // a warp a row: softmax(logits) -> topk(K) -> / sum (norm_topk_prob); the selection is the logits' (softmax keeps the
-// order), the weights the softmax over the chosen K when normalized
-__global__ void route_k(const float* logits, int32_t* ids, float* w, int64_t T, int64_t E, int64_t K, int norm) {
+// order), the weights the softmax over the chosen K when normalized. Templated on PER = ceil(E / 32) so E <= 256
+// keeps v[8] in registers (0 bytes stack frame, bit-exact).
+template <int PER>
+__global__ void route_k(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ w, int64_t T, int64_t E, int64_t K, int norm) {
     const int64_t t = blockIdx.x * (blockDim.x / WS) + threadIdx.x / WS;
     const int lane = threadIdx.x % WS;
     if (t >= T) return;
     const float* l = logits + t * E;
-    float v[32];
-    const int per = (int) ((E + WS - 1) / WS);
+    float v[PER];
     float mx = -INFINITY;
-    for (int i = 0; i < per; ++i) {
+#pragma unroll
+    for (int i = 0; i < PER; ++i) {
         const int64_t e = lane + (int64_t) i * WS;
         v[i] = e < E ? l[e] : -INFINITY;
         mx = fmaxf(mx, v[i]);
     }
     mx = warp_max(mx);
     float total = 0.0f;
-    for (int i = 0; i < per; ++i) total += (lane + (int64_t) i * WS < E) ? expf(v[i] - mx) : 0.0f;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) total += (lane + (int64_t) i * WS < E) ? expf(v[i] - mx) : 0.0f;
     total = warp_sum(total);
     float chosen_sum = 0.0f;
     for (int64_t k = 0; k < K; ++k) {
         // the largest left, the lowest index on a tie
         float bv = -INFINITY;
         int bi = 0x7fffffff;
-        for (int i = 0; i < per; ++i) {
+#pragma unroll
+        for (int i = 0; i < PER; ++i) {
             const int e = lane + i * WS;
             if (e < E && (v[i] > bv || (v[i] == bv && e < bi))) {
                 bv = v[i];
@@ -182,7 +186,9 @@ __global__ void route_k(const float* logits, int32_t* ids, float* w, int64_t T, 
                 bi = oi;
             }
         }
-        if ((bi % WS) == lane) v[bi / WS] = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < PER; ++i)
+            if (bi == lane + i * WS) v[i] = -INFINITY;
         const float p = expf(bv - mx);
         chosen_sum += p;
         if (lane == 0) {
@@ -2404,7 +2410,8 @@ int ns_qw4_route(ns_gpu* g, const float* logits, int32_t* ids, float* w, int64_t
     if (T <= 0) return 0;
     if (E > 32 * WS || K > E) return ns_fail("ns_qw4_route: at most 1024 experts, K of them");
     SETDEV(g);
-    route_k<<<blocks(T, 4), 4 * WS, 0, Q(g)>>>(logits, ids, w, T, E, K, norm);
+    if (E <= 8 * WS) route_k<8><<<blocks(T, 4), 4 * WS, 0, Q(g)>>>(logits, ids, w, T, E, K, norm);
+    else route_k<32><<<blocks(T, 4), 4 * WS, 0, Q(g)>>>(logits, ids, w, T, E, K, norm);
     NS_LAUNCH_CHECK();
     return 0;
 }

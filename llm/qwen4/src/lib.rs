@@ -3059,8 +3059,9 @@ impl<'g> Qwen4<'g> {
             self.time.mark(&self.gpu, "hc norm");
             // (t > 1, a native type: the gate's rows in the split layout - [t][rank], then the injection weights [t][hc],
             // contiguous, no copy; NS_QW4_HC_SL=0: one row after another, the weights gathered by a copy)
+            static HC_SL: OnceLock<bool> = OnceLock::new();
             let sl = t > 1 && h.inject.is_some() && matches!(lm.ty.code(), 0 | 2 | 8 | 14 | 30)
-                && !std::env::var("NS_QW4_HC_SL").is_ok_and(|v| v == "0");
+                && *HC_SL.get_or_init(|| !std::env::var("NS_QW4_HC_SL").is_ok_and(|v| v == "0"));
             unsafe {
                 for _ in 0..reps("hcgate") {
                 ffi::check((if sl { k.qmv_ep_sl } else { k.qmv_ep })(self.raw(), lm.ty.code() as c_int, lm.buf.ptr(), nrm.fp(), low.fp(), lm.cols as i64, r as i64,
@@ -3444,7 +3445,8 @@ impl<'g> Qwen4<'g> {
                     let cc = i32::from_le_bytes(nb).max(0) as usize;
                     let cp = cc.max(1).next_multiple_of(32);
                     let (mwc, rb) = (cp / 32, t.div_ceil(16));
-                    let rows_k = std::env::var("NS_QW4_SJ_ROWS").map_or(true, |v| v != "0");
+                    static SJ_ROWS: OnceLock<bool> = OnceLock::new();
+                    let rows_k = *SJ_ROWS.get_or_init(|| std::env::var("NS_QW4_SJ_ROWS").map_or(true, |v| v != "0"));
                     let (mask, live, nlive) = if rows_k { (a.bytes(4)?, a.bytes(4)?, a.bytes(4)?) } else { (a.bytes(t * mwc * 4)?, a.bytes(rb * mwc * 4)?, a.bytes(rb * 4)?) };
                     if !rows_k {
                     ffi::check((k.qsa_mask)(raw, idx2.ptr().cast(), nsel.ptr().cast(), cap_idx as i64, t as i64, mwc as i64, mask.ptr().cast(), live.ptr().cast(),
@@ -4046,7 +4048,10 @@ impl<'g> Qwen4<'g> {
         if t > MV_ROWS {
             if !self.ait_gemm(l, x, ids, t, types, ring, (&pg, &pd, &beg, &cnt, &tok, &slot), &yg, &eo)? {
                 self.moe_grouped(l, x, ids, t, types, &eo)?;
-            } else if std::env::var("NS_QW4_AIT_GEMM_CHECK").is_ok_and(|v| v == "1") {
+            } else if {
+                static AIT_GEMM_CHECK: OnceLock<bool> = OnceLock::new();
+                *AIT_GEMM_CHECK.get_or_init(|| std::env::var("NS_QW4_AIT_GEMM_CHECK").is_ok_and(|v| v == "1"))
+            } {
                 // a check: the grouped GEMM's rows against the half-precision cuBLAS path's (relative RMS, worst row)
                 let alt = a.f32(pairs * d)?;
                 self.moe_grouped(l, x, ids, t, types, &alt)?;

@@ -315,10 +315,10 @@ __global__ void rms_xq4_k(P4 p, int64_t T, int64_t n, float eps, int norm) {
     __shared__ float sh[32];
     const int64_t t = blockIdx.x;
     const int m = blockIdx.y;
-    const float* x = p.x[m] + t * n;
-    const float* w = p.w[m];
-    float* y = p.y[m];
-    void* q = p.q[m];
+    const float* x = (m == 0 ? p.x[0] : m == 1 ? p.x[1] : m == 2 ? p.x[2] : p.x[3]) + t * n;
+    const float* w = m == 0 ? p.w[0] : m == 1 ? p.w[1] : m == 2 ? p.w[2] : p.w[3];
+    float* y = m == 0 ? p.y[0] : m == 1 ? p.y[1] : m == 2 ? p.y[2] : p.y[3];
+    void* q = m == 0 ? p.q[0] : m == 1 ? p.q[1] : m == 2 ? p.q[2] : p.q[3];
     float inv = 1.0f;
     if (norm) {
         float ss = 0.0f;
@@ -337,7 +337,7 @@ __global__ void rms_xq4_k(P4 p, int64_t T, int64_t n, float eps, int norm) {
 // ---- the repacking ----
 // a thread a 32-value line of a row: its quants into the 0 8 1 9 ... order (Q8_0) or its codes as they are (NVFP4), its
 // scales after all the rows' quants
-__global__ void pack_k(int type, const uint8_t* raw, int64_t rows, int64_t n, uint8_t* dst) {
+__global__ void pack_k(int type, const uint8_t* __restrict__ raw, int64_t rows, int64_t n, uint8_t* __restrict__ dst) {
     const int64_t L = n / 32;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * L) return;
@@ -349,41 +349,79 @@ __global__ void pack_k(int type, const uint8_t* raw, int64_t rows, int64_t n, ui
         for (int v = 0; v < 32; ++v) q[qpos(v)] = (int8_t) b[2 + v];
         ((uint16_t*) sc)[r * L + l] = (uint16_t) (b[0] | (b[1] << 8));
     } else {
-        // NVFP4 blocks of 64: line l is half `l & 1` of block l / 2 (its two sub-blocks' scales and 16 code bytes)
+        // NVFP4 blocks of 64: line l is half `l & 1` of block l / 2 (36-byte stride -> 4-byte aligned)
         const uint8_t* b = raw + (r * (n / 64) + l / 2) * 36;
         const int h = (int) (l & 1);
-        uint8_t* q = dst + r * (n / 2) + l * 16;
-        for (int k = 0; k < 16; ++k) q[k] = b[4 + h * 16 + k];
-        sc[r * (n / 16) + l * 2] = b[h * 2];
-        sc[r * (n / 16) + l * 2 + 1] = b[h * 2 + 1];
+        const uint32_t* s = (const uint32_t*) (b + 4 + h * 16);
+        *(uint4*) (dst + r * (n / 2) + l * 16) = make_uint4(s[0], s[1], s[2], s[3]);
+        *(uint16_t*) (sc + r * (n / 16) + l * 2) = *(const uint16_t*) (b + h * 2);
     }
 }
 
-__device__ __forceinline__ float ue4m3_full(uint32_t x) { return ue4m3h(x); }
+__device__ __forceinline__ __half ue4m3_half(uint32_t x) {
+    if (x == 0 || x == 0x7F) return __ushort_as_half(0);
+    const uint32_t e = (x >> 3) & 0xF, m = x & 7;
+    if (e == 0) return __float2half_rn((float) m * (1.0f / 1024.0f));
+    return __ushort_as_half((uint16_t) (((e + 7) << 10) | (m << 7)));
+}
 
-// rows [row0, row0 + nr) of a repacked matrix back to half, in the values' own order
-__global__ void unpack_k(int type, const uint8_t* w, int64_t rows, int64_t row0, int64_t nr, int64_t n, __half* dst) {
+__device__ __forceinline__ void s8x4_to_h2(uint32_t q, __half2 dh, uint32_t& h0, uint32_t& h1) {
+    const uint32_t u = q ^ 0x80808080u;
+    const uint32_t p0 = __byte_perm(u, 0x64006400u, 0x5150u);
+    const uint32_t p1 = __byte_perm(u, 0x64006400u, 0x5352u);
+    const __half2 bias = __halves2half2(__ushort_as_half(0xE480), __ushort_as_half(0xE480));
+    const __half2 r0 = __hmul2(__hadd2(*(__half2*) &p0, bias), dh);
+    const __half2 r1 = __hmul2(__hadd2(*(__half2*) &p1, bias), dh);
+    h0 = *(const uint32_t*) &r0;
+    h1 = *(const uint32_t*) &r1;
+}
+
+// rows [row0, row0 + nr) of a repacked matrix back to half, in the values' own order (vectorized uint4 loads/stores)
+__global__ void unpack_k(int type, const uint8_t* __restrict__ w, int64_t rows, int64_t row0, int64_t nr, int64_t n, __half* __restrict__ dst) {
     const int64_t L = n / 32;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nr * L) return;
     const int64_t r = row0 + i / L, l = i % L;
     const uint8_t* sc = w + scales_at(type, rows, n);
-    __half* o = dst + (i / L) * n + l * 32;
+    uint4* out = (uint4*) (dst + (i / L) * n + l * 32);
     if (type == 8) {
-        const int8_t* q = (const int8_t*) w + r * n + l * 32;
-        const float d = __half2float(__ushort_as_half(((const uint16_t*) sc)[r * L + l]));
-        for (int v = 0; v < 32; ++v) o[v] = __float2half_rn(d * (float) q[qpos(v)]);
+        const uint4* qp = (const uint4*) (w + r * n + l * 32);
+        const uint4 qa = __ldg(qp), qb = __ldg(qp + 1);
+        const __half2 dh = __half2half2(__ushort_as_half(__ldg((const uint16_t*) sc + r * L + l)));
+        uint4 o0, o1, o2, o3;
+        s8x4_to_h2(__byte_perm(qa.x, qa.y, 0x6420u), dh, o0.x, o0.y);
+        s8x4_to_h2(__byte_perm(qa.z, qa.w, 0x6420u), dh, o0.z, o0.w);
+        s8x4_to_h2(__byte_perm(qa.x, qa.y, 0x7531u), dh, o1.x, o1.y);
+        s8x4_to_h2(__byte_perm(qa.z, qa.w, 0x7531u), dh, o1.z, o1.w);
+        s8x4_to_h2(__byte_perm(qb.x, qb.y, 0x6420u), dh, o2.x, o2.y);
+        s8x4_to_h2(__byte_perm(qb.z, qb.w, 0x6420u), dh, o2.z, o2.w);
+        s8x4_to_h2(__byte_perm(qb.x, qb.y, 0x7531u), dh, o3.x, o3.y);
+        s8x4_to_h2(__byte_perm(qb.z, qb.w, 0x7531u), dh, o3.z, o3.w);
+        out[0] = o0;
+        out[1] = o1;
+        out[2] = o2;
+        out[3] = o3;
     } else {
-        const uint8_t* q = w + r * (n / 2) + l * 16;
+        const uint4 c = __ldg((const uint4*) (w + r * (n / 2) + l * 16));
+        const uint16_t sb = __ldg((const uint16_t*) (sc + r * (n / 16) + l * 2));
+        const __half2 dh0 = __half2half2(ue4m3_half(sb & 0xFFu));
+        const __half2 dh1 = __half2half2(ue4m3_half(sb >> 8));
+        const uint32_t words[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
         for (int s = 0; s < 2; ++s) {
-            const float d = ue4m3_full(sc[r * (n / 16) + l * 2 + s]);
-            for (int j = 0; j < 8; ++j) {
-                const uint8_t c = q[s * 8 + j];
-                const int lo = c & 15, hi = c >> 4;
-                const float m[8] = {0, 1, 2, 3, 4, 6, 8, 12};
-                o[s * 16 + j] = __float2half_rn((lo & 8 ? -m[lo & 7] : m[lo & 7]) * d);
-                o[s * 16 + j + 8] = __float2half_rn((hi & 8 ? -m[hi & 7] : m[hi & 7]) * d);
-            }
+            const __half2 dh = s == 0 ? dh0 : dh1;
+            const uint32_t w0 = words[2 * s], w1 = words[2 * s + 1];
+            const uint32_t lo0 = (w0 & 0xFu) | (((w0 >> 8) & 0xFu) << 4) | (((w0 >> 16) & 0xFu) << 8) | (((w0 >> 24) & 0xFu) << 12);
+            const uint32_t lo1 = (w1 & 0xFu) | (((w1 >> 8) & 0xFu) << 4) | (((w1 >> 16) & 0xFu) << 8) | (((w1 >> 24) & 0xFu) << 12);
+            const uint32_t hi0 = ((w0 >> 4) & 0xFu) | (((w0 >> 12) & 0xFu) << 4) | (((w0 >> 20) & 0xFu) << 8) | (((w0 >> 28) & 0xFu) << 12);
+            const uint32_t hi1 = ((w1 >> 4) & 0xFu) | (((w1 >> 12) & 0xFu) << 4) | (((w1 >> 20) & 0xFu) << 8) | (((w1 >> 28) & 0xFu) << 12);
+            uint4 o0, o1;
+            s8x4_to_h2((uint32_t) dec4(lo0), dh, o0.x, o0.y);
+            s8x4_to_h2((uint32_t) dec4(lo1), dh, o0.z, o0.w);
+            s8x4_to_h2((uint32_t) dec4(hi0), dh, o1.x, o1.y);
+            s8x4_to_h2((uint32_t) dec4(hi1), dh, o1.z, o1.w);
+            out[2 * s] = o0;
+            out[2 * s + 1] = o1;
         }
     }
 }
