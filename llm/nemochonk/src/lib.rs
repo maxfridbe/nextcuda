@@ -43,6 +43,12 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "cpu", env: "NS_NC_CPU", value: "THREADS", help: "decode: host threads for the experts not on the card (default 8 with AVX-512 VNNI, else 0: uploaded)", at: At::Load },
 ];
 
+/// NS_NC_Q3K_TILES=1: Q3_K matrices through the int8 tile products too (default: the half expansion)
+fn q3k_tiles() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_NC_Q3K_TILES").is_ok_and(|v| v == "1"))
+}
+
 pub fn kind() -> EngineKind {
     EngineKind { archs: &[ARCH], name: "Mistral NemoChonk (gated delta products, MQA with a lightning indexer, latent MoE, hyper-connections)", load, info,
                  kernels: Some(selftest::kernels), chat: nextcuda_tok::nemochonk_chat, options: OPTIONS, prepare: None }
@@ -1364,8 +1370,9 @@ impl Nc {
             return ffi::check(unsafe { if t == 1 { (k.mmvq)(self.raw(), ty, w.buf.ptr(), qb.ptr(), y.fp(), kk, n, 1) } else {
                 (k.mmvq_one)(self.raw(), ty, w.buf.ptr(), qb.ptr(), y.fp(), kk, n, t as i64) } }, "mmvq");
         }
+        // (Q3_K by the half expansion: its int8 tiles move the scores - KL 0.053 on an A5000 - for no speed; NS_NC_Q3K_TILES=1)
         // SAFETY: arithmetic only.
-        if unsafe { (k.mmq_supported)(ty) } != 0 && kk % 256 == 0 {
+        if (ty != cpu::Q3_K || q3k_tiles()) && unsafe { (k.mmq_supported)(ty) } != 0 && kk % 256 == 0 {
             // SAFETY: arithmetic only.
             let layout = unsafe { (k.mmq_layout)(ty) };
             let found = xq.iter().find(|(l, _)| *l == layout).map(|(_, b)| b.view(0, b.len)).transpose()?;
