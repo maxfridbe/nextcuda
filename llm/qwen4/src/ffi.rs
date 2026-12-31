@@ -93,6 +93,7 @@ pub struct Api {
     pub quantize: unsafe extern "C" fn(G, F, i64, i64, M) -> c_int,
     pub mmvq: unsafe extern "C" fn(G, c_int, P, P, FM, i64, i64, i64) -> c_int,
     pub mmvq_ptrs: unsafe extern "C" fn(G, c_int, P, I, P, FM, i64, i64, i64) -> c_int,
+    pub mmvq_ptrs_swiglu: unsafe extern "C" fn(G, c_int, P, P, I, P, FM, i64, i64, i64) -> c_int,
     pub dequant_f32: unsafe extern "C" fn(G, c_int, P, i64, FM) -> c_int,
     pub dequant_f16: unsafe extern "C" fn(G, c_int, P, i64, M) -> c_int,
     /// a matrix [rows][cols] of any type the products take, to half / float32 (an AI+ type turned back from its rotation)
@@ -245,6 +246,7 @@ pub fn api() -> nextcuda_core::Result<&'static Api> {
             quantize: sym!("ns_nh_quantize"),
             mmvq: sym!("ns_nh_mmvq"),
             mmvq_ptrs: sym!("ns_nh_mmvq_ptrs"),
+            mmvq_ptrs_swiglu: sym!("ns_nh_mmvq_ptrs_swiglu"),
             dequant_f32: sym!("ns_nh_dequant_f32"),
             dequant_f16: sym!("ns_nh_dequant_f16"),
             dequant_f16_2d: sym!("ns_nh_dequant_f16_2d"),

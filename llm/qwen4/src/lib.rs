@@ -4082,16 +4082,21 @@ impl<'g> Qwen4<'g> {
                 // done on the tensor cores (llamAmpere's fused gate + up + SwiGLU, then down)
             } else {
             ffi::check((k.quantize_for)(raw, types.0.code() as c_int, x.fp(), t as i64, d as i64, xq.ptr()), "quantize")?;
-            ffi::check((k.mmvq_ptrs)(raw, types.0.code() as c_int, pg.ptr(), tok.ptr().cast(), xq.ptr(), yg.fp(), d as i64, ff as i64, pairs as i64), "experts gate")?;
-            ffi::check((k.mmvq_ptrs)(raw, types.1.code() as c_int, pu.ptr(), tok.ptr().cast(), xq.ptr(), yu.fp(), d as i64, ff as i64, pairs as i64), "experts up")?;
-            ffi::check((k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (pairs * ff) as i64, f32::INFINITY), "experts swiglu")?;
+            if types.0 == types.1 && !types.0.rotated() {
+                ffi::check((k.mmvq_ptrs_swiglu)(raw, types.0.code() as c_int, pg.ptr(), pu.ptr(), tok.ptr().cast(), xq.ptr(), yg.fp(), d as i64, ff as i64, pairs as i64), "experts gate+up+swiglu")?;
+            } else {
+                ffi::check((k.mmvq_ptrs)(raw, types.0.code() as c_int, pg.ptr(), tok.ptr().cast(), xq.ptr(), yg.fp(), d as i64, ff as i64, pairs as i64), "experts gate")?;
+                ffi::check((k.mmvq_ptrs)(raw, types.1.code() as c_int, pu.ptr(), tok.ptr().cast(), xq.ptr(), yu.fp(), d as i64, ff as i64, pairs as i64), "experts up")?;
+                ffi::check((k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (pairs * ff) as i64, f32::INFINITY), "experts swiglu")?;
+            }
             ffi::check((k.quantize_for)(raw, types.2.code() as c_int, yg.fp(), pairs as i64, ff as i64, aq.ptr()), "quantize act")?;
             ffi::check((k.mmvq_ptrs)(raw, types.2.code() as c_int, pd.ptr(), slot.ptr().cast(), aq.ptr(), eo.fp(), ff as i64, d as i64, pairs as i64), "experts down")?;
             }
         }
         }
         // NS_QW4_CPU_CHECK=1 (a check, the GPU computing every expert): the CPU's products for every pair against the GPU's
-        if ex.pool.is_none() && std::env::var("NS_QW4_CPU_CHECK").is_ok_and(|v| v == "1") {
+        static CPU_CHECK: OnceLock<bool> = OnceLock::new();
+        if ex.pool.is_none() && *CPU_CHECK.get_or_init(|| std::env::var("NS_QW4_CPU_CHECK").is_ok_and(|v| v == "1")) {
             let rd = |b: &DevBuf, n: usize| -> Result<Vec<f32>> {
                 let mut r = vec![0u8; n * 4];
                 b.read(0, &mut r)?;
@@ -4299,9 +4304,13 @@ impl<'g> Qwen4<'g> {
             // SAFETY: the uploaded tables (three of n addresses, then token, identity and slot rows) and the buffers above.
             unsafe {
                 ffi::check((k.quantize_for)(raw, types.0.code() as c_int, x.fp(), t as i64, d as i64, xq.ptr()), "quantize")?;
-                ffi::check((k.mmvq_ptrs)(raw, types.0.code() as c_int, b.cast(), b.add(o_tok).cast(), xq.ptr(), yg.fp(), d as i64, ff as i64, n as i64), "gate")?;
-                ffi::check((k.mmvq_ptrs)(raw, types.1.code() as c_int, b.add(n * 8).cast(), b.add(o_tok).cast(), xq.ptr(), yu.fp(), d as i64, ff as i64, n as i64), "up")?;
-                ffi::check((k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (n * ff) as i64, f32::INFINITY), "swiglu")?;
+                if types.0 == types.1 && !types.0.rotated() {
+                    ffi::check((k.mmvq_ptrs_swiglu)(raw, types.0.code() as c_int, b.cast(), b.add(n * 8).cast(), b.add(o_tok).cast(), xq.ptr(), yg.fp(), d as i64, ff as i64, n as i64), "gate+up+swiglu")?;
+                } else {
+                    ffi::check((k.mmvq_ptrs)(raw, types.0.code() as c_int, b.cast(), b.add(o_tok).cast(), xq.ptr(), yg.fp(), d as i64, ff as i64, n as i64), "gate")?;
+                    ffi::check((k.mmvq_ptrs)(raw, types.1.code() as c_int, b.add(n * 8).cast(), b.add(o_tok).cast(), xq.ptr(), yu.fp(), d as i64, ff as i64, n as i64), "up")?;
+                    ffi::check((k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (n * ff) as i64, f32::INFINITY), "swiglu")?;
+                }
                 ffi::check((k.quantize_for)(raw, types.2.code() as c_int, yg.fp(), n as i64, ff as i64, aq.ptr()), "quantize act")?;
                 ffi::check((k.mmvq_ptrs)(raw, types.2.code() as c_int, b.add(2 * n * 8).cast(), b.add(o_id).cast(), aq.ptr(), yd.fp(), ff as i64, d as i64, n as i64), "down")?;
                 ffi::check((k.scatter_rows)(raw, yd.fp(), b.add(o_slot).cast(), eo.fp(), n as i64, d as i64), "scatter")?;
@@ -5293,9 +5302,13 @@ impl<'g> Qwen4<'g> {
                        "mtp pairs")?;
             if !self.ait_moe((tg, tu, td), x, t, &pg, &pd, &tok, &slot, m.up_off, &yg, &eo, pairs)? {
             ffi::check((k.quantize_for)(raw, tg.code() as c_int, x.fp(), t as i64, d as i64, xq.ptr()), "mtp quantize")?;
-            ffi::check((k.mmvq_ptrs)(raw, tg.code() as c_int, pg.ptr(), tok.ptr().cast(), xq.ptr(), yg.fp(), d as i64, ff as i64, pairs as i64), "mtp experts gate")?;
-            ffi::check((k.mmvq_ptrs)(raw, tu.code() as c_int, pu.ptr(), tok.ptr().cast(), xq.ptr(), yu.fp(), d as i64, ff as i64, pairs as i64), "mtp experts up")?;
-            ffi::check((k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (pairs * ff) as i64, f32::INFINITY), "mtp experts swiglu")?;
+            if tg == tu && !tg.rotated() {
+                ffi::check((k.mmvq_ptrs_swiglu)(raw, tg.code() as c_int, pg.ptr(), pu.ptr(), tok.ptr().cast(), xq.ptr(), yg.fp(), d as i64, ff as i64, pairs as i64), "mtp experts gate+up+swiglu")?;
+            } else {
+                ffi::check((k.mmvq_ptrs)(raw, tg.code() as c_int, pg.ptr(), tok.ptr().cast(), xq.ptr(), yg.fp(), d as i64, ff as i64, pairs as i64), "mtp experts gate")?;
+                ffi::check((k.mmvq_ptrs)(raw, tu.code() as c_int, pu.ptr(), tok.ptr().cast(), xq.ptr(), yu.fp(), d as i64, ff as i64, pairs as i64), "mtp experts up")?;
+                ffi::check((k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (pairs * ff) as i64, f32::INFINITY), "mtp experts swiglu")?;
+            }
             ffi::check((k.quantize_for)(raw, td.code() as c_int, yg.fp(), pairs as i64, ff as i64, aq.ptr()), "mtp quantize act")?;
             ffi::check((k.mmvq_ptrs)(raw, td.code() as c_int, pd.ptr(), slot.ptr().cast(), aq.ptr(), eo.fp(), ff as i64, d as i64, pairs as i64), "mtp experts down")?;
             }

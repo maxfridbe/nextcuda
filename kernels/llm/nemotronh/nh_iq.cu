@@ -24,6 +24,10 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
+__device__ __forceinline__ float half_warp_sum(float v) {
+    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
 
 // x [n] -> Q8_1 blocks: a warp a block of 32, the scale the largest magnitude / 127, the half sum of the values
 __global__ void q8_1_k(const float* __restrict__ x, Q8_1* __restrict__ y, int64_t nblk) {
@@ -120,6 +124,73 @@ __global__ void __launch_bounds__(128) mmvq_ptrs_k(const unsigned long long* __r
     }
     acc = warp_sum(acc);
     if (threadIdx.x == 0) y[(size_t) e * n_out + row] = acc;
+}
+
+// Narrow-K (nsub <= 16, e.g. n_in = 512 down projections): 2 rows per half-warp (8 half-warps/block = 16 rows/block),
+// eliminating the 50% idle lanes while keeping the exact lane-0..15 XOR tree sum order (100% bit-exact).
+template<int T, int R>
+__global__ void __launch_bounds__(128) mmvq_ptrs_hw_k(const unsigned long long* __restrict__ wp, size_t rb, const int32_t* __restrict__ xrow,
+                                                      const Q8_1* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
+    const int hw = threadIdx.y * 2 + (threadIdx.x >> 4);
+    const int lane = threadIdx.x & 15;
+    const int row0 = (blockIdx.x * 8 + hw) * R;
+    if (row0 >= n_out) return;
+    const int e = blockIdx.y;
+    constexpr int spb = Fmt<T>::qk / 32;
+    const int nsub = n_in / 32;
+    const uint8_t* wbase = (const uint8_t*) wp[e];
+    const Q8_1* xr = x + (size_t) xrow[e] * nsub;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.f;
+    if (lane < nsub) {
+        const Q8_1 xb = xr[lane];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            if (row < n_out) {
+                Sub s;
+                nsq::sub<T>(wbase + (size_t) row * rb + (size_t) (lane / spb) * Fmt<T>::bytes, lane % spb, s);
+                acc[r] = nsq::acc_add(acc[r], nsq::dot<T>(s, xb));
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float v = half_warp_sum(acc[r]);
+        if (lane == 0 && row0 + r < n_out) y[(size_t) e * n_out + row0 + r] = v;
+    }
+}
+
+// Fused gate + up + SwiGLU (silu(gate) * up): sequential gate then up loops keep register count at 40 (0 spills)
+// and avoid interleaving distant host/VRAM streams while keeping xq hot in L1 and skipping yu writes + swiglu launch.
+template<int T>
+__global__ void __launch_bounds__(128) mmvq_ptrs_swiglu_k(const unsigned long long* __restrict__ wg, const unsigned long long* __restrict__ wu,
+                                                          size_t rb, const int32_t* __restrict__ xrow, const Q8_1* __restrict__ x,
+                                                          float* __restrict__ y, int n_in, int n_out) {
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= n_out) return;
+    const int e = blockIdx.y;
+    constexpr int spb = Fmt<T>::qk / 32;
+    const int nsub = n_in / 32;
+    const uint8_t* wrg = (const uint8_t*) wg[e] + (size_t) row * rb;
+    const uint8_t* wru = (const uint8_t*) wu[e] + (size_t) row * rb;
+    const Q8_1* xr = x + (size_t) xrow[e] * nsub;
+    float ag = 0.f;
+    for (int j = threadIdx.x; j < nsub; j += 32) {
+        Sub sg;
+        nsq::sub<T>(wrg + (size_t) (j / spb) * Fmt<T>::bytes, j % spb, sg);
+        ag = nsq::acc_add(ag, nsq::dot<T>(sg, xr[j]));
+    }
+    float au = 0.f;
+    for (int j = threadIdx.x; j < nsub; j += 32) {
+        Sub su;
+        nsq::sub<T>(wru + (size_t) (j / spb) * Fmt<T>::bytes, j % spb, su);
+        au = nsq::acc_add(au, nsq::dot<T>(su, xr[j]));
+    }
+    ag = warp_sum(ag);
+    au = warp_sum(au);
+    if (threadIdx.x == 0) y[(size_t) e * n_out + row] = ag / (1.0f + expf(-ag)) * au;
 }
 
 template<typename D> __device__ __forceinline__ D to(float v);
@@ -451,15 +522,45 @@ int ns_nh_mmvq_ptrs(ns_gpu* g, int type, const void* wptrs, const int32_t* xrow,
     if (ns_nh_ait_type(type)) return ns_nh_ait_mmvq_ptrs(g, type, wptrs, xrow, xq, y, n_in, n_out, n_entries);
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
-    if (n_entries <= 0) return 0;
+    if (n_entries <= 0 || n_out <= 0) return 0;
     if (!known(type)) return ns_fail("ns_nh_mmvq_ptrs: type " + std::to_string(type) + " is not one the products take");
     const size_t rb = ns_nh_row_bytes(type, n_in);
-    const dim3 grid(blocks_for(n_out, 4), (unsigned) n_entries), block(32, 4);
+    const dim3 block(32, 4);
     const auto* wp = (const unsigned long long*) wptrs;
-    switch (type) {
+    if (n_in / 32 <= 16) {
+        const dim3 grid(blocks_for(n_out, 16), (unsigned) n_entries);
+        switch (type) {
+#define NH_PTHW(T) case T: mmvq_ptrs_hw_k<T, 2><<<grid, block, 0, g->q>>>(wp, rb, xrow, (const Q8_1*) xq, y, (int) n_in, (int) n_out); break;
+            NSQ_TYPES_NH(NH_PTHW)
+#undef NH_PTHW
+        }
+    } else {
+        const dim3 grid(blocks_for(n_out, 4), (unsigned) n_entries);
+        switch (type) {
 #define NH_PT(T) case T: mmvq_ptrs_k<T><<<grid, block, 0, g->q>>>(wp, rb, xrow, (const Q8_1*) xq, y, (int) n_in, (int) n_out); break;
-        NSQ_TYPES_NH(NH_PT)
+            NSQ_TYPES_NH(NH_PT)
 #undef NH_PT
+        }
+    }
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_nh_mmvq_ptrs_swiglu(ns_gpu* g, int type, const void* wgate, const void* wup, const int32_t* xrow, const void* xq, float* y,
+                           int64_t n_in, int64_t n_out, int64_t n_entries) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (n_entries <= 0 || n_out <= 0) return 0;
+    if (!known(type)) return ns_fail("ns_nh_mmvq_ptrs_swiglu: type " + std::to_string(type) + " is not one the products take");
+    const size_t rb = ns_nh_row_bytes(type, n_in);
+    const dim3 grid(blocks_for(n_out, 4), (unsigned) n_entries), block(32, 4);
+    const auto* wg = (const unsigned long long*) wgate;
+    const auto* wu = (const unsigned long long*) wup;
+    switch (type) {
+#define NH_PTG(T) case T: mmvq_ptrs_swiglu_k<T><<<grid, block, 0, g->q>>>(wg, wu, rb, xrow, (const Q8_1*) xq, y, (int) n_in, (int) n_out); break;
+        NSQ_TYPES_NH(NH_PTG)
+#undef NH_PTG
     }
     NS_LAUNCH_CHECK();
     return 0;

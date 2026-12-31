@@ -90,6 +90,8 @@ int ns_nh_mmvq_one(ns_gpu* g, int type, const void* w, const void* xq, float* y,
 /* the experts of a layer in one launch: entry j multiplies the weights at wptrs[j] (a device array of addresses; each [n_out][n_in]
  * in `type`'s blocks) by Q8_1 row xrow[j] of xq: y [n_entries][n_out] */
 int ns_nh_mmvq_ptrs(ns_gpu* g, int type, const void* wptrs, const int32_t* xrow, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t n_entries);
+/* fused gate + up + SwiGLU (silu(gate) * up) for same-type non-AI+ experts: reads xq once and skips the intermediate up buffer */
+int ns_nh_mmvq_ptrs_swiglu(ns_gpu* g, int type, const void* wgate, const void* wup, const int32_t* xrow, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t n_entries);
 /* llamAmpere's AI+ types (nh_ait.cu: 114, 116, 129, 130, 131): 16-row slabs in a rotated basis. The products above take
  * them (activations through ns_nh_quantize_for); a matrix to half through ns_nh_dequant_f16_2d */
 int ns_nh_ait_type(int type);
