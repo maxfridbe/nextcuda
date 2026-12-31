@@ -16,6 +16,18 @@ constexpr int BM = 64, BN = 64, BK = 32, PAD = BK + 8, T_Q8_0 = 8, T_Q5_K = 13;
 
 __device__ __forceinline__ float h2f(const uint8_t* p) { return __half2float(__ushort_as_half((unsigned short) (p[0] | (p[1] << 8)))); }
 
+__device__ __forceinline__ uint32_t ld32_2(const uint8_t* p) {
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
+    return (uint32_t) __ldg(h) | ((uint32_t) __ldg(h + 1) << 16);
+}
+
+// Bit-exact unsigned byte (0..255) pair -> half2 via 1024.0 (0x6400) FP16 exponent bias subtraction.
+__device__ __forceinline__ uint32_t u8x2_to_h2(uint32_t bytes, uint32_t sel, uint32_t bias_u32) {
+    const uint32_t raw = __byte_perm(bytes, 0x6464u, sel);
+    const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&raw), *reinterpret_cast<const __half2*>(&bias_u32));
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -33,6 +45,10 @@ __global__ void __launch_bounds__(128) mm_k(const uint8_t* __restrict__ w, int64
     const int64_t t0 = (int64_t) blockIdx.y * BM, n0 = (int64_t) blockIdx.x * BN;
     const int wm = (wi >> 1) * 32, wn = (wi & 1) * 32;
     const int lr = tid >> 1, lh = tid & 1;   // the row (of x, of w) and the 16 of the 32 this thread loads
+    const bool xin = t0 + lr < T;
+    const bool win = n0 + lr < rows;
+    const uint8_t* rp = w + (win ? n0 + lr : 0) * rowb;
+    const bool w_al16 = (((uintptr_t) rp & 15) == 0);
     float acc[2][4][4];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
@@ -41,54 +57,89 @@ __global__ void __launch_bounds__(128) mm_k(const uint8_t* __restrict__ w, int64
 #pragma unroll
             for (int v = 0; v < 4; ++v) acc[i][j][v] = 0.f;
     for (int64_t k0 = 0; k0 < cols; k0 += BK) {
-        // x: 16 floats, as half and what the half left; their sum
+        // x: 16 floats, as half and what the half left; their sum (exact order preserved, vectorized 128-bit smem stores)
         {
             float s = 0.f;
-            const bool in = t0 + lr < T;
             const float4* xp = reinterpret_cast<const float4*>(x + (t0 + lr) * xs + k0 + 16 * lh);
+            uint4 xh_out[2], xl_out[2];
+            uint32_t* xh_u = reinterpret_cast<uint32_t*>(xh_out);
+            uint32_t* xl_u = reinterpret_cast<uint32_t*>(xl_out);
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                const float4 v = in ? xp[q] : make_float4(0.f, 0.f, 0.f, 0.f);
-                const float vv[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const __half h = __float2half_rn(vv[i]);
-                    Xh[lr * PAD + 16 * lh + 4 * q + i] = h;
-                    Xl[lr * PAD + 16 * lh + 4 * q + i] = __float2half_rn(vv[i] - __half2float(h));
-                    s += vv[i];
-                }
+                const float4 v = xin ? __ldg(xp + q) : make_float4(0.f, 0.f, 0.f, 0.f);
+                const __half h0 = __float2half_rn(v.x), h1 = __float2half_rn(v.y);
+                const __half h2 = __float2half_rn(v.z), h3 = __float2half_rn(v.w);
+                const __half l0 = __float2half_rn(v.x - __half2float(h0)), l1 = __float2half_rn(v.y - __half2float(h1));
+                const __half l2 = __float2half_rn(v.z - __half2float(h2)), l3 = __float2half_rn(v.w - __half2float(h3));
+                const __half2 p0 = __halves2half2(h0, h1), p1 = __halves2half2(h2, h3);
+                const __half2 r0 = __halves2half2(l0, l1), r1 = __halves2half2(l2, l3);
+                xh_u[2 * q + 0] = *reinterpret_cast<const uint32_t*>(&p0);
+                xh_u[2 * q + 1] = *reinterpret_cast<const uint32_t*>(&p1);
+                xl_u[2 * q + 0] = *reinterpret_cast<const uint32_t*>(&r0);
+                xl_u[2 * q + 1] = *reinterpret_cast<const uint32_t*>(&r1);
+                s += v.x; s += v.y; s += v.z; s += v.w;
             }
+            uint4* xh_dst = reinterpret_cast<uint4*>(&Xh[lr * PAD + 16 * lh]);
+            uint4* xl_dst = reinterpret_cast<uint4*>(&Xl[lr * PAD + 16 * lh]);
+            xh_dst[0] = xh_out[0]; xh_dst[1] = xh_out[1];
+            xl_dst[0] = xl_out[0]; xl_dst[1] = xl_out[1];
             sx[lr][lh] = s;
         }
-        // w: 16 quants as half; the 32's scale and minimum
+        // w: 16 quants as half (vectorized global loads + bit-exact PRMT/HADD2 unpack + 128-bit smem stores); the 32's scale and minimum
         {
-            const bool in = n0 + lr < rows;
-            const uint8_t* rp = w + (in ? n0 + lr : 0) * rowb;
+            uint4 ws_out[2];
+            uint32_t* ws_u = reinterpret_cast<uint32_t*>(ws_out);
             if (TY == T_Q8_0) {
                 const uint8_t* b = rp + (k0 / 32) * 34;
-                const int8_t* q = reinterpret_cast<const int8_t*>(b + 2) + 16 * lh;
+                const uint8_t* q = b + 2 + 16 * lh;
+                if (win) {
 #pragma unroll
-                for (int i = 0; i < 16; ++i) Ws[lr * PAD + 16 * lh + i] = __int2half_rn(in ? (int) q[i] : 0);
-                if (lh == 0) { sd[lr] = in ? h2f(b) : 0.f; sm[lr] = 0.f; }
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t u = ld32_2(q + 4 * i) ^ 0x80808080u;
+                        ws_u[2 * i + 0] = u8x2_to_h2(u, 0x4140u, 0x64806480u);
+                        ws_u[2 * i + 1] = u8x2_to_h2(u, 0x4342u, 0x64806480u);
+                    }
+                } else {
+                    ws_out[0] = make_uint4(0, 0, 0, 0); ws_out[1] = make_uint4(0, 0, 0, 0);
+                }
+                if (lh == 0) { sd[lr] = win ? __half2float(__ldg(reinterpret_cast<const __half*>(b))) : 0.f; sm[lr] = 0.f; }
             } else {
                 const uint8_t* b = rp + (k0 / 256) * 176;
                 const int is = (int) ((k0 % 256) / 32), j = is >> 1, hi = is & 1;
-                const uint8_t* qq = b + 4;
-                const uint8_t* qh = b + 16;
-                const uint8_t* qs = b + 48 + 32 * j;
+                if (win) {
+                    const uint8_t* qhp = b + 16 + 16 * lh;
+                    const uint8_t* qsp = b + 48 + 32 * j + 16 * lh;
+                    uint32_t qh4[4], qs4[4];
+                    if (w_al16) {
+                        const uint4 h4 = __ldg(reinterpret_cast<const uint4*>(qhp));
+                        const uint4 s4 = __ldg(reinterpret_cast<const uint4*>(qsp));
+                        qh4[0] = h4.x; qh4[1] = h4.y; qh4[2] = h4.z; qh4[3] = h4.w;
+                        qs4[0] = s4.x; qs4[1] = s4.y; qs4[2] = s4.z; qs4[3] = s4.w;
+                    } else {
 #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    const int l = 16 * lh + i;
-                    const int v = ((hi ? (qs[l] >> 4) : (qs[l] & 0xF)) + ((qh[l] >> is) & 1 ? 16 : 0));
-                    Ws[lr * PAD + l] = __int2half_rn(in ? v : 0);
+                        for (int i = 0; i < 4; ++i) { qh4[i] = ld32_2(qhp + 4 * i); qs4[i] = ld32_2(qsp + 4 * i); }
+                    }
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t sv = (qs4[i] >> (hi * 4)) & 0x0f0f0f0fu;
+                        const uint32_t hv = ((qh4[i] >> is) & 0x01010101u) << 4;
+                        const uint32_t qv = sv | hv;
+                        ws_u[2 * i + 0] = u8x2_to_h2(qv, 0x4140u, 0x64006400u);
+                        ws_u[2 * i + 1] = u8x2_to_h2(qv, 0x4342u, 0x64006400u);
+                    }
+                } else {
+                    ws_out[0] = make_uint4(0, 0, 0, 0); ws_out[1] = make_uint4(0, 0, 0, 0);
                 }
                 if (lh == 0) {
+                    const uint8_t* qq = b + 4;
                     const uint32_t sc = is < 4 ? (qq[is] & 63) : ((qq[is + 4] & 0xF) | ((qq[is - 4] >> 6) << 4));
                     const uint32_t mn = is < 4 ? (qq[is + 4] & 63) : ((qq[is + 4] >> 4) | ((qq[is] >> 6) << 4));
-                    sd[lr] = in ? h2f(b) * (float) sc : 0.f;
-                    sm[lr] = in ? h2f(b + 2) * (float) mn : 0.f;
+                    sd[lr] = win ? __half2float(__ldg(reinterpret_cast<const __half*>(b))) * (float) sc : 0.f;
+                    sm[lr] = win ? __half2float(__ldg(reinterpret_cast<const __half*>(b + 2))) * (float) mn : 0.f;
                 }
             }
+            uint4* ws_dst = reinterpret_cast<uint4*>(&Ws[lr * PAD + 16 * lh]);
+            ws_dst[0] = ws_out[0]; ws_dst[1] = ws_out[1];
         }
         __syncthreads();
         float c[2][4][4];

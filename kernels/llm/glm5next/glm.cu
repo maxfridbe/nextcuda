@@ -245,17 +245,40 @@ __global__ void sigmoid_k(float* x, int64_t n) {
 
 constexpr int KD = 128, KNC = 8;   // KNC value columns a warp, 4 of the 128 keys a lane
 
-// a block: 4 warps, 32 value columns of a head (4 blocks a head); the state in registers while the rows pass
-__global__ void __launch_bounds__(128) kda_scan_k(const float* qv, const float* kv, const float* vv, const float* dec, const float* beta, const float* Si,
-                                                  float* So, float* o, int64_t T, int64_t H) {
+// a block: 4 warps, 32 value columns of a head (4 blocks a head); the state in registers while the rows pass.
+// Global state loads/stores are staged through an XOR-swizzled [128][32] shared tile so every warp issues coalesced
+// 128-byte transactions with zero shared-memory bank conflicts, preserving the exact register scan arithmetic.
+__global__ void __launch_bounds__(128) kda_scan_k(const float* __restrict__ qv, const float* __restrict__ kv, const float* __restrict__ vv,
+                                                  const float* __restrict__ dec, const float* __restrict__ beta, const float* __restrict__ Si,
+                                                  float* __restrict__ So, float* __restrict__ o, int64_t T, int64_t H) {
+    __shared__ float sm[KD][32];
     const int64_t hd = blockIdx.x >> 2;
-    const int lane = threadIdx.x & 31, i0 = lane * 4, j0 = (blockIdx.x & 3) * 32 + (threadIdx.x >> 5) * KNC;
+    const int jb = (blockIdx.x & 3) * 32;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int i0 = lane * 4, j0 = jb + warp * KNC;
+
+    const int r_base = tid >> 3, c4 = (tid & 7) * 4;
+    const float* si_base = Si + hd * KD * KD + jb + c4;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int r = r_base + k * 16;
+        const float4 v = *reinterpret_cast<const float4*>(si_base + r * KD);
+        const int xor_r = (r >> 2) ^ (r & 3);
+        sm[r][c4 ^ xor_r]       = v.x;
+        sm[r][(c4 + 1) ^ xor_r] = v.y;
+        sm[r][(c4 + 2) ^ xor_r] = v.z;
+        sm[r][(c4 + 3) ^ xor_r] = v.w;
+    }
+    __syncthreads();
+
     float col[KNC][4];
+    const int c_off = warp * KNC;
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float4* r = (const float4*) (Si + (hd * KD + i0 + i) * KD + j0);
-        const float4 a = r[0], b = r[1];
-        col[0][i] = a.x; col[1][i] = a.y; col[2][i] = a.z; col[3][i] = a.w;
-        col[4][i] = b.x; col[5][i] = b.y; col[6][i] = b.z; col[7][i] = b.w;
+        const int r = i0 + i;
+        const int xor_r = lane ^ i;
+#pragma unroll
+        for (int n = 0; n < KNC; ++n) col[n][i] = sm[r][(c_off + n) ^ xor_r];
     }
     const float scale = 1.f / sqrtf((float) KD);
     for (int64_t t = 0; t < T; ++t) {
@@ -293,10 +316,23 @@ __global__ void __launch_bounds__(128) kda_scan_k(const float* qv, const float* 
             if (lane < KNC) o[at + j0 + lane] = mine * scale;
         }
     }
+    __syncthreads();
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
-        float4* r = (float4*) (So + (hd * KD + i0 + i) * KD + j0);
-        r[0] = make_float4(col[0][i], col[1][i], col[2][i], col[3][i]);
-        r[1] = make_float4(col[4][i], col[5][i], col[6][i], col[7][i]);
+        const int r = i0 + i;
+        const int xor_r = lane ^ i;
+#pragma unroll
+        for (int n = 0; n < KNC; ++n) sm[r][(c_off + n) ^ xor_r] = col[n][i];
+    }
+    __syncthreads();
+
+    float* so_base = So + hd * KD * KD + jb + c4;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int r = r_base + k * 16;
+        const int xor_r = (r >> 2) ^ (r & 3);
+        *reinterpret_cast<float4*>(so_base + r * KD) = make_float4(
+            sm[r][c4 ^ xor_r], sm[r][(c4 + 1) ^ xor_r], sm[r][(c4 + 2) ^ xor_r], sm[r][(c4 + 3) ^ xor_r]);
     }
 }
 

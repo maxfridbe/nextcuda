@@ -919,7 +919,7 @@ impl<'g> Model<'g> {
             c.mul(b.mat(m)?, x, Some(&a), &pj.view(i * t * kw * 4, t * kw * 4)?, t)?;
         }
         c.mul(b.mat("ssm_f_a.weight")?, x, Some(&a), &gate, t)?;
-        c.mul(b.mat("ssm_beta.weight")?, x, None, &beta, t)?;
+        c.mul(b.mat("ssm_beta.weight")?, x, Some(&a), &beta, t)?;
         // (the three convolutions' weights lie on end)
         run!(c, conv(pj.fp(), n, st.conv[st.ci].fp(), b.vec("ssm_conv1d_q.weight")?.fp(), qkv.fp(), st.conv[(st.ci + 1) % st.conv.len()].fp(), n, kw as i64, hp.kda_conv as i32))?;
         st.ci = (st.ci + 1) % st.conv.len();
@@ -974,9 +974,10 @@ impl<'g> Model<'g> {
         let kv = c.mm(b.mat("attn_kv_a_mqa.weight")?, x, Some(&a), t)?;
         let rows = st.rows.view(pos * self.row_bytes(), t * self.row_bytes())?;
         run!(c, cache_put(kv.fp(), b.vec("attn_kv_a_norm.weight")?.fp(), rows.ptr(), n, pos as i64, hp.eps, base, halves))?;
-        let gate = c.mm(b.mat("attn_gate.weight")?, x, None, t)?;
-        let sel = self.select(l, x, &qr, t, st, pos, tap)?;
-        let q = c.mm(b.mat("attn_q_b.weight")?, &qr, None, t)?;
+        let gate = c.mm(b.mat("attn_gate.weight")?, x, Some(&a), t)?;
+        let qra = c.act(&qr, t, hp.q_lora)?;
+        let sel = self.select(l, x, &a, &qr, &qra, t, st, pos, tap)?;
+        let q = c.mm(b.mat("attn_q_b.weight")?, &qr, Some(&qra), t)?;
         let (kt, vt) = b.heads.as_ref().ok_or_else(|| e("no attention heads"))?;
         // per (row, head): k_b[h] . the query's plain part (packed: the heads' products take rows of 128)
         let qn = c.arena.f32(t * h * hp.nope)?;
@@ -1004,20 +1005,20 @@ impl<'g> Model<'g> {
     /// The indexer: the keys of the blocks these rows finish, then - once a row sees more than the best it may take - each row's best and how
     /// many (-1: all it sees)
     #[allow(clippy::too_many_arguments)]
-    fn select(&self, l: usize, x: &DevBuf, qr: &DevBuf, t: usize, st: &Csa, pos: usize, tap: Tap) -> Result<Option<(DevBuf, DevBuf)>> {
+    fn select(&self, l: usize, x: &DevBuf, xa: &DevBuf, qr: &DevBuf, qra: &DevBuf, t: usize, st: &Csa, pos: usize, tap: Tap) -> Result<Option<(DevBuf, DevBuf)>> {
         let (hp, c, b) = (&self.hp, &self.card, &self.layers[l]);
         let (d, h, n, k) = (hp.idx_dim, hp.idx_heads, t as i64, hp.idx_top / hp.idx_pool);
-        let ik = c.mm(b.mat("indexer.attn_k.weight")?, x, None, t)?;
-        let ig = c.mm(b.mat("indexer_compressor_gate.weight")?, x, None, t)?;
+        let ik = c.mm(b.mat("indexer.attn_k.weight")?, x, Some(xa), t)?;
+        let ig = c.mm(b.mat("indexer_compressor_gate.weight")?, x, Some(xa), t)?;
         run!(c, blocks(st.ring.fp(), ik.fp(), ig.fp(), b.vec("indexer_compressor_ape.weight")?.fp(), b.vec("indexer.k_norm.weight")?.fp(), b.vec("indexer.k_norm.bias")?.fp(), st.keys.fp(),
                        pos as i64, n, d as i64, hp.rot as i64, hp.ln_eps, hp.rope_base))?;
         let blocks = (pos + t) / 4;
         if blocks <= k {
             return Ok(None);
         }
-        let iq = c.mm(b.mat("indexer.attn_q_b.weight")?, qr, None, t)?;
+        let iq = c.mm(b.mat("indexer.attn_q_b.weight")?, qr, Some(qra), t)?;
         run!(c, rope(iq.fp(), n, h as i64, d as i64, hp.rot as i64, pos as i64, hp.rope_base, 0))?;
-        let w = c.mm(b.mat("indexer.proj.weight")?, x, None, t)?;
+        let w = c.mm(b.mat("indexer.proj.weight")?, x, Some(xa), t)?;
         let sel = c.arena.bytes(t * k * 4)?;
         // (at 64K tokens a chunk's scores for every block are 32 MB)
         let rows = ((32 << 20) / 4 / blocks).clamp(1, t);

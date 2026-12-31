@@ -4210,7 +4210,8 @@ impl<'g> Qwen4<'g> {
             by[i32::from_le_bytes(rid[4 * p..4 * p + 4].try_into().unwrap()) as usize].push(p);
         }
         let mut c = ex.cache.lock().unwrap();
-        let (mut small, mut big): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        let mut on_gpu = vec![false; g.experts];
+        let mut active = Vec::with_capacity(g.experts);
         for (xx, v) in by.iter().enumerate() {
             let i = l * g.experts + xx;
             c.total[i] += v.len() as u64;
@@ -4224,11 +4225,8 @@ impl<'g> Qwen4<'g> {
             if v.is_empty() || (!resident && ex.pool.is_some() && !ex.split) {
                 continue;
             }
-            if v.len() >= GROUP {
-                big.push(xx);
-            } else {
-                small.extend(v);
-            }
+            on_gpu[xx] = resident;
+            active.push(xx);
         }
         let mut addr = c.table_host[l].clone();
         drop(c);
@@ -4254,7 +4252,22 @@ impl<'g> Qwen4<'g> {
             for (xx, slot) in staged {
                 if c.slot_of[l * g.experts + xx].is_none() {
                     addr[xx] = st.ptr() as u64 + (slot * ex.blob) as u64;
+                    on_gpu[xx] = true;
                 }
+            }
+        }
+        // VRAM / staged experts stay at GROUP (8): below 8 rows, dequant+FP16 GEMM moves more VRAM bytes than
+        // mmvq_ptrs_k. Host-resident experts crossing PCIe are 20-50x slower per byte than VRAM, so when the
+        // grouped silo GEMM is active any host expert with >= 2 rows goes to `big` to be read over PCIe once.
+        const GROUP_HOST: usize = 2;
+        let group_host = if self.gguf_moe.is_some() { GROUP_HOST } else { GROUP };
+        let (mut small, mut big): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        for xx in active {
+            let thresh = if on_gpu[xx] { GROUP } else { group_host };
+            if by[xx].len() >= thresh {
+                big.push(xx);
+            } else {
+                small.extend(&by[xx]);
             }
         }
         eo.fill(0)?;
@@ -4334,12 +4347,14 @@ impl<'g> Qwen4<'g> {
                     _ => ffi::check(r, "experts (the silo variant)")?,
                 }
             }
-            if std::env::var("NS_QW4_MOE_SILO_TRACE").is_ok() {
+            static SILO_TRACE: OnceLock<bool> = OnceLock::new();
+            if *SILO_TRACE.get_or_init(|| std::env::var("NS_QW4_MOE_SILO_TRACE").is_ok()) {
                 eprintln!("[moe silo: layer {l}: {} experts, {rows} rows, batch {batch}, room {} MiB, taken {done}]", big.len(), room >> 20);
             }
         }
         // NS_QW4_MOE_SILO_CHECK=1 (a check): the variant's rows kept, the engine's own path run over them, the two compared
-        let check = if done && std::env::var("NS_QW4_MOE_SILO_CHECK").is_ok_and(|v| v == "1") {
+        static SILO_CHECK: OnceLock<bool> = OnceLock::new();
+        let check = if done && *SILO_CHECK.get_or_init(|| std::env::var("NS_QW4_MOE_SILO_CHECK").is_ok_and(|v| v == "1")) {
             let keep = DevBuf::new(&self.gpu, pairs * d * 4)?;
             keep.copy_within(0, eo, 0, pairs * d * 4)?;
             done = false;
