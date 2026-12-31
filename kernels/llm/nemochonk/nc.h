@@ -30,6 +30,9 @@ int ns_llm_nemochonk_hc_write(ns_gpu* g, float* x, const float* mix9, float w0, 
  * y [T][cq+ck+cv] = silu(sum_j w[c][j] in[t + j][c]) after the 3 rows of state [3][C] (oldest first; updated to the last 3) */
 int ns_llm_nemochonk_conv(ns_gpu* g, const float* xq, const float* xk, const float* xv, float* state, const float* w, float* y, int64_t T, int64_t cq,
                           int64_t ck, int64_t cv);
+/* as conv for 2..8 rows, also writing the state after each row r < T - 1 into snaps[r] (host array of T - 1 device pointers) */
+int ns_llm_nemochonk_conv_snap(ns_gpu* g, const float* xq, const float* xk, const float* xv, float* state, const float* w, float* y, int64_t T, int64_t cq,
+                               int64_t ck, int64_t cv, float* const* snaps);
 /* from the conv's rows y [T][H 128 | 3 H 128 | 3 H 64]: q [T][H][128] and k [T][3][H][128] L2-normalized (eps inside the
  * root), v [T][3][H][64]; beta [T][3][H] = sigmoid(braw [T][3 H]); gdec [T][H] = softplus(alpha [T][H] + dtb) * a */
 int ns_llm_nemochonk_gdp_prep(ns_gpu* g, const float* y, const float* alpha, const float* braw, const float* dtb, const float* a, float* q, float* k,
@@ -38,6 +41,9 @@ int ns_llm_nemochonk_gdp_prep(ns_gpu* g, const float* y, const float* alpha, con
  * S_j += k_u ((v_u[j] - S_j . k_u) beta_u); then o [T][H][64] = (S_j . q) / sqrt(128) */
 int ns_llm_nemochonk_gdp_scan(ns_gpu* g, const float* q, const float* k, const float* v, const float* beta, const float* gdec, float* S, float* o,
                               int64_t T, int64_t H);
+/* as gdp_scan for 2..8 rows, also writing S after each row r < T - 1 into snaps[r] (host array of T - 1 device pointers) */
+int ns_llm_nemochonk_gdp_scan_snap(ns_gpu* g, const float* q, const float* k, const float* v, const float* beta, const float* gdec, float* S, float* o,
+                                   int64_t T, int64_t H, float* const* snaps);
 /* y [T][H][D] = rms_norm(o * silu(gate)) over each head's D values * w [H D] */
 int ns_llm_nemochonk_gdp_out(ns_gpu* g, const float* o, const float* gate, const float* w, float* y, int64_t T, int64_t H, int64_t D, float eps);
 

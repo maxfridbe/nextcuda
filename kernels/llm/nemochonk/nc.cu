@@ -148,9 +148,15 @@ __global__ void hc_write_k(float* x, float m0, float m1, float m2, float m3, flo
 
 // ---- the delta-product layers ----
 
-// a thread a channel, over the rows in order: ggml's ssm_conv (a float sum over the 4 taps, oldest first), then silu
+struct SnapPtrs {
+    float* p[7];
+};
+
+// a thread a channel, over the rows in order: ggml's ssm_conv (a float sum over the 4 taps, oldest first), then silu.
+// When WITH_SNAP is true (2..8 verify rows), writes the updated 3-row state after each row t < T - 1 into snaps.p[t].
+template<bool WITH_SNAP>
 __global__ void conv_k(const float* xq, const float* xk, const float* xv, float* state, const float* w, float* y, int64_t T, int64_t cq, int64_t ck,
-                       int64_t cv) {
+                       int64_t cv, SnapPtrs snaps) {
     const int64_t C = cq + ck + cv;
     const int64_t c = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -160,51 +166,73 @@ __global__ void conv_k(const float* xq, const float* xk, const float* xv, float*
     else if (c < cq + ck) { src = xk; cs = ck; cc = c - cq; }
     else { src = xv; cs = cv; cc = c - cq - ck; }
     float s0 = state[c], s1 = state[C + c], s2 = state[2 * C + c];
-    const float w0 = w[4 * c], w1 = w[4 * c + 1], w2 = w[4 * c + 2], w3 = w[4 * c + 3];
+    const float4 w4 = *(const float4*) (w + 4 * c);
     for (int64_t t = 0; t < T; ++t) {
         const float in = src[t * cs + cc];
         float s = 0.0f;
-        s = __fadd_rn(s, __fmul_rn(s0, w0));
-        s = __fadd_rn(s, __fmul_rn(s1, w1));
-        s = __fadd_rn(s, __fmul_rn(s2, w2));
-        s = __fadd_rn(s, __fmul_rn(in, w3));
+        s = __fadd_rn(s, __fmul_rn(s0, w4.x));
+        s = __fadd_rn(s, __fmul_rn(s1, w4.y));
+        s = __fadd_rn(s, __fmul_rn(s2, w4.z));
+        s = __fadd_rn(s, __fmul_rn(in, w4.w));
         y[t * C + c] = silu(s);
         s0 = s1;
         s1 = s2;
         s2 = in;
+        if constexpr (WITH_SNAP) {
+            if (t + 1 < T) {
+                float* sn = snaps.p[t];
+                sn[c] = s0;
+                sn[C + c] = s1;
+                sn[2 * C + c] = s2;
+            }
+        }
     }
     state[c] = s0;
     state[C + c] = s1;
     state[2 * C + c] = s2;
 }
 
-// block (t, unit): unit < H a q head, else a k head (u, h) with its v head copied; unit 0 also beta and the decays
-__global__ void gdp_prep_k(const float* y, const float* alpha, const float* braw, const float* dtb, const float* a, float* q, float* k, float* v,
-                           float* beta, float* gdec, int64_t H, float eps) {
-    const int64_t t = blockIdx.x;
-    const int unit = blockIdx.y;
+// 1 warp per (t, unit), 8 warps per block, coalesced float4 loads/stores and warp-level double reduction (zero __syncthreads):
+// unit < H is a q head, else a k head (u, h) with its v head copied; unit 0 also computes beta and gdec.
+__global__ void __launch_bounds__(256) gdp_prep_warp_k(const float* __restrict__ y, const float* __restrict__ alpha, const float* __restrict__ braw,
+                                                       const float* __restrict__ dtb, const float* __restrict__ a, float* __restrict__ q,
+                                                       float* __restrict__ k, float* __restrict__ v, float* __restrict__ beta, float* __restrict__ gdec,
+                                                       int64_t T, int64_t H, float eps) {
+    const int64_t wid = ((int64_t) blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const int64_t units = 4 * H;
+    if (wid >= T * units) return;
+    const int64_t t = wid / units;
+    const int unit = (int) (wid % units);
+    const int lane = threadIdx.x & 31;
     const int64_t C = H * 128 + 3 * H * 128 + 3 * H * 64;
     const float* yr = y + t * C;
-    const int i = threadIdx.x;  // 128 threads
     const float* src;
     float* dst;
     if (unit < H) {
-        src = yr + unit * 128;
+        src = yr + (int64_t) unit * 128;
         dst = q + (t * H + unit) * 128;
     } else {
         const int uh = unit - (int) H;  // u * H + h
         src = yr + H * 128 + (int64_t) uh * 128;
         dst = k + (t * 3 * H + uh) * 128;
-        if (i < 64) v[(t * 3 * H + uh) * 64 + i] = yr[H * 128 * 4 + (int64_t) uh * 64 + i];
+        if (lane < 16) {
+            *(float4*) (v + (t * 3 * H + uh) * 64 + lane * 4) = *(const float4*) (yr + H * 128 * 4 + (int64_t) uh * 64 + lane * 4);
+        }
     }
-    const float x = src[i];
-    const double ss = block_sum_d((double) __fmul_rn(x, x));
+    const float4 xv = *(const float4*) (src + lane * 4);
+    double ss = ((double) __fmul_rn(xv.x, xv.x) + (double) __fmul_rn(xv.y, xv.y))
+              + ((double) __fmul_rn(xv.z, xv.z) + (double) __fmul_rn(xv.w, xv.w));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
     // ggml: rms_norm(x, eps / n) then a scale of 1 / sqrt(n)
     const float rs = 1.0f / sqrtf((float) (ss / 128.0) + eps / 128.0f);
-    dst[i] = __fmul_rn(__fmul_rn(x, rs), 0.088388347648318440f);
+    constexpr float kInvSqrt128 = 0.088388347648318440f;
+    const float4 ov = make_float4(__fmul_rn(__fmul_rn(xv.x, rs), kInvSqrt128), __fmul_rn(__fmul_rn(xv.y, rs), kInvSqrt128),
+                                  __fmul_rn(__fmul_rn(xv.z, rs), kInvSqrt128), __fmul_rn(__fmul_rn(xv.w, rs), kInvSqrt128));
+    *(float4*) (dst + lane * 4) = ov;
     if (unit == 0) {
-        for (int j = i; j < 3 * H; j += blockDim.x) beta[t * 3 * H + j] = sigm(braw[t * 3 * H + j]);
-        for (int j = i; j < H; j += blockDim.x) {
+        for (int j = lane; j < 3 * H; j += 32) beta[t * 3 * H + j] = sigm(braw[t * 3 * H + j]);
+        for (int j = lane; j < H; j += 32) {
             const float z = __fadd_rn(alpha[t * H + j], dtb[j]);
             const float sp = z > 20.0f ? z : logf(1.0f + expf(z));
             gdec[t * H + j] = __fmul_rn(sp, a[j]);
@@ -212,14 +240,17 @@ __global__ void gdp_prep_k(const float* y, const float* alpha, const float* braw
     }
 }
 
-// a warp a (head, value column): the column's 128 key weights 4 to a lane, the rows in order
+// a warp a (head, value column): the column's 128 key weights 4 to a lane, single-token / 2-token verify path
+// (snap0 nullable: when non-null with T == 2, writes state after token 0 directly without a SnapPtrs stack frame)
+template<bool WITH_SNAP>
 __global__ void gdp_scan_k(const float* q, const float* k, const float* v, const float* beta, const float* gdec, float* S, float* o, int64_t T,
-                           int64_t H) {
+                           int64_t H, float* snap0) {
     const int64_t wid = (blockIdx.x * (int64_t) blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
     if (wid >= H * 64) return;
     const int64_t h = wid / 64, j = wid % 64;
-    float* sp = S + (h * 64 + j) * 128;
+    const int64_t off = (h * 64 + j) * 128;
+    float* sp = S + off;
     float s[4];
 #pragma unroll
     for (int r = 0; r < 4; ++r) s[r] = sp[lane + 32 * r];
@@ -246,9 +277,127 @@ __global__ void gdp_scan_k(const float* q, const float* k, const float* v, const
         for (int r = 0; r < 4; ++r) dot += s[r] * qq[lane + 32 * r];
         dot = warp_sum(dot);
         if (lane == 0) o[(t * H + h) * 64 + j] = dot * 0.088388347648318440f;
+        if constexpr (WITH_SNAP) {
+            if (t == 0) {
+                float* sn = snap0 + off;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) sn[lane + 32 * r] = s[r];
+            }
+        }
     }
 #pragma unroll
     for (int r = 0; r < 4; ++r) sp[lane + 32 * r] = s[r];
+}
+
+// Multi-token tiled scan (prompt & verify): grid (4, H) = 96 blocks for H=24; each block of 8 warps handles 16 value
+// columns (2 per warp) and stages BT = 8 tokens of q, k, v, beta and expf(gdec) once in shared memory (16x fewer global
+// loads of q/k, 512x fewer expf calls, 2x shared-mem reuse per warp), executing the exact same per-lane arithmetic as gdp_scan_k.
+template<bool WITH_SNAP>
+__global__ void __launch_bounds__(256, 2) gdp_scan_tiled_k(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+                                                           const float* __restrict__ beta, const float* __restrict__ gdec, float* __restrict__ S,
+                                                           float* __restrict__ o, int64_t T, int64_t H, SnapPtrs snaps) {
+    constexpr int BT = 8;
+    __shared__ float sq[BT][128];
+    __shared__ float sk[BT][3][128];
+    __shared__ float sv[BT][3][16];
+    __shared__ float sbeta[BT][3];
+    __shared__ float sdec[BT];
+    const int64_t h = blockIdx.y;
+    const int j0 = (int) blockIdx.x * 16;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int ja = j0 + warp, jb = j0 + 8 + warp;
+    float* spa = S + (h * 64 + ja) * 128;
+    float* spb = S + (h * 64 + jb) * 128;
+    float sa[4], sb[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        sa[r] = spa[lane + 32 * r];
+        sb[r] = spb[lane + 32 * r];
+    }
+    for (int64_t t0 = 0; t0 < T; t0 += BT) {
+        const int tb = (int) min((int64_t) BT, T - t0);
+        // Cooperative coalesced float4 loads of q (tb*32 float4s) and k (tb*96 float4s)
+        for (int i = tid; i < tb * 32; i += 256) {
+            const int tt = i >> 5, c4 = i & 31;
+            *(float4*) &sq[tt][c4 * 4] = *(const float4*) (q + ((t0 + tt) * H + h) * 128 + c4 * 4);
+        }
+        for (int i = tid; i < tb * 96; i += 256) {
+            const int tt = i / 96, rem = i % 96, u = rem >> 5, c4 = rem & 31;
+            *(float4*) &sk[tt][u][c4 * 4] = *(const float4*) (k + (((t0 + tt) * 3 + u) * H + h) * 128 + c4 * 4);
+        }
+        for (int i = tid; i < tb * 3 * 16; i += 256) {
+            const int tt = i / 48, rem = i % 48, u = rem >> 4, jj = rem & 15;
+            sv[tt][u][jj] = v[(((t0 + tt) * 3 + u) * H + h) * 64 + j0 + jj];
+        }
+        if (tid < tb * 3) {
+            const int tt = tid / 3, u = tid % 3;
+            sbeta[tt][u] = beta[((t0 + tt) * 3 + u) * H + h];
+        }
+        if (tid < tb) {
+            sdec[tid] = expf(gdec[(t0 + tid) * H + h]);
+        }
+        __syncthreads();
+        for (int tt = 0; tt < tb; ++tt) {
+            const float dec = sdec[tt];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                sa[r] *= dec;
+                sb[r] *= dec;
+            }
+#pragma unroll
+            for (int u = 0; u < 3; ++u) {
+                float kv[4], dota = 0.0f, dotb = 0.0f;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    kv[r] = sk[tt][u][lane + 32 * r];
+                    dota += sa[r] * kv[r];
+                    dotb += sb[r] * kv[r];
+                }
+                dota = warp_sum(dota);
+                dotb = warp_sum(dotb);
+                const float bt = sbeta[tt][u];
+                const float da = (sv[tt][u][warp] - dota) * bt;
+                const float db = (sv[tt][u][warp + 8] - dotb) * bt;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    sa[r] += kv[r] * da;
+                    sb[r] += kv[r] * db;
+                }
+            }
+            float oa = 0.0f, ob = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float qv = sq[tt][lane + 32 * r];
+                oa += sa[r] * qv;
+                ob += sb[r] * qv;
+            }
+            oa = warp_sum(oa);
+            ob = warp_sum(ob);
+            if (lane == 0) {
+                const int64_t obase = ((t0 + tt) * H + h) * 64;
+                o[obase + ja] = oa * 0.088388347648318440f;
+                o[obase + jb] = ob * 0.088388347648318440f;
+            }
+            if constexpr (WITH_SNAP) {
+                if (t0 + tt + 1 < T) {
+                    float* sn = snaps.p[t0 + tt];
+                    float* sna = sn + (h * 64 + ja) * 128;
+                    float* snb = sn + (h * 64 + jb) * 128;
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        sna[lane + 32 * r] = sa[r];
+                        snb[lane + 32 * r] = sb[r];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        spa[lane + 32 * r] = sa[r];
+        spb[lane + 32 * r] = sb[r];
+    }
 }
 
 // a block (D threads) a (row, head): o * silu(gate), its RMS norm over the head, times the weight
@@ -628,6 +777,59 @@ __global__ void __launch_bounds__(256) idx_score4_k(const float* q, const float*
     }
 }
 
+// 100% bit-exact tiled indexer scorer for H == 4, D == 128: cooperatively loads 64 key rows via coalesced uint4 reads
+// into padded shared memory (zero bank conflicts), then each thread accumulates all 4 heads in the exact d = 0..127 order
+// of idx_score_k (4x fewer global reads, fully coalesced).
+__global__ void __launch_bounds__(64) idx_score_tiled4_k(const float* __restrict__ q, const float* __restrict__ w, float ws,
+                                                         const __half* __restrict__ keys, float* __restrict__ score, int64_t n, int64_t ld, int64_t p0) {
+    __shared__ float qs[4][128];
+    __shared__ uint32_t kt[64][65];
+    const int64_t t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int64_t j0 = (int64_t) blockIdx.x * 64;
+    for (int i = tid; i < 512; i += 64) qs[i >> 7][i & 127] = q[t * 512 + i];
+    for (int c = tid; c < 64 * 16; c += 64) {
+        const int kl = c >> 4, v = c & 15;
+        const int64_t kj = j0 + kl;
+        uint4 a = make_uint4(0, 0, 0, 0);
+        if (kj < n && kj <= p0 + t) a = ((const uint4*) (keys + kj * 128))[v];
+        uint32_t* dst = kt[kl] + v * 4;
+        dst[0] = a.x;
+        dst[1] = a.y;
+        dst[2] = a.z;
+        dst[3] = a.w;
+    }
+    __syncthreads();
+    const int64_t j = j0 + tid;
+    if (j >= n) return;
+    if (j > p0 + t) {
+        score[t * ld + j] = -INFINITY;
+        return;
+    }
+    const uint32_t* kr = kt[tid];
+    float qk0 = 0.0f, qk1 = 0.0f, qk2 = 0.0f, qk3 = 0.0f;
+#pragma unroll 8
+    for (int d = 0; d < 64; ++d) {
+        const uint32_t u = kr[d];
+        const float2 kv = __half22float2(*(const __half2*) &u);
+        qk0 += qs[0][2 * d] * kv.x;
+        qk0 += qs[0][2 * d + 1] * kv.y;
+        qk1 += qs[1][2 * d] * kv.x;
+        qk1 += qs[1][2 * d + 1] * kv.y;
+        qk2 += qs[2][2 * d] * kv.x;
+        qk2 += qs[2][2 * d + 1] * kv.y;
+        qk3 += qs[3][2 * d] * kv.x;
+        qk3 += qs[3][2 * d + 1] * kv.y;
+    }
+    const float* wr = w + t * 4;
+    float s = 0.0f;
+    s += fmaxf(qk0, 0.0f) * __fmul_rn(wr[0], ws);
+    s += fmaxf(qk1, 0.0f) * __fmul_rn(wr[1], ws);
+    s += fmaxf(qk2, 0.0f) * __fmul_rn(wr[2], ws);
+    s += fmaxf(qk3, 0.0f) * __fmul_rn(wr[3], ws);
+    score[t * ld + j] = s;
+}
+
 // a thread a (row, key): ggml's lightning indexer (each head's dot, relu, times its weight, summed over the heads)
 __global__ void idx_score_k(const float* q, const float* w, float ws, const __half* keys, float* score, int64_t H, int64_t D, int64_t n, int64_t ld, int64_t p0) {
     extern __shared__ float qs[];
@@ -1001,7 +1203,22 @@ int ns_llm_nemochonk_conv(ns_gpu* g, const float* xq, const float* xk, const flo
                           int64_t ck, int64_t cv) {
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
-    if (T > 0) conv_k<<<blocks(cq + ck + cv, 128), 128, 0, g->q>>>(xq, xk, xv, state, w, y, T, cq, ck, cv);
+    SnapPtrs empty{};
+    if (T > 0) conv_k<false><<<blocks(cq + ck + cv, 128), 128, 0, g->q>>>(xq, xk, xv, state, w, y, T, cq, ck, cv, empty);
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_conv_snap(ns_gpu* g, const float* xq, const float* xk, const float* xv, float* state, const float* w, float* y, int64_t T, int64_t cq,
+                               int64_t ck, int64_t cv, float* const* snaps) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T < 1 || T > 8) return ns_fail("conv_snap: 1..8 rows");
+    SnapPtrs sp{};
+    for (int64_t r = 0; r + 1 < T; ++r) sp.p[r] = snaps[r];
+    if (T == 1) conv_k<false><<<blocks(cq + ck + cv, 128), 128, 0, g->q>>>(xq, xk, xv, state, w, y, T, cq, ck, cv, sp);
+    else conv_k<true><<<blocks(cq + ck + cv, 128), 128, 0, g->q>>>(xq, xk, xv, state, w, y, T, cq, ck, cv, sp);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
@@ -1011,7 +1228,12 @@ int ns_llm_nemochonk_gdp_prep(ns_gpu* g, const float* y, const float* alpha, con
                               float* v, float* beta, float* gdec, int64_t T, int64_t H, float eps) {
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
-    if (T > 0) gdp_prep_k<<<dim3((unsigned) T, (unsigned) (4 * H)), 128, 0, g->q>>>(y, alpha, braw, dtb, a, q, k, v, beta, gdec, H, eps);
+    if (T > 0) {
+        const int64_t warps = T * 4 * H;
+        // Spread small T across all SMs (2 warps/block -> 48 blocks at T=1, H=24) and use 8 warps/block for larger T
+        if (warps <= 192) gdp_prep_warp_k<<<blocks(warps, 2), 64, 0, g->q>>>(y, alpha, braw, dtb, a, q, k, v, beta, gdec, T, H, eps);
+        else gdp_prep_warp_k<<<blocks(warps, 8), 256, 0, g->q>>>(y, alpha, braw, dtb, a, q, k, v, beta, gdec, T, H, eps);
+    }
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
@@ -1021,7 +1243,31 @@ int ns_llm_nemochonk_gdp_scan(ns_gpu* g, const float* q, const float* k, const f
                               int64_t T, int64_t H) {
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
-    if (T > 0) gdp_scan_k<<<blocks(H * 64 * 32, 256), 256, 0, g->q>>>(q, k, v, beta, gdec, S, o, T, H);
+    if (T == 1) {
+        gdp_scan_k<false><<<blocks(H * 64 * 32, 256), 256, 0, g->q>>>(q, k, v, beta, gdec, S, o, T, H, nullptr);
+    } else if (T > 1) {
+        SnapPtrs empty{};
+        gdp_scan_tiled_k<false><<<dim3(4, (unsigned) H), 256, 0, g->q>>>(q, k, v, beta, gdec, S, o, T, H, empty);
+    }
+    NS_LAUNCH_CHECK();
+    return 0;
+    NS_CATCH
+}
+
+int ns_llm_nemochonk_gdp_scan_snap(ns_gpu* g, const float* q, const float* k, const float* v, const float* beta, const float* gdec, float* S, float* o,
+                                   int64_t T, int64_t H, float* const* snaps) {
+    NS_TRY
+    NS_CU(cudaSetDevice(g->dev));
+    if (T < 1 || T > 8) return ns_fail("gdp_scan_snap: 1..8 rows");
+    if (T == 1) {
+        gdp_scan_k<false><<<blocks(H * 64 * 32, 256), 256, 0, g->q>>>(q, k, v, beta, gdec, S, o, T, H, nullptr);
+    } else if (T == 2) {
+        gdp_scan_k<true><<<blocks(H * 64 * 32, 256), 256, 0, g->q>>>(q, k, v, beta, gdec, S, o, T, H, snaps[0]);
+    } else {
+        SnapPtrs sp{};
+        for (int64_t r = 0; r + 1 < T; ++r) sp.p[r] = snaps[r];
+        gdp_scan_tiled_k<true><<<dim3(4, (unsigned) H), 256, 0, g->q>>>(q, k, v, beta, gdec, S, o, T, H, sp);
+    }
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH
@@ -1141,7 +1387,13 @@ int ns_llm_nemochonk_idx_score(ns_gpu* g, const float* q, const float* w, float 
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
     if (H * D > 4096) return ns_fail("idx_score: H D up to 4096");
-    if (T > 0 && n > 0) idx_score_k<<<dim3(blocks(n, 128), (unsigned) T), 128, H * D * sizeof(float), g->q>>>(q, w, ws, (const __half*) keys, score, H, D, n, ld, p0);
+    if (T > 0 && n > 0) {
+        if (H == 4 && D == 128) {
+            idx_score_tiled4_k<<<dim3(blocks(n, 64), (unsigned) T), 64, 0, g->q>>>(q, w, ws, (const __half*) keys, score, n, ld, p0);
+        } else {
+            idx_score_k<<<dim3(blocks(n, 128), (unsigned) T), 128, H * D * sizeof(float), g->q>>>(q, w, ws, (const __half*) keys, score, H, D, n, ld, p0);
+        }
+    }
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

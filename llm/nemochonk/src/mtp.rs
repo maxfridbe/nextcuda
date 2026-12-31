@@ -231,6 +231,15 @@ impl Nc {
         let head = Mat { buf: self.out.buf.view(0, n * rb)?, ty: self.out.ty, rows: n, cols: self.out.cols };
         let logits = a.f32(n)?;
         self.mm(&head, row, &mut Vec::new(), 1, &logits)?;
+        if self.mtp_tau <= 0.0 {
+            let id = a.bytes(4)?;
+            // SAFETY: logits [1][n] -> id [1] int32 argmax (tie-breaking to lowest index).
+            ffi::check(unsafe { (self.k.argmax)(self.raw(), logits.fp(), id.ptr().cast(), 1, n as i64) }, "mtp argmax")?;
+            let mut raw = [0u8; 4];
+            id.read(0, &mut raw)?;
+            a.rewind(mk);
+            return Ok((i32::from_le_bytes(raw) as u32, 1.0));
+        }
         let v = logits.to_f32()?;
         a.rewind(mk);
         let mut best = 0usize;
@@ -239,12 +248,8 @@ impl Nc {
                 best = i;
             }
         }
-        let p = if self.mtp_tau > 0.0 {
-            let m = v[best];
-            1.0 / v.iter().map(|&x| (x - m).exp()).sum::<f32>()
-        } else {
-            1.0
-        };
+        let m = v[best];
+        let p = 1.0 / v.iter().map(|&x| (x - m).exp()).sum::<f32>();
         Ok((best as u32, p))
     }
 

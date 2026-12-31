@@ -1074,7 +1074,7 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
                 }
                 return;
             }
-#pragma unroll
+#pragma unroll (J >= 40 ? 1 : 2)
             for (int u = 0; u < 4; ++u) {
                 const int item = tid + 256 * u, r = item >> 3, p = item & 7;
                 if (r >= hr) continue;
@@ -1096,7 +1096,10 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
                 }
             }
         };
-        {
+        if constexpr (Q8 || T == nsq::IQ2_S || T == nsq::IQ2_XS || T == nsq::IQ2_XXS || T == nsq::IQ3_S || T == nsq::IQ3_XXS || T == nsq::Q2_0 ||
+                      T == nsq::IQ1_S || T == nsq::IQ1_M) {
+            load(std::integral_constant<int, 2>());
+        } else {
             const uintptr_t a0 = (uintptr_t) (w + (size_t) row0 * rb + (size_t) c * k2_cb<T>()) | (rb & 15);
             if ((a0 & 15) == 0) load(std::integral_constant<int, 16>());
             else if ((a0 & 3) == 0) load(std::integral_constant<int, 4>());
@@ -1119,7 +1122,7 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
             if (hh == 0) xload(c, 1);
             else if (c + 1 < c1) xload(c + 1, 0);
             if constexpr (Q8) {
-                // 4 pieces: stream 2 n-tiles at a time (matching ldsm4) to avoid spilling registers on sm_120/sm_86
+                // 4 pieces: the warp's MW x NTW tiles, scaled a piece at a time (Q8_0's own float scale x x's 32-value scale)
 #pragma unroll (J <= 32 || J > 64 ? 4 : Q8U)
                 for (int pl = 0; pl < 4; ++pl) {
                     const int p = 4 * hh + pl;
@@ -1172,119 +1175,69 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
                 }
             } else if constexpr (Q20) {
                 if (R0 < hr) {
-                    // Q2_0: two 64-value blocks per 128-value half (each its own float scale in WS), shared x scale dx
-#pragma unroll
+                    // Q2_0: two 64-value blocks per 128-value half (each its own float scale in WS), shared x scale dx.
+                    // Process NC n-tiles at a time so ai[NC][4] fits comfortably in registers with zero spills.
+                    constexpr int NC = J >= 96 ? 8 : J >= 32 ? 4 : NT;
+#pragma unroll 1
                     for (int b = 0; b < 2; ++b) {
-                        int ai[NT][4];
-#pragma unroll
-                        for (int i = 0; i < NT; ++i)
-#pragma unroll
-                            for (int k = 0; k < 4; ++k) ai[i][k] = 0;
-#pragma unroll
-                        for (int sub = 0; sub < 2; ++sub) {
-                            const int pl = 2 * b + sub, p = 4 * hh + pl;
-                            int a[4];
-                            ldsm4(sm + S::W + swz2(R0 + (lane & 7) + ((lane >> 3) & 1) * 8, 2 * p + (lane >> 4)), a[0], a[1], a[2], a[3]);
-#pragma unroll
-                            for (int n2 = 0; n2 + 1 < NT; n2 += 2) {
-                                int b0, b1, b2, b3;
-                                ldsm4(sm + S::X + o + swz(n2 * 8 + (lane & 7) + (lane >> 4) * 8, 2 * pl + ((lane >> 3) & 1)), b0, b1, b2, b3);
-                                int c0[4], c1[4];
-                                imma32(c0, a[0], a[1], a[2], a[3], b0, b1);
-                                imma32(c1, a[0], a[1], a[2], a[3], b2, b3);
-                                ai[n2][0] += c0[0]; ai[n2][1] += c0[1]; ai[n2][2] += c0[2]; ai[n2][3] += c0[3];
-                                ai[n2 + 1][0] += c1[0]; ai[n2 + 1][1] += c1[1]; ai[n2 + 1][2] += c1[2]; ai[n2 + 1][3] += c1[3];
-                            }
-                            if constexpr ((NT & 1) != 0) {
-                                int b0, b1;
-                                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
-                                             : "=r"(b0), "=r"(b1)
-                                             : "r"((unsigned) __cvta_generic_to_shared(sm + S::X + o + swz((NT - 1) * 8 + (lane & 7), 2 * pl + ((lane >> 3) & 1)))));
-                                int c0[4];
-                                imma32(c0, a[0], a[1], a[2], a[3], b0, b1);
-                                ai[NT - 1][0] += c0[0]; ai[NT - 1][1] += c0[1]; ai[NT - 1][2] += c0[2]; ai[NT - 1][3] += c0[3];
-                            }
-                        }
                         const float da = ((const float*) (sm + S::WS))[(R0 + g) * 4 + 2 * hh + b];
                         const float db = ((const float*) (sm + S::WS))[(R0 + g + 8) * 4 + 2 * hh + b];
 #pragma unroll
-                        for (int nt = 0; nt < NT; ++nt) {
-                            const int t = nt * 8 + 2 * q;
-                            const float2 dx = *(const float2*) (sm + S::XD + o + t * 4);
-                            acc[nt][0] += (dx.x * da) * (float) ai[nt][0];
-                            acc[nt][1] += (dx.y * da) * (float) ai[nt][1];
-                            acc[nt][2] += (dx.x * db) * (float) ai[nt][2];
-                            acc[nt][3] += (dx.y * db) * (float) ai[nt][3];
+                        for (int nt0 = 0; nt0 < NT; nt0 += NC) {
+                            const int nrem = (nt0 + NC <= NT) ? NC : (NT - nt0);
+                            int ai[NC][4];
+#pragma unroll
+                            for (int i = 0; i < NC; ++i)
+#pragma unroll
+                                for (int k = 0; k < 4; ++k) ai[i][k] = 0;
+#pragma unroll 1
+                            for (int sub = 0; sub < 2; ++sub) {
+                                const int pl = 2 * b + sub, p = 4 * hh + pl;
+                                int a[4];
+                                ldsm4(sm + S::W + swz2(R0 + (lane & 7) + ((lane >> 3) & 1) * 8, 2 * p + (lane >> 4)), a[0], a[1], a[2], a[3]);
+#pragma unroll
+                                for (int n2 = 0; n2 + 1 < NC; n2 += 2) {
+                                    if (n2 + 1 >= nrem) break;
+                                    int b0, b1, b2, b3;
+                                    ldsm4(sm + S::X + o + swz((nt0 + n2) * 8 + (lane & 7) + (lane >> 4) * 8, 2 * pl + ((lane >> 3) & 1)), b0, b1, b2, b3);
+                                    int c0[4];
+                                    imma32(c0, a[0], a[1], a[2], a[3], b0, b1);
+                                    ai[n2][0] += c0[0]; ai[n2][1] += c0[1]; ai[n2][2] += c0[2]; ai[n2][3] += c0[3];
+                                    imma32(c0, a[0], a[1], a[2], a[3], b2, b3);
+                                    ai[n2 + 1][0] += c0[0]; ai[n2 + 1][1] += c0[1]; ai[n2 + 1][2] += c0[2]; ai[n2 + 1][3] += c0[3];
+                                }
+                                if ((nrem & 1) != 0) {
+                                    const int j = nrem - 1;
+                                    int b0, b1;
+                                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+                                                 : "=r"(b0), "=r"(b1)
+                                                 : "r"((unsigned) __cvta_generic_to_shared(sm + S::X + o + swz((nt0 + j) * 8 + (lane & 7), 2 * pl + ((lane >> 3) & 1)))));
+                                    int c0[4];
+                                    imma32(c0, a[0], a[1], a[2], a[3], b0, b1);
+                                    ai[j][0] += c0[0]; ai[j][1] += c0[1]; ai[j][2] += c0[2]; ai[j][3] += c0[3];
+                                }
+                            }
+#pragma unroll
+                            for (int j = 0; j < NC; ++j) {
+                                if (j >= nrem) break;
+                                const int nt = nt0 + j, t = nt * 8 + 2 * q;
+                                const float2 dx = *(const float2*) (sm + S::XD + o + t * 4);
+                                acc[nt][0] += (dx.x * da) * (float) ai[j][0];
+                                acc[nt][1] += (dx.y * da) * (float) ai[j][1];
+                                acc[nt][2] += (dx.x * db) * (float) ai[j][2];
+                                acc[nt][3] += (dx.y * db) * (float) ai[j][3];
+                            }
                         }
                     }
                 }
             } else if (R0 < hr) {
-            // vec_dot: 4 pieces, the warp's 16 rows' A fragments by ldmatrix against the NT n-tiles, streamed in ldsm4
-            // groups (2 for !HV, 4 for HV) to eliminate register spills while keeping identical sums
-            int ai[NT][4];
-#pragma unroll
-            for (int i = 0; i < NT; ++i)
-#pragma unroll
-                for (int k = 0; k < 4; ++k) ai[i][k] = 0;
-#pragma unroll 1
-            for (int pl = 0; pl < 4; ++pl) {
-                const int p = 4 * hh + pl;
-                int a[4];
-                ldsm4(sm + S::W + swz2(R0 + (lane & 7) + ((lane >> 3) & 1) * 8, 2 * p + (lane >> 4)), a[0], a[1], a[2], a[3]);
-                const char2 sA = *(const char2*) (sm + S::WS + (R0 + g) * 16 + 2 * p);
-                const char2 sB = *(const char2*) (sm + S::WS + (R0 + g + 8) * 16 + 2 * p);
-#pragma unroll
-                for (int h = 0; h < (HV ? 2 : 1); ++h) {
-                    const int sg = (int8_t) (h ? sA.y : sA.x), s8 = (int8_t) (h ? sB.y : sB.x);
-                    if constexpr (!HV) {
-#pragma unroll
-                        for (int n2 = 0; n2 + 1 < NT; n2 += 2) {
-                            int b0, b1, b2, b3;
-                            ldsm4(sm + S::X + o + swz(n2 * 8 + (lane & 7) + (lane >> 4) * 8, 2 * pl + ((lane >> 3) & 1)), b0, b1, b2, b3);
-                            int c0[4], c1[4];
-                            imma32(c0, a[0], a[1], a[2], a[3], b0, b1);
-                            imma32(c1, a[0], a[1], a[2], a[3], b2, b3);
-                            ai[n2][0] += c0[0] * sg; ai[n2][1] += c0[1] * sg; ai[n2][2] += c0[2] * s8; ai[n2][3] += c0[3] * s8;
-                            ai[n2 + 1][0] += c1[0] * sg; ai[n2 + 1][1] += c1[1] * sg; ai[n2 + 1][2] += c1[2] * s8; ai[n2 + 1][3] += c1[3] * s8;
-                        }
-                        if constexpr ((NT & 1) != 0) {
-                            int b0, b1;
-                            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
-                                         : "=r"(b0), "=r"(b1)
-                                         : "r"((unsigned) __cvta_generic_to_shared(sm + S::X + o + swz((NT - 1) * 8 + (lane & 7), 2 * pl + ((lane >> 3) & 1)))));
-                            int c0[4];
-                            imma32(c0, a[0], a[1], a[2], a[3], b0, b1);
-                            ai[NT - 1][0] += c0[0] * sg; ai[NT - 1][1] += c0[1] * sg; ai[NT - 1][2] += c0[2] * s8; ai[NT - 1][3] += c0[3] * s8;
-                        }
-                    } else {
-#pragma unroll
-                        for (int n4 = 0; n4 + 3 < NT; n4 += 4) {
-                            int b0, b1, b2, b3;
-                            ldsm4(sm + S::X + o + swz(n4 * 8 + (lane & 7) + (lane >> 3) * 8, 2 * pl + h), b0, b1, b2, b3);
-                            int c0[4], c1[4], c2[4], c3[4];
-                            imma16(c0, a[2 * h], a[2 * h + 1], b0);
-                            imma16(c1, a[2 * h], a[2 * h + 1], b1);
-                            imma16(c2, a[2 * h], a[2 * h + 1], b2);
-                            imma16(c3, a[2 * h], a[2 * h + 1], b3);
-                            ai[n4][0] += c0[0] * sg; ai[n4][1] += c0[1] * sg; ai[n4][2] += c0[2] * s8; ai[n4][3] += c0[3] * s8;
-                            ai[n4 + 1][0] += c1[0] * sg; ai[n4 + 1][1] += c1[1] * sg; ai[n4 + 1][2] += c1[2] * s8; ai[n4 + 1][3] += c1[3] * s8;
-                            ai[n4 + 2][0] += c2[0] * sg; ai[n4 + 2][1] += c2[1] * sg; ai[n4 + 2][2] += c2[2] * s8; ai[n4 + 2][3] += c2[3] * s8;
-                            ai[n4 + 3][0] += c3[0] * sg; ai[n4 + 3][1] += c3[1] * sg; ai[n4 + 3][2] += c3[2] * s8; ai[n4 + 3][3] += c3[3] * s8;
-                        }
-#pragma unroll
-                        for (int nt = NT & ~3; nt < NT; ++nt) {
-                            int b0;
-                            asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];"
-                                         : "=r"(b0)
-                                         : "r"((unsigned) __cvta_generic_to_shared(sm + S::X + o + swz(nt * 8 + (lane & 7), 2 * pl + h))));
-                            int c0[4];
-                            imma16(c0, a[2 * h], a[2 * h + 1], b0);
-                            ai[nt][0] += c0[0] * sg; ai[nt][1] += c0[1] * sg; ai[nt][2] += c0[2] * s8; ai[nt][3] += c0[3] * s8;
-                        }
-                    }
-                }
-            }
-            if constexpr (!Q8) {
+            // vec_dot: 4 pieces, the warp's 16 rows' A fragments by ldmatrix against NC n-tiles at a time (bounded ai[NC][4]
+            // eliminates register spills at J=32..128 while keeping bit-identical integer and float sums)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+            constexpr int NC = (J >= 96 && T == nsq::IQ3_S) ? NT : (J >= 96 ? 8 : J >= 32 ? 4 : NT);
+#else
+            constexpr int NC = J >= 96 ? 8 : J >= 32 ? 4 : NT;
+#endif
             const float2 da = *(const float2*) (sm + S::WD + (R0 + g) * 8), db = *(const float2*) (sm + S::WD + (R0 + g + 8) * 8);
             int2 u = make_int2(0, 0), v = make_int2(0, 0);
             if (MN != 0) {
@@ -1292,28 +1245,100 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
                 v = *(const int2*) (sm + S::WM + (R0 + g + 8) * 16 + 8 * hh);
             }
 #pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
-                const int t = nt * 8 + 2 * q;
-                const float2 dx = *(const float2*) (sm + S::XD + o + t * 4);
-                if (MN != 0) {
-                    const int4 x0 = *(const int4*) (sm + S::XS + o + t * 16), x1 = *(const int4*) (sm + S::XS + o + (t + 1) * 16);
-                    auto mins = [](const int4& xs, int m0, int m1) {
-                        int r = __dp2a_lo(xs.x, m0, 0);
-                        r = __dp2a_hi(xs.y, m0, r);
-                        r = __dp2a_lo(xs.z, m1, r);
-                        return __dp2a_hi(xs.w, m1, r);
-                    };
-                    acc[nt][0] += dx.x * (da.x * (float) ai[nt][0] - da.y * (float) mins(x0, u.x, u.y));
-                    acc[nt][1] += dx.y * (da.x * (float) ai[nt][1] - da.y * (float) mins(x1, u.x, u.y));
-                    acc[nt][2] += dx.x * (db.x * (float) ai[nt][2] - db.y * (float) mins(x0, v.x, v.y));
-                    acc[nt][3] += dx.y * (db.x * (float) ai[nt][3] - db.y * (float) mins(x1, v.x, v.y));
-                } else {
-                    acc[nt][0] += (dx.x * da.x) * (float) ai[nt][0];
-                    acc[nt][1] += (dx.y * da.x) * (float) ai[nt][1];
-                    acc[nt][2] += (dx.x * db.x) * (float) ai[nt][2];
-                    acc[nt][3] += (dx.y * db.x) * (float) ai[nt][3];
+            for (int nt0 = 0; nt0 < NT; nt0 += NC) {
+                const int nrem = (nt0 + NC <= NT) ? NC : (NT - nt0);
+                int ai[NC][4];
+#pragma unroll
+                for (int i = 0; i < NC; ++i)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) ai[i][k] = 0;
+#pragma unroll 1
+                for (int pl = 0; pl < 4; ++pl) {
+                    const int p = 4 * hh + pl;
+                    int a[4];
+                    ldsm4(sm + S::W + swz2(R0 + (lane & 7) + ((lane >> 3) & 1) * 8, 2 * p + (lane >> 4)), a[0], a[1], a[2], a[3]);
+                    const char2 sA = *(const char2*) (sm + S::WS + (R0 + g) * 16 + 2 * p);
+                    const char2 sB = *(const char2*) (sm + S::WS + (R0 + g + 8) * 16 + 2 * p);
+#pragma unroll (HV && J >= 40 ? 1 : 2)
+                    for (int h = 0; h < (HV ? 2 : 1); ++h) {
+                        const int sg = (int8_t) (h ? sA.y : sA.x), s8 = (int8_t) (h ? sB.y : sB.x);
+                        if constexpr (!HV) {
+#pragma unroll
+                            for (int n2 = 0; n2 + 1 < NC; n2 += 2) {
+                                if (n2 + 1 >= nrem) break;
+                                int b0, b1, b2, b3;
+                                ldsm4(sm + S::X + o + swz((nt0 + n2) * 8 + (lane & 7) + (lane >> 4) * 8, 2 * pl + ((lane >> 3) & 1)), b0, b1, b2, b3);
+                                int c0[4];
+                                imma32(c0, a[0], a[1], a[2], a[3], b0, b1);
+                                ai[n2][0] += c0[0] * sg; ai[n2][1] += c0[1] * sg; ai[n2][2] += c0[2] * s8; ai[n2][3] += c0[3] * s8;
+                                imma32(c0, a[0], a[1], a[2], a[3], b2, b3);
+                                ai[n2 + 1][0] += c0[0] * sg; ai[n2 + 1][1] += c0[1] * sg; ai[n2 + 1][2] += c0[2] * s8; ai[n2 + 1][3] += c0[3] * s8;
+                            }
+                            if ((nrem & 1) != 0) {
+                                const int j = nrem - 1;
+                                int b0, b1;
+                                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+                                             : "=r"(b0), "=r"(b1)
+                                             : "r"((unsigned) __cvta_generic_to_shared(sm + S::X + o + swz((nt0 + j) * 8 + (lane & 7), 2 * pl + ((lane >> 3) & 1)))));
+                                int c0[4];
+                                imma32(c0, a[0], a[1], a[2], a[3], b0, b1);
+                                ai[j][0] += c0[0] * sg; ai[j][1] += c0[1] * sg; ai[j][2] += c0[2] * s8; ai[j][3] += c0[3] * s8;
+                            }
+                        } else {
+                            const int ah0 = h ? a[2] : a[0], ah1 = h ? a[3] : a[1];
+#pragma unroll
+                            for (int n4 = 0; n4 + 3 < NC; n4 += 4) {
+                                if (n4 + 3 >= nrem) break;
+                                int b0, b1, b2, b3;
+                                ldsm4(sm + S::X + o + swz((nt0 + n4) * 8 + (lane & 7) + (lane >> 3) * 8, 2 * pl + h), b0, b1, b2, b3);
+                                int c0[4];
+                                imma16(c0, ah0, ah1, b0);
+                                ai[n4][0] += c0[0] * sg; ai[n4][1] += c0[1] * sg; ai[n4][2] += c0[2] * s8; ai[n4][3] += c0[3] * s8;
+                                imma16(c0, ah0, ah1, b1);
+                                ai[n4 + 1][0] += c0[0] * sg; ai[n4 + 1][1] += c0[1] * sg; ai[n4 + 1][2] += c0[2] * s8; ai[n4 + 1][3] += c0[3] * s8;
+                                imma16(c0, ah0, ah1, b2);
+                                ai[n4 + 2][0] += c0[0] * sg; ai[n4 + 2][1] += c0[1] * sg; ai[n4 + 2][2] += c0[2] * s8; ai[n4 + 2][3] += c0[3] * s8;
+                                imma16(c0, ah0, ah1, b3);
+                                ai[n4 + 3][0] += c0[0] * sg; ai[n4 + 3][1] += c0[1] * sg; ai[n4 + 3][2] += c0[2] * s8; ai[n4 + 3][3] += c0[3] * s8;
+                            }
+#pragma unroll
+                            for (int j = 0; j < NC; ++j) {
+                                if (j < (nrem & ~3) || j >= nrem) continue;
+                                int b0;
+                                asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];"
+                                             : "=r"(b0)
+                                             : "r"((unsigned) __cvta_generic_to_shared(sm + S::X + o + swz((nt0 + j) * 8 + (lane & 7), 2 * pl + h))));
+                                int c0[4];
+                                imma16(c0, ah0, ah1, b0);
+                                ai[j][0] += c0[0] * sg; ai[j][1] += c0[1] * sg; ai[j][2] += c0[2] * s8; ai[j][3] += c0[3] * s8;
+                            }
+                        }
+                    }
                 }
-            }
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    if (j >= nrem) break;
+                    const int nt = nt0 + j, t = nt * 8 + 2 * q;
+                    const float2 dx = *(const float2*) (sm + S::XD + o + t * 4);
+                    if (MN != 0) {
+                        const int4 x0 = *(const int4*) (sm + S::XS + o + t * 16), x1 = *(const int4*) (sm + S::XS + o + (t + 1) * 16);
+                        auto mins = [](const int4& xs, int m0, int m1) {
+                            int r = __dp2a_lo(xs.x, m0, 0);
+                            r = __dp2a_hi(xs.y, m0, r);
+                            r = __dp2a_lo(xs.z, m1, r);
+                            return __dp2a_hi(xs.w, m1, r);
+                        };
+                        acc[nt][0] += dx.x * (da.x * (float) ai[j][0] - da.y * (float) mins(x0, u.x, u.y));
+                        acc[nt][1] += dx.y * (da.x * (float) ai[j][1] - da.y * (float) mins(x1, u.x, u.y));
+                        acc[nt][2] += dx.x * (db.x * (float) ai[j][2] - db.y * (float) mins(x0, v.x, v.y));
+                        acc[nt][3] += dx.y * (db.x * (float) ai[j][3] - db.y * (float) mins(x1, v.x, v.y));
+                    } else {
+                        acc[nt][0] += (dx.x * da.x) * (float) ai[j][0];
+                        acc[nt][1] += (dx.y * da.x) * (float) ai[j][1];
+                        acc[nt][2] += (dx.x * db.x) * (float) ai[j][2];
+                        acc[nt][3] += (dx.y * db.x) * (float) ai[j][3];
+                    }
+                }
             }
             }   // (not Q8_0)
             __syncthreads();
@@ -1345,25 +1370,55 @@ __global__ void __launch_bounds__(256, J <= 64 ? 2 : 1) mq_k(const uint8_t* __re
     }
 }
 
-// a block that finished a tile it did not start adds the earlier blocks' parts of it, in block order. A thread an
-// entry of the tile (blockIdx.y the tile's slice of 256): one loop over the parts a thread, their loads in flight
-// together - a thread looping over a whole tile's entries waits out each load in turn (30 us for a 128 x 128 tile)
+// a block that finished a tile it did not start adds the earlier blocks' parts of it, in block order. Each thread
+// handles 4 consecutive rows (float4 coalesced loads/stores when n_out % 4 == 0, scalar fallback otherwise), and
+// when ntiles <= nb we launch only ntiles in X (computing each tile's finishing block directly) instead of nb blocks.
 template<int J>
 __global__ void mq_fixup_k(float* __restrict__ y, const float* __restrict__ fixup, int n_out, int ntok, int nch, int nb) {
-    const int b = blockIdx.x, ntx = (ntok + J - 1) / J, total = ntx * ((n_out + MI - 1) / MI) * nch;
+    const int ntx = (ntok + J - 1) / J, nty = (n_out + MI - 1) / MI, ntiles = ntx * nty, total = ntiles * nch;
+    int b;
+    if (ntiles <= nb) {
+        const int tl = blockIdx.x;
+        b = (int) (((int64_t) (tl + 1) * nch * nb - 1) / total);
+    } else {
+        b = blockIdx.x;
+    }
     const int s = (int) ((int64_t) b * total / nb), e = (int) ((int64_t) (b + 1) * total / nb);
     if (s % nch == 0 || e < (s / nch + 1) * nch) return;   // starts a tile, or finishes none it started in
     const int tile = s / nch, row0 = (tile / ntx) * MI, tok0 = (tile % ntx) * J;
-    const int i = blockIdx.y * blockDim.x + threadIdx.x;
-    if (i >= MI * J) return;
-    const int t = i / MI, r = i % MI;   // (consecutive threads along y's row)
+    const int i4 = blockIdx.y * blockDim.x + threadIdx.x;
+    if (i4 >= (MI * J) / 4) return;
+    const int t = i4 / (MI / 4), r = (i4 % (MI / 4)) * 4;
     if (row0 + r >= n_out || tok0 + t >= ntok) return;
-    float v = 0.f;
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
     for (int j = b - 1; j >= 0; --j) {
-        v += fixup[(size_t) j * MI * J + i];
+        const float4 fx = *(const float4*) (fixup + (size_t) j * MI * J + i4 * 4);
+        v.x += fx.x;
+        v.y += fx.y;
+        v.z += fx.z;
+        v.w += fx.w;
         if ((int) ((int64_t) j * total / nb) <= tile * nch) break;   // j started at or before the tile's start
     }
-    y[(size_t) (tok0 + t) * n_out + row0 + r] += v;
+    float* dst = y + (size_t) (tok0 + t) * n_out + row0 + r;
+    if (row0 + r + 3 < n_out && ((uintptr_t) dst & 15) == 0) {
+        float4 cur = *(const float4*) dst;
+        cur.x += v.x;
+        cur.y += v.y;
+        cur.z += v.z;
+        cur.w += v.w;
+        *(float4*) dst = cur;
+    } else {
+        dst[0] += v.x;
+        if (row0 + r + 1 < n_out) dst[1] += v.y;
+        if (row0 + r + 2 < n_out) dst[2] += v.z;
+        if (row0 + r + 3 < n_out) dst[3] += v.w;
+    }
+}
+template<int J>
+inline void launch_mq_fixup(float* y, const float* fixup, int64_t n_out, int64_t ntok, int64_t K, int nb, int ntiles, cudaStream_t s) {
+    const unsigned gx = (unsigned) (ntiles <= nb ? ntiles : nb);
+    const unsigned gy = (unsigned) (((MI * J) / 4 + 255) / 256);
+    mq_fixup_k<J><<<dim3(gx, gy), 256, 0, s>>>(y, fixup, (int) n_out, (int) ntok, (int) (K / CH), nb);
 }
 
 // mq_go's thread blocks for a launch (stream-k when fewer than the tiles): the one-row products (v1_k) split a row's sums
@@ -1407,7 +1462,7 @@ void mq_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t*
     const int gs = (opts() >> 1) & 1;
     mq_k<T, J><<<nb, 256, msgrid<T>() || gs ? sm : sm - (msgrid2<T, J>() ? Grid<T>::N * sizeof(typename Grid<T>::E) : 0), s>>>(
         W, rb, x, y, (int) K, (int) n_out, (int) ntok, (int) tpad(ntok), wsp.p, full, h2, gs);
-    if (nb != ntiles && !h2) mq_fixup_k<J><<<dim3((unsigned) nb, (unsigned) (MI * J / 256)), 256, 0, s>>>(y, wsp.p, (int) n_out, (int) ntok, (int) (K / CH), nb);
+    if (nb != ntiles && !h2) launch_mq_fixup<J>(y, wsp.p, n_out, ntok, K, nb, ntiles, s);
 }
 // ---- verify-size passes (2..32 input rows) with the weights decoded straight into the mma's A fragments
 // (ns_q35_tiles_options bit 4; IQ3_S, IQ3_XXS and 16-byte aligned Q4_K): mq_k's tiles, stream-k shares, fixup and
@@ -1417,11 +1472,10 @@ void mq_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t*
 // 2q + 1, and x's B fragments the same values of x (one 8-byte read) - the products' integers the same, the k order
 // within the piece permuted. x a chunk at a time in shared memory (read a chunk ahead into registers): two block-wide
 // barriers a chunk, against mq_k's four
-// signed4 for codebook bytes that are never 0 (IQ3_S's 1..15, IQ3_XXS's 4..62): a byte's negation ~v + 1 carries
-// nowhere, so one 32-bit add does it - the same bytes as signed4's __vsub4
+// signed4 via prmt sign-replication (2 insns) + vsub4 (exact for all bytes including 0)
 __device__ __forceinline__ uint32_t sgn4nz(uint32_t v, uint32_t sbits) {
-    const uint32_t lo = ((sbits & 15u) * 0x204081u) & 0x01010101u;
-    return (v ^ (lo * 255u)) + lo;
+    const uint32_t m = nsq::smask4(sbits);
+    return __vsub4(v ^ m, m);
 }
 // (F) IQ3_S's codebook bytes are odd (1..15), and -v is v ^ 0xfe for an odd byte: a 4-bit sign mask's bytes 0xff (the
 // bit's sign replicated by prmt from the byte's top bit), and the byte xor 0xfe where it is set - the same bytes as sgn4nz
@@ -1593,7 +1647,19 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                 hg[2] = nsq::u32_at(bg + 70); h8[2] = nsq::u32_at(b8 + 70);
             } else if constexpr (T == nsq::IQ3_XXS) {
                 da = make_float2(0.25f * nsq::half_at(bg), 0.f); db = make_float2(0.25f * nsq::half_at(b8), 0.f);
-            } else if constexpr (T == nsq::IQ2_S || T == nsq::IQ2_XS || T == nsq::IQ2_XXS || T == nsq::IQ1_S) {
+            } else if constexpr (T == nsq::IQ2_S) {
+                da = make_float2(0.125f * nsq::half_at(bg), 0.f); db = make_float2(0.125f * nsq::half_at(b8), 0.f);
+                if constexpr (F) {
+                    hg[0] = nsq::u32_at(bg + 66); h8[0] = nsq::u32_at(b8 + 66);
+                    hg[1] = nsq::u32_at(bg + 70); h8[1] = nsq::u32_at(b8 + 70);
+                }
+            } else if constexpr (T == nsq::IQ2_XS) {
+                da = make_float2(0.125f * nsq::half_at(bg), 0.f); db = make_float2(0.125f * nsq::half_at(b8), 0.f);
+                if constexpr (F) {
+                    hg[0] = nsq::u32_at(bg + 66); h8[0] = nsq::u32_at(b8 + 66);
+                    hg[1] = nsq::u32_at(bg + 70); h8[1] = nsq::u32_at(b8 + 70);
+                }
+            } else if constexpr (T == nsq::IQ2_XXS || T == nsq::IQ1_S) {
                 da = make_float2(0.125f * nsq::half_at(bg), 0.f); db = make_float2(0.125f * nsq::half_at(b8), 0.f);
             } else if constexpr (T == nsq::IQ1_M) {
                 auto d_iq1m = [](const uint8_t* b) {
@@ -1628,6 +1694,9 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                 };
                 prep(hg, xg, sg2);
                 prep(h8, x8, s82);
+            } else if constexpr (F && T == nsq::IQ2_S) {
+                sg2[0] = nsq::u32_at(bg + 74); sg2[1] = nsq::u32_at(bg + 78);
+                s82[0] = nsq::u32_at(b8 + 74); s82[1] = nsq::u32_at(b8 + 78);
             }
             // (F, IQ3_S) dec's values and scale: the index from the u16 and the bit's byte in one permute, the scale's byte
             auto decF = [&](const uint8_t* b, const uint32_t (&x)[4], const uint32_t (&s2)[2], int p, uint32_t& v0, uint32_t& v1, int& sc) {
@@ -1650,13 +1719,27 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                     mn0 = mn1 = 0;
                 } else if constexpr (T == nsq::IQ2_S) {
                     const uint32_t* g32 = (const uint32_t*) grid;
-                    const int l = q >> 1, hf = q & 1, qh = b[66 + p];
-                    const int i1 = b[2 + 4 * p + l] | ((qh << (8 - 2 * l)) & 0x300), i2 = b[4 + 4 * p + l] | ((qh << (4 - 2 * l)) & 0x300);
-                    v0 = sgn4nz(g32[2 * i1 + hf], (uint32_t) b[34 + 4 * p + l] >> (4 * hf));
-                    v1 = sgn4nz(g32[2 * i2 + hf], (uint32_t) b[36 + 4 * p + l] >> (4 * hf));
-                    const int s2 = b[74 + p];
-                    sc0 = 2 * (s2 & 15) + 1;
-                    sc1 = 2 * (s2 >> 4) + 1;
+                    const int l = q >> 1, hf = q & 1;
+                    if constexpr (F) {
+                        const int qh = (int) ((h[p >> 2] >> (8 * (p & 3))) & 255u);
+                        const uint32_t qsw = nsq::u32_at(b + 2 + 4 * p);
+                        const uint32_t sgw = nsq::u32_at(b + 34 + 4 * p);
+                        const int i1 = (int) (((qsw >> (8 * l)) & 255u) | ((qh << (8 - 2 * l)) & 0x300));
+                        const int i2 = (int) (((qsw >> (16 + 8 * l)) & 255u) | ((qh << (4 - 2 * l)) & 0x300));
+                        v0 = sgn4nz(g32[2 * i1 + hf], sgw >> (8 * l + 4 * hf));
+                        v1 = sgn4nz(g32[2 * i2 + hf], sgw >> (16 + 8 * l + 4 * hf));
+                        const int s2 = (int) (((b == bg ? sg2[p >> 2] : s82[p >> 2]) >> (8 * (p & 3))) & 255u);
+                        sc0 = 2 * (s2 & 15) + 1;
+                        sc1 = 2 * (s2 >> 4) + 1;
+                    } else {
+                        const int qh = b[66 + p];
+                        const int i1 = b[2 + 4 * p + l] | ((qh << (8 - 2 * l)) & 0x300), i2 = b[4 + 4 * p + l] | ((qh << (4 - 2 * l)) & 0x300);
+                        v0 = sgn4nz(g32[2 * i1 + hf], (uint32_t) b[34 + 4 * p + l] >> (4 * hf));
+                        v1 = sgn4nz(g32[2 * i2 + hf], (uint32_t) b[36 + 4 * p + l] >> (4 * hf));
+                        const int s2 = b[74 + p];
+                        sc0 = 2 * (s2 & 15) + 1;
+                        sc1 = 2 * (s2 >> 4) + 1;
+                    }
                     mn0 = mn1 = 0;
                 } else if constexpr (T == nsq::IQ2_XS) {
                     const uint32_t* g32 = (const uint32_t*) grid;
@@ -1665,7 +1748,7 @@ __device__ __forceinline__ void mr_dev(uint8_t* sm, int blk, int nblk, const uin
                     const uint32_t q2 = nsq::u16_at(b + 2 + 8 * p + 4 + 2 * l);
                     v0 = (uint32_t) nsq::signed4(g32[2 * (q1 & 511) + hf], nsq::signs7(q1 >> 9) >> (4 * hf));
                     v1 = (uint32_t) nsq::signed4(g32[2 * (q2 & 511) + hf], nsq::signs7(q2 >> 9) >> (4 * hf));
-                    const int s2 = b[66 + p];
+                    const int s2 = F ? (int) ((h[p >> 2] >> (8 * (p & 3))) & 255u) : b[66 + p];
                     sc0 = 2 * (s2 & 15) + 1;
                     sc1 = 2 * (s2 >> 4) + 1;
                     mn0 = mn1 = 0;
@@ -1977,7 +2060,7 @@ void mr_go(const uint8_t* W, size_t rb, int64_t n_out, int64_t K, const uint8_t*
     }
     if (F) mr_k<T, J, true><<<nb, 256, sm, s>>>(W, rb, x, y, (int) K, (int) n_out, (int) ntok, (int) tpad(ntok), wsp.p, full, h2);
     else mr_k<T, J, false><<<nb, 256, sm, s>>>(W, rb, x, y, (int) K, (int) n_out, (int) ntok, (int) tpad(ntok), wsp.p, full, h2);
-    if (nb != ntiles && !h2) mq_fixup_k<J><<<dim3((unsigned) nb, (unsigned) (MI * J / 256)), 256, 0, s>>>(y, wsp.p, (int) n_out, (int) ntok, (int) (K / CH), nb);
+    if (nb != ntiles && !h2) launch_mq_fixup<J>(y, wsp.p, n_out, ntok, K, nb, ntiles, s);
 }
 // ns_q35_tiles_mmq4's launches, when every product would take mr_go (wide Q4_K, IQ3_XXS, IQ3_S) or kmm_go (narrow Q4_K)
 // a launch each: false (nothing launched) otherwise

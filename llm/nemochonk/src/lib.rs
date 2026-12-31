@@ -889,6 +889,12 @@ fn read_checkpoint(r: &mut dyn std::io::Read) -> std::io::Result<NCheckpoint> {
     Ok(NCheckpoint { pos, bufs, bytes })
 }
 
+/// Output of a forward pass: either full logits rows or greedy argmax token IDs computed on the GPU.
+enum NcOut {
+    Logits(Vec<Vec<f32>>),
+    Ids(Vec<u32>),
+}
+
 /// x's quantized or half forms for the products that read it: (layout, buffer); -1 Q8_1 rows, -2 half
 type XQ = Vec<(c_int, DevBuf)>;
 
@@ -1467,6 +1473,14 @@ impl Nc {
 
     /// One forward pass of `tokens` at the session's position: the last `n_out` rows' logits
     fn pass(&self, s: &mut NSession, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        match self.pass_out(s, tokens, n_out, false, tap)? {
+            NcOut::Logits(v) => Ok(v),
+            NcOut::Ids(_) => unreachable!(),
+        }
+    }
+
+    /// One forward pass of `tokens` at the session's position: either full logits or GPU argmax IDs when `greedy` is true
+    fn pass_out(&self, s: &mut NSession, tokens: &[u32], n_out: usize, greedy: bool, tap: Tap) -> Result<NcOut> {
         let _w = self.work.lock().unwrap();
         // a picture's rows made before the pass takes the arena (the tower runs in it)
         if tokens.iter().any(|&x| vision::is_image(x)) {
@@ -1478,7 +1492,7 @@ impl Nc {
             self.go_long(s)?;
             let r = self.long_rows(s, t);
             if r < t {
-                let mut out = Vec::new();
+                let mut out = if greedy { NcOut::Ids(Vec::new()) } else { NcOut::Logits(Vec::new()) };
                 let mut at = 0;
                 while at < t {
                     let c = r.min(t - at);
@@ -1486,16 +1500,16 @@ impl Nc {
                     if last && n_out > c {
                         return Err(e(format!("a long context's pass of {t} rows in parts of {r}: {n_out} rows' logits asked for")));
                     }
-                    out = self.pass_one(s, &tokens[at..at + c], if last { n_out } else { 1 }, tap)?;
+                    out = self.pass_one(s, &tokens[at..at + c], if last { n_out } else { 1 }, greedy && last, tap)?;
                     at += c;
                 }
                 return Ok(out);
             }
         }
-        self.pass_one(s, tokens, n_out, tap)
+        self.pass_one(s, tokens, n_out, greedy, tap)
     }
 
-    fn pass_one(&self, s: &mut NSession, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+    fn pass_one(&self, s: &mut NSession, tokens: &[u32], n_out: usize, greedy: bool, tap: Tap) -> Result<NcOut> {
         if s.long {
             if let Err(x) = self.long_ready(s, tokens.len()) {
                 s.view = None;
@@ -1507,7 +1521,7 @@ impl Nc {
             // what this pass's rows take (the rest of the cache keeps its experts)
             self.borrow((tokens.len() * self.arena_row + self.arena_fixed).next_multiple_of(4096).min(self.borrow_bytes))?;
         }
-        let r = self.pass_on(s, tokens, n_out, tap);
+        let r = self.pass_on(s, tokens, n_out, greedy, tap);
         if big {
             // (the pass's last read synced the stream: nothing uses the borrowed slots now)
             if r.is_err() {
@@ -1561,10 +1575,10 @@ impl Nc {
         Ok(())
     }
 
-    fn pass_on(&self, s: &mut NSession, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+    fn pass_on(&self, s: &mut NSession, tokens: &[u32], n_out: usize, greedy: bool, tap: Tap) -> Result<NcOut> {
         let t = tokens.len();
         if t == 0 {
-            return Ok(Vec::new());
+            return Ok(if greedy { NcOut::Ids(Vec::new()) } else { NcOut::Logits(Vec::new()) });
         }
         if s.pos + t > s.max_ctx {
             return Err(e(format!("the session's context is full ({} + {t} tokens of {})", s.pos, s.max_ctx)));
@@ -1695,7 +1709,8 @@ impl Nc {
             hn
         };
         tap("result_norm", &hn)?;
-        let mut out = Vec::with_capacity(n_out);
+        let mut out_logits = if greedy { Vec::new() } else { Vec::with_capacity(n_out) };
+        let mut out_ids = if greedy { Vec::with_capacity(n_out) } else { Vec::new() };
         let mut r = 0;
         while r < n_out {
             let m = 64.min(n_out - r);
@@ -1705,18 +1720,37 @@ impl Nc {
             if r + m == n_out {
                 tap("result_output", &logits.view((m - 1) * g.vocab * 4, g.vocab * 4)?)?;
             }
-            if let Some(gp) = gaps {
-                gp.end(&self.gpu)?;
+            if greedy {
+                let ids = a.bytes(m * 4)?;
+                // SAFETY: logits [m][vocab] -> ids [m] int32 argmax (tie-breaking to lowest index).
+                ffi::check(unsafe { (k.argmax)(self.raw(), logits.fp(), ids.ptr().cast(), m as i64, g.vocab as i64) }, "argmax")?;
+                if let Some(gp) = gaps {
+                    gp.end(&self.gpu)?;
+                }
+                let t_rb = Instant::now();
+                let mut raw = vec![0u8; m * 4];
+                ids.read(0, &mut raw)?;
+                if let Some(gp) = gaps {
+                    gp.pass_done(&self.gpu)?;
+                }
+                if t <= 8 {
+                    self.times.add(1, t_rb.elapsed().as_secs_f64());
+                }
+                out_ids.extend(raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32));
+            } else {
+                if let Some(gp) = gaps {
+                    gp.end(&self.gpu)?;
+                }
+                let t_rb = Instant::now();
+                let all = logits.to_f32()?;
+                if let Some(gp) = gaps {
+                    gp.pass_done(&self.gpu)?;
+                }
+                if t <= 8 {
+                    self.times.add(1, t_rb.elapsed().as_secs_f64());
+                }
+                out_logits.extend(all.chunks(g.vocab).map(|c| c.to_vec()));
             }
-            let t_rb = Instant::now();
-            let all = logits.to_f32()?;
-            if let Some(gp) = gaps {
-                gp.pass_done(&self.gpu)?;
-            }
-            if t <= 8 {
-                self.times.add(1, t_rb.elapsed().as_secs_f64());
-            }
-            out.extend(all.chunks(g.vocab).map(|c| c.to_vec()));
             a.rewind(mk);
             r += m;
         }
@@ -1729,7 +1763,7 @@ impl Nc {
             use std::io::Write;
             let _ = rt.f.lock().unwrap().flush();
         }
-        Ok(out)
+        Ok(if greedy { NcOut::Ids(out_ids) } else { NcOut::Logits(out_logits) })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1762,20 +1796,21 @@ impl Nc {
         self.mm(&d.v, h, &mut xq, t, &vx)?;
         self.prof.mark(&self.gpu, "gdp in");
         let y = a.f32(t * (cq + ck + cv))?;
-        // a verify pass (2..8 rows): the conv and the scan a row at a time (each the bits of a one-token pass), the states
-        // after each row but the last kept for a rollback
+        // a verify pass (2..8 rows): single-launch conv_snap and gdp_scan_snap write each intermediate row's state
+        // directly to the snapshot buffers (bit-identical to one-token passes, zero D2D copies)
         let verify = (2..=8).contains(&t);
+        let mut conv_snaps = [std::ptr::null_mut::<f32>(); 7];
+        let mut st_snaps = [std::ptr::null_mut::<f32>(); 7];
         if verify {
-            let ch = cq + ck + cv;
-            for r in 0..t {
-                // SAFETY: row r of each row set, the conv's rows, y's row r.
-                ffi::check(unsafe { (k.conv)(self.raw(), q.fp().add(r * cq), kx.fp().add(r * ck), vx.fp().add(r * cv), conv.fp(), d.conv.fp(),
-                                             y.fp().add(r * ch), 1, cq as i64, ck as i64, cv as i64) }, "conv")?;
-                if r + 1 < t {
-                    let sn = s.snaps.as_ref().ok_or_else(|| e("no snapshots"))?;
-                    sn[r][2 * self.gdp_ord(l)].copy_within(0, conv, 0, conv.len)?;
-                }
+            let ord = self.gdp_ord(l);
+            let sn = s.snaps.as_ref().ok_or_else(|| e("no snapshots"))?;
+            for r in 0..t - 1 {
+                conv_snaps[r] = sn[r][2 * ord].fp();
+                st_snaps[r] = sn[r][2 * ord + 1].fp();
             }
+            // SAFETY: three row sets [t][*], conv [3][C], weights [C][4], y [t][C], conv_snaps holds t - 1 valid device pointers.
+            ffi::check(unsafe { (k.conv_snap)(self.raw(), q.fp(), kx.fp(), vx.fp(), conv.fp(), d.conv.fp(), y.fp(), t as i64, cq as i64, ck as i64, cv as i64,
+                                              conv_snaps.as_ptr()) }, "conv snap")?;
         } else {
             // SAFETY: the three row sets, the conv's rows [3][channels], weights [channels][4], y [t][channels].
             ffi::check(unsafe { (k.conv)(self.raw(), q.fp(), kx.fp(), vx.fp(), conv.fp(), d.conv.fp(), y.fp(), t as i64, cq as i64, ck as i64, cv as i64) }, "conv")?;
@@ -1788,15 +1823,9 @@ impl Nc {
         // SAFETY: the state [heads][64][128], o [t][heads][64].
         self.prof.mark(&self.gpu, "gdp prep");
         if verify {
-            for r in 0..t {
-                // SAFETY: row r of each, the state, o's row r.
-                ffi::check(unsafe { (k.gdp_scan)(self.raw(), qn.fp().add(r * cq), kn.fp().add(r * ck), vn.fp().add(r * cv), beta.fp().add(r * 3 * hh),
-                                                 gd.fp().add(r * hh), st.fp(), o.fp().add(r * hh * dv), 1, hh as i64) }, "gdp scan")?;
-                if r + 1 < t {
-                    let sn = s.snaps.as_ref().ok_or_else(|| e("no snapshots"))?;
-                    sn[r][2 * self.gdp_ord(l) + 1].copy_within(0, st, 0, st.len)?;
-                }
-            }
+            // SAFETY: qn/kn/vn/beta/gd [t][*], st [H][64][128], o [t][H][64], st_snaps holds t - 1 valid device pointers.
+            ffi::check(unsafe { (k.gdp_scan_snap)(self.raw(), qn.fp(), kn.fp(), vn.fp(), beta.fp(), gd.fp(), st.fp(), o.fp(), t as i64, hh as i64,
+                                                  st_snaps.as_ptr()) }, "gdp scan snap")?;
         } else {
             ffi::check(unsafe { (k.gdp_scan)(self.raw(), qn.fp(), kn.fp(), vn.fp(), beta.fp(), gd.fp(), st.fp(), o.fp(), t as i64, hh as i64) }, "gdp scan")?;
         }
@@ -3096,6 +3125,7 @@ impl Engine for Nc {
     }
     fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let d = d.get_mut::<NDecoder>().ok_or_else(|| e("a decoder of another engine"))?;
+        let greedy = smp.greedy();
         let y = match (d.logits.take(), d.next.take()) {
             (Some(l), _) => smp.sample(&l),
             (None, Some(x)) if d.draft => {
@@ -3119,15 +3149,31 @@ impl Engine for Nc {
                 } else {
                     self.mtp_draft(s, x, self.mtp_drafts)?
                 };
-                let rows = self.pass(s, &[&[x][..], &drafts[..]].concat(), drafts.len() + 1, tap)?;
-                let mut out = Vec::with_capacity(rows.len());
-                for (i, l) in rows.iter().enumerate() {
-                    let z = smp.sample(l);
-                    out.push(z);
-                    if i >= drafts.len() || z != drafts[i] {
-                        break;
+                let toks = [&[x][..], &drafts[..]].concat();
+                let out = match self.pass_out(s, &toks, toks.len(), greedy, tap)? {
+                    NcOut::Ids(ids) => {
+                        let mut out = Vec::with_capacity(ids.len());
+                        for (i, &z) in ids.iter().enumerate() {
+                            smp.record(&[], z);
+                            out.push(z);
+                            if i >= drafts.len() || z != drafts[i] {
+                                break;
+                            }
+                        }
+                        out
                     }
-                }
+                    NcOut::Logits(rows) => {
+                        let mut out = Vec::with_capacity(rows.len());
+                        for (i, l) in rows.iter().enumerate() {
+                            let z = smp.sample(l);
+                            out.push(z);
+                            if i >= drafts.len() || z != drafts[i] {
+                                break;
+                            }
+                        }
+                        out
+                    }
+                };
                 d.made += drafts.len() as u64;
                 d.took += (out.len() - 1) as u64;
                 self.draft_stat(drafts.len(), out.len() - 1);
@@ -3135,10 +3181,13 @@ impl Engine for Nc {
                 d.next = out.last().copied();
                 return Ok(out);
             }
-            (None, Some(x)) => {
-                let l = self.pass(sess_mut(s)?, &[x], 1, tap)?.pop().unwrap_or_default();
-                smp.sample(&l)
-            }
+            (None, Some(x)) => match self.pass_out(sess_mut(s)?, &[x], 1, greedy, tap)? {
+                NcOut::Ids(ids) => {
+                    smp.record(&[], ids[0]);
+                    ids[0]
+                }
+                NcOut::Logits(mut v) => smp.sample(&v.pop().unwrap_or_default()),
+            },
             (None, None) => return Err(e("a decoder with nothing to draw from")),
         };
         d.next = Some(y);

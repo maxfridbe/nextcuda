@@ -548,11 +548,12 @@ impl Muse {
         self.rms(&xs.view(ne * 4, nd * ne * 4)?, &df.norm, &hn, nd, ne, df.eps)?;
         let v = self.g.vocab;
         let logits = a.f32(nd * v)?;
+        let mut xq_h: XQ = Vec::new();
         self.pm("d.head");
-        self.matmul(&self.out, &hn, &mut Vec::new(), nd, &logits)?;
+        self.matmul(&self.out, &hn, &mut xq_h, nd, &logits)?;
         let gate = a.f32(nd * df.rank)?;
         self.pm("d.sel");
-        self.matmul(&df.sel_h, &hn, &mut Vec::new(), nd, &gate)?;
+        self.matmul(&df.sel_h, &hn, &mut xq_h, nd, &gate)?;
         self.pm("d.topk");
         let tk = df.top_k;
         let idx = a.bytes(nd * tk * 4)?;

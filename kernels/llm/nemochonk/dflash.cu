@@ -34,14 +34,14 @@ __global__ void df_conv_k(const float* in, const float* dyn, int64_t dld, const 
     out[i] = s;
 }
 
-__global__ void df_rope_k(float* x, int64_t T, int64_t H, int D, int64_t p0, float theta) {
+__global__ void df_rope_k(float* x, int64_t T, int64_t H, int D, int64_t p0, float neg2_log_theta_over_d) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int half = D / 2;
     if (i >= T * H * half) return;
     const int64_t t = i / (H * half);
     const int j = (int) (i % half);
     float* r = x + (i / half) * D;
-    const float f = expf(-2.0f * (float) j * logf(theta) / (float) D);
+    const float f = expf((float) j * neg2_log_theta_over_d);
     const float a = (float) (p0 + t) * f;
     float sn, cs;
     sincosf(a, &sn, &cs);
@@ -162,7 +162,8 @@ int ns_llm_nemochonk_df_conv(ns_gpu* g, const float* in, const float* dyn, int64
 int ns_llm_nemochonk_df_rope(ns_gpu* g, float* x, int64_t T, int64_t H, int64_t D, int64_t p0, float theta) {
     NS_TRY
     NS_CU(cudaSetDevice(g->dev));
-    if (T * H > 0) df_rope_k<<<nblk(T * H * (D / 2), 256), 256, 0, g->q>>>(x, T, H, (int) D, p0, theta);
+    const float k = -2.0f * std::log(theta) / (float) D;
+    if (T * H > 0) df_rope_k<<<nblk(T * H * (D / 2), 256), 256, 0, g->q>>>(x, T, H, (int) D, p0, k);
     NS_LAUNCH_CHECK();
     return 0;
     NS_CATCH

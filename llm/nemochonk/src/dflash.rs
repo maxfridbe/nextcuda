@@ -49,6 +49,8 @@ pub(crate) struct Df {
     sel_next: Vec<u16>,
     /// NS_NC_DF_SEL=0: the logits' best alone
     sel: bool,
+    /// NS_NC_DF_NOCTX=1: skip context rows in drafter attention (cached at load)
+    noctx: bool,
     _bufs: Vec<DevBuf>,
     pub bytes: usize,
     /// the readout: 0 the streams' mean, 1 the head's read weights, 2 the head's read and norm
@@ -176,7 +178,8 @@ impl Df {
         };
         log(format!("nemochonk DFlash2: {} ({:.0} MiB of Q8_0 weights on the card, readout {})", dir.display(), bytes as f64 / (1 << 20) as f64,
                     ["mean", "head", "head+norm"][tap_mode as usize]));
-        Ok(Df { layers, fc, hnorm, norm, sel_h, sel_prev, sel_next, sel: std::env::var("NS_NC_DF_SEL").map_or(true, |v| v != "0"), _bufs: bufs, bytes, tap_mode, max: env_usize("NS_NC_DF_MAX").unwrap_or(4).clamp(1, 7),
+        Ok(Df { layers, fc, hnorm, norm, sel_h, sel_prev, sel_next, sel: std::env::var("NS_NC_DF_SEL").map_or(true, |v| v != "0"),
+                noctx: std::env::var("NS_NC_DF_NOCTX").is_ok_and(|v| v == "1"), _bufs: bufs, bytes, tap_mode, max: env_usize("NS_NC_DF_MAX").unwrap_or(4).clamp(1, 7),
                 tau: std::env::var("NS_NC_DF_TAU").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3) })
     }
 }
@@ -325,7 +328,7 @@ impl Nc {
             let att = a.f32(b * HEADS * HD)?;
             let (lo, cap) = if l < 4 { (p.saturating_sub(WINDOW - b), ds.cap[l]) } else { (0, ds.cap[l]) };
             // (NS_NC_DF_NOCTX=1, a check: no context rows)
-            let lo = if std::env::var("NS_NC_DF_NOCTX").is_ok_and(|v| v == "1") { p } else { lo };
+            let lo = if df.noctx { p } else { lo };
             // SAFETY: the block's rows [b][C], its dynamic kernels [b][1536], the bases [2][4][C]; then its heads.
             unsafe {
                 ffi::check((dk.conv)(self.raw(), nn.fp(), dyn_.fp(), ly.acp.rows as i64, ly.acb.fp(), 0, c0.fp(), b as i64, ne as i64, 16, 4), "conv")?;
@@ -387,12 +390,13 @@ impl Nc {
         let rb = self.out.ty.bytes(self.out.cols as u64).ok_or_else(|| e("the head's row size"))? as usize;
         let head = Mat { buf: self.out.buf.view(0, n * rb)?, ty: self.out.ty, rows: n, cols: self.out.cols };
         let logits = a.f32(m * n)?;
-        self.mm(&head, &hn, &mut Vec::new(), m, &logits)?;
+        let gate = a.f32(m * 256)?;
+        let mut xq_h: XQ = Vec::new();
+        self.mm(&head, &hn, &mut xq_h, m, &logits)?;
+        self.mm(&df.sel_h, &hn, &mut xq_h, m, &gate)?;
         let v = logits.to_f32()?;
         // the selector: each position's top 32 by logit, scored with the pick before it (the anchor for the first):
         // logit + successor[c] . (predecessor[prev] * gate(h)); the best taken, its probability the scores' softmax at it
-        let gate = a.f32(m * 256)?;
-        self.mm(&df.sel_h, &hn, &mut Vec::new(), m, &gate)?;
         let gate = gate.to_f32()?;
         let bf = |x: u16| f32::from_bits((x as u32) << 16);
         let (mut toks, mut probs) = (Vec::new(), Vec::new());

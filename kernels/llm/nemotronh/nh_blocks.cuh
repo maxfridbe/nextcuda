@@ -90,7 +90,11 @@ __device__ __forceinline__ void words8(const uint8_t* p, uint32_t (&w)[8]) {
 }
 
 // 4 sign bits (bit j: value j negative) as a byte mask a value; v with those bytes negated
-__device__ __forceinline__ uint32_t smask4(uint32_t b) { return ((b | b << 7 | b << 14 | b << 21) & 0x01010101u) * 0xffu; }
+__device__ __forceinline__ uint32_t smask4(uint32_t b) {
+    uint32_t m;
+    asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(m) : "r"((b & 15u) * 0x10204080u));
+    return m;
+}
 __device__ __forceinline__ int signed4(uint32_t v, uint32_t sbits) {
     const uint32_t m = smask4(sbits & 15);
     return (int) __vsub4(v ^ m, m);

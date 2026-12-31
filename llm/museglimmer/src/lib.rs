@@ -241,6 +241,9 @@ pub struct Muse {
     /// NS_MG_FAST1: one-row products on decode's kernels even from `tiles_from` 1 (other rounding than a verify
     /// pass's: undrafted text then differs from drafted)
     fast1: bool,
+    /// NS_MG_DEBUG / NS_MG_STATS cached at load to avoid per-step getenv calls
+    debug: bool,
+    stats_on: bool,
 }
 
 /// A conversation: per layer its keys and values [kv heads][cap][128] half (cap the window and a pass for the windowed
@@ -612,12 +615,14 @@ impl Muse {
         let q5_tiles = std::env::var("NS_MG_Q5_TILES").map_or(true, |v| v != "0");
         let greedy_doubt = std::env::var("NS_MG_GREEDY_DOUBT").is_ok_and(|v| v == "1");
         let fast1 = std::env::var("NS_MG_FAST1").is_ok_and(|v| v == "1");
+        let debug = std::env::var("NS_MG_DEBUG").is_ok();
+        let stats_on = std::env::var("NS_MG_STATS").is_ok_and(|v| v == "1");
         let floors = std::env::var("NS_MG_TREE_GROW").ok().and_then(|v| {
             let f: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             (f.len() == 3).then(|| [f[0], f[1], f[2]])
         }).unwrap_or(FLOORS);
         Ok(Muse { long, long_max, _layer_bufs: layer_bufs, g, gpu, k, _slab: slab, _embd_host: embd_host, embd, layers, out_norm, out, arena, chunk, tiles_from, work: Mutex::new(()), load_s: t0.elapsed().as_secs_f64(), load_bytes, fit,
-                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, df_tc, dtop, pq, qkv_one, top_dev, q5_tiles, greedy_doubt, fast1 })
+                  df, drafts, taps, stats: Mutex::new((0, 0, 0)), tree, echo, plan_net, floors, prof: prof::Prof::new(), fuse, df_tc, dtop, pq, qkv_one, top_dev, q5_tiles, greedy_doubt, fast1, debug, stats_on })
     }
 
     pub(crate) fn raw(&self) -> *mut std::ffi::c_void {
@@ -1331,7 +1336,7 @@ impl Muse {
             self.prof.host("keep", all - t_draft - t_plan - t_pass - t_accept);
             self.prof.host(match n { 1..=8 => "rows 1-8", 9..=16 => "rows 9-16", 17..=24 => "rows 17-24", _ => "rows 25-32" }, 0.0);
         }
-        if std::env::var("NS_MG_DEBUG").is_ok() {
+        if self.debug {
             eprintln!("[tree x={x} nodes={n} kept={kept} out={toks:?}]");
         }
         d.made += (n - 1) as u64;
@@ -1363,7 +1368,7 @@ impl Muse {
     }
 
     fn draft_stat(&self, made: usize, kept: usize) {
-        if !std::env::var("NS_MG_STATS").is_ok_and(|v| v == "1") {
+        if !self.stats_on {
             return;
         }
         let mut st = self.stats.lock().unwrap();
@@ -1588,7 +1593,7 @@ impl Engine for Muse {
                         out
                     }
                 };
-                if std::env::var("NS_MG_DEBUG").is_ok() {
+                if self.debug {
                     eprintln!("[draft x={x} drafts={drafts:?} out={out:?}]");
                 }
                 d.made += drafts.len() as u64;
