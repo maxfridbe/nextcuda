@@ -4257,10 +4257,13 @@ impl<'g> Qwen4<'g> {
             }
         }
         // VRAM / staged experts stay at GROUP (8): below 8 rows, dequant+FP16 GEMM moves more VRAM bytes than
-        // mmvq_ptrs_k. Host-resident experts crossing PCIe are 20-50x slower per byte than VRAM, so when the
-        // grouped silo GEMM is active any host expert with >= 2 rows goes to `big` to be read over PCIe once.
+        // mmvq_ptrs_k. Host-resident experts crossing PCIe are 20-50x slower per byte than VRAM, so on full prompt
+        // chunks (t >= GROUP_HOST_MIN_T) when the grouped silo GEMM is active, any host expert with >= 2 rows goes
+        // to `big` to be read over PCIe once; shorter prompts (< 256 rows) and all verify/decode passes stay on
+        // GROUP (8) so short-prompt decode bits stay bit-identical to the baseline.
         const GROUP_HOST: usize = 2;
-        let group_host = if self.gguf_moe.is_some() { GROUP_HOST } else { GROUP };
+        const GROUP_HOST_MIN_T: usize = 256;
+        let group_host = if self.gguf_moe.is_some() && t >= GROUP_HOST_MIN_T { GROUP_HOST } else { GROUP };
         let (mut small, mut big): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
         for xx in active {
             let thresh = if on_gpu[xx] { GROUP } else { group_host };
