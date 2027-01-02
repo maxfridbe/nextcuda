@@ -1068,17 +1068,7 @@ impl Home {
                 Ok(out)
             }
             ("image", "remove_background") => {
-                let id = if b["model"].as_str().is_some_and(|x| !x.is_empty()) {
-                    let id = self.pick("image", b, &all)?;
-                    if all.iter().any(|m| m["id"] == id.as_str() && !removes_background(m)) {
-                        return Err((400, format!("{id} does not remove backgrounds (birefnet, isnet-general-use, rmbg-3.0 do)")));
-                    }
-                    id
-                } else {
-                    let on = removers_unasked(&all);
-                    self.loaded_of("image").into_iter().find(|l| on.iter().any(|m| m["id"] == l.as_str())).or_else(|| on.first().map(|m| s(m, "id")))
-                        .ok_or_else(|| (409, "no background remover is enabled (system.enable birefnet)".to_string()))?
-                };
+                let id = self.remover_for(b, &all)?;
                 let job = b["request_id"].as_str();
                 let t = self.ensure_for(&id, job)?;
                 self.sent(job);
@@ -1227,9 +1217,10 @@ impl Home {
                     return Err((400, format!("{id} does not {want} (model3d.{})", if want == "rig" { "generate" } else { "rig" })));
                 }
                 let job = b["request_id"].as_str();
+                let mut body = b.clone();
+                self.cut_out_first(&mut body, job, &all)?;
                 let t = self.ensure_for(&id, job)?;
                 self.sent(job);
-                let mut body = b.clone();
                 body["model"] = json!(id);
                 body["response_format"] = json!("url");
                 relay(&t, "POST", &format!("/internal_api/model3d/{}", m.name), Some(&body), 7200)
@@ -1940,6 +1931,20 @@ mod tests {
     use super::{code_of, features_now, not_ported, removers_unasked, rpc_error, table, FEATURES};
 
     #[test]
+    fn a_3d_requests_pictures_are_found_where_they_stand() {
+        use serde_json::json;
+        let mut b = json!({"image": "", "images": ["a", {"image": "b", "side": "back"}, {"side": "left"}], "seed": 1});
+        for p in super::pictures_of(&mut b) {
+            *p = json!(format!("{}-cut", p.as_str().unwrap()));
+        }
+        assert_eq!(b, json!({"image": "", "images": ["a-cut", {"image": "b-cut", "side": "back"}, {"side": "left"}], "seed": 1}));
+        let mut b = json!({"image": {"image": "a", "side": "front"}});
+        assert_eq!(super::pictures_of(&mut b).len(), 1);
+        let all = vec![json!({"id": "rmbg-3.0", "kind": "image", "arch": "rmbg3"}), json!({"id": "zt", "kind": "image", "arch": "z-image"})];
+        assert!(super::not_a_remover("rmbg-3.0", &all).is_none() && super::not_a_remover("zt", &all).is_some());
+    }
+
+    #[test]
     fn the_slow_remover_is_taken_unasked_only_when_it_is_the_only_one() {
         let m = |id: &str, arch: &str, on: bool| serde_json::json!({"id": id, "kind": "image", "arch": arch, "enabled": on});
         let ids = |all: &[serde_json::Value]| removers_unasked(all).iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
@@ -2061,7 +2066,56 @@ pub(super) fn svg_style_words(style: &str) -> &'static str {
     }
 }
 
+/// Why `id`, a registered model, cannot remove backgrounds; None when it can or is not registered (that is pick's to say)
+pub(super) fn not_a_remover(id: &str, all: &[Value]) -> Option<String> {
+    all.iter().any(|m| m["id"] == id && !removes_background(m)).then(|| format!("{id} does not remove backgrounds (birefnet, isnet-general-use, rmbg-3.0 do)"))
+}
+
+/// The pictures of a model3d.generate request, each where it stands in the body (a view is the picture, or {image, side})
+fn pictures_of(body: &mut Value) -> Vec<&mut Value> {
+    let Some(o) = body.as_object_mut() else { return Vec::new() };
+    let views = o.iter_mut().filter(|(k, _)| matches!(k.as_str(), "image" | "images")).flat_map(|(_, v)| match v {
+        Value::Array(a) => a.iter_mut().collect::<Vec<_>>(),
+        v => vec![v],
+    });
+    views.filter_map(|v| if v.is_object() { v.get_mut("image") } else { Some(v) }).filter(|p| p.as_str().is_some_and(|p| !p.is_empty())).collect()
+}
+
 impl Home {
+    /// The background remover a request names (it must remove backgrounds), else the loaded or first enabled one of those a
+    /// call that names none may get
+    fn remover_for(&self, b: &Value, all: &[Value]) -> Result<String, Fail> {
+        if b["model"].as_str().is_some_and(|x| !x.is_empty()) {
+            let id = self.pick("image", b, all)?;
+            return match not_a_remover(&id, all) {
+                Some(why) => Err((400, why)),
+                None => Ok(id),
+            };
+        }
+        let on = removers_unasked(all);
+        self.loaded_of("image").into_iter().find(|l| on.iter().any(|m| m["id"] == l.as_str())).or_else(|| on.first().map(|m| s(m, "id")))
+            .ok_or_else(|| (409, "no background remover is enabled (system.enable birefnet)".to_string()))
+    }
+
+    /// model3d.generate's `remover`: the request's pictures cut out first by the background remover it names (RMBG-3.0's
+    /// outline where the 3D engines' own is BiRefNet's), each replaced by its cut-out - the 3D model reads the object's
+    /// outline from its alpha. None named: nothing is done
+    fn cut_out_first(&self, body: &mut Value, job: Option<&str>, all: &[Value]) -> Result<(), Fail> {
+        let Some(name) = body.as_object_mut().and_then(|o| o.remove("remover")).filter(|r| r.as_str().is_some_and(|r| !r.is_empty())) else { return Ok(()) };
+        let id = self.remover_for(&json!({"model": name}), all)?;
+        for p in pictures_of(body) {
+            let t = self.ensure_for(&id, job)?;
+            self.sent(job);
+            let ask = json!({"image": p.clone(), "model": id, "response_format": "b64_json", "request_id": job});
+            let mut r = relay(&t, "POST", "/internal_api/images/remove-background", Some(&ask), 3600)?;
+            *p = r["data"][0]["b64_json"].take();
+            if !p.is_string() {
+                return Err((502, format!("{id} answered without a cut-out")));
+            }
+        }
+        Ok(())
+    }
+
     /// The fitter a request names (it must fit SVG), else the loaded or first enabled one
     fn svg_fitter(&self, b: &Value, all: &[Value]) -> Result<String, Fail> {
         if b["model"].as_str().is_some_and(|x| !x.is_empty()) {

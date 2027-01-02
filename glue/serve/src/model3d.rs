@@ -337,7 +337,8 @@ impl Model3dServer {
             }
             Ok(())
         };
-        let mut meta = json!({"model": self.model, "arch": engine.arch(), "seed": seed});
+        // (the card too: the same request and seed give another shape on another card, small differences in the arithmetic grow)
+        let mut meta = json!({"model": self.model, "arch": engine.arch(), "card": self.gpu.name, "seed": seed});
         let out = if rig {
             if !a.rig && !a.animate {
                 return Err(bad(format!("{} makes meshes; it does not rig them (model3d.generate)", self.model)));

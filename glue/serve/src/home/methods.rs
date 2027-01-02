@@ -2202,6 +2202,9 @@ pub struct Model3dGenerateBody {
     #[serde(rename = "remove_background", default, skip_serializing_if = "Option::is_none")]
     #[schema(default = true)]
     pub remove_background: Option<bool>,
+    /// the background remover that cuts the pictures out before the 3D model sees them, by name (image.remove_background's: rmbg-3.0, birefnet, isnet-general-use); none: the 3D model cuts an opaque picture itself (remove_background)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remover: Option<String>,
     /// the shape's grid / octree resolution: detail against time and memory
     #[serde(rename = "resolution", default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
     pub resolution: Option<i64>,
