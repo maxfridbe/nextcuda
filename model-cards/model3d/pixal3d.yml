@@ -12,7 +12,7 @@ title: 'Pixal3D (one or several views to a textured mesh, pixel-aligned TRELLIS.
 about: Tencent ARC's Pixal3D - TRELLIS.2's pipeline whose flows also read DINOv3 features sampled where each voxel projects into the picture (a pinhole camera of the picture's field of view, --opt-fov, default 49 degrees, or --opt-fov auto - MoGe-2's estimate), so the mesh follows the picture closely; --opt-multiview takes several views of one object, or a turnaround sheet, with the official multi-view flows; the baked colours are matched to the pictures; --opt-naf runs NAF's image-guided upsampler (by default its half of the features is the low-res ones again); resolution 1536 is Pixal3D's 1536 cascade; TRELLIS.2's DINOv3, decoders and BiRefNet; the flows' full bfloat16 weights, half on the card (pixal3d-q8 has them in Q8_0)
 summary: 'Tencent ARC''s Pixal3D, TRELLIS.2 with pixel-aligned features, turns one picture, or front / left / back / right views of one object, into a textured mesh that follows them closely. Full-precision flows; MIT.'
 gpus: '0'
-vram_gib: 6.0
+vram_gib: 7.0                   # the most measured at 1024 on the 5070: 6.9 GiB, a pickup of 10.6 million voxels; most objects 3-6 (resolution 1536: up to 9.9)
 does: [generate, texture]
 env: {}
 files:

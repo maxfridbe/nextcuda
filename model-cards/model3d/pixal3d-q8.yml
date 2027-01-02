@@ -9,10 +9,10 @@ license: mit
 commercial: true
 license_note: 'Pixal3D (Tencent ARC) MIT, from a GGUF repack; TRELLIS.2 (Microsoft) MIT; the DINOv3 ViT-L/16 image encoder is under Meta''s DINOv3 License (commercial use allowed, with its terms); BiRefNet MIT. Optional files: the multi-view flows MIT from TencentARC/Pixal3D; NAF Apache-2.0 from valeoai/NAF; MoGe-2 (fov auto) is CC BY-NC-SA 4.0 - NON-COMMERCIAL, only a request asking for fov auto uses it.'
 title: 'Pixal3D Q8_0 (one or several views to a textured mesh, pixel-aligned TRELLIS.2; the 1024 cascade; MIT)'
-about: Tencent ARC's Pixal3D - TRELLIS.2's pipeline whose flows also read DINOv3 features sampled where each voxel projects into the picture (a pinhole camera of the picture's field of view, --opt-fov, default 49 degrees, or --opt-fov auto - MoGe-2's estimate), so the mesh follows the picture closely; --opt-multiview takes several views of one object, or a turnaround sheet, with the official multi-view flows; the baked colours are matched to the pictures; --opt-naf runs NAF's image-guided upsampler (by default its half of the features is the low-res ones again); resolution 1536 is Pixal3D's 1536 cascade; TRELLIS.2's DINOv3, decoders and BiRefNet; its flows in Q8_0 (Aero-Ex's GGUFs), half the download and a GiB less on the card than pixal3d
-summary: 'Pixal3D with its four flows in Q8_0: the same pictures to the same kind of textured mesh as pixal3d, from half the download and a GiB less memory. MIT.'
+about: Tencent ARC's Pixal3D - TRELLIS.2's pipeline whose flows also read DINOv3 features sampled where each voxel projects into the picture (a pinhole camera of the picture's field of view, --opt-fov, default 49 degrees, or --opt-fov auto - MoGe-2's estimate), so the mesh follows the picture closely; --opt-multiview takes several views of one object, or a turnaround sheet, with the official multi-view flows; the baked colours are matched to the pictures; --opt-naf runs NAF's image-guided upsampler (by default its half of the features is the low-res ones again); resolution 1536 is Pixal3D's 1536 cascade; TRELLIS.2's DINOv3, decoders and BiRefNet; its flows in Q8_0 (Aero-Ex's GGUFs), about half the size of pixal3d's
+summary: 'Pixal3D with its four flows in Q8_0: the same pictures to the same kind of textured mesh as pixal3d, from flows half the size. MIT.'
 gpus: '0'
-vram_gib: 5.0
+vram_gib: 7.0                   # the most measured at 1024 on the 5070: 6.7 GiB, a pickup of 10.6 million voxels; most objects 3-6 (resolution 1536: up to 9.9)
 does: [generate, texture]
 env: {}
 files:
