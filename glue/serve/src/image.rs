@@ -890,7 +890,7 @@ impl ImageServer {
         self.waiting.fetch_sub(1, Ordering::Relaxed);
         let (engine, _) = match g.as_ref() {
             None => return Err((503, "the engine is not loaded".into())),
-            Some((e, _)) if !e.removes_background() => return Err(bad(format!("{} does not remove backgrounds (birefnet, isnet-general-use do)", self.model))),
+            Some((e, _)) if !e.removes_background() => return Err(bad(format!("{} does not remove backgrounds (birefnet, isnet-general-use, rmbg-3.0 do)", self.model))),
             Some(x) => x,
         };
         let t0 = Instant::now();

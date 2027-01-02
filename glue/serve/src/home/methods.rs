@@ -990,7 +990,7 @@ pub struct ImageRemoveBackgroundBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(default = false)]
     pub mask: Option<bool>,
-    /// the model's id (birefnet, isnet-general-use); none: the loaded one, else the first enabled
+    /// the model's id (birefnet, isnet-general-use; rmbg-3.0: slower and finer, hair, fur, thin parts and holes); none: the loaded one, else the first enabled (rmbg-3.0 only when it is the only one)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// rembg's post_process_mask: an opening, a blur and a threshold at 127 - a hard 0 / 255 mask (what the platform asked rembg for)

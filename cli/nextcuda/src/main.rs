@@ -22,6 +22,7 @@ mod model3d;
 mod host;
 mod image;
 mod imagebench;
+mod imagecutout;
 mod imagedepth;
 mod video;
 mod service;

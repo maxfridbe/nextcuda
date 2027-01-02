@@ -5,7 +5,7 @@ resolver = "2"
 members = [
     "crates/sys", "crates/core", "crates/scheduler", "crates/gguf", "crates/tok", "crates/diffusion", "crates/qwen3vl", "crates/qwen35", "crates/mesh", "crates/codec12hz", "crates/speakerenc", "crates/remover", "crates/h3", "crates/zimage", "crates/cosmos3",
     "llm/contract", "llm/nemotronh", "llm/ergo", "llm/qwen35", "llm/qwen35loop", "llm/inkling2", "llm/llama", "llm/qwen4", "llm/glm5next", "llm/deepseek41", "llm/ling3", "llm/nemochonk", "llm/museglimmer",
-    "image/contract", "image/qwenimage21", "image/paddleocrvl", "image/unlimitedocr", "image/olmocr2", "image/mingimage", "image/mossimage", "image/upscale", "image/flashvsr", "image/propainter", "image/rembg", "image/starvector", "image/ph3image", "image/zimage", "image/svgrender", "image/depthanything", "image/jeveration", "image/janus", "image/nemotronimage", "image/cosmos3",
+    "image/contract", "image/qwenimage21", "image/paddleocrvl", "image/unlimitedocr", "image/olmocr2", "image/mingimage", "image/mossimage", "image/upscale", "image/flashvsr", "image/propainter", "image/rembg", "image/rmbg3", "image/starvector", "image/ph3image", "image/zimage", "image/svgrender", "image/depthanything", "image/jeveration", "image/janus", "image/nemotronimage", "image/cosmos3",
     "video/contract", "video/h3", "video/ltx2", "video/cosmos3",
     "model3d/contract", "model3d/trellis2", "model3d/hunyuan3d", "model3d/unirig", "model3d/skintokens", "model3d/rignet", "model3d/animateanymesh", "model3d/unimate",
     "audio/contract", "audio/minimaxmusic3", "audio/qwen3tts", "audio/voxcpm2", "audio/breezetts2", "audio/whisper", "audio/vibevoice", "audio/acestep", "audio/yue2", "audio/zonos3", "audio/libratts", "audio/ming3", "audio/dotstts", "audio/auk", "audio/fireredtts3", "audio/gepard", "audio/s2pro", "audio/voxtraltts", "audio/haru", "audio/voiceisolator", "audio/mosssfx",
@@ -62,6 +62,7 @@ nextcuda-image-upscale = { path = "image/upscale" }
 nextcuda-image-flashvsr = { path = "image/flashvsr" }
 nextcuda-image-propainter = { path = "image/propainter" }
 nextcuda-image-rembg = { path = "image/rembg" }
+nextcuda-image-rmbg3 = { path = "image/rmbg3" }
 nextcuda-image-starvector = { path = "image/starvector" }
 nextcuda-image-ph3image = { path = "image/ph3image" }
 nextcuda-image-zimage = { path = "image/zimage" }

@@ -1033,6 +1033,7 @@ dependencies = [
  "nextcuda-image-propainter",
  "nextcuda-image-qwenimage21",
  "nextcuda-image-rembg",
+ "nextcuda-image-rmbg3",
  "nextcuda-image-starvector",
  "nextcuda-image-svgrender",
  "nextcuda-image-unlimitedocr",
@@ -1563,6 +1564,19 @@ dependencies = [
  "nextcuda-gguf",
  "nextcuda-image",
  "nextcuda-remover",
+]
+
+[[package]]
+name = "nextcuda-image-rmbg3"
+version = "0.0.0"
+dependencies = [
+ "nextcuda-core",
+ "nextcuda-diffusion",
+ "nextcuda-gguf",
+ "nextcuda-h3",
+ "nextcuda-image",
+ "nextcuda-zimage",
+ "serde_json",
 ]
 
 [[package]]

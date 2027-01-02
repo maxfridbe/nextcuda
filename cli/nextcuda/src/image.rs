@@ -38,6 +38,8 @@ nextcuda image svg-selftest [--gpu N]   (the rasterizer's kernels against the ho
 nextcuda image svg-bench [--sizes 240,512] [--paths 64,256] [--gpu N]   (a backward pass's time by canvas and path count)
 nextcuda image describe PICTURE [--model ID] [--system TEXT] [--prompt TEXT] [--max-tokens N] [--temp T] [--seed S] [--max-pixels N] [--gpu N]
                         (an image model's own text encoder reading the picture and writing: image.describe's native describer)
+nextcuda image cutout PICTURE... [--model isnet-general-use|birefnet|rmbg-3.0] [--out DIR] [--runs N] [--post] [--gpu 0,1]
+                     (a background remover in this process: <stem>-cut.png and <stem>-mask.png, clocked, with the most memory the cards held; --post: a hard mask)
 nextcuda image depth PICTURE... [--model ID | --file model.safetensors] [--out DIR] [--runs N] [--gpu N]
                      (Depth Anything V2: each picture's depth as a grey PNG and the network's own output, <stem>.<w>x<h>.f32; --runs: clocked)
 nextcuda image depth-clip SRC.mp4 DST.mp4 [--width W --height H] [--frames N] [--start S] [--model ID | --file F] [--gpu N]
@@ -47,7 +49,7 @@ nextcuda image engines | selftest [--gpu N]";
 /// The image engines this program has (image/<arch>)
 pub fn engines() -> Vec<nextcuda_image::ImageKind> {
     vec![nextcuda_image_qwenimage21::kind(), nextcuda_image_qwenimage21::kind_2512(), nextcuda_image_qwenimage21::kind_layered(), nextcuda_image_unlimitedocr::kind(), nextcuda_image_unlimitedocr::svg_kind(), nextcuda_image_paddleocrvl::kind(),
-         nextcuda_image_olmocr2::kind(), nextcuda_image_mingimage::kind(), nextcuda_image_upscale::kind(), nextcuda_image_flashvsr::kind(), nextcuda_image_propainter::kind(), nextcuda_image_rembg::kind(),
+         nextcuda_image_olmocr2::kind(), nextcuda_image_mingimage::kind(), nextcuda_image_upscale::kind(), nextcuda_image_flashvsr::kind(), nextcuda_image_propainter::kind(), nextcuda_image_rembg::kind(), nextcuda_image_rmbg3::kind(),
          nextcuda_image_starvector::kind(), nextcuda_image_mossimage::kind(), nextcuda_image_ph3image::kind(),
          nextcuda_image_zimage::kind(), nextcuda_image_cosmos3::kind(), nextcuda_image_svgrender::kind(), nextcuda_image_depthanything::kind(),
          nextcuda_image_jeveration::kind(), nextcuda_image_janus::kind(), nextcuda_image_nemotronimage::kind()]
@@ -101,7 +103,7 @@ fn describe_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
 }
 
 /// `--gpu 0` or `--gpu 0,1` (an engine that splits over two cards takes the second too: olmOCR 2's vision tower)
-fn gpus(args: &[String]) -> Result<Vec<std::sync::Arc<nextcuda_core::Gpu>>, String> {
+pub(crate) fn gpus(args: &[String]) -> Result<Vec<std::sync::Arc<nextcuda_core::Gpu>>, String> {
     let list = opt(args, "--gpu").unwrap_or("0");
     let mut v = Vec::new();
     for i in list.split(',').filter(|x| !x.trim().is_empty()) {
@@ -120,7 +122,7 @@ pub(crate) fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
 
 /// The registered image model `id`, or the first one: (entry, files by role). A GGUF file named instead of an id is
 /// read as it is: its architecture, and an OCR decoder's projector (mmproj-*.gguf) found beside it
-fn model(cfg: &Config, id: Option<&str>) -> Result<(Value, ModelFiles), String> {
+pub(crate) fn model(cfg: &Config, id: Option<&str>) -> Result<(Value, ModelFiles), String> {
     if let Some(p) = id.map(Path::new).filter(|p| p.is_file()) {
         let g = nextcuda_gguf::Gguf::open(p).map_err(|e| e.0)?;
         let mut files = ModelFiles::new();
@@ -1110,6 +1112,14 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         println!("lowest cosine {worst:.6}");
         return Ok(());
     }
+    if m["arch"].as_str() == Some(nextcuda_image_rmbg3::ARCH) {
+        let gs = gpus(args)?;
+        let mut log = |s: String| eprintln!("{s}");
+        let e = nextcuda_image_rmbg3::Rmbg3::load(&files, &gs, &mut log).map_err(|e| e.0)?;
+        nextcuda_image_rmbg3::check::run(&e, dir, &mut log).map_err(|e| e.0)?;
+        println!("every stage within its bound");
+        return Ok(());
+    }
     if m["arch"].as_str() == Some(nextcuda_image_rembg::ARCH_ISNET) {
         let gs = gpus(args)?;
         let f = files.get("isnet").ok_or("isnet: no file")?;
@@ -1334,6 +1344,7 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
         Some("svg-selftest") => svg_selftest_cmd(rest),
         Some("svg-bench") => svg_bench_cmd(rest),
         Some("bench") => crate::imagebench::run(cfg, rest),
+        Some("cutout") => crate::imagecutout::cutout_cmd(cfg, rest),
         Some("depth") => crate::imagedepth::depth_cmd(cfg, rest),
         Some("depth-clip") => crate::imagedepth::depth_clip_cmd(cfg, rest),
         Some("ocr") => ocr(cfg, rest),

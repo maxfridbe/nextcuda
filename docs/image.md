@@ -387,6 +387,11 @@ RGBA PNG at the picture's size (its own colours, the mask as straight alpha) and
 - `isnet-general-use`: rembg's default, run as rembg runs it - Pillow's Lanczos to 1024, IS-Net's RSU U-net in float32
   (its weights read from rembg's ONNX file by a small protobuf reader; no ONNX runtime), the mask scaled to its range and
   Lanczos back. 0.11 s a picture on the 5070, 0.5 GB.
+- `rmbg-3.0` (`image/rmbg3`, `kernels/image/rmbg3`; [ports/rmbg-3.0.md](ports/rmbg-3.0.md)): Bria's RMBG-3.0, an 8B
+  diffusion transformer that draws the picture's alpha matte in 4 steps, int8 as Bria publishes it. About 12 s a picture
+  over both cards (10.2 GiB on the 5070, 7.2 on the 3060), a soft matte. Used only when it is named, or when it is the only remover enabled.
+- `nextcuda image cutout PICTURE... --model ID --out DIR` runs any of them in this process, clocked, with the most memory
+  the cards held.
 - **Checked** (2026-11-05) against rembg 2.0.67 on onnxruntime's CPU (`reference/rembg/ref.py`), six pictures (the
   platform's frames, model-maker concepts): the prediction 6.6e-7 relative, the mask 99.998-100% equal bytes (at most 1
   apart), the post-processed mask 100% equal; through the front door the post-processed mask equals rembg's in every

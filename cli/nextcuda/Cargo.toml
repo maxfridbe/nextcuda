@@ -39,6 +39,7 @@ nextcuda-image-upscale.workspace = true
 nextcuda-image-flashvsr.workspace = true
 nextcuda-image-propainter.workspace = true
 nextcuda-image-rembg.workspace = true
+nextcuda-image-rmbg3.workspace = true
 nextcuda-image-starvector.workspace = true
 nextcuda-image-depthanything.workspace = true
 nextcuda-image-jeveration.workspace = true

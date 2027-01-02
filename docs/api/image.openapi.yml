@@ -1112,7 +1112,7 @@ components:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'the model''s id (birefnet, isnet-general-use); none: the loaded one, else the first enabled'
+          description: 'the model''s id (birefnet, isnet-general-use; rmbg-3.0: slower and finer, hair, fur, thin parts and holes); none: the loaded one, else the first enabled (rmbg-3.0 only when it is the only one)'
         post_process_mask:
           anyOf:
           - type: boolean

@@ -1071,11 +1071,11 @@ impl Home {
                 let id = if b["model"].as_str().is_some_and(|x| !x.is_empty()) {
                     let id = self.pick("image", b, &all)?;
                     if all.iter().any(|m| m["id"] == id.as_str() && !removes_background(m)) {
-                        return Err((400, format!("{id} does not remove backgrounds (birefnet, isnet-general-use do)")));
+                        return Err((400, format!("{id} does not remove backgrounds (birefnet, isnet-general-use, rmbg-3.0 do)")));
                     }
                     id
                 } else {
-                    let on: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "image" && m["enabled"] != false && removes_background(m)).collect();
+                    let on = removers_unasked(&all);
                     self.loaded_of("image").into_iter().find(|l| on.iter().any(|m| m["id"] == l.as_str())).or_else(|| on.first().map(|m| s(m, "id")))
                         .ok_or_else(|| (409, "no background remover is enabled (system.enable birefnet)".to_string()))?
                 };
@@ -1937,7 +1937,16 @@ fn add_blob_ids(schema: &mut Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{code_of, features_now, not_ported, rpc_error, table, FEATURES};
+    use super::{code_of, features_now, not_ported, removers_unasked, rpc_error, table, FEATURES};
+
+    #[test]
+    fn the_slow_remover_is_taken_unasked_only_when_it_is_the_only_one() {
+        let m = |id: &str, arch: &str, on: bool| serde_json::json!({"id": id, "kind": "image", "arch": arch, "enabled": on});
+        let ids = |all: &[serde_json::Value]| removers_unasked(all).iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let (slow, quick, draws) = (m("rmbg-3.0", "rmbg3", true), m("isnet-general-use", "isnet", true), m("z-image", "zimage", true));
+        assert_eq!(ids(&[slow.clone(), draws.clone(), quick]), ["isnet-general-use"]);
+        assert_eq!(ids(&[slow, draws, m("isnet-general-use", "isnet", false)]), ["rmbg-3.0"]);
+    }
 
     #[test]
     fn depth_control_is_a_feature_only_with_a_depth_model() {
@@ -2017,9 +2026,19 @@ pub(super) fn decomposes(m: &Value) -> bool {
     s(m, "arch") == "qwen-image-layered"
 }
 
+/// The enabled removers a call that names none may get: the slow one (RMBG-3.0: seconds a picture, both cards) only when
+/// it is all there is
+fn removers_unasked(all: &[Value]) -> Vec<&Value> {
+    let mut on: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "image" && m["enabled"] != false && removes_background(m)).collect();
+    if on.iter().any(|m| s(m, "arch") != "rmbg3") {
+        on.retain(|m| s(m, "arch") != "rmbg3");
+    }
+    on
+}
+
 /// A background remover (image.remove_background)
 pub(super) fn removes_background(m: &Value) -> bool {
-    matches!(s(m, "arch").as_str(), "birefnet" | "isnet")
+    matches!(s(m, "arch").as_str(), "birefnet" | "isnet" | "rmbg3")
 }
 
 pub(super) fn vectorizes(m: &Value) -> bool {

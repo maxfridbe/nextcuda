@@ -4,6 +4,7 @@
 //! entry names (`ImageKind`). Samplers, schedules, LoRAs and pictures are `nextcuda_diffusion`'s.
 
 pub mod layout;
+pub mod matte;
 pub mod svg;
 
 /// The picture so far of a request being made, for the page (`progress`: preview, preview_at): an engine that can show
@@ -542,7 +543,7 @@ pub trait ImageEngine: Send + Sync {
     fn decompose(&self, _req: &LayersRequest, _progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<LayersOutput> {
         Err(Error(format!("{} does not decompose pictures into layers (qwen-image-layered does)", self.arch())))
     }
-    /// whether it removes pictures' backgrounds (`remove_background`: BiRefNet, IS-Net)
+    /// whether it removes pictures' backgrounds (`remove_background`: BiRefNet, IS-Net, RMBG-3.0)
     fn removes_background(&self) -> bool {
         false
     }
@@ -550,7 +551,7 @@ pub trait ImageEngine: Send + Sync {
     /// and the mask alone, 8 bits a pixel), both the picture's size; `post_process`: rembg's post_process_mask (an
     /// opening, a blur, a threshold: a hard 0 / 255 mask)
     fn remove_background(&self, _pic: &Picture, _post_process: bool) -> Result<(Picture, Picture)> {
-        Err(Error(format!("{} does not remove backgrounds (birefnet, isnet-general-use do)", self.arch())))
+        Err(Error(format!("{} does not remove backgrounds (birefnet, isnet-general-use, rmbg-3.0 do)", self.arch())))
     }
     /// whether it estimates depth (`depth`: Depth Anything); video.control's depth control video is made with it
     fn estimates_depth(&self) -> bool {
