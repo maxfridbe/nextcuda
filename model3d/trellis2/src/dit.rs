@@ -314,7 +314,9 @@ impl Dit {
             k.qk_norm_rope(w.qkv.ptr(), n, HEADS, HD, 3 * C, b.q_gamma.fp(), cs.fp())?;
             k.qk_norm_rope(hp(&w.qkv, C), n, HEADS, HD, 3 * C, b.k_gamma.fp(), cs.fp())?;
             tick(0)?;
-            nsd.attention_qk(w.qkv.ptr(), n, 3 * C, hp(&w.qkv, C), hp(&w.qkv, 2 * C), n, 3 * C, Dt::F16, HEADS, HD, w.att.ptr(), Dt::F16)?;
+            // one fused kernel, the scores never in memory (attention_qk's table through cuBLAS was three quarters of a
+            // 15,000-token pass)
+            nsd.flash_attention(w.qkv.ptr(), n, 3 * C, hp(&w.qkv, C), hp(&w.qkv, 2 * C), n, 3 * C, HEADS, HEADS, w.att.ptr())?;
             tick(1)?;
             b.out.apply_epi(nsd, k, s, w.att.ptr(), n, w.h.ptr(), Dt::F32, Epi::Resid(md(2)), Some(&w.o))?;
             tick(0)?;
@@ -332,7 +334,7 @@ impl Dit {
                 k.ln_mod(w.h.ptr(), Dt::F32, n, C, 1e-6, b.norm2.0.fp(), b.norm2.1.fp(), std::ptr::null(), std::ptr::null(), w.hn.ptr(), Dt::F16)?;
                 b.cq.apply(nsd, k, s, w.hn.ptr(), n, w.att.ptr(), Dt::F16)?;
                 k.qk_norm_rope(w.att.ptr(), n, HEADS, HD, C, b.cq_gamma.fp(), std::ptr::null())?;
-                nsd.attention_qk(w.att.ptr(), n, C, kv.ptr(), hp(kv, C), l, 2 * C, Dt::F16, HEADS, HD, w.hn.ptr(), Dt::F16)?;
+                nsd.flash_attention(w.att.ptr(), n, C, kv.ptr(), hp(kv, C), l, 2 * C, HEADS, HEADS, w.hn.ptr())?;
                 b.cout.apply_epi(nsd, k, s, w.hn.ptr(), n, w.h.ptr(), Dt::F32, Epi::Resid(std::ptr::null()), Some(&w.o))?;
             } else if let Cross::Const(rows) = cross {
                 // SAFETY: block bi's row of the [blocks, 1536] table.
