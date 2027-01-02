@@ -43,6 +43,7 @@ files:                          # by role: a file defined here, or another card'
     sha256: 322e194f...         # checked after the download
     path: qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf   # under NS_MODELS
   mtp: q27-mtp                  # defined in qwen3.8-27b-q8.yml
+optional_files: {}              # by role: files only some requests need (below)
 guide: guides/chat.md           # how to prompt it (Markdown, relative to this folder)
 ```
 
@@ -53,6 +54,13 @@ registry entry carries it as the loader's settings (`NS_SILO_NAME`, `NS_SILO_REQ
 measure it; left alone, each GPU takes the variant made for it. A variant may also carry engine options for its cards
 (`settings:` in its `variant.yml`); a card's own `env` setting the same variable wins over the variant's, as `--opt`
 and the environment do - set one in a card only when that model needs it on every card.
+
+Files a request may choose among, too many to download with the model, go under `optional_files` (role -> a file or
+another card's key, as `files`): `pull` registers the ones already in place and skips the rest unless given
+`--optional`; `refresh` adds the ones in place at their path under a models folder (NS_MODELS, NS_MODEL_DIRS) and
+drops the ones whose file is gone; they do not count in the model's download size. Pixal3D's options are so
+(`model3d/pixal3d.yml`). A file with `made:` (the command that makes it on the box) in place of `url` is never
+downloaded: `pull --optional` prints the command and goes on, and the file is registered once it is there.
 
 Other keys: `local` (role: what it is - a part made on the machine rather than downloaded, found in nextsycl.conf
 or another registry entry), `base` (a lora: the model it rides on), `defaults` (image / video / audio: the

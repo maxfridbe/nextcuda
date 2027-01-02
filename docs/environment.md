@@ -1051,6 +1051,10 @@ The `model3d` kind (meshes from pictures, rigging, animation) and its engines' s
 | `NS_M3D_RIGNET_THRESHOLD` | 1e-5 | RigNet: the joints' density threshold (lower: more joints) (--opt-threshold; per request too) | model3d rignet |
 | `NS_M3D_T2_PROFILE` | off | TRELLIS.2 / Pixal3D: set: each stage's time and the card's memory on stderr, and the run's peak (the card's free memory watched every 50 ms) (--opt-profile) | model3d trellis2 |
 | `NS_M3D_T2_RESIDENT` | off | TRELLIS.2 / Pixal3D: set: every model stays loaded after its stage (faster repeats; ~11 GiB of weights on the card) - by default each stage loads its model and drops it after (--opt-resident) | model3d trellis2 |
+| `NS_M3D_PX_SS_FLOW_MV` | unset (the card's half GGUF) | Pixal3D: the multi-view sparse-structure flow's file, over the entry's `ss_flow_mv`: the float32 safetensors, or a Q8_0 GGUF made by `nextcuda model3d flow-q8` | model3d trellis2 |
+| `NS_M3D_PX_SHAPE_FLOW_512_MV` | unset (the card's half GGUF) | Pixal3D: the multi-view 512 shape flow's file, over `shape_flow_512_mv` (as above) | model3d trellis2 |
+| `NS_M3D_PX_SHAPE_FLOW_1024_MV` | unset (the card's half GGUF) | Pixal3D: the multi-view 1024 shape flow's file, over `shape_flow_1024_mv` (as above) | model3d trellis2 |
+| `NS_M3D_PX_TEX_FLOW_1024_MV` | unset (the card's half GGUF) | Pixal3D: the multi-view texture flow's file, over `tex_flow_1024_mv` (as above) | model3d trellis2 |
 
 ## Diffusion kernels: `NSD_*`
 
