@@ -27,6 +27,8 @@ nextcuda model3d check <dump dir> --model ID [--stages a,b,...] [--mesh FILE.obj
                    an engine's stages against its reference's dumps (reference/<arch>/)
 nextcuda model3d check DUMP_DIR [--model ID] [--stages pre,remover,dino,ss,ssdec,shape,cascade,tex,sdec,tdec] [--full] [--picture FILE] [--gpu N]
                    an engine's stages against reference/trellis2/ref.py's dumps
+nextcuda model3d flow-q8 IN.safetensors OUT.gguf      a TRELLIS.2 / Pixal3D float flow as a Q8_0 GGUF (Pixal3D's multi-view flows; no GPU)
+nextcuda model3d flow-f16 IN.safetensors OUT.gguf     the same flow with its matrices in half: what the card holds of a float32 one anyway, half the file (no GPU)
 nextcuda model3d engines | selftest [--gpu N]";
 
 /// The 3D engines this program has (model3d/<arch>)
@@ -47,10 +49,14 @@ fn num<T: std::str::FromStr>(args: &[String], k: &str) -> Result<Option<T>, Stri
 fn positional(args: &[String]) -> Vec<String> {
     const FLAGS: &[&str] = &["--texture", "--no-texture", "--keep-background", "--here", "--wfe", "-f", "--full"];
     let mut out = Vec::new();
-    let mut it = args.iter();
+    let mut it = args.iter().peekable();
     while let Some(a) = it.next() {
         if a.starts_with("--") || a == "-f" {
-            if !FLAGS.contains(&a.as_str()) {
+            // an engine option without a value (`--opt-naf`, `--opt-profile`) before another option or at the end: a flag
+            // (nextcuda_core::options::given's rule)
+            let opt = a.starts_with(nextcuda_core::options::PREFIX);
+            let flag = opt && (a.contains('=') || it.peek().is_none_or(|n| n.starts_with("--")));
+            if !FLAGS.contains(&a.as_str()) && !flag {
                 it.next();
             }
             continue;
@@ -93,7 +99,9 @@ fn options(m: &Value, args: &[String]) -> Result<nextcuda_model3d::LoadOptions, 
     }
     let ks = engines();
     let k = nextcuda_model3d::kind_for(&ks, m["arch"].as_str().unwrap_or(""))?;
-    for (var, v) in super::opt_env(k.options, nextcuda_core::At::Load, k.name)? {
+    // a command here loads and asks at once: every option it takes is checked (a per-request one such as TRELLIS's
+    // --opt-fov goes in the request's `extra`), those set at load also set their variables
+    for (var, v) in super::opt_env(k.options, nextcuda_core::At::Both, k.name)? {
         settings.insert(var, v);
     }
     // the silo variant's settings (every GPU of the process matching it): below all of the above (CONTRIBUTING rule 5)
@@ -478,6 +486,10 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
         Some("gen" | "generate") => gen(cfg, rest),
         Some("rig" | "animate") => rig(cfg, rest),
         Some("tool" | "tools") => tool(rest),
+        Some(c @ ("flow-q8" | "flow-f16")) if rest.len() == 2 => {
+            let run = if c == "flow-q8" { nextcuda_model3d_trellis2::q8::flow_q8 } else { nextcuda_model3d_trellis2::q8::flow_f16 };
+            run(Path::new(&rest[0]), Path::new(&rest[1]), &mut |l| eprintln!("{l}")).map_err(|e| e.0)
+        }
         Some("check") => check(cfg, rest),
         Some("serve") => serve(cfg, rest, false),
         Some("start") => SERVED.start(cfg, rest, |d| serve(cfg, rest, d)),
@@ -496,5 +508,9 @@ mod tests {
     fn files_are_told_from_options() {
         let a: Vec<String> = ["a.png", "--seed", "4", "b.png:back", "--texture", "c.png", "--out", "x.glb"].iter().map(|s| s.to_string()).collect();
         assert_eq!(positional(&a), vec!["a.png", "b.png:back", "c.png"]);
+        // an engine flag takes no value before another option or at the end; one with a value (or NAME=VALUE) keeps it
+        let a: Vec<String> = ["a.png", "--opt-naf", "--out", "x.glb", "--opt-fov", "30", "b.png", "--opt-max-tokens=9", "c.png", "--opt-profile"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(positional(&a), vec!["a.png", "b.png", "c.png"]);
     }
 }

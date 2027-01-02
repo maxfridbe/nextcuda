@@ -87,21 +87,25 @@ impl Catalog {
         let mut models = Vec::with_capacity(cards.len());
         let mut named = Vec::new();
         for (p, mut v) in cards {
-            if let Some(fs) = v.get_mut("files").and_then(Value::as_object_mut) {
-                for (role, f) in fs.iter_mut() {
-                    if let Some(def) = f.as_object() {
-                        let key = def.get("key").and_then(Value::as_str).ok_or_else(|| format!("{}: files.{role} has no key", p.display()))?.to_string();
-                        let mut body = def.clone();
-                        body.remove("key");
-                        if files.get(&key).is_some_and(|x| x != &Value::Object(body.clone())) {
-                            return Err(format!("{}: files.{role}: {key} defined otherwise in another card", p.display()));
+            // `files` (pulled with the model) and `optional_files` (pulled with --optional, or registered when already
+            // there: parts a request may choose, too many to download by default - H3's stand-in text encoders)
+            for block in ["files", "optional_files"] {
+                if let Some(fs) = v.get_mut(block).and_then(Value::as_object_mut) {
+                    for (role, f) in fs.iter_mut() {
+                        if let Some(def) = f.as_object() {
+                            let key = def.get("key").and_then(Value::as_str).ok_or_else(|| format!("{}: {block}.{role} has no key", p.display()))?.to_string();
+                            let mut body = def.clone();
+                            body.remove("key");
+                            if files.get(&key).is_some_and(|x| x != &Value::Object(body.clone())) {
+                                return Err(format!("{}: {block}.{role}: {key} defined otherwise in another card", p.display()));
+                            }
+                            files.insert(key.clone(), Value::Object(body));
+                            *f = Value::String(key);
+                        } else if let Some(key) = f.as_str() {
+                            named.push((p.clone(), role.clone(), key.to_string()));
+                        } else {
+                            return Err(format!("{}: {block}.{role}: a file (key, url or made, size, sha256, path) or another card's file key", p.display()));
                         }
-                        files.insert(key.clone(), Value::Object(body));
-                        *f = Value::String(key);
-                    } else if let Some(key) = f.as_str() {
-                        named.push((p.clone(), role.clone(), key.to_string()));
-                    } else {
-                        return Err(format!("{}: files.{role}: a file (key, url or made, size, sha256, path) or another card's file key", p.display()));
                     }
                 }
             }
@@ -240,7 +244,18 @@ impl Catalog {
         })
     }
 
-    /// Bytes to download for a model (each distinct file once)
+    /// A model's optional files (its `optional_files`: pulled with `--optional`, else registered only when already
+    /// there): (role, key, the file's entry)
+    pub(crate) fn optional_of<'a>(&'a self, m: &'a Value) -> Vec<(&'a str, &'a str, &'a Value)> {
+        m["optional_files"].as_object().map_or_else(Vec::new, |o| {
+            o.iter().filter_map(|(role, key)| {
+                let k = key.as_str()?;
+                Some((role.as_str(), k, self.files.get(k)?))
+            }).collect()
+        })
+    }
+
+    /// Bytes to download for a model (each distinct file once; its optional files not counted)
     pub fn bytes(&self, m: &Value) -> u64 {
         let keys: BTreeSet<&str> = self.files_of(m).iter().map(|f| f.1).collect();
         keys.iter().filter_map(|k| self.files.get(*k)?["size"].as_u64()).sum()
@@ -307,7 +322,7 @@ pub fn search(cfg: &Config, installed: &[Value], text: Option<&str>, kind: Optio
 
 /// The file a path names, through a symbolic link (one to another filesystem, from `pull`): a container sees the
 /// directories it is given, not where a link inside them points
-fn real(p: &Path) -> PathBuf {
+pub(crate) fn real(p: &Path) -> PathBuf {
     if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
         return p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     }
@@ -648,6 +663,23 @@ pub fn pull(cfg: &Config, installed: &[Value], ids: &[String], raw: &[String]) -
         let mut paths = BTreeMap::new();
         for (role, key, f) in cat.files_of(m) {
             paths.insert(role.to_string(), fetch(&cat, &root, key, f, &from, verify)?);
+        }
+        // its optional files: all of them with --optional, else the ones already in place
+        let all_optional = raw.iter().any(|a| a == "--optional");
+        let mut skipped = 0u64;
+        for (role, key, f) in cat.optional_of(m) {
+            let there = std::fs::metadata(root.join(s(f, "path"))).is_ok_and(|md| Some(md.len()) == f["size"].as_u64());
+            if all_optional && !there && f["made"].is_string() {
+                // made on the box: the rest is pulled, and a pull (or a refresh) after it is made registers it
+                println!("  {role}: made on this box, not downloaded - run: {}", s(f, "made"));
+            } else if all_optional || there {
+                paths.insert(role.to_string(), fetch(&cat, &root, key, f, &from, verify)?);
+            } else {
+                skipped += f["size"].as_u64().unwrap_or(0);
+            }
+        }
+        if skipped > 0 {
+            println!("  optional files not pulled: {:.1} GiB (--optional pulls them)", gib(skipped));
         }
         let mut local = BTreeMap::new();
         for (role, about) in m["local"].as_object().into_iter().flatten() {

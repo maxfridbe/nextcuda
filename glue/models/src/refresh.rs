@@ -8,7 +8,8 @@
 //! the licence fields and `controls` / `annotations` only where the entry has its own) are made again from the card as `pull` makes
 //! them, with the entry's own files (where they are now: a drive move repoints them) and its made-locally parts. What
 //! is not from the card stays: `file`, `files`, `enabled`, `pinned`, `vouch_mb`, any other key, and every setting the
-//! card does not name.
+//! card does not name - but for the card's `optional_files`: one in place at its card path under a models folder
+//! (NS_MODELS, NS_MODEL_DIRS) at its size is added to `files`, and one whose file is gone is dropped.
 //!
 //! What the user changed on a card's field is kept too. `pull` and `refresh` record the card's values on the entry
 //! (`from_card`): a field that differs from them was changed on the entry, and stays (`--reset FIELD` takes the card's).
@@ -99,12 +100,19 @@ pub fn model_roots(cfg: &Config) -> Vec<PathBuf> {
     v
 }
 
-/// `cur` brought up to `card`: the new entry, each field that differs, and notes (files its card names that it lacks)
-pub fn refresh_entry(cat: &Catalog, card: &Value, cur: &Value, cards: &str, keep: &[String], reset: &[String]) -> (Value, Vec<Change>, Vec<String>) {
-    refresh_with(cat, card, cur, cards, keep, reset)
+/// `cur` brought up to `card` (`refresh_entry`); `roots`: the models folders, where an optional file the entry lacks is
+/// looked for at its card path (the right size: registered, through a link to where it is)
+pub fn refresh_entry_in(cat: &Catalog, card: &Value, cur: &Value, cards: &str, keep: &[String], reset: &[String], roots: &[PathBuf])
+                        -> (Value, Vec<Change>, Vec<String>) {
+    refresh_with(cat, card, cur, cards, keep, reset, roots)
 }
 
-fn refresh_with(cat: &Catalog, card: &Value, cur: &Value, cards: &str, keep: &[String], reset: &[String]) -> (Value, Vec<Change>, Vec<String>) {
+/// `cur` brought up to `card`: the new entry, each field that differs, and notes (files its card names that it lacks)
+pub fn refresh_entry(cat: &Catalog, card: &Value, cur: &Value, cards: &str, keep: &[String], reset: &[String]) -> (Value, Vec<Change>, Vec<String>) {
+    refresh_with(cat, card, cur, cards, keep, reset, &[])
+}
+
+fn refresh_with(cat: &Catalog, card: &Value, cur: &Value, cards: &str, keep: &[String], reset: &[String], roots: &[PathBuf]) -> (Value, Vec<Change>, Vec<String>) {
     let id = cur["id"].as_str().unwrap_or("");
     let mut notes = Vec::new();
     // its own files by role, where they are now; an entry from before roles: its one file
@@ -118,6 +126,24 @@ fn refresh_with(cat: &Catalog, card: &Value, cur: &Value, cards: &str, keep: &[S
                 paths.insert(role.to_string(), p);
             }
             None => notes.push(format!("its card names a file it does not have ({role}): nextcuda models pull {id} --again fetches it")),
+        }
+    }
+    // its optional files: the ones it has that are still there, and the ones in place under a models folder since
+    // (pull --optional fetches the rest); one whose file is gone is dropped
+    for (role, _, f) in cat.optional_of(card) {
+        let size = f["size"].as_u64();
+        let there = |p: &Path| std::fs::metadata(p).is_ok_and(|m| size.is_none_or(|s| m.len() == s));
+        match have.get(role) {
+            Some(p) if there(p) => {
+                paths.insert(role.to_string(), p.clone());
+            }
+            Some(p) => notes.push(format!("{role}: {} is gone: dropped", p.display())),
+            None => {
+                let rel = f["path"].as_str().unwrap_or("");
+                if let Some(p) = roots.iter().map(|r| r.join(rel)).find(|p| !rel.is_empty() && there(p)) {
+                    paths.insert(role.to_string(), crate::catalog::real(&p));
+                }
+            }
         }
     }
     // its made-locally parts: what its settings name for them now
@@ -200,6 +226,20 @@ fn refresh_with(cat: &Catalog, card: &Value, cur: &Value, cards: &str, keep: &[S
     if cur.get("env").is_some() || !env.is_empty() {
         out["env"] = Value::Object(env);
     }
+    // its optional files: the entry's files take the ones in place and lose the ones gone (its other files are its own)
+    let opt: Vec<&str> = cat.optional_of(card).into_iter().map(|(r, _, _)| r).collect();
+    if let Some(fs) = out.get_mut("files").and_then(Value::as_object_mut) {
+        for role in opt {
+            let (was, now) = (fs.get(role).cloned(), paths.get(role).map(|p| json!(p.to_string_lossy())));
+            if was != now {
+                changes.push(Change { field: format!("files.{role}"), was: was.clone(), card: now.clone(), kept: false });
+                match now {
+                    Some(v) => fs.insert(role.to_string(), v),
+                    None => fs.remove(role),
+                };
+            }
+        }
+    }
     out[RECORD] = json!({"cards": cards, "values": new});
     (out, changes, notes)
 }
@@ -258,6 +298,7 @@ pub fn cmd(cfg: &Config, path: &Path, models: &mut [Value], ids: &[String], raw:
     let (keep, reset) = (list("--keep"), list("--reset"));
     let cat = Catalog::load(cfg)?;
     let cards = cards_tag(cfg);
+    let roots = model_roots(cfg);
     if let Err(e) = owner_check(path, models, &cards) {
         if !adopt && !dry {
             return Err(e);
@@ -280,7 +321,7 @@ pub fn cmd(cfg: &Config, path: &Path, models: &mut [Value], ids: &[String], raw:
             println!("{id}: no model card ({card_id}): left as it is");
             continue;
         };
-        let (new, changes, notes) = refresh_entry(&cat, card, cur, &cards, &keep, &reset);
+        let (new, changes, notes) = refresh_entry_in(&cat, card, cur, &cards, &keep, &reset, &roots);
         let applied = changes.iter().filter(|c| !c.kept).count();
         if new == *cur {
             println!("{id}: up to date");
@@ -374,6 +415,40 @@ mod tests {
         lic["license"] = json!("other");
         assert_eq!(refresh_entry(&c, card, &lic, "/cards", &[], &[]).0["license"], "apache-2.0");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn optional_files_in_place_are_registered_and_gone_ones_dropped() {
+        let d = std::env::temp_dir().join(format!("nextcuda-refresh-opt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("cards/video")).unwrap();
+        let card = "id: vid\nkind: video\narch: h\ntitle: Vid\ngpus: '0'\nenv: {}\nfiles:\n  denoiser:\n    key: vid-d\n    url: https://example.com/d\n    size: 1\n    \
+                    sha256: 0000000000000000000000000000000000000000000000000000000000000000\n    path: vid/d.bin\noptional_files:\n  te-a:\n    key: vid-a\n    \
+                    url: https://example.com/a\n    size: 3\n    sha256: 1111111111111111111111111111111111111111111111111111111111111111\n    path: extra/a.bin\n  \
+                    te-b:\n    key: vid-b\n    url: https://example.com/b\n    size: 2\n    sha256: 2222222222222222222222222222222222222222222222222222222222222222\n    \
+                    path: extra/b.bin\n  te-c:\n    key: vid-c\n    url: https://example.com/c\n    size: 4\n    \
+                    sha256: 3333333333333333333333333333333333333333333333333333333333333333\n    path: extra/c.bin\n";
+        std::fs::write(d.join("cards/video/vid.yml"), card).unwrap();
+        let c = Catalog::from_dir(&d.join("cards")).unwrap();
+        let card = c.model("vid").unwrap();
+        // two models folders: te-a in the second at the right size, te-b at the wrong size, te-c registered but gone
+        let (r1, r2) = (d.join("m1"), d.join("m2"));
+        std::fs::create_dir_all(r2.join("extra")).unwrap();
+        std::fs::create_dir_all(r1.join("extra")).unwrap();
+        std::fs::write(r2.join("extra/a.bin"), b"abc").unwrap();
+        std::fs::write(r1.join("extra/b.bin"), b"toolong").unwrap();
+        let cur = json!({"id": "vid", "kind": "video", "arch": "h", "title": "Vid", "file": "/x/d.bin", "gpus": "0", "env": {}, "enabled": true, "catalog": "vid",
+                         "files": {"denoiser": "/x/d.bin", "te-c": d.join("m1/extra/c.bin").display().to_string()}});
+        let (new, _, notes) = refresh_entry_in(&c, card, &cur, "/cards", &[], &[], &[r1.clone(), r2.clone()]);
+        assert_eq!(new["files"]["te-a"], json!(r2.join("extra/a.bin").display().to_string()), "{new}");
+        assert!(new["files"].get("te-b").is_none(), "the wrong size is not the file: {new}");
+        assert!(new["files"].get("te-c").is_none(), "a file gone is dropped: {new}");
+        assert!(notes.iter().any(|n| n.contains("te-c") && n.contains("gone")), "{notes:?}");
+        assert_eq!(new["files"]["denoiser"], json!("/x/d.bin"));
+        // again: nothing more to do
+        let (again, _, _) = refresh_entry_in(&c, card, &new, "/cards", &[], &[], &[r1, r2]);
+        assert_eq!(again["files"], new["files"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

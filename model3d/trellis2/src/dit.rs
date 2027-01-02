@@ -10,6 +10,7 @@ use std::sync::Arc;
 use nextcuda_core::{DevBuf, Error, Gpu, Result};
 use nextcuda_diffusion::kernels::Dt;
 
+use crate::ffi::Epi;
 use crate::w::{dev_half, File, Keep, Lin};
 use crate::Ctx;
 
@@ -315,8 +316,7 @@ impl Dit {
             tick(0)?;
             nsd.attention_qk(w.qkv.ptr(), n, 3 * C, hp(&w.qkv, C), hp(&w.qkv, 2 * C), n, 3 * C, Dt::F16, HEADS, HD, w.att.ptr(), Dt::F16)?;
             tick(1)?;
-            b.out.apply(nsd, k, s, w.att.ptr(), n, w.o.ptr(), Dt::F32)?;
-            k.gate_add(w.h.fp(), n, C, w.o.ptr(), Dt::F32, md(2))?;
+            b.out.apply_epi(nsd, k, s, w.att.ptr(), n, w.h.ptr(), Dt::F32, Epi::Resid(md(2)), Some(&w.o))?;
             tick(0)?;
             // cross-attention to the picture
             let kv = match cross {
@@ -333,24 +333,20 @@ impl Dit {
                 b.cq.apply(nsd, k, s, w.hn.ptr(), n, w.att.ptr(), Dt::F16)?;
                 k.qk_norm_rope(w.att.ptr(), n, HEADS, HD, C, b.cq_gamma.fp(), std::ptr::null())?;
                 nsd.attention_qk(w.att.ptr(), n, C, kv.ptr(), hp(kv, C), l, 2 * C, Dt::F16, HEADS, HD, w.hn.ptr(), Dt::F16)?;
-                b.cout.apply(nsd, k, s, w.hn.ptr(), n, w.o.ptr(), Dt::F32)?;
-                k.gate_add(w.h.fp(), n, C, w.o.ptr(), Dt::F32, std::ptr::null())?;
+                b.cout.apply_epi(nsd, k, s, w.hn.ptr(), n, w.h.ptr(), Dt::F32, Epi::Resid(std::ptr::null()), Some(&w.o))?;
             } else if let Cross::Const(rows) = cross {
                 // SAFETY: block bi's row of the [blocks, 1536] table.
                 k.add_row(w.h.fp(), n, C, unsafe { rows.fp().add(bi * C) })?;
             }
             if let (Some(pl), Some(pf)) = (&b.proj, proj) {
                 // Pixal3D: the projected features' term beside the cross-attention's
-                pl.apply(nsd, k, s, pf.ptr(), n, w.o2.ptr(), Dt::F32)?;
-                k.gate_add(w.h.fp(), n, C, w.o2.ptr(), Dt::F32, std::ptr::null())?;
+                pl.apply_epi(nsd, k, s, pf.ptr(), n, w.h.ptr(), Dt::F32, Epi::Resid(std::ptr::null()), Some(&w.o2))?;
             }
             tick(2)?;
             // the MLP
             k.ln_mod(w.h.ptr(), Dt::F32, n, C, 1e-6, std::ptr::null(), std::ptr::null(), md(4), md(3), w.hn.ptr(), Dt::F16)?;
-            b.mlp0.apply(nsd, k, s, w.hn.ptr(), n, w.mlp.ptr(), Dt::F16)?;
-            nsd.gelu(w.mlp.ptr(), Dt::F16, n * MLP, true)?;
-            b.mlp2.apply(nsd, k, s, w.mlp.ptr(), n, w.o.ptr(), Dt::F32)?;
-            k.gate_add(w.h.fp(), n, C, w.o.ptr(), Dt::F32, md(5))?;
+            b.mlp0.apply_epi(nsd, k, s, w.hn.ptr(), n, w.mlp.ptr(), Dt::F16, Epi::Gelu, None)?;
+            b.mlp2.apply_epi(nsd, k, s, w.mlp.ptr(), n, w.h.ptr(), Dt::F32, Epi::Resid(md(5)), Some(&w.o))?;
             tick(3)?;
             if let Some(p) = probe.as_deref_mut() {
                 if bi == 0 {
