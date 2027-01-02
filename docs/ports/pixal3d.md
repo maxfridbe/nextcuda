@@ -2,7 +2,7 @@
 
 Pixal3D (Tencent ARC, MIT) is TRELLIS.2 whose flows also read DINOv3 features at the point where each voxel projects into
 the picture, so the mesh follows the picture. Ported from the user's nextsycl (`model3d/trellis2`, f234aa17, then
-ac955e55's detail step); the engine is TRELLIS.2's (`model3d/trellis2`, `kernels/model3d/trellis2`). nextsycl's own
+ac955e55's detail step, then 398f5fe9's colours and atlas); the engine is TRELLIS.2's (`model3d/trellis2`, `kernels/model3d/trellis2`). nextsycl's own
 docs/ports/pixal3d.md has the model in full: the cameras, the multi-view flows, the colours, the mesh's repairs. How to
 use it: model-cards/guides/pixal3d.md.
 
@@ -72,3 +72,25 @@ the card in MiB (2027-01-02). "Four views" is front, left, back and right withou
 Against nextsycl's meshes at the same seed the quality is alike; the meshes are not the same ones. A small change in
 rounding (another card, another kernel, another precision) makes another draw at the same seed. Judge a change on meshes
 from one card.
+
+## The pictures' detail, black patches and the atlas (2027-01-02)
+
+nextsycl's 398f5fe9, its docs/ports/pixal3d.md has the reasons:
+
+- **The detail step takes the model's light only.** It took the model's tint with it: a blue haze about a teapot's
+  flowers, a pink cross on a knight's blue coat.
+- **Black patches no picture shows** take the surface around them (`unseen.rs`), all but what faces down. A truck's bed stays
+  black: it touches what a picture shows dark.
+- **The atlas** (`crates/mesh`, every engine's): a chart's side that lies too steeply is a chart of its own; charts are
+  joined and packed by their outline. Four views, seed 42, fov 20, the 5070, 300,000 triangles, 2048 pixels:
+
+| | texels a unit | atlas covered | surface at under 1/5 of its texels | atlas step | bake |
+|---|---|---|---|---|---|
+| teapot | 965 -> 1,390 | 35 -> 74% | 0.19 -> 0.00% | 0.8 -> 2.0 s | 10.7 -> 11.3 s |
+| bonsai | 363 -> 590 | 14 -> 38% | 0.04 -> 0.02% | 1.1 -> 3.8 s | 4.4 -> 13.3 s |
+| truck | 616 -> 862 | 29 -> 57% | 0.07 -> 0.01% | 0.6 -> 6.3 s | 4.1 -> 7.7 s |
+| house | 712 -> 1,000 | 34 -> 67% | 0.05 -> 0.00% | 0.6 -> 4.0 s | 4.5 -> 10.3 s |
+| knight | 590 -> 951 | 15 -> 40% | 0.11 -> 0.04% | 1.0 -> 5.3 s | 7.1 -> 16.1 s |
+
+The bake looks up a point of the decoded surface for each texel, and there are about twice as many. Other work shared the
+processor during these runs, so the times are upper bounds.
