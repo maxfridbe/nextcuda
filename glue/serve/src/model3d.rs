@@ -401,9 +401,9 @@ impl Model3dServer {
         meta["animated"] = json!(nextcuda_model3d::frames(&mesh));
         let mut answer = None;
         if let Some(dir) = &self.out_dir {
-            let name = format!("{created}-{}-{seed}.glb", self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
-            let path = dir.join(&name);
-            std::fs::write(&path, &glb).map_err(|e| (500u16, format!("{}: {e}", dir.display())))?;
+            let model = self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+            let path = crate::image::new_file(dir, |u| format!("{u}-{model}-{seed}.glb"), &glb)?;
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             // the first picture beside it (the gallery shows it), and the settings
             if let Some((_, bytes)) = views.first() {
                 if let Ok(t) = nextcuda_model3d::read_picture(bytes).and_then(|t| t.png()) {
@@ -433,6 +433,21 @@ impl Model3dServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two cards ending the same model and seed in one second (hardac1, 2027-01-01: a robot's file became the ship's)
+    #[test]
+    fn two_meshes_of_one_second_keep_their_own_files() {
+        let d = std::env::temp_dir().join(format!("nc-names-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let made: Vec<PathBuf> = ["robot", "ship"].iter().map(|b| crate::image::new_file(&d, |u| format!("{u}-hunyuan3d-42.glb"), b.as_bytes()).unwrap()).collect();
+        assert_ne!(made[0], made[1]);
+        assert_eq!(std::fs::read(&made[0]).unwrap(), b"robot");
+        assert!(safe(&made[0].file_name().unwrap().to_string_lossy()), "the files route serves it");
+        let taken = made[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(crate::image::new_file(&d, |_| taken.clone(), b"ship").is_err(), "a name that exists is refused");
+        assert_eq!(std::fs::read(&made[0]).unwrap(), b"robot", "and its file is as it was");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn file_names_stay_inside() {

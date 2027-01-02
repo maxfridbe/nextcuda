@@ -424,9 +424,9 @@ impl AudioServer {
         let mut answer = None;
         if b["response_format"].as_str() != Some("wav") {
             let dir = self.out_dir.as_ref().ok_or_else(|| bad("response_format url: this server keeps no files (response_format wav)".into()))?;
-            let name = format!("{created}-{}-edit-{seed}.wav", self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
-            let path = dir.join(&name);
-            std::fs::write(&path, &wav).map_err(|x| (500u16, format!("{}: {x}", dir.display())))?;
+            let model = self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+            let path = crate::image::new_file(dir, |u| format!("{u}-{model}-edit-{seed}.wav"), &wav)?;
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let mut v = entry(&path, created).unwrap_or_default();
             if let Some(e) = entry(&path, created) {
                 let mut h = self.history.lock().unwrap();
@@ -500,7 +500,7 @@ impl AudioServer {
         let mut answer = None;
         if b["response_format"].as_str() != Some("wav") {
             let dir = self.out_dir.as_ref().ok_or_else(|| bad("response_format url: this server keeps no files (response_format wav)".into()))?;
-            let stem = format!("{created}-{}-{}", self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"), t0.elapsed().subsec_nanos() % 100_000);
+            let stem = format!("{}-{}", crate::image::unique(), self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
             let rest = iso.background.wav_float(&[("INAM", "the rest"), ("ICMT", &meta("background"))]);
             // nextsycl's answer: each file in data with its role, the voice first (the background unless background: false)
             let parts: Vec<(&str, &Vec<u8>, u32)> = if keep_background { vec![("voice", &voice, iso.voice.rate), ("background", &rest, iso.background.rate)] }
@@ -508,8 +508,7 @@ impl AudioServer {
             let mut items = Vec::new();
             for (part, bytes, r) in parts {
                 let name = format!("{stem}-{part}.wav");
-                let path = dir.join(&name);
-                std::fs::write(&path, bytes).map_err(|x| (500u16, format!("{}: {x}", dir.display())))?;
+                let path = crate::image::new_file(dir, |_| name.clone(), bytes)?;
                 let mut v = entry(&path, created).unwrap_or_default();
                 v["url"] = json!(format!("{base}/v1/audio/files/{name}"));
                 v["role"] = json!(part);
@@ -1052,9 +1051,9 @@ impl AudioServer {
         let wav = audio.wav(&[("INAM", &prompt), ("ILYR", lyrics.as_deref().unwrap_or("")), ("ICMT", &meta)]);
         let mut answer = None;
         if let Some(dir) = self.out_dir.as_ref().filter(|_| keep) {
-            let name = format!("{created}-{}-{seed}.wav", self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
-            let path = dir.join(&name);
-            std::fs::write(&path, &wav).map_err(|e| (500u16, format!("{}: {e}", dir.display())))?;
+            let model = self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+            let path = crate::image::new_file(dir, |u| format!("{u}-{model}-{seed}.wav"), &wav)?;
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             if let Some(e) = entry(&path, created) {
                 let mut h = self.history.lock().unwrap();
                 h.push_front(e.clone());

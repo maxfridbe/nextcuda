@@ -111,7 +111,7 @@ fn now() -> u64 {
 /// the second alone - two video.upscale jobs 0.7 s apart shared their input (one decoded the other's clip, the other
 /// none) and their output (one's failure deleted the other's result: a 404) - 2026-11-05. The files are created with
 /// `owned_file` besides, which never takes a name that exists
-fn unique() -> String {
+pub(crate) fn unique() -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut r = [0u8; 4];
     if std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut r)).is_err() {
@@ -157,6 +157,15 @@ fn owned_file(dir: &std::path::Path, name: impl Fn(&str) -> String, bytes: &[u8]
         }
     }
     Err((500, format!("{}: no free name", dir.display())))
+}
+
+/// A made file that stays: `owned_file`'s unique name and exclusive creation, for the 3D and audio servers (their
+/// files were named by the second, the model and the seed: two cards ending in one second gave both callers the later
+/// file - hardac1, 2027-01-01)
+pub(crate) fn new_file(dir: &std::path::Path, name: impl Fn(&str) -> String, bytes: &[u8]) -> Result<PathBuf, (u16, String)> {
+    let mut o = owned_file(dir, name, bytes)?;
+    o.keep = true;
+    Ok(o.path.clone())
 }
 
 fn err(m: impl Into<String>) -> Value {
