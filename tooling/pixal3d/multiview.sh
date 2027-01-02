@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
-# Pixal3D's multi-view flows in half, made once on the GPU box (no GPU, no Python): TencentARC ships the four as float32
-# safetensors (22 GB); `nextcuda model3d flow-f16` stores their matrices rounded to half as the engine rounds them when it
-# loads the float32 file, and the rest in float32 as it is - the same bits on the card from 11 GB, and a load is a read.
+# Pixal3D's multi-view flows, made once on the GPU box (no GPU, no Python): TencentARC ships the four as float32
+# safetensors (22 GB). Either
+#   f16: `nextcuda model3d flow-f16` stores their matrices rounded to half as the engine rounds them when it loads the
+#        float32 file, and the rest in float32 as it is - the same bits on the card from 11 GB (the card pixal3d)
+#   q8:  `nextcuda model3d flow-q8` stores the matrices in Q8_0, 5.9 GB (the card pixal3d-q8)
 #
-#   tooling/pixal3d/multiview.sh MODELS_DIR [PROGRAM]     the models folder (NS_MODELS): writes pixal3d/mv/*_mv_F16.gguf
-#                                                         under it; PROGRAM: nextcuda's path when it is not in PATH
-# Each download is checked by its SHA-256 and removed once converted; the results' are in model-cards/model3d/pixal3d.yml.
+#   tooling/pixal3d/multiview.sh MODELS_DIR f16|q8 [PROGRAM]     the models folder (NS_MODELS): writes pixal3d/mv/*_mv_F16.gguf
+#                                                                or *_mv_Q8_0.gguf under it; PROGRAM: nextcuda's path when
+#                                                                it is not in PATH
+# Each download is checked by its SHA-256 and removed once converted; the results' are in the model cards.
 set -euo pipefail
-OUT="$1/pixal3d/mv"; prog="${2:-nextcuda}"
+OUT="$1/pixal3d/mv"; prog="${3:-nextcuda}"
+case "${2:-}" in f16) as=F16 ;; q8) as=Q8_0 ;; *) echo "multiview.sh MODELS_DIR f16|q8 [PROGRAM]" >&2; exit 2 ;; esac
 URL=https://huggingface.co/TencentARC/Pixal3D/resolve/b0cb2e1b794cab9aa0ac38a95d794a4d9337437f/ckpts
 mkdir -p "$OUT/src"
 while read -r name sha; do
-  [ ! -s "$OUT/${name}_F16.gguf" ] || continue
+  [ ! -s "$OUT/${name}_$as.gguf" ] || continue
   src="$OUT/src/$name.safetensors"
   [ -s "$src" ] || { curl -fL --retry 5 -C - -o "$src.part" "$URL/$name.safetensors"; echo "$sha  $src.part" | sha256sum -c --quiet; mv "$src.part" "$src"; }
-  "$prog" model3d flow-f16 "$src" "$OUT/${name}_F16.gguf.part"
-  mv "$OUT/${name}_F16.gguf.part" "$OUT/${name}_F16.gguf"
+  "$prog" model3d "flow-$2" "$src" "$OUT/${name}_$as.gguf.part"
+  mv "$OUT/${name}_$as.gguf.part" "$OUT/${name}_$as.gguf"
   rm "$src"
 done <<'FILES'
 ss_flow_img_dit_1_3B_64_bf16_mv e7ce63050e317cff70ed2c6dfcc549e668cd948c47347f31985fd4996b4ce5a6

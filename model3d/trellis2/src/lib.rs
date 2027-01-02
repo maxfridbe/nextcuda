@@ -63,7 +63,7 @@ const MV_ROLES: &[(&str, &str)] = &[("ss_flow", "ss_flow_mv"), ("shape_flow_512"
                                     ("tex_flow_1024", "tex_flow_1024_mv")];
 
 /// A multi-view flow's file from the settings (the float32 original, or a Q8_0 GGUF made from it by `nextcuda model3d
-/// flow-q8`), over the role's file (the card's: in half) when set
+/// flow-q8`), over the role's file (the card's) when set
 fn mv_setting(o: &LoadOptions, role: &str) -> Option<String> {
     match role {
         "ss_flow_mv" => o.setting("NS_M3D_PX_SS_FLOW_MV"),

@@ -66,25 +66,25 @@ optional_files:                  # the options' files (`nextcuda models pull pix
     path: pixal3d/moge2/model.pt
   ss_flow_mv:           # --opt-multiview: the official multi-view flows (TencentARC/Pixal3D), full precision: half, as the card holds the float32 files
     key: pixal3d-ss-flow-mv-f16
-    made: 'tooling/pixal3d/multiview.sh <models folder>   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in half: 11 GB)'
+    made: 'tooling/pixal3d/multiview.sh <models folder> f16   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in half: 11 GB)'
     size: 2715237984
     sha256: 68d7e7bda6e98f51252edda5e1d12b98c58488c4520ee79370876e2113ef209a
     path: pixal3d/mv/ss_flow_img_dit_1_3B_64_bf16_mv_F16.gguf
   shape_flow_512_mv:
     key: pixal3d-shape-flow-512-mv-f16
-    made: 'tooling/pixal3d/multiview.sh <models folder>   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in half: 11 GB)'
+    made: 'tooling/pixal3d/multiview.sh <models folder> f16   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in half: 11 GB)'
     size: 2809757376
     sha256: b77cc3c787328f73c814e0f98a6f5056952ef845b1f25b50ac00abdbb1504ffb
     path: pixal3d/mv/slat_flow_img2shape_dit_1_3B_512_bf16_mv_F16.gguf
   shape_flow_1024_mv:
     key: pixal3d-shape-flow-1024-mv-f16
-    made: 'tooling/pixal3d/multiview.sh <models folder>   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in half: 11 GB)'
+    made: 'tooling/pixal3d/multiview.sh <models folder> f16   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in half: 11 GB)'
     size: 2809757376
     sha256: 92c02bac06630c1b931a1f3dc525d598c87463b85c3b1b89eb6b30d4e17b983e
     path: pixal3d/mv/slat_flow_img2shape_dit_1_3B_1024_bf16_mv_F16.gguf
   tex_flow_1024_mv:
     key: pixal3d-tex-flow-1024-mv-f16
-    made: 'tooling/pixal3d/multiview.sh <models folder>   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in half: 11 GB)'
+    made: 'tooling/pixal3d/multiview.sh <models folder> f16   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in half: 11 GB)'
     size: 2809855680
     sha256: a3fce7671765beed245cf0a9a8fa922333332d6b6c3a8f0272b0677caf6fd467
     path: pixal3d/mv/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_mv_F16.gguf

@@ -91,7 +91,7 @@ with its Download off (`system.models.pull` still fetches it, for bigger cards).
 | 3D | `unimate` | UniMate: a rigged mesh's skeleton animated from a sentence, 60 frames of glTF skeletal animation (weights CC BY-NC 4.0: non-commercial) | 2.1 GiB | served |
 | 3D | `trellis2` | TRELLIS.2 4B Q8_0, the 1024 cascade | 8.8 GiB | download |
 | 3D | `pixal3d` | Pixal3D at bfloat16: a picture, or front / left / back / right views, to a textured mesh that follows them, the 1024 cascade (MIT) ([ports/pixal3d.md](ports/pixal3d.md)) | 13.7 GiB (+ 11.6 GiB of optional files: several views, NAF, MoGe-2) | download, one card |
-| 3D | `pixal3d-q8` | the same with its flows in Q8_0 | 8.9 GiB (+ the same) | download, one card |
+| 3D | `pixal3d-q8` | the same with its flows in Q8_0 | 8.9 GiB (+ 6.7 GiB of optional files) | download, one card |
 | 3D | `hunyuan3d-2.1` | Hunyuan3D 2.1: a detailed mesh with PBR textures | 15.5 GiB | too big |
 | 3D | `hunyuan3d-2.1-paint` | Hunyuan3D 2.1's paint model alone: PBR textures for a mesh you give it, from a picture (`model3d.generate` with `mesh`) | 8.2 GiB | served (on a 12 GB card it peaks at 11.4 of 12.2 GiB: nothing beside it) |
 

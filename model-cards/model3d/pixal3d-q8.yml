@@ -46,11 +46,31 @@ files:
     path: pixal3d/texture/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_Q8_0.gguf
   tex_dec: trellis2-tex-dec
   remover: birefnet
-optional_files:                  # the options' files, pixal3d's own (pixal3d.yml)
+optional_files:                  # the options' files (`nextcuda models pull pixal3d-q8 --optional`): NAF and MoGe-2 are pixal3d's
   naf: pixal3d-naf
   moge: pixal3d-moge2-vitl
-  ss_flow_mv: pixal3d-ss-flow-mv-f16
-  shape_flow_512_mv: pixal3d-shape-flow-512-mv-f16
-  shape_flow_1024_mv: pixal3d-shape-flow-1024-mv-f16
-  tex_flow_1024_mv: pixal3d-tex-flow-1024-mv-f16
+  ss_flow_mv:           # --opt-multiview: the official multi-view flows (TencentARC/Pixal3D) in Q8_0
+    key: pixal3d-ss-flow-mv-q8
+    made: 'tooling/pixal3d/multiview.sh <models folder> q8   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in Q8_0: 5.9 GB)'
+    size: 1426916512
+    sha256: bcc36aabe422732ff25310ceda3e96a0040473beaeeaa02429b985d219caacb4
+    path: pixal3d/mv/ss_flow_img_dit_1_3B_64_bf16_mv_Q8_0.gguf
+  shape_flow_512_mv:
+    key: pixal3d-shape-flow-512-mv-q8
+    made: 'tooling/pixal3d/multiview.sh <models folder> q8   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in Q8_0: 5.9 GB)'
+    size: 1477129920
+    sha256: 7baa1e258ad2a79af25fb9fe5a226dae06f5bf60800743ed503d5987c0344629
+    path: pixal3d/mv/slat_flow_img2shape_dit_1_3B_512_bf16_mv_Q8_0.gguf
+  shape_flow_1024_mv:
+    key: pixal3d-shape-flow-1024-mv-q8
+    made: 'tooling/pixal3d/multiview.sh <models folder> q8   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in Q8_0: 5.9 GB)'
+    size: 1477129920
+    sha256: 1ea64422f9a51338684084939757e2b94c758093a0f5795cefb8330f20567cd7
+    path: pixal3d/mv/slat_flow_img2shape_dit_1_3B_1024_bf16_mv_Q8_0.gguf
+  tex_flow_1024_mv:
+    key: pixal3d-tex-flow-1024-mv-q8
+    made: 'tooling/pixal3d/multiview.sh <models folder> q8   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in Q8_0: 5.9 GB)'
+    size: 1477182144
+    sha256: ec0c894645bb7355573c46ecfaa47c64df53e26f06f6f95bf4337b78a5a43c8a
+    path: pixal3d/mv/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_mv_Q8_0.gguf
 guide: guides/pixal3d.md

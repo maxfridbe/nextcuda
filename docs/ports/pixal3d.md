@@ -11,11 +11,11 @@ use it: model-cards/guides/pixal3d.md.
 | | single picture | several views |
 |---|---|---|
 | `pixal3d` | ChrisColeTech/Pixal3D-GGUF's bfloat16 flows | TencentARC's float32 flows, stored in half |
-| `pixal3d-q8` | Aero-Ex's Q8_0 flows | the same files |
+| `pixal3d-q8` | Aero-Ex's Q8_0 flows | the same flows, stored in Q8_0 |
 
 - A float flow is held in half on the card whatever its file: 2.6 GiB, a Q8_0 one 1.5 GiB. One flow is loaded at a time.
-- The multi-view flows come as 22 GB of float32. `tooling/pixal3d/multiview.sh MODELS_DIR` fetches them one by one and
-  stores them with `nextcuda model3d flow-f16`: 11 GB, the same bits on the card. `flow-q8` makes Q8_0 ones (5.9 GB).
+- The multi-view flows come as 22 GB of float32. `tooling/pixal3d/multiview.sh MODELS_DIR f16` fetches them one by one and
+  stores them in half (`nextcuda model3d flow-f16`): 11 GB, the same bits on the card. With `q8` they become Q8_0, 5.9 GB.
 - NAF (`pixal3d/naf`) and MoGe-2 (`pixal3d/moge2`) are PyTorch files; the engine reads their tensors only and runs
   nothing in them.
 - Keep the flows on a local disk that is cached: from the box's HDD share each bfloat16 flow takes 15-18 s to load, from
