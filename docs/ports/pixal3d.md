@@ -1,0 +1,47 @@
+# Pixal3D on nextcuda: the port's record
+
+Pixal3D (Tencent ARC, MIT) is TRELLIS.2 whose flows also read DINOv3 features at the point where each voxel projects into
+the picture, so the mesh follows the picture. Ported from the user's nextsycl (`model3d/trellis2`, f234aa17, then
+ac955e55's detail step); the engine is TRELLIS.2's (`model3d/trellis2`, `kernels/model3d/trellis2`). nextsycl's own
+docs/ports/pixal3d.md has the model in full: the cameras, the multi-view flows, the colours, the mesh's repairs. How to
+use it: model-cards/guides/pixal3d.md.
+
+## Files
+
+| | single picture | several views |
+|---|---|---|
+| `pixal3d` | ChrisColeTech/Pixal3D-GGUF's bfloat16 flows | TencentARC's float32 flows, stored in half |
+| `pixal3d-q8` | Aero-Ex's Q8_0 flows | the same files |
+
+- A float flow is held in half on the card whatever its file: 2.6 GiB, a Q8_0 one 1.5 GiB. One flow is loaded at a time.
+- The multi-view flows come as 22 GB of float32. `tooling/pixal3d/multiview.sh MODELS_DIR` fetches them one by one and
+  stores them with `nextcuda model3d flow-f16`: 11 GB, the same bits on the card. `flow-q8` makes Q8_0 ones (5.9 GB).
+- NAF (`pixal3d/naf`) and MoGe-2 (`pixal3d/moge2`) are PyTorch files; the engine reads their tensors only and runs
+  nothing in them.
+- Keep the flows on a local disk that is cached: from the box's HDD share each bfloat16 flow takes 15-18 s to load, from
+  the SSD 1-3 s.
+
+## Against the reference
+
+Upstream's own modules in PyTorch on the CPU, the same weights and inputs, on the 5070 (`nextcuda model3d check`);
+relative RMS of the first calls:
+
+| stage | one picture | four views |
+|---|---|---|
+| conditions (DINOv3 and its projection) | 2.5-3.0e-4 | 2.2-3.6e-4 |
+| structure flow | 4.0e-4, 2.8e-4 | 6.6e-4, 3.1e-4 |
+| shape flow, 512 | 6.2e-4, 4.0e-4 | 7.3e-4, 4.6e-4 |
+| shape flow, 1024 | 6.0e-4, 3.9e-4 | |
+| texture flow | 1.3e-3, 7.5e-4 | 1.3e-3, 7.5e-4 |
+
+NAF: encoder 1.6e-6, map 1.2e-4. MoGe-2: points 1.1e-3, field of view 29.514 against 29.516 degrees. The cascade's
+coordinates are identical at 1536 and 1280.
+
+## Speed and memory
+
+- **Attention.** The flows' attention made its table of scores in memory through cuBLAS. It is `nsd_flash_attention` now
+  (kernels/diffusion/nsd_flash.inc), one fused kernel: a shape flow of 14,500 tokens spends 15.7 s in it instead of 51.7,
+  with the same errors against the reference. TRELLIS.2 has it too.
+- **Decoders.** The last up convolution's result was held whole beside what it is added to; it is added a block at a time.
+  The truck (10.6 million voxels) peaks at 6.9 GiB, not 9.4.
+

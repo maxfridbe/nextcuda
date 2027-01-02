@@ -90,7 +90,8 @@ with its Download off (`system.models.pull` still fetches it, for bigger cards).
 | 3D | `animateanymesh` | AnimateAnyMesh: text-driven mesh animation, 16 frames as morph targets (Apache-2.0) | 0.9 GiB | served |
 | 3D | `unimate` | UniMate: a rigged mesh's skeleton animated from a sentence, 60 frames of glTF skeletal animation (weights CC BY-NC 4.0: non-commercial) | 2.1 GiB | served |
 | 3D | `trellis2` | TRELLIS.2 4B Q8_0, the 1024 cascade | 8.8 GiB | download |
-| 3D | `pixal3d` | Pixal3D Q8_0: pixel-aligned TRELLIS.2, the 1024 cascade (MIT) | 8.9 GiB | download |
+| 3D | `pixal3d` | Pixal3D at bfloat16: a picture, or front / left / back / right views, to a textured mesh that follows them, the 1024 cascade (MIT) ([ports/pixal3d.md](ports/pixal3d.md)) | 13.7 GiB (+ 11.6 GiB of optional files: several views, NAF, MoGe-2) | download, one card |
+| 3D | `pixal3d-q8` | the same with its flows in Q8_0 | 8.9 GiB (+ the same) | download, one card |
 | 3D | `hunyuan3d-2.1` | Hunyuan3D 2.1: a detailed mesh with PBR textures | 15.5 GiB | too big |
 | 3D | `hunyuan3d-2.1-paint` | Hunyuan3D 2.1's paint model alone: PBR textures for a mesh you give it, from a picture (`model3d.generate` with `mesh`) | 8.2 GiB | served (on a 12 GB card it peaks at 11.4 of 12.2 GiB: nothing beside it) |
 
@@ -236,7 +237,7 @@ c989bf51: a turbo's 6 steps sent to the full 2.1). The rules leave all of that o
 | speech | `breeze-tts-2`, `qwen3-tts`, `voxcpm2`, `vibevoice` (several speakers), `zonos3`, and from nextsycl `voxtral-tts`, `s2-pro`, `gepard`, `fireredtts3`, `dotstts`, `ming3`, `libra-tts` (AuK: more than these cards hold) | one card each; VoxCPM2 int8 fits beside the chat model |
 | songs | `minimax-music3` (int8), `acestep-1.5` | MiniMax: the language model on the 5070, the flow stage and decoder on the 3060 |
 | video | `minimax-h3` (the native daemon, `--span`), `ltx2` (LTX-2.5: Gemma-4 text stage, a 22B audio-video DiT, VAEs, vocoder, latent upsampler) and the video studio (scenes, plans, a film's clips joined) | the denoiser over both cards, nothing streamed: an H3 clip in ~62 s from the SSD; LTX-2.5's DiT resident, 32 blocks on the 5070 and 16 on the 3060, its text stage loaded for a clip and released |
-| 3D | TRELLIS.2, Hunyuan3D-2mini and 2.1 (its paint alone too), UniRig, SkinTokens, RigNet, AnimateAnyMesh, UniMate | one card each |
+| 3D | TRELLIS.2, Pixal3D, Hunyuan3D-2mini and 2.1 (its paint alone too), UniRig, SkinTokens, RigNet, AnimateAnyMesh, UniMate | one card each |
 | listening | `whisper` (large-v3-turbo) | one card |
 | voice isolation | `voiceisolator` (Inworld's Voice Isolator) | one card |
 | sound effects | `mosssfx` (MOSS-SoundEffect v2.0) | one card |

@@ -2,7 +2,7 @@
 
 Pixal3D is TRELLIS.2 with pixel-aligned conditioning: besides the picture's global tokens, every voxel reads the
 DINOv3 features at the point where it projects into the picture. The shape therefore keeps the picture's
-silhouette and proportions closely; the hidden sides are still invented.
+silhouette and proportions closely; a side no picture shows is invented.
 
 **Give it one picture of one object, or its front, left, back and right sides** (`--opt-multiview views`: better by far
 than one picture, whose hidden sides are guesses), as for TRELLIS.2 (a transparent background is the outline; an opaque one is
@@ -32,4 +32,3 @@ The GLB faces the picture along +z, y up. Several views must show the object at 
 sheet's panels, renders of one camera rig): each is cut out and squared around its box at the views' common extent.
 The field of view applies to every view.
 
-@SPEED@
