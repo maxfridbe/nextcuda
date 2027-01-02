@@ -1576,6 +1576,50 @@
           "tg": 43.56
         }
       }
+    },
+    "image/rmbg3": {
+      "setup": "[ -f {in}/pic.png ] || ffmpeg -loglevel error -y -f lavfi -i testsrc2=size=256x256:rate=1 -frames:v 1 {in}/pic.png",
+      "run": "mkdir -p {out}/d && dist/nextcuda image cutout {in}/pic.png --model rmbg-3.0 --out {out}/d --gpu {gpu}",
+      "outputs": [
+        "dir:d"
+      ],
+      "speed": [
+        {
+          "name": "s",
+          "re": "^pic: [0-9x]+, ([0-9.]+) s$",
+          "from": "stdout",
+          "better": "lower"
+        }
+      ],
+      "timeout_s": 600,
+      "gpus": [
+        "0,1"
+      ],
+      "cards": {
+        "rtx-5070-48u-11g+rtx-3060-28u-12g": {
+          "exact": "b2cac06a2f4e2c55",
+          "device": [
+            {
+              "name": "NVIDIA GeForce RTX 5070",
+              "units": 48,
+              "mhz": 2542,
+              "vram_mb": 11772,
+              "cc": 120
+            },
+            {
+              "name": "NVIDIA GeForce RTX 3060",
+              "units": 28,
+              "mhz": 1807,
+              "vram_mb": 11909,
+              "cc": 86
+            }
+          ],
+          "host": "brainiac-nvidia",
+          "recorded": "7fdf94e (2027-01-02)",
+          "s": 12.57
+        }
+      },
+      "runs": 2
     }
   }
 }

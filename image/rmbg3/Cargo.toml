@@ -1,0 +1,15 @@
+[package]
+name = "nextcuda-image-rmbg3"
+description = "RMBG-3.0 (Bria): background removal by a diffusion transformer that draws the alpha matte - Fibo 2.0's 8B DiT, a Qwen3-VL-4B encoder that sees the picture, FLUX.2's VAE; Bria's int8 files; Rust and CUDA"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextcuda-core.workspace = true
+nextcuda-image.workspace = true
+nextcuda-diffusion.workspace = true
+nextcuda-gguf.workspace = true
+nextcuda-h3.workspace = true
+nextcuda-zimage.workspace = true
+serde_json.workspace = true
