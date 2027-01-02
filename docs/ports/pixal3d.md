@@ -10,8 +10,8 @@ use it: model-cards/guides/pixal3d.md.
 
 | | single picture | several views |
 |---|---|---|
-| `pixal3d` | ChrisColeTech/Pixal3D-GGUF's bfloat16 flows | TencentARC's float32 flows, stored in half |
-| `pixal3d-q8` | Aero-Ex's Q8_0 flows | the same flows, stored in Q8_0 |
+| `pixal3d` | Aero-Ex's Q8_0 flows | TencentARC's float32 flows, stored in Q8_0 |
+| `pixal3d-bf16` | ChrisColeTech/Pixal3D-GGUF's bfloat16 flows | the same flows, stored in half |
 
 - A float flow is held in half on the card whatever its file: 2.6 GiB, a Q8_0 one 1.5 GiB. One flow is loaded at a time.
 - The multi-view flows come as 22 GB of float32. `tooling/pixal3d/multiview.sh MODELS_DIR f16` fetches them one by one and
@@ -45,3 +45,30 @@ coordinates are identical at 1536 and 1280.
 - **Decoders.** The last up convolution's result was held whole beside what it is added to; it is added a block at a time.
   The truck (10.6 million voxels) peaks at 6.9 GiB, not 9.4.
 
+
+Whole runs at seed 42, `--opt-fov 20`, 1024, 300,000 triangles, the flows on the SSD: seconds, and the process's peak on
+the card in MiB (2027-01-02). "Four views" is front, left, back and right without NAF.
+
+| RTX 5070 | one picture, Q8_0 | one picture, bf16 | four views, Q8_0 | four views, half |
+|---|---|---|---|---|
+| teapot | 78 s, 3,778 | 82 s, 4,244 | 60 s, 3,196 | 60 s, 3,960 |
+| bonsai | 89 s, 5,836 | 92 s, 5,720 | 112 s, 5,702 | 116 s, 5,090 |
+| pickup | 243 s, 6,856 | 247 s, 7,084 | 57 s, 4,138 | 64 s, 4,056 |
+| house | 74 s, 3,922 | 86 s, 4,206 | 72 s, 3,396 | 73 s, 4,218 |
+| knight | 33 s, 3,028 | 38 s, 3,676 | 40 s, 3,252 | 43 s, 3,780 |
+
+- The 3060 takes the bf16 teapot in 196 s from one picture and 132 s from four.
+- The time goes with the voxels the model draws: from its front alone the pickup came out as 34,600 tokens, from four
+  views as 10,000.
+- Looked at side by side, neither precision is the better one: each has subjects where it comes out a little better. So
+  the smaller files are the card's.
+- **1536** fits for the five tried, 66-348 s and up to 10,146 MiB (the bonsai), and showed no clear gain over 1024. The
+  default token budget (49,152) steps only the pickup down. With 150,000 it ran out of memory in the shape decoder. At
+  1024 the budget has no say.
+- **NAF** costs the teapot 1 s with four views and the bonsai 7 s with one.
+- **Field of view from MoGe-2.** With four views of the pickup it read 39, 42, 59 and 44 degrees and took 43. The mesh was
+  worse than at 20: a washed-out fender, holes in the bed. Give the angle when it is known.
+
+Against nextsycl's meshes at the same seed the quality is alike; the meshes are not the same ones. A small change in
+rounding (another card, another kernel, another precision) makes another draw at the same seed. Judge a change on meshes
+from one card.

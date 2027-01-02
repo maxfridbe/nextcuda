@@ -1,0 +1,91 @@
+# Pixal3D at bfloat16 (pictures of one object to a textured mesh, pixel-aligned; the 1024 cascade; MIT)
+# model card (model-cards/README.md): what `nextcuda models search | pull` offers and what the registry entry gets
+id: pixal3d-bf16
+kind: model3d
+family: Pixal3D
+released: 2026-04-30             # Hugging Face createdAt of TencentARC/Pixal3D (the original model)
+arch: pixal3d
+license: mit
+commercial: true
+license_note: 'Pixal3D (Tencent ARC) MIT, from a GGUF repack; TRELLIS.2 (Microsoft) MIT; the DINOv3 ViT-L/16 image encoder is under Meta''s DINOv3 License (commercial use allowed, with its terms); BiRefNet MIT. Optional files: the multi-view flows MIT from TencentARC/Pixal3D; NAF Apache-2.0 from valeoai/NAF; MoGe-2 (fov auto) is CC BY-NC-SA 4.0 - NON-COMMERCIAL, only a request asking for fov auto uses it.'
+title: 'Pixal3D (one or several views to a textured mesh, pixel-aligned TRELLIS.2; the 1024 cascade; MIT)'
+about: Tencent ARC's Pixal3D - TRELLIS.2's pipeline whose flows also read DINOv3 features sampled where each voxel projects into the picture (a pinhole camera of the picture's field of view, --opt-fov, default 49 degrees, or --opt-fov auto - MoGe-2's estimate), so the mesh follows the picture closely; --opt-multiview takes several views of one object, or a turnaround sheet, with the official multi-view flows; the baked colours are matched to the pictures; --opt-naf runs NAF's image-guided upsampler (by default its half of the features is the low-res ones again); resolution 1536 is Pixal3D's 1536 cascade; TRELLIS.2's DINOv3, decoders and BiRefNet; the flows' full bfloat16 weights, half on the card (pixal3d has them in Q8_0)
+summary: 'Tencent ARC''s Pixal3D, TRELLIS.2 with pixel-aligned features, turns one picture, or front / left / back / right views of one object, into a textured mesh that follows them closely. Full-precision flows; MIT.'
+gpus: '0'
+vram_gib: 7.0                   # the most measured at 1024 on the 5070: 6.9 GiB, a pickup of 10.6 million voxels; most objects 3-6 (resolution 1536: up to 9.9)
+does: [generate, texture]
+env: {}
+files:
+  pipeline:
+    key: pixal3d-pipeline
+    url: https://huggingface.co/Aero-Ex/Pixal3D-GGUF/resolve/1c2630e408cde95f7bac9c65028404aa49796065/pipeline.json
+    size: 4068
+    sha256: 1647217de06e32477702d14895e826fea73497d94537b809a53637f13482a237
+    path: pixal3d/pipeline.json
+  dino: trellis2-dinov3-vitl16
+  ss_flow:
+    key: pixal3d-ss-flow-bf16
+    url: https://huggingface.co/ChrisColeTech/Pixal3D-GGUF/resolve/e84fdc34a8f6ba97f98b62e4117e625691f2b887/split/Sparse/ss_flow_img_dit_1_3B_64_bf16.gguf
+    size: 2681588992
+    sha256: 113e00d1548d512e625eb76437cafd7fa2d79101efb4438fdb8b174ec21e559c
+    path: pixal3d/Sparse/ss_flow_img_dit_1_3B_64_bf16.gguf
+  ss_dec: trellis2-ss-dec
+  shape_flow_512:
+    key: pixal3d-shape-flow-512-bf16
+    url: https://huggingface.co/ChrisColeTech/Pixal3D-GGUF/resolve/e84fdc34a8f6ba97f98b62e4117e625691f2b887/split/shape/slat_flow_img2shape_dit_1_3B_512_bf16.gguf
+    size: 2775572064
+    sha256: a4a99ba71e6065fa67b72fa903fbe7a7c1049eb6aee3c85df435d8795b846185
+    path: pixal3d/shape/slat_flow_img2shape_dit_1_3B_512_bf16.gguf
+  shape_flow_1024:
+    key: pixal3d-shape-flow-1024-bf16
+    url: https://huggingface.co/ChrisColeTech/Pixal3D-GGUF/resolve/e84fdc34a8f6ba97f98b62e4117e625691f2b887/split/shape/slat_flow_img2shape_dit_1_3B_1024_bf16.gguf
+    size: 2775572064
+    sha256: 346ff60a28cc265cb38a6a9b8078ad214334ebe9848003028afe1c0b36468ede
+    path: pixal3d/shape/slat_flow_img2shape_dit_1_3B_1024_bf16.gguf
+  shape_dec: trellis2-shape-dec
+  tex_flow_1024:
+    key: pixal3d-tex-flow-1024-bf16
+    url: https://huggingface.co/ChrisColeTech/Pixal3D-GGUF/resolve/e84fdc34a8f6ba97f98b62e4117e625691f2b887/split/texture/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.gguf
+    size: 2775670368
+    sha256: f5e844e7627f93b0b1408cb498605cfccbe64a64cfb47f05d5a6d3dbbbb4f168
+    path: pixal3d/texture/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.gguf
+  tex_dec: trellis2-tex-dec
+  remover: birefnet
+optional_files:                  # the options' files (`nextcuda models pull pixal3d-bf16 --optional`): each option names the one it needs
+  naf:                           # --opt-naf: NAF's image-guided upsampler (valeoai/NAF)
+    key: pixal3d-naf
+    url: https://huggingface.co/ChrisColeTech/Pixal3D-GGUF/resolve/e84fdc34a8f6ba97f98b62e4117e625691f2b887/extras/naf/naf_release.pth
+    size: 2664431
+    sha256: c096c1ab2217a5c3ac136365f721685e2201379cb69d509cfb0261183847c98f
+    path: pixal3d/naf/naf_release.pth
+  moge:                          # --opt-fov auto: MoGe-2 ViT-L (non-commercial)
+    key: pixal3d-moge2-vitl
+    url: https://huggingface.co/ChrisColeTech/Pixal3D-GGUF/resolve/e84fdc34a8f6ba97f98b62e4117e625691f2b887/extras/moge-2-vitl/model.pt
+    size: 1305030700
+    sha256: 3eefd4abb2102f38f12b2d1992e5ff15e4923e5431c67dd494afe157e0111cd5
+    path: pixal3d/moge2/model.pt
+  ss_flow_mv:           # --opt-multiview: the official multi-view flows (TencentARC/Pixal3D), full precision: half, as the card holds the float32 files
+    key: pixal3d-ss-flow-mv-f16
+    made: 'tooling/pixal3d/multiview.sh <models folder> f16   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in half: 11 GB)'
+    size: 2715237984
+    sha256: 68d7e7bda6e98f51252edda5e1d12b98c58488c4520ee79370876e2113ef209a
+    path: pixal3d/mv/ss_flow_img_dit_1_3B_64_bf16_mv_F16.gguf
+  shape_flow_512_mv:
+    key: pixal3d-shape-flow-512-mv-f16
+    made: 'tooling/pixal3d/multiview.sh <models folder> f16   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in half: 11 GB)'
+    size: 2809757376
+    sha256: b77cc3c787328f73c814e0f98a6f5056952ef845b1f25b50ac00abdbb1504ffb
+    path: pixal3d/mv/slat_flow_img2shape_dit_1_3B_512_bf16_mv_F16.gguf
+  shape_flow_1024_mv:
+    key: pixal3d-shape-flow-1024-mv-f16
+    made: 'tooling/pixal3d/multiview.sh <models folder> f16   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in half: 11 GB)'
+    size: 2809757376
+    sha256: 92c02bac06630c1b931a1f3dc525d598c87463b85c3b1b89eb6b30d4e17b983e
+    path: pixal3d/mv/slat_flow_img2shape_dit_1_3B_1024_bf16_mv_F16.gguf
+  tex_flow_1024_mv:
+    key: pixal3d-tex-flow-1024-mv-f16
+    made: 'tooling/pixal3d/multiview.sh <models folder> f16   (downloads TencentARC''s four float32 files, 22 GB, one at a time, and stores each in half: 11 GB)'
+    size: 2809855680
+    sha256: a3fce7671765beed245cf0a9a8fa922333332d6b6c3a8f0272b0677caf6fd467
+    path: pixal3d/mv/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_mv_F16.gguf
+guide: guides/pixal3d.md

@@ -2,8 +2,8 @@
 # Pixal3D's multi-view flows, made once on the GPU box (no GPU, no Python): TencentARC ships the four as float32
 # safetensors (22 GB). Either
 #   f16: `nextcuda model3d flow-f16` stores their matrices rounded to half as the engine rounds them when it loads the
-#        float32 file, and the rest in float32 as it is - the same bits on the card from 11 GB (the card pixal3d)
-#   q8:  `nextcuda model3d flow-q8` stores the matrices in Q8_0, 5.9 GB (the card pixal3d-q8)
+#        float32 file, and the rest in float32 as it is - the same bits on the card from 11 GB (the card pixal3d-bf16)
+#   q8:  `nextcuda model3d flow-q8` stores the matrices in Q8_0, 5.9 GB (the card pixal3d)
 #
 #   tooling/pixal3d/multiview.sh MODELS_DIR f16|q8 [PROGRAM]     the models folder (NS_MODELS): writes pixal3d/mv/*_mv_F16.gguf
 #                                                                or *_mv_Q8_0.gguf under it; PROGRAM: nextcuda's path when

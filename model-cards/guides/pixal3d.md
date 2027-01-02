@@ -12,7 +12,7 @@ front of the object - set its horizontal field of view when you know it, or let 
 | setting | default | what it does |
 |---|---|---|
 | `--opt-fov DEGREES` | 49.1 (Blender's 35 mm lens) | the picture's horizontal field of view; small values (10-20) for orthographic-looking product shots and renders, 50-70 for phone photos. A wrong value bends the shape |
-| `--opt-fov auto` | off | MoGe-2 estimates the field of view from the picture, as Pixal3D's own pipeline does (needs the card's optional `moge` file; **MoGe-2's weights are CC BY-NC-SA 4.0, non-commercial**); with several views it estimates each and takes the median |
+| `--opt-fov auto` | off | MoGe-2 estimates the field of view from the picture, as Pixal3D's own pipeline does (needs the card's optional `moge` file; drawn or rendered views it often reads wrongly; **MoGe-2's weights are CC BY-NC-SA 4.0, non-commercial**); with several views it estimates each and takes the median |
 | `--opt-naf` | off | for photos or renders of one object that agree to the pixel (views drawn one by one do not: their details smear and round shapes come out in facets): NAF, the learned image-guided upsampler the shape and texture stages were trained with: finer pixel-aligned detail (thin parts, sharp texture edges). Without it both halves of those stages' features are the 16-pixel patches (needs the optional `naf` file) |
 | `--opt-multiview views` / `N` | off | the official multi-view flows: `views` = the request's pictures (each with its side: front, left = the object's left side, back, right, or an azimuth in degrees; the first is the main view), `N` = the one picture is a turnaround sheet of N panels side by side, left to right, front first (needs the optional `*_mv` files) |
 | `--opt-raw-colours` | off | the model's own colours. By default each paint's hue and saturation are matched to what the pictures show of it, and a paint they have brighter is brightened (the flows know colours only roughly: brass came out copper) |
@@ -32,3 +32,6 @@ The GLB faces the picture along +z, y up. Several views must show the object at 
 sheet's panels, renders of one camera rig): each is cut out and squared around its box at the views' common extent.
 The field of view applies to every view.
 
+
+Time on an RTX 5070: 33-90 s for most objects, up to about 4 minutes for one that fills the grid (a pickup from its front
+alone); four views 40-112 s. An RTX 3060 takes a little over twice as long. Memory 3-7 GiB at 1024, up to 10 at 1536.

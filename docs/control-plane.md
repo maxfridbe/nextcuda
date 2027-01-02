@@ -182,7 +182,7 @@ Table to fill in (one row a model; "unmeasured" until a bench is run and its blo
 | `hunyuan3d-2.1-paint` | model3d | unmeasured | 1 | 1 | shared | | |
 | `hunyuan3d-2.1` | model3d | unmeasured | 1 | 1 | shared | | |
 | `hunyuan3d-2mini-turbo` | model3d | unmeasured | 1 | 1 | shared | | |
-| `pixal3d-q8` | model3d | unmeasured | 1 | 1 | shared | | |
+| `pixal3d-bf16` | model3d | unmeasured | 1 | 1 | shared | | |
 | `pixal3d` | model3d | unmeasured | 1 | 1 | shared | | |
 | `rignet` | model3d | unmeasured | 1 | 1 | shared | | |
 | `skintokens` | model3d | unmeasured | 1 | 1 | shared | | |
